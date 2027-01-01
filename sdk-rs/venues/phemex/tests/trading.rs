@@ -6035,3 +6035,26 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     })
     .is_done_within(20.);
 }
+
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "9001000001";
+    let (mut e, socket) = authenticated("OneWay");
+    let text = r#"{"type":"snapshot","orders_p":[]}"#;
+    e.handle(1000., Event::WsMessage { socket, text });
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":69000}"#;
+    cancel_all_after_placing(&mut e, 1001., Vec::new(), order, ID, |r| {
+        if r.url.contains("/g-orders/create") {
+            return Some(ack(r, ID).to_string());
+        }
+        if r.url.contains("/g-orders/all") {
+            return Some(r#"{"code":0,"msg":"","data":0}"#.to_owned());
+        }
+        let list = r.url.contains("/g-orders/activeList");
+        list.then(|| r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#.to_owned())
+    })
+    .cancels_by_id_first(ID);
+}

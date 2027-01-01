@@ -1569,3 +1569,21 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     })
     .is_done_within(20.);
 }
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let mut e = engine();
+    e.store_mut().set_orders(vec![]);
+    let symbol = e.store().markets()[0].symbol.clone();
+    cancel_all_beside_an_unlisted_order(&mut e, NOW, Vec::new(), &symbol, "9001000001", |r| {
+        let body: Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        match body["type"].as_str()? {
+            "approvedAgents" => Some(signer::approval(&body)),
+            "frontendOpenOrders" => Some(r#"{"success":true,"code":0,"data":[]}"#.to_owned()),
+            _ => None,
+        }
+    })
+    .never_calls_done("9001000001");
+}

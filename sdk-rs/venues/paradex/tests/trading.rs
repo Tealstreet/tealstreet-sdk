@@ -5437,3 +5437,25 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     })
     .is_done_within(20.);
 }
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let mut h = private();
+    cancel_all_beside_an_unlisted_order(
+        &mut h.e,
+        h.now,
+        Vec::new(),
+        "BTC-USD-PERP",
+        "9001000001",
+        |r| {
+            Some(match r.method {
+                Method::Delete => r#"{"message":"cancel requests queued"}"#.to_owned(),
+                _ if r.url.contains("/v1/orders") => r#"{"results":[]}"#.to_owned(),
+                _ => return None,
+            })
+        },
+    )
+    .cancels_by_id_first("9001000001");
+}

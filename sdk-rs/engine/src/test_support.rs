@@ -1282,6 +1282,8 @@ pub struct CancelAllRun {
     pub ended: Option<Result<String, crate::VenueError>>,
     /// How long it took, the exchange answering each request after `ANSWER_MS`.
     pub took_ms: f64,
+    /// For each of `asked`, whether the order list had been asked for by then.
+    looked: Vec<bool>,
 }
 
 /// How long an exchange takes to answer in these runs, unless none is measured.
@@ -1301,6 +1303,35 @@ impl CancelAllRun {
             self.took_ms <= answers * ANSWER_MS,
             "{} ms: {asked:?}",
             self.took_ms
+        );
+    }
+
+    /// Order `id`, accepted and in no list yet, is cancelled by its ID before any list is read, or not
+    /// at all where that takes a row. Either way it is never called done, as no answer said so.
+    pub fn never_calls_done(&self, id: &str) {
+        assert!(
+            matches!(self.ended, None | Some(Err(_))),
+            "{:?}",
+            self.ended
+        );
+        for (request, looked) in self.asked.iter().zip(&self.looked) {
+            let body = request.body.as_deref().unwrap_or_default();
+            let names = request.url.contains(id) || body.contains(id);
+            assert!(!names || !looked, "{} only after the list", request.url);
+        }
+    }
+
+    /// The same, and the venue can cancel an order without a row.
+    pub fn cancels_by_id_first(&self, id: &str) {
+        self.never_calls_done(id);
+        let names = |r: &HttpRequest| {
+            r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
+        };
+        let asked: Vec<_> = self.asked.iter().map(|r| r.url.as_str()).collect();
+        assert!(
+            self.asked.iter().any(names),
+            "{id}: {asked:?}, {:?}",
+            self.ended
         );
     }
 
@@ -1331,8 +1362,43 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     cancel_all_after(engine, now, Vec::new(), symbol, answer)
 }
 
+/// The same beside order `id`, which the exchange accepted and no list shows yet. `answer` must leave
+/// its cancel open.
+#[cfg(feature = "cancel-split")]
+pub fn cancel_all_beside_an_unlisted_order<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    timers: Vec<(TimerId, f64)>,
+    symbol: &str,
+    id: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
+    engine.accept_unlisted(symbol, id);
+    let names = |r: &HttpRequest| {
+        r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
+    };
+    cancel_all_after(engine, now, timers, symbol, |r| {
+        if names(r) { None } else { answer(r) }
+    })
+}
+
 /// The same where the engine already waits for `timers`.
 pub fn cancel_all_after<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    timers: Vec<(TimerId, f64)>,
+    symbol: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
+    engine.store_mut().set_orders(Vec::new());
+    let known = engine.store().lost_orders().map(|o| o.id.clone());
+    let known: Vec<String> = known.collect();
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    engine.store_mut().forget_lost_orders(&known);
+    run_cancel_all(engine, now, timers, symbol, answer)
+}
+
+fn run_cancel_all<V: Venue>(
     engine: &mut Engine<V>,
     now: f64,
     mut timers: Vec<(TimerId, f64)>,
@@ -1340,11 +1406,6 @@ pub fn cancel_all_after<V: Venue>(
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
     const COMMAND: crate::CommandId = 90_001;
-    engine.store_mut().set_orders(Vec::new());
-    let known = engine.store().lost_orders().map(|o| o.id.clone());
-    let known: Vec<String> = known.collect();
-    let known: Vec<&str> = known.iter().map(String::as_str).collect();
-    engine.store_mut().forget_lost_orders(&known);
     assert!(engine.store().loaded().orders, "the list must be loaded");
     assert!(engine.store().market(symbol).is_some(), "unknown {symbol}");
     engine.look_beyond_own_orders(true);
@@ -1358,6 +1419,7 @@ pub fn cancel_all_after<V: Venue>(
         asked: Vec::new(),
         ended: None,
         took_ms: 0.,
+        looked: Vec::new(),
     };
     let mut at = now;
     let mut answers: Vec<(crate::RequestId, f64, String)> = Vec::new();
@@ -1368,6 +1430,7 @@ pub fn cancel_all_after<V: Venue>(
                     if let Some(body) = answer(&request) {
                         answers.push((request.id, at + ANSWER_MS, body));
                     }
+                    run.looked.push(engine.cancel_all_looked());
                     run.asked.push(request);
                 }
                 Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
@@ -1411,4 +1474,67 @@ pub fn cancel_all_after<V: Venue>(
         }
     }
     run
+}
+
+/// Cancels all of `symbol` right after the exchange accepted `order` there as `id`, which no list shows
+/// yet. `answer` answers the placement too, but never a request that names `id`.
+pub fn cancel_all_after_placing<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    mut timers: Vec<(TimerId, f64)>,
+    order: &str,
+    id: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
+    const PLACED: crate::CommandId = 90_000;
+    drop(prepared_actions(engine, now));
+    let order: crate::model::PlaceOrderOpts = serde_json::from_str(order).unwrap();
+    let symbol = order.symbol.clone();
+    let place = Command::PlaceOrders {
+        command: PLACED,
+        orders: vec![order],
+    };
+    engine.handle(now, Event::Command(place));
+    let (mut placed, mut asked, mut now) = (false, Vec::new(), now);
+    for _ in 0..40 {
+        for action in prepared_actions(engine, now) {
+            match action {
+                Action::Http(request) => {
+                    asked.push(request.url.clone());
+                    let Some(body) = answer(&request) else {
+                        continue;
+                    };
+                    let response = crate::Response {
+                        status: 200,
+                        headers: "",
+                        body: &body,
+                    };
+                    let request = request.id;
+                    engine.handle(now, Event::HttpResponse { request, response });
+                }
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(own, _)| *own != timer),
+                Action::Notice(crate::Notice::CommandDone {
+                    command: PLACED, ..
+                }) => placed = true,
+                Action::Notice(crate::Notice::CommandFailed { command, error }) => {
+                    panic!("{command} failed: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        // A placement may wait for its turn.
+        timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if !placed && let Some((timer, at)) = timers.pop_if(|(_, at)| *at <= now + 1_000.) {
+            now = now.max(at);
+            engine.handle(now, Event::TimerFired { timer });
+        }
+    }
+    assert!(placed, "the order was not accepted: {asked:?}");
+    let names = |r: &HttpRequest| {
+        r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
+    };
+    run_cancel_all(engine, now, timers, &symbol, |r| {
+        if names(r) { None } else { answer(r) }
+    })
 }

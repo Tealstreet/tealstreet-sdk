@@ -335,6 +335,16 @@ http('POST', '/api/v1/trade/cancel-algo', '', ok({ algoId: '800', code: '0', msg
   instId: 'BTC-USDT',
   algoId: '800',
 });
+// Rust-only: it then reads the whole lists, in which BloFin no longer shows any of them (TEAL-1215).
+const cancelled = { impl: 'rust', afterCommand: records.filter((record) => record.type === 'command').length };
+for (const [path, query] of [
+  ['orders-pending', 'limit=100'],
+  ['orders-tpsl-pending', 'limit=100'],
+  ['orders-algo-pending', 'limit=100&orderType=trigger'],
+]) {
+  http('GET', `/api/v1/trade/${path}`, query, ok([]));
+  Object.assign(records.at(-1), cancelled);
+}
 orderEvent(normal('100', { state: 'canceled' }));
 ws(PRIVATE, { arg: { channel: 'orders-algo' }, data: [{ ...tpsl, state: 'canceled' }] });
 orderEvent(normal('301', { tpTriggerPrice: '65000', slTriggerPrice: '55000', state: 'canceled' }));

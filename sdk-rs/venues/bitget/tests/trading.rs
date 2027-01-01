@@ -3004,6 +3004,30 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     }
 }
 
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "9001000001";
+    let mut h = Harness::classic();
+    let timers = lists_read(&mut h);
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":90}"#;
+    cancel_all_after_placing(&mut h.engine, h.now, timers, order, ID, |r| {
+        if r.url.ends_with("/batch-place-order") {
+            let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let client = &sent["orderList"][0]["clientOid"];
+            let row = serde_json::json!({"successList":[{"orderId":ID,"clientOid":client}],"failureList":[]});
+            return Some(serde_json::json!({"code":"00000","data":row}).to_string());
+        }
+        if r.url.ends_with("/cancel-symbol-order") {
+            return Some(r#"{"code":"00000","data":{"list":[]}}"#.into());
+        }
+        no_orders(&r.url)
+    })
+    .cancels_by_id_first(ID);
+}
+
 /// Bitget's answer to a read of one of its order lists when none is open.
 fn no_orders(url: &str) -> Option<String> {
     let data = if url.contains("track_plan") {
