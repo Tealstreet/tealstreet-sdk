@@ -6,7 +6,7 @@ use crate::fence::{Epoch, Stamp};
 use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
-    Position, StopTriggerType, Ticker,
+    Position, PositionSide, StopTriggerType, Ticker,
 };
 #[cfg(any(test, feature = "product-semantics"))]
 use crate::model::{DerivativeProduct, InstrumentClassification, PositionGreeks, ProductKind};
