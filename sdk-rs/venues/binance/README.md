@@ -512,7 +512,8 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 
 In one-way mode Binance refuses a reduce-only order with `-4118` while resting reduce-only
 limits already reserve the position. Measured on Portfolio Margin USD-M on 2027-01-01 with a
-limit for the whole size; plain USD-M and COIN-M take the same code path but are not measured.
+limit, a stop and a take profit for the whole size resting together. Plain USD-M and COIN-M
+take the same code path but are not measured. In hedge mode the same close went through.
 
 - **A market close of the whole position** (sent alone, as every close button, hotkey, script,
   CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
