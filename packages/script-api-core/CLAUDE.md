@@ -71,6 +71,14 @@ orders" in `docs/reduce-only-market.md`, pinned by `order/fullCloseBesideResting
 `sdk-rs/algos/exec/src/capabilities.rs`, serves the web terminal's wasm (typed commands, hotkey
 commands, nuke) as well as the hosted server, and reads the mode from `Store::unified_account`,
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
+**A partial close keeps its size when that much is free** (TEAL-1534): the size is `min(requested, position − resting)`,
+never `requested − resting`. Three copies hold this rule and change together: `downSizeReduceOrder`, `clamp` in
+`sdk-rs/algos/exec/src/placement.rs` and `down_size_reduce_order` in `sdk-rs/safe-cex-num/src/order_policy.rs`.
+TWAP slices and chases never pass it: they build their own orders in `sdk-rs/algos`.
+**The closes of one call count each other**, same coin and side, at any price: they are in no order list yet. TypeScript
+passes `batch` (`placeOrders`, `prepareCliOrders`, the CLI swarm), Rust uses `placement::Batch` (`swarm`, `scale`). A
+close the earlier ones leave nothing for is not sent and is named. Stops and take profits neither count nor are counted,
+so a bracket sent in one call keeps both sizes. `order_policy.rs` sizes single orders only and has no batch.
 **In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
 alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
 Rust says it in the same words: `close` with its result (TEAL-1180), every other typed order
