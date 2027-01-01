@@ -626,6 +626,31 @@ fn a_leg_blofin_dropped_is_placed_again_once() {
     }
 }
 
+/// Both legs in the past row: the removal never applied, and the whole order was cancelled elsewhere.
+#[test]
+fn an_order_cancelled_whole_elsewhere_is_not_placed_again() {
+    let mut h = dropped(TP);
+    h.reply("orders-tpsl-history", &past("65000", "55000", "canceled"));
+    assert!(done(&h) && h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(writes(&h), ["amend-tpsl"]);
+    assert!(gone(&h, TP) && gone(&h, SL));
+}
+
+/// Changed on another device meanwhile: it goes back as BloFin last had it.
+#[test]
+fn a_leg_placed_again_has_the_price_and_size_blofin_last_had() {
+    let mut h = dropped(TP);
+    let body = past("", "56000", "canceled").replace(r#""size":"4""#, r#""size":"2""#);
+    h.reply("orders-tpsl-history", &body);
+    h.reply("account/positions", &position("4"));
+    let sent = placed(&mut h);
+    assert_eq!(
+        (&sent["slTriggerPrice"], &sent["size"]),
+        (&"56000".into(), &"2".into())
+    );
+    assert!(done(&h), "{:?}", h.failures);
+}
+
 /// Nothing is open to protect, or less than the leg covered.
 #[test]
 fn a_leg_placed_again_never_covers_more_than_the_position() {

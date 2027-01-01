@@ -699,6 +699,14 @@ impl Protection {
             self.tp_trigger_price_type = Some(reference.into());
         }
     }
+    fn move_leg(&mut self, kind: OrderType, price: f64) {
+        let trigger = if kind == OrderType::StopLoss {
+            &mut self.sl_trigger_price
+        } else {
+            &mut self.tp_trigger_price
+        };
+        *trigger = Some(num::format(price));
+    }
     fn retain_leg(&mut self, kind: OrderType) {
         if kind == OrderType::StopLoss {
             self.tp_trigger_price = None;

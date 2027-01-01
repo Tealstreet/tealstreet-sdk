@@ -320,17 +320,30 @@ impl Blofin {
                 Next::Go
             }
             Some(("canceled" | "partially_canceled", row)) => {
-                let still = if leg.kept.kind == OrderType::TakeProfit {
-                    row.tp_trigger_price.0 > 0.0
+                let (off, kept) = if leg.kept.kind == OrderType::TakeProfit {
+                    (row.sl_trigger_price.0, row.tp_trigger_price.0)
                 } else {
-                    row.sl_trigger_price.0 > 0.0
+                    (row.tp_trigger_price.0, row.sl_trigger_price.0)
                 };
                 self.apply_removed_leg(cx, leg);
                 self.drop_kept(cx, leg);
-                if still {
+                // Only the removed half missing: the edit applied and the other one went with it.
+                if kept > 0.0 && off <= 0.0 {
+                    if let Some(step) = job.amend_fallback.iter_mut().find(|step| step.is_place())
+                        && let Err(why) = resize(step, |payload, planned| {
+                            payload.protection.move_leg(leg.kept.kind, kept);
+                            if planned > 0.0 && row.size.0 > 0.0 {
+                                row.size.0
+                            } else {
+                                planned
+                            }
+                        })
+                    {
+                        return leg.unconfirmed(&why);
+                    }
                     return Next::Ask(Ask::Position);
                 }
-                // It was taken off on BloFin itself, so it is never placed again.
+                // It was taken off on BloFin itself, or the whole order cancelled: never placed again.
                 job.owed.put_backs.clear();
                 Next::Go
             }
@@ -398,7 +411,8 @@ impl Blofin {
             job.owed.put_backs.clear();
             return Next::Go;
         };
-        if let Err(why) = cap_size(&mut step, held) {
+        // Never more than BloFin says the position holds.
+        if let Err(why) = resize(&mut step, |_, planned| planned.min(held)) {
             return leg.unconfirmed(&why);
         }
         let kept = &leg.kept;
@@ -470,18 +484,19 @@ impl Blofin {
     }
 }
 
-/// A half placed again never covers more than BloFin says the position holds.
-fn cap_size(step: &mut Step, held: f64) -> Result<(), String> {
+/// Gives the placement in `step` the size `to` names, whose own is negative for a whole position.
+fn resize(step: &mut Step, to: impl Fn(&mut Placement, f64) -> f64) -> Result<(), String> {
     let Some(write) = &step.placement else {
         return Ok(());
     };
     let mut payloads = write.payloads.clone();
     for payload in &mut payloads {
         let planned = payload.size.parse::<f64>().unwrap_or_default();
-        if planned > held {
-            payload.size = num::format(held);
+        let size = to(payload, planned);
+        if planned > 0.0 && size != planned {
+            payload.size = num::format(size);
             for order in &mut step.orders {
-                order.amount *= held / planned;
+                order.amount *= size / planned;
                 order.remaining = order.amount;
             }
         }

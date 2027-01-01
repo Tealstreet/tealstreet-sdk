@@ -214,8 +214,10 @@ together each go as a part of their own (`shared_cancel`). `trading/leg_removal.
 - **Accepted, but neither leg listed**: `orders-tpsl-history` shows the legs an order still had when it
   ended (live 2027-01-01). The kept leg missing there was taken off on BloFin itself and is never placed
   again, nor is one of an order that fired (`effective`). A kept leg that was still there is placed again
-  once, for no more than the position read next holds, and the trader is told. If the history stays
-  unclear, only a stop goes back, and only when a fresh list shows no stop on that side.
+  once, with the price and size of that past row and for no more than the position read next holds, and
+  the trader is told. Both legs in it mean the whole order was cancelled elsewhere: nothing goes back. If the
+  history stays unclear, only a stop goes back, and only when a fresh list shows no stop on that side. A list
+  that leaves out a stop still resting there would get a second, reduce-only one beside it.
 
 A frame sent before a proven removal does not bring the leg back, and a frame moving the leg after
 the removal was planned is newer than the proof.
