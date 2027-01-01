@@ -427,14 +427,15 @@ fn a_refused_edit_leaves_the_stop_as_it_was() {
 
 /// The new order's message can come again. It never has the stop's price, only its type while there is one.
 #[test]
-fn a_repeated_first_message_keeps_only_the_legs_it_names() {
+fn a_repeated_first_message_is_read_before_an_edit() {
     let (mut e, socket) = with_known_legs(None);
     event(&mut e, socket, &created("elsewhere", STOP_ONLY));
     prepared_now(&mut e);
     edit(&mut e, ENTRY, Some(92.0), None);
-    let write = requests(&mut e).remove(0);
-    assert!(write.url.ends_with("/modify_order"), "{}", write.url);
-    assert_eq!(body(&write)["slPrice"], "80");
+    // The stop may have been moved, and nothing else would say so.
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, Some("82")));
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "82");
 
     for (id, price) in [(ENTRY, 92.0), ("fresh__tp", 121.0)] {
         let (mut e, socket) = with_known_legs(Some("120"));

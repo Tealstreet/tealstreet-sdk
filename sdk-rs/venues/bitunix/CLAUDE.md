@@ -22,8 +22,8 @@ from the first read, about 150 ms) and is refused if that fails or still shows n
 Never use `get_order_detail` for this: it answers without the legs even when the order has them. Our own placements
 are remembered by client ID (`AccountState::legs`), so they need no read. That memory serves only the order's first
 report, and only the legs it names; then it is removed, or it would bring back a stop the trader has since removed or moved.
-A repeated create message keeps a known price only for a leg whose stop type it names. If it leaves out a leg we know, or
-names one we don't (added outside this engine) without its price, the entry is `legs_unread` again.
+A repeated create message makes the entry `legs_unread` again as soon as it names a leg without its price (it may have
+been moved or added outside this engine) or leaves out one we know.
 
 **A change made outside this engine (a leg added, moved or removed) arrives as an UPDATE without any leg price (live
 2027-01-01, changed through Bitunix's API).** While the order has any leg it names both `tpStopType` and `slStopType`,

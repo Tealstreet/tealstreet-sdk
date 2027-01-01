@@ -2222,10 +2222,14 @@ impl BitunixFutures {
                 let placed = self.account.legs.get(o.client_id.as_ref());
                 placed.filter(|_| first).cloned()
             });
-        // A leg it names that we don't know was added since, one it leaves out was removed.
+        // A leg it names that we don't know was added since, one it leaves out was removed. One that
+        // a repeated message names without its price may have been moved.
         let changed = legs.as_ref().is_some_and(|l| {
-            o.tp_price.is_none() && l.tp.is_some() != names_tp
-                || o.sl_price.is_none() && l.sl.is_some() != names_sl
+            let unsure = |price: bool, known: bool, named: bool| {
+                !price && (known != named || named && read.is_some())
+            };
+            unsure(o.tp_price.is_some(), l.tp.is_some(), names_tp)
+                || unsure(o.sl_price.is_some(), l.sl.is_some(), names_sl)
         });
         let legs = legs.map(|l| PlacedLegs {
             tp: l.tp.filter(|_| names_tp),

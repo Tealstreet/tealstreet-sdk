@@ -949,6 +949,7 @@ fn native_amend_accepts_limit_protection_and_targeted_standalone_leg() {
     event(
         &mut e,
         s,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
     );
     safe_cex_engine::test_support::prepared_now(&mut e)
@@ -1155,6 +1156,7 @@ fn cancelling_every_leg_of_an_entry_places_it_again_without_them() {
             event(
                 &mut e,
                 socket,
+                // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
                 r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpPrice":"120","slPrice":"80","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
             );
             after_failure_actions(&mut e);
@@ -2886,6 +2888,7 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
     event(
         &mut e,
         socket,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
@@ -2936,6 +2939,7 @@ fn parity_amend_fallback_sends_the_rounded_payload() {
     event(
         &mut e,
         socket,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
         r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
