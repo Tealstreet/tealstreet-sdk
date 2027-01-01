@@ -186,7 +186,7 @@ fn a_cancel_that_is_refused_or_unanswered_sends_no_second_close() {
         ),
         (
             503,
-            "upstream timed out",
+            r#"{"code":-1007,"msg":"Timeout waiting for response from backend server."}"#,
             "We couldn’t confirm that its closing limits were cancelled, so the close was not sent again",
         ),
     ] {
@@ -200,6 +200,16 @@ fn a_cancel_that_is_refused_or_unanswered_sends_no_second_close() {
         );
         nothing_more(&h);
     }
+}
+
+/// Without any answer from Binance the engine ends the command as unknown itself.
+#[test]
+fn a_cancel_lost_on_the_way_is_unknown_and_sends_no_second_close() {
+    let (mut h, _) = refused(&reserving());
+    let cancel = take_cancel(&mut h, 71);
+    h.reply(cancel.id, 503, "", "upstream timed out");
+    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+    nothing_more(&h);
 }
 
 #[test]
