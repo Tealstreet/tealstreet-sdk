@@ -4,6 +4,10 @@ Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
 triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
 still owns the REST order census. See the README's order stream guidance.
 
+Whether an engine has an account is decided by its signer, never by `key`: a hosted engine is built
+without `key` (TEAL-1553). With neither `key` nor main wallet named, the signer's owner is looked up
+first. Until it is known the lists stay not loaded, and a failed lookup is an error, never an empty account.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled

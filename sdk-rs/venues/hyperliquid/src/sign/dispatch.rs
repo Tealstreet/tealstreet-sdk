@@ -20,6 +20,7 @@ pub struct Exchange {
     encoded: Vec<u8>,
     vault: Option<String>,
     testnet: bool,
+    expires_after: Option<u64>,
     prepared: Option<(SignRequest, [u8; 32], [u8; 32])>,
 }
 impl Exchange {
@@ -49,8 +50,14 @@ impl Exchange {
             encoded,
             vault,
             testnet,
+            expires_after: None,
             prepared: None,
         })
+    }
+    /// Hyperliquid refuses the action after this time, in milliseconds.
+    pub fn expiring(mut self, at: Option<u64>) -> Self {
+        self.expires_after = at;
+        self
     }
     pub fn url(&self) -> &'static str {
         if self.testnet {
@@ -99,13 +106,14 @@ impl SignStep for Exchange {
                 | safe_cex_engine::nonce::NonceError::InvalidClaim => SignError::InvalidRequest,
                 _ => SignError::Unavailable,
             })?;
-        let hash = action_hash_encoded(&self.encoded, self.vault.as_deref(), nonce)
+        let vault = self.vault.as_deref();
+        let hash = action_hash_encoded(&self.encoded, vault, nonce, self.expires_after)
             .map_err(|_| SignError::InvalidRequest)?;
         let digest = agent_digest(hash, !self.testnet);
         // A remote device re-derives the digest from this statement; local
         // providers only hash it, which binds the result to the same statement.
         let statement =
-            super::statement::encode(&self.json, nonce, self.vault.as_deref(), !self.testnet)?;
+            super::statement::encode(&self.json, nonce, vault, self.expires_after, !self.testnet)?;
         let commitment = safe_cex_crypto::sha256(statement.as_bytes());
         let work = SignRequest {
             receipt: SignReceipt {
@@ -168,6 +176,8 @@ impl SignStep for Exchange {
             signature: Signature,
             #[serde(skip_serializing_if = "Option::is_none")]
             vault_address: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_after: Option<u64>,
         }
         let body = serde_json::to_string(&Payload {
             action: &self.json,
@@ -181,6 +191,7 @@ impl SignStep for Exchange {
                 },
             },
             vault_address: self.vault.as_deref(),
+            expires_after: self.expires_after,
         })
         .map_err(|_| SignError::InvalidResult)?;
         request.body = Some(body);

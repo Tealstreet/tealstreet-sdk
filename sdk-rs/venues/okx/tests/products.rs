@@ -534,6 +534,14 @@ fn only_a_real_position_change_starts_an_inverse_stop_refusal_count_over() {
         prepared(&mut e, 7.0);
         ws(&mut e, private, r#"{"event":"login","code":"0"}"#);
         prepared(&mut e, 7.0);
+        // The account's cross position ends first: beside it the isolated one would be the second
+        // position, which no stop is for (TEAL-1317).
+        ws(
+            &mut e,
+            private,
+            r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USD-SWAP","pos":"0","posSide":"net","mgnMode":"cross"}]}"#,
+        );
+        prepared(&mut e, 7.0);
         (e, private)
     };
 

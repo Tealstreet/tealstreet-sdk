@@ -38,12 +38,12 @@ pub(crate) enum Row {
     Refused { code: i64, message: String },
 }
 
-/// A confirmed cancel-batch: per-target rows in request order, and how many
-/// successful echoes named orders we never requested (a venue-side cascade).
+/// A confirmed cancel-batch: per-target rows in request order, and which
+/// orders we never requested its successful echoes named (a venue-side cascade).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Cancelled {
     pub(crate) rows: Vec<Row>,
-    pub(crate) foreign: usize,
+    pub(crate) foreign: Vec<String>,
 }
 
 /// The acknowledgement does not prove anything about the write.
@@ -718,7 +718,7 @@ pub(crate) fn cancelled_rows(
     rows.sort_unstable_by_key(|(target, _)| *target);
     Ok(Cancelled {
         rows: rows.into_iter().map(|(_, row)| row).collect(),
-        foreign: 0,
+        foreign: Vec::new(),
     })
 }
 
@@ -742,7 +742,7 @@ fn over_counted_rows(
     order_ids: &[&str],
 ) -> Result<Cancelled, Malformed> {
     let mut grouped: Vec<Vec<Status>> = order_ids.iter().map(|_| Vec::new()).collect();
-    let mut foreign = 0;
+    let mut foreign = Vec::new();
     for (row, status) in results.iter().zip(statuses) {
         let id = row
             .order_id
@@ -751,7 +751,7 @@ fn over_counted_rows(
             .ok_or(Malformed)?;
         match order_ids.iter().position(|target| *target == id) {
             Some(target) => grouped[target].push(status),
-            None if status.code == 0 => foreign += 1,
+            None if status.code == 0 => foreign.push(id.to_owned()),
             None => return Err(Malformed),
         }
     }
@@ -771,7 +771,7 @@ fn over_counted_rows(
             _ => Err(Malformed),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if foreign > 0 && !rows.iter().any(|row| matches!(row, Row::Accepted(_))) {
+    if !foreign.is_empty() && !rows.iter().any(|row| matches!(row, Row::Accepted(_))) {
         return Err(Malformed);
     }
     Ok(Cancelled { rows, foreign })

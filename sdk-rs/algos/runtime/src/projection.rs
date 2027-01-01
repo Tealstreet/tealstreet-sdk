@@ -23,6 +23,7 @@ pub struct Snapshot {
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub unified_account: bool,
+    pub second_positions: Vec<safe_cex_engine::model::SecondPosition>,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -40,6 +41,8 @@ pub struct Snapshot {
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_stale_symbols: Vec<Box<str>>,
     pub account_orders_read_at: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: safe_cex_engine::model::ExchangeTime,
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub coins: Option<Vec<CoinBalance>>,
@@ -86,6 +89,7 @@ pub fn project(
         filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
         unified_account: store.unified_account(),
+        second_positions: store.second_positions().to_vec(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_requested_at: store.positions_requested_at(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -114,6 +118,8 @@ pub fn project(
         account_orders_read_at: store
             .account_read_cover()
             .or_else(|| store.account_orders_listed_at()),
+        #[cfg(not(target_arch = "wasm32"))]
+        exchange_time: store.exchange_time,
         #[cfg(target_arch = "wasm32")]
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -186,9 +192,11 @@ pub fn apply(
     #[cfg(not(target_arch = "wasm32"))]
     {
         store.orders_read_covers = snapshot.orders_read_covers;
+        store.exchange_time = snapshot.exchange_time;
     }
     store.positions = snapshot.positions;
     store.unified_account = snapshot.unified_account;
+    store.second_positions = snapshot.second_positions;
     if let Some(catalogue) = snapshot.catalogue {
         apply_catalogue(store, catalogue);
     }
@@ -466,6 +474,7 @@ mod tests {
             filled_stop_groups: Default::default(),
             positions: Vec::new(),
             unified_account: false,
+            second_positions: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             positions_requested_at: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -491,6 +500,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             currency_balances: None,
             account_orders_read_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            exchange_time: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             orders_read_covers: Vec::new(),
             #[cfg(feature = "ticker-interest")]

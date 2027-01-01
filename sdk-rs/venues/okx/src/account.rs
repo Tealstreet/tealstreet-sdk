@@ -7,6 +7,7 @@ use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::SlotPolicy;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::refused_trigger::TriggerRefusal;
 use safe_cex_engine::request_context::{
     Context, Credential, Operation, Policy, RetryPolicy, Scope,
 };
@@ -113,9 +114,12 @@ pub(crate) fn terminal_state(state: &str) -> bool {
     )
 }
 
+/// An order's leverage and margin currency, and for an order of ours the margin mode it names.
+type OrderMargin = (f64, String, Option<MarginType>);
+
 #[derive(Default)]
 pub struct OrderMetadata {
-    margins: HashMap<String, (f64, String)>,
+    margins: HashMap<String, OrderMargin>,
     algos: HashMap<String, crate::trading::ObservedAlgo>,
 }
 
@@ -338,7 +342,9 @@ pub struct AccountState {
     source_orders_owed: bool,
     orders_generation: u64,
     risk: HashMap<String, RiskValues>,
-    order_leverage: HashMap<String, (f64, String)>,
+    /// Open positions whose ID the listed one in the other margin mode has (TEAL-1317).
+    second: HashMap<String, (Position, RiskValues)>,
+    order_leverage: HashMap<String, OrderMargin>,
     equity: Vec<(String, f64)>,
     total_equity: Option<f64>,
     /// A currency row was rejected: retained stale equity cannot be summed with fresh rows.
@@ -369,6 +375,27 @@ pub struct AccountState {
     amend_confirm: Option<TimerId>,
 }
 impl AccountState {
+    pub(crate) fn second_rows(&self) -> Vec<safe_cex_engine::model::SecondPosition> {
+        let second = self.second.values().map(|(p, _)| p);
+        let mut rows: Vec<_> = second
+            .map(|p| safe_cex_engine::model::SecondPosition {
+                id: p.id.clone(),
+                symbol: p.symbol.clone(),
+                side: p.side,
+                margin_type: p.margin_type.unwrap_or(MarginType::Cross),
+                contracts: p.contracts,
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.symbol, a.side as u8).cmp(&(&b.symbol, b.side as u8)));
+        rows
+    }
+
+    /// A stream row about a second position outdates a list read asked for before it.
+    fn second_changed(&mut self, id: &str) {
+        self.revision += 1;
+        self.position_versions.insert(id.into(), self.revision);
+    }
+
     pub(crate) fn order_final(&self, id: &str) -> bool {
         self.order_versions
             .get(id)
@@ -805,6 +832,19 @@ impl Okx {
         !self.is_spot() || (self.cash_order(td_mode) && self.account_scope(0, inst_id, inst_type))
     }
 
+    fn order_margin(&self, row: &OrderRow<'_>) -> OrderMargin {
+        let mode = match row.td_mode {
+            "cross" => Some(MarginType::Cross),
+            "isolated" => Some(MarginType::Isolated),
+            _ => None,
+        };
+        (
+            reserve_leverage(row.lever),
+            self.order_margin_currency(row),
+            mode.filter(|_| row.tag == self.broker_tag()),
+        )
+    }
+
     fn order_margin_currency(&self, row: &OrderRow<'_>) -> String {
         if row.ccy.is_empty() {
             self.products
@@ -983,10 +1023,9 @@ impl Okx {
                         if let Some(native) = crate::trading::ObservedAlgo::new(&o, &order) {
                             metadata.algos.insert(order.id.clone(), native);
                         }
-                        metadata.margins.insert(
-                            order.id.clone(),
-                            (reserve_leverage(o.lever), self.order_margin_currency(&o)),
-                        );
+                        metadata
+                            .margins
+                            .insert(order.id.clone(), self.order_margin(&o));
                         rows.push(order);
                     }
                 }
@@ -1461,6 +1500,7 @@ impl Okx {
                         self.account.order_leverage.insert(id, leverage);
                     }
                 }
+                let first_orders = !cx.store.loaded().orders;
                 // Keep the fences and cancel routes the census cannot resolve.
                 let mut unproven = std::mem::take(&mut self.account.census_unproven);
                 let stream_gap = self.connections.iter().any(|connection| connection.order_gap);
@@ -1526,6 +1566,9 @@ impl Okx {
                             || unproven.iter().any(|symbol| symbol.is_empty() || symbol == &order.symbol)
                     });
                 self.account.ready = cx.store.loaded().positions && cx.store.loaded().balance;
+                if first_orders {
+                    self.relist_by_orders(cx);
+                }
                 let ids: HashSet<_> = cx.store.orders().iter().map(|o| o.id.as_str()).collect();
                 self.account
                     .order_leverage
@@ -1573,9 +1616,16 @@ impl Okx {
                 (p.clone(), risk)
             })
             .collect();
-        // Another mode's flat row must not stand in for a stored position whose own row was rejected.
+        let unreadable: HashSet<_> = self
+            .account
+            .second
+            .keys()
+            .filter(|id| !builder.allows_absence(id))
+            .cloned()
+            .collect();
+        // Another mode's row must not stand in for a stored position whose own row was rejected.
         let rows = builder.commit(current, |(p, _)| {
-            if closes_another(cx.store, p) {
+            if other_mode(cx.store, p).is_some() {
                 String::new()
             } else {
                 p.id.clone()
@@ -1593,9 +1643,16 @@ impl Okx {
             .filter(|(_, v)| **v > join.position_version)
             .map(|(id, _)| id.clone())
             .collect();
+        // A pushed row is newer than this list: both positions on its ID stay as they are.
+        let rows = (rows.into_iter())
+            .filter(|(p, _)| !changed.contains(&p.id))
+            .collect();
+        let rows = self.set_second_apart(cx, rows, |id| {
+            changed.contains(id) || unreadable.contains(id)
+        });
         self.account.risk.retain(|id, _| changed.contains(id));
         for (position, risk) in rows {
-            if changed.contains(&position.id) || (flat(&position) && live.contains(&position.id)) {
+            if flat(&position) && live.contains(&position.id) {
                 continue;
             }
             Self::setting(cx, &position);
@@ -2368,6 +2425,7 @@ impl Okx {
                             .positions()
                             .iter()
                             .filter_map(|p| self.account.risk.get(&p.id))
+                            .chain(self.account.second.values().map(|(_, risk)| risk))
                             .filter(|p| &p.currency == currency)
                     };
                     let native_used = risks().map(|p| p.native_imr).fold(0.0, add);
@@ -2383,7 +2441,7 @@ impl Okx {
                         })
                         .filter_map(|o| {
                             let m = cx.store.market(&o.symbol)?;
-                            let (leverage, margin_currency) =
+                            let (leverage, margin_currency, _) =
                                 self.account.order_leverage.get(&o.id)?;
                             if margin_currency != currency {
                                 return None;
@@ -2454,8 +2512,12 @@ impl Okx {
                 *equity != 0.0 && Self::public_currency_rate(cx.store, currency).is_none()
             });
         let collateral = usd(collateral);
-        let used = usd(self.account.risk.values().map(|risk| risk.imr).sum());
-        let upnl = usd(self.account.risk.values().map(|risk| risk.upl).sum());
+        let risks = || {
+            let second = self.account.second.values().map(|(_, risk)| risk);
+            self.account.risk.values().chain(second)
+        };
+        let used = usd(risks().map(|risk| risk.imr).sum());
+        let upnl = usd(risks().map(|risk| risk.upl).sum());
         if !used.is_finite() || !upnl.is_finite() {
             cx.notice(
                 Level::Warn,
@@ -2477,7 +2539,7 @@ impl Okx {
                         .account
                         .order_leverage
                         .get(&o.id)
-                        .map(|(leverage, _)| *leverage)
+                        .map(|(leverage, ..)| *leverage)
                         .unwrap_or(1.0)
             })
             .sum::<f64>()
@@ -2714,10 +2776,32 @@ impl Okx {
                             row.ord_type, row.inst_id, row.state, row.fail_code
                         ))
                         .venue_message(format!("{}, code {}", row.state, row.fail_code));
-                        // A stop and target pair fails as one; neither leg's facts describe both.
                         let orders = self.orders(cx, &row);
-                        let one = orders.first().filter(|_| orders.len() == 1);
-                        cx.exchange_cancelled_row(one, &error);
+                        let stops = orders.iter().all(|order| {
+                            matches!(
+                                order.kind,
+                                OrderType::StopLoss
+                                    | OrderType::TakeProfit
+                                    | OrderType::TrailingStopLoss
+                            )
+                        });
+                        // In hedge mode the position side says it too, for an order placed elsewhere.
+                        let closes = stops
+                            && (orders.iter().any(|order| order.reduce_only)
+                                || matches!(
+                                    (row.pos_side, row.side),
+                                    ("long", "sell") | ("short", "buy")
+                                ));
+                        // 51169 (no position to close) stays `Other`: OKX also answered it beside an
+                        // open position, to a stop that named another margin mode (README).
+                        let refusal = match row.fail_code {
+                            "51008" | "51119" | "51127" | "51131" => {
+                                TriggerRefusal::InsufficientMargin
+                            }
+                            "51020" => TriggerRefusal::BelowMinimum(None),
+                            _ => TriggerRefusal::Other,
+                        };
+                        cx.trigger_refused(&orders, closes, refusal, &error);
                     }
                     if !terminal
                         && !triggered
@@ -2775,13 +2859,9 @@ impl Okx {
                             row.state,
                             "live" | "partially_filled" | "partially_effective" | "pause"
                         ) {
-                            self.account.order_leverage.insert(
-                                order.id.clone(),
-                                (
-                                    reserve_leverage(row.lever),
-                                    self.order_margin_currency(&row),
-                                ),
-                            );
+                            self.account
+                                .order_leverage
+                                .insert(order.id.clone(), self.order_margin(&row));
                             cx.store.upsert_order(order);
                         }
                     }
@@ -2803,10 +2883,11 @@ impl Okx {
                 let rows = readable.as_deref().unwrap_or(data.get());
                 let decoded =
                     json::each::<PositionRow<'_>>(rows, |row| {
-                        if let Some((p, risk)) = self.position(cx, &row) {
-                            if closes_another(cx.store, &p) {
+                        if let Some(row) = self.position(cx, &row) {
+                            let Some((p, risk)) = self.listed_row(cx, row) else {
+                                valid = true;
                                 return;
-                            }
+                            };
                             valid = true;
                             named.insert(p.id.clone());
                             self.account.revision += 1;
@@ -2915,6 +2996,148 @@ impl Okx {
                 self.recalculate(cx);
             }
             _ => {}
+        }
+    }
+
+    /// The row to list for this one: itself, the second position when the listed one closed, or none
+    /// when the listed position in the other mode stays.
+    fn listed_row(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: (Position, RiskValues),
+    ) -> Option<(Position, RiskValues)> {
+        let id = row.0.id.clone();
+        let Some(listed) = other_mode(cx.store, &row.0).cloned() else {
+            if !flat(&row.0) {
+                return Some(row);
+            }
+            let second = self.account.second.remove(&id);
+            self.publish_second(cx);
+            return Some(second.unwrap_or(row));
+        };
+        if flat(&row.0) {
+            if self.account.second.remove(&id).is_some() {
+                self.account.second_changed(&id);
+                self.publish_second(cx);
+            }
+            return None;
+        }
+        // Two known positions never trade places while both are open.
+        let takes_over = !self.account.second.contains_key(&id)
+            && row.0.margin_type == Some(self.mode_to_list(cx.store, &row.0, &listed));
+        let (second, lists) = if takes_over {
+            let risk = self.account.risk.get(&id).cloned().unwrap_or_default();
+            ((listed, risk), Some(row))
+        } else {
+            (row, None)
+        };
+        self.account.second_changed(&id);
+        self.account.second.insert(id, second);
+        self.publish_second(cx);
+        lists
+    }
+
+    /// Of a full list's rows, keeps those to list and files each second position. `kept` names the IDs
+    /// whose known second position this list does not settle.
+    fn set_second_apart(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        rows: Vec<(Position, RiskValues)>,
+        kept: impl Fn(&str) -> bool,
+    ) -> Vec<(Position, RiskValues)> {
+        let before = std::mem::take(&mut self.account.second);
+        let known: HashSet<_> = before.keys().cloned().collect();
+        let mut second: HashMap<_, _> = before.into_iter().filter(|(id, _)| kept(id)).collect();
+        let mut listed: Vec<(Position, RiskValues)> = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            let twin = listed.iter_mut().find(|(p, _)| {
+                p.id == row.0.id && !flat(p) && !flat(&row.0) && p.margin_type != row.0.margin_type
+            });
+            let Some(twin) = twin else {
+                listed.push(row);
+                continue;
+            };
+            let id = row.0.id.clone();
+            let held = cx.store.positions().iter().find(|p| p.id == id && !flat(p));
+            let mode = held
+                .filter(|_| known.contains(&id))
+                .and_then(|held| held.margin_type)
+                .unwrap_or_else(|| self.mode_to_list(cx.store, &row.0, &twin.0));
+            if row.0.margin_type == Some(mode) {
+                std::mem::swap(twin, &mut row);
+            }
+            second.insert(id, row);
+        }
+        self.account.second = second;
+        self.publish_second(cx);
+        listed
+    }
+
+    /// Which of two positions with one ID to list: the one a resting order of ours closes, else cross,
+    /// the only mode this engine opens. It comes from OKX's own rows, so a reload agrees.
+    fn mode_to_list(
+        &self,
+        store: &safe_cex_engine::Store,
+        one: &Position,
+        other: &Position,
+    ) -> MarginType {
+        // In one-way mode the two can be on opposite sides.
+        let ours = |position: &Position| {
+            let closes = match position.side {
+                PositionSide::Long => OrderSide::Sell,
+                PositionSide::Short => OrderSide::Buy,
+            };
+            store.orders().iter().any(|order| {
+                let leg = order.extra.as_ref().and_then(|extra| extra.position_side);
+                order.symbol == position.symbol
+                    && order.side == closes
+                    && order.status == OrderStatus::Open
+                    && leg.is_none_or(|leg| leg == position.side)
+                    && (self.account.order_leverage.get(&order.id))
+                        .is_some_and(|(.., mode)| mode.is_some() && *mode == position.margin_type)
+            })
+        };
+        let (isolated, cross) = if one.margin_type == Some(MarginType::Isolated) {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        if ours(isolated) && !ours(cross) {
+            MarginType::Isolated
+        } else {
+            MarginType::Cross
+        }
+    }
+
+    /// The first order list may show that the other position is the one to list.
+    fn relist_by_orders(&mut self, cx: &mut Cx<'_, Pending>) {
+        let ids: Vec<_> = self.account.second.keys().cloned().collect();
+        for id in ids {
+            let Some((second, _)) = self.account.second.get(&id) else {
+                continue;
+            };
+            let Some(listed) = other_mode(cx.store, second).cloned() else {
+                continue;
+            };
+            if second.margin_type != Some(self.mode_to_list(cx.store, second, &listed)) {
+                continue;
+            }
+            let risk = self.account.risk.remove(&id).unwrap_or_default();
+            let Some((position, next)) = self.account.second.insert(id.clone(), (listed, risk))
+            else {
+                continue;
+            };
+            self.account.risk.insert(id, next);
+            Self::setting(cx, &position);
+            cx.store.upsert_position(position);
+        }
+        self.publish_second(cx);
+    }
+
+    fn publish_second(&self, cx: &mut Cx<'_, Pending>) {
+        let rows = self.account.second_rows();
+        if rows != cx.store.second_positions() {
+            cx.store.set_second_positions(rows);
         }
     }
 
@@ -3300,14 +3523,13 @@ fn flat(position: &Position) -> bool {
     position.contracts == 0.0 && position.notional == 0.0
 }
 
-/// OKX sends a size-0 row for the cross position when an entry is placed or cancelled beside an
-/// isolated one. Both share our position id, so only a row in the held mode closes it (TEAL-1313).
-fn closes_another(store: &safe_cex_engine::Store, row: &Position) -> bool {
-    flat(row)
-        && store
-            .positions()
-            .iter()
-            .any(|held| held.id == row.id && held.margin_type != row.margin_type)
+/// The listed position this row is not about: cross and isolated share our position id. OKX also
+/// sends a size-0 cross row when an entry is placed or cancelled beside an isolated one (TEAL-1313).
+fn other_mode<'a>(store: &'a safe_cex_engine::Store, row: &Position) -> Option<&'a Position> {
+    store
+        .positions()
+        .iter()
+        .find(|held| held.id == row.id && !flat(held) && held.margin_type != row.margin_type)
 }
 
 /// An open position row on a listed market whose only missing input is a price.

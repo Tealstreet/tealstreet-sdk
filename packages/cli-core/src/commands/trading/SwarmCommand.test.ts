@@ -160,6 +160,28 @@ class DeterministicSwarm extends SwarmCommand {
   }
 }
 
+// TEAL-1534: the slices of one swarm are in no order list yet, so each one counts for the next.
+describe('a reduce swarm larger than what is free', () => {
+  it.each([
+    ['$400', [0.002, 0.002, 0.002, 0.002], 0, 'Swarm placed: 4'],
+    ['$600', [0.003, 0.003, 0.002], 2, 'Swarm partial: 3 placed, 1 failed'],
+  ])('sends %s in four as %j', async (size, sizes, said, summary) => {
+    const ex = makeExchange({ positions: [pos({ contracts: 0.01 })] });
+    ex.name = 'hyperliquid';
+    ex.store.orders = [
+      { id: 'ahead', symbol: 'BTCUSDT', side: 'sell', type: 'limit', status: 'open', amount: 0.002, price: 49_000, reduceOnly: true },
+    ] as never;
+    const context = ctx(['swarm', 'sell', size, 'into', '4', 'reduce'], ex);
+    const result = await new SwarmCommand().execute(context);
+    expect(result.success).toBe(true);
+    expect(placedOrders(ex).map(({ amount }) => amount)).toEqual(sizes);
+    const { printWarning, printSuccess } = context.adapter as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    const notes = printWarning.mock.calls.map(([text]) => String(text));
+    expect(notes.filter((text) => text.includes('of this batch'))).toHaveLength(said);
+    expect([...notes, ...printSuccess.mock.calls.map(([text]) => String(text))].at(-1)).toContain(summary);
+  });
+});
+
 // TEAL-1400: the slices together are never more than the entered size.
 describe('SwarmCommand — slices', () => {
   class Slices extends DeterministicSwarm {
