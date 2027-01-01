@@ -1326,6 +1326,7 @@ impl BitunixFutures {
                     read.baselines.push((o.order_id.to_string(), o.trade_qty.0));
                 }
                 let (orders, native) = self.map_orders(cx, &o, read.axis == Axis::Tpsl, false);
+                self.account.legs.remove(o.client_id.as_ref());
                 read.orders.extend(orders);
                 read.native.extend(native);
             }),
@@ -2173,20 +2174,30 @@ impl BitunixFutures {
         let read = (self.account.native.get(&raw)).filter(|n| message && n.legs_unread.is_none());
         // A repeated one leaves the price out too, but names the type of every leg the order still has.
         let (names_tp, names_sl) = (!o.tp_stop_type.is_empty(), !o.sl_stop_type.is_empty());
-        let dropped =
-            read.is_some_and(|n| n.tp.is_some() && !names_tp || n.sl.is_some() && !names_sl);
+        // Our own placement's prices count only until Bitunix has reported on the order.
         let legs = read
             .map(|n| PlacedLegs {
-                tp: n.tp.filter(|_| names_tp),
-                sl: n.sl.filter(|_| names_sl),
+                tp: n.tp,
+                sl: n.sl,
                 tp_stop: n.tp_stop,
                 sl_stop: n.sl_stop,
             })
             .or_else(|| {
+                let first = message && !self.account.native.contains_key(&raw);
                 let placed = self.account.legs.get(o.client_id.as_ref());
-                placed.filter(|_| message).cloned()
+                placed.filter(|_| first).cloned()
             });
-        let legs_unread = (message && (legs.is_none() || dropped))
+        // A leg it names that we don't know was added since, one it leaves out was removed.
+        let changed = legs.as_ref().is_some_and(|l| {
+            o.tp_price.is_none() && l.tp.is_some() != names_tp
+                || o.sl_price.is_none() && l.sl.is_some() != names_sl
+        });
+        let legs = legs.map(|l| PlacedLegs {
+            tp: l.tp.filter(|_| names_tp),
+            sl: l.sl.filter(|_| names_sl),
+            ..l
+        });
+        let legs_unread = (message && (legs.is_none() || changed))
             .then(|| LegHints {
                 tp: o.tp_price.is_none() && names_tp,
                 sl: o.sl_price.is_none() && names_sl,
@@ -2644,6 +2655,7 @@ impl BitunixFutures {
                         }
                     }
                     if !tpsl {
+                        self.account.legs.remove(o.client_id.as_ref());
                         let previous = self.account.filled.get(raw).copied().unwrap_or(0.0);
                         let cumulative = cumulative.unwrap_or(previous);
                         if cumulative > previous {

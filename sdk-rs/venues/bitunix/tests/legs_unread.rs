@@ -194,12 +194,16 @@ fn cancelling_the_entry_needs_no_read() {
     assert!(requests(&mut e)[0].url.ends_with("/cancel_orders"));
 }
 
-/// What this engine placed it knows itself: listed from the first message on, and edited at once.
-#[test]
-fn an_order_of_our_own_keeps_its_stop_without_a_read() {
+/// An entry this engine placed itself, and its client ID. Nothing has reported on it yet.
+fn placed_here(stop: Option<f64>, target: Option<f64>) -> (TestEngine, SocketId, String) {
     let (mut e, socket) = startup();
-    let order = serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,
-        "price":90500,"stopLoss":80000,"reduceOnly":false});
+    let mut order = serde_json::json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.002,
+        "price":90500,"reduceOnly":false});
+    for (leg, price) in [("stopLoss", stop), ("takeProfit", target)] {
+        if let Some(price) = price {
+            order[leg] = price.into();
+        }
+    }
     e.handle(
         1.0,
         Event::Command(Command::PlaceOrders {
@@ -217,17 +221,96 @@ fn an_order_of_our_own_keeps_its_stop_without_a_read() {
     assert!(place.url.ends_with("/place_order"), "{}", place.url);
     let client = body(&place)["clientId"].as_str().unwrap().to_owned();
     reply(&mut e, place.id, r#"{"code":0,"data":{"orderId":"fresh"}}"#);
-    let first = created(&client, STOP_ONLY)
+    (e, socket, client)
+}
+
+fn created_here(e: &mut TestEngine, socket: SocketId, client: &str, hints: &str) {
+    let message = created(client, hints)
         .replace(r#""qty":"3""#, r#""qty":"0.002""#)
         .replace(r#""price":"90""#, r#""price":"90500""#);
-    event(&mut e, socket, &first);
-    prepared_now(&mut e);
+    event(e, socket, &message);
+    prepared_now(e);
+}
+
+/// The edit reads the entry first, is answered with these legs, and sends exactly them.
+fn edit_sends_what_is_listed(e: &mut TestEngine, tp: Option<&str>, sl: Option<&str>) {
+    edit(e, ENTRY, Some(90_700.0), None);
+    let read = read_of_entry(e);
+    reply(e, read.id, &listed(tp, sl));
+    let sent = body(&requests(e).remove(0));
+    assert_eq!(sent["tpPrice"].as_str(), tp, "{sent}");
+    assert_eq!(sent["slPrice"].as_str(), sl, "{sent}");
+}
+
+/// What this engine placed it knows itself: listed from the first message on, and edited at once.
+#[test]
+fn an_order_of_our_own_keeps_its_stop_without_a_read() {
+    let (mut e, socket, client) = placed_here(Some(80_000.0), None);
+    created_here(&mut e, socket, &client, STOP_ONLY);
     let stop = e.store().order("fresh__sl").expect("listed at once");
     assert_eq!((stop.price, stop.amount), (80_000.0, 0.002));
     edit(&mut e, ENTRY, Some(90_600.0), None);
     let write = requests(&mut e).remove(0);
     assert!(write.url.ends_with("/modify_order"), "{}", write.url);
     assert_eq!(body(&write)["slPrice"], "80000");
+}
+
+const TARGET_HERE: &str =
+    r#","tpStopType":"Last","tpPrice":"120000","tpOrderType":"Market","slOrderType":"Market""#;
+const BOTH_HERE: &str =
+    r#","tpStopType":"Last","tpPrice":"120000","tpOrderType":"Market","slStopType":"Last""#;
+
+/// Each change of the entry in Bitunix's app repeats its create message.
+#[test]
+fn a_stop_removed_in_the_app_is_not_brought_back_from_our_placement() {
+    let (mut e, socket, client) = placed_here(Some(80_000.0), Some(120_000.0));
+    created_here(&mut e, socket, &client, BOTH_HERE);
+    assert_eq!(e.store().order("fresh__sl").unwrap().price, 80_000.0);
+    for _ in 0..2 {
+        created_here(&mut e, socket, &client, TARGET_HERE);
+    }
+    edit_sends_what_is_listed(&mut e, Some("120000"), None);
+    assert!(e.store().order("fresh__sl").is_none());
+}
+
+#[test]
+fn a_stop_moved_in_the_app_is_not_moved_back_to_our_placement() {
+    let (mut e, socket, client) = placed_here(Some(80_000.0), Some(120_000.0));
+    created_here(&mut e, socket, &client, BOTH_HERE);
+    created_here(&mut e, socket, &client, TARGET_HERE);
+    for _ in 0..2 {
+        created_here(&mut e, socket, &client, BOTH_HERE);
+    }
+    edit_sends_what_is_listed(&mut e, Some("120000"), Some("82000"));
+}
+
+/// The message names the stop's type and not its price, so the entry has a stop we don't know.
+#[test]
+fn a_leg_added_in_the_app_is_read_before_an_edit() {
+    let target = r#","tpStopType":"Last","tpOrderType":"Market","slOrderType":"Market""#;
+    for (hints, tp, sl) in [
+        (STOP_ONLY, None, Some("80000")),
+        (target, Some("120000"), None),
+    ] {
+        let (mut e, socket, client) = placed_here(None, None);
+        created_here(&mut e, socket, &client, "");
+        created_here(&mut e, socket, &client, hints);
+        edit_sends_what_is_listed(&mut e, tp, sl);
+    }
+    // The same once a read has shown that it had none.
+    let (mut e, socket) = with_entry_on("");
+    edit(&mut e, ENTRY, Some(91.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, None));
+    let write = requests(&mut e).remove(0);
+    reply(&mut e, write.id, EDITED);
+    prepared_now(&mut e);
+    event(&mut e, socket, &created("elsewhere", STOP_ONLY));
+    prepared_now(&mut e);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, Some("80")));
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "80");
 }
 
 const EDITED: &str = r#"{"code":0,"data":{"orderId":"fresh"}}"#;

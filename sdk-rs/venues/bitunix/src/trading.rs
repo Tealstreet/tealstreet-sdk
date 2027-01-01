@@ -1378,6 +1378,7 @@ impl BitunixFutures {
             return self.end(cx, command, legs_unread());
         };
         let (rows, native) = self.map_orders(cx, row, false, false);
+        self.account.legs.remove(row.client_id.as_ref());
         for row in rows {
             if row.id != entry && cx.store.order(&row.id).is_none() {
                 cx.store.upsert_order(row);
