@@ -3470,6 +3470,14 @@ impl<P> Cx<'_, P> {
         pace.over(command, self.now)
     }
 
+    /// Why `command`, a placement that has sent nothing yet, may send nothing at all: the trader
+    /// cancelled everything after it. Its own deadline counts for several orders (`placement_over`).
+    pub fn placement_dropped(&self, command: CommandId) -> Option<&'static str> {
+        let pace = &self.io.core_ref().core.order_pace;
+        pace.dropped(command)
+            .or_else(|| pace.over(command, self.now))
+    }
+
     /// The trader cancelled one of `command`'s orders: its unsent ones are never sent.
     pub fn stop_ladder(&mut self, command: CommandId) {
         self.io.core.order_pace.stop(command);
@@ -10424,7 +10432,8 @@ impl<V: Venue> Engine<V> {
     /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn space_orders(&mut self, spaced: bool) {
-        self.io.core.order_pace.limit = self.venue.order_limit().filter(|_| spaced);
+        self.io.core.order_pace.limit =
+            (self.venue.order_limit()).filter(|limit| spaced || !limit.spaces());
     }
 
     pub fn prepare_dispatch(&mut self, now: f64) {

@@ -50,6 +50,13 @@ const PLACED_INDEXES: &str = "; previously placed order indexes: ";
 pub struct Trading {
     queue: VecDeque<Job>,
     active: Option<Job>,
+    /// Jobs with nothing to send until Lighter confirms what they sent. They gave their place to
+    /// a cancel, which so never waits for that (TEAL-1284).
+    parked: Vec<Parked>,
+    /// The active job's side while a parked one is attended to (`trade_attend`).
+    aside: Option<Aside>,
+    /// The highest nonce of a transaction Lighter accepted.
+    accepted_nonce: Option<u64>,
     inflight: bool,
     waiting_limits: bool,
     /// Bounded by the signer's safe-integer nonce range.
@@ -68,6 +75,18 @@ pub struct Trading {
     proof_token: u64,
     /// When the last price read could start: the next waits `PACING` after it.
     price_read_at: Option<f64>,
+}
+struct Parked {
+    job: Job,
+    timer: Option<TimerId>,
+}
+struct Aside {
+    active: Option<Job>,
+    timer: Option<TimerId>,
+    inflight: bool,
+    waiting_limits: bool,
+    setting_wait: bool,
+    position_wait: Option<PositionWait>,
 }
 struct PositionWait {
     command: CommandId,
@@ -123,6 +142,13 @@ struct Job {
     head_refused: bool,
     /// A plain cancel's orders, each with its own outcome.
     sweep: Option<cancel::Sweep>,
+    /// The last nonce it sent, and the last of its own that Lighter accepted.
+    sent_nonce: Option<u64>,
+    accepted_nonce: Option<u64>,
+    /// How many orders a placement asked for.
+    asked: usize,
+    /// A cancel of everything ended it before all of them were sent.
+    stopped: Option<VenueError>,
 }
 struct UnknownJournal {
     placed: Vec<String>,
@@ -130,6 +156,25 @@ struct UnknownJournal {
 }
 
 impl Job {
+    /// It only waits for Lighter's own word on what it sent. A protective edit never gives way.
+    fn waits_for_proof(&self) -> bool {
+        self.waiting_plan
+            && self.condition.is_some()
+            && self.protection.is_none()
+            && (self.settled || self.sweep.is_some() || self.unproven())
+    }
+    fn unproven(&self) -> bool {
+        (self.proof.as_ref()).is_some_and(|proof| proof.outcome.is_none())
+    }
+    /// Its last order was confirmed and the next may go.
+    fn may_go_on(&self) -> bool {
+        !self.steps.is_empty()
+            && (self.proof.as_ref()).is_some_and(|proof| matches!(proof.outcome, Some(Ok(()))))
+    }
+    /// The orders of a placement that were not sent.
+    fn unsent(&self) -> usize {
+        self.steps.iter().map(Step::orders).sum()
+    }
     /// Every acknowledged group leg has been seen by its own id.
     fn group_proven(&self) -> bool {
         self.group_accepted
@@ -200,6 +245,14 @@ enum Step {
     },
 }
 impl Step {
+    /// How many orders of a placement it sends; an entry and its own legs are one.
+    fn orders(&self) -> usize {
+        match self {
+            Self::Place(orders) => orders.len(),
+            Self::Group { .. } => 1,
+            _ => 0,
+        }
+    }
     fn placement_ids(&self) -> Vec<String> {
         match self {
             Self::Place(orders) | Self::Group { orders, .. } => {
@@ -319,12 +372,7 @@ impl Lighter {
         status: OrderStatus,
         proves_leg: bool,
     ) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if job.amend.as_ref().is_some_and(|old| {
                 old.id == id && (filled > old.filled || status == OrderStatus::Closed)
             }) {
@@ -343,12 +391,7 @@ impl Lighter {
     /// Group legs are proven only in their own namespace: a row's client order
     /// index. Native order indexes can coincide with our minted indexes.
     pub(crate) fn trade_group_observed(&mut self, cx: &mut Cx<'_, Pending>, client_index: &str) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if job.group_legs.iter().any(|leg| leg.id == client_index) {
                 job.group_seen.insert(client_index.to_string());
             }
@@ -361,23 +404,23 @@ impl Lighter {
         {
             self.stage_group_unknown(cx);
         }
-        if let Some(job) = self.trading.active.as_ref()
-            && job.settled
-            && job.group_proven()
-            && let Some(wait) = &job.condition
-        {
-            let _ = cx.release_condition_wait(wait);
+        for job in self.trading.jobs() {
+            if job.settled
+                && job.group_proven()
+                && let Some(wait) = &job.condition
+            {
+                let _ = cx.release_condition_wait(wait);
+            }
         }
     }
 
     /// The private stream is the only proof source; losing it while a group is
     /// settling ends the wait now, and the ready handler reports Unknown.
     pub(crate) fn trade_stream_lost(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(job) = self.trading.active.as_ref()
-            && job.settled
-            && let Some(wait) = &job.condition
-        {
-            let _ = cx.release_condition_wait(wait);
+        for job in self.trading.jobs().filter(|job| job.settled) {
+            if let Some(wait) = &job.condition {
+                let _ = cx.release_condition_wait(wait);
+            }
         }
     }
 
@@ -396,6 +439,7 @@ impl Lighter {
                 job.condition = Some(wait);
                 job.waiting_plan = true;
                 job.settled = true;
+                self.trade_give_way(cx);
             }
             Err(_) => {
                 job.slot = Some(slot);
@@ -431,18 +475,13 @@ impl Lighter {
         {
             let _ = cx.inherit_plan_uncertainty(&plan);
         }
-        self.trading.next_nonce.invalidate();
+        self.trading.doubt_nonce();
         self.refresh_orders(cx);
         self.trade_finish(cx, uncertain("Lighter accepted the grouped order but the account stream did not confirm every leg; check open orders before retrying"));
     }
 
     pub(crate) fn trade_execution_observed(&mut self, id: &str, timestamp: f64) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if job
                 .amend
                 .as_ref()
@@ -476,6 +515,7 @@ impl Lighter {
         let mut modify_target = None;
         let mut protection = None;
         let mut sweep = None;
+        let places = matches!(cmd, Command::PlaceOrders { .. });
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
                 // This venue cannot honor a caller ID, including on a later batch item.
@@ -542,9 +582,7 @@ impl Lighter {
                 };
                 if self
                     .trading
-                    .active
-                    .iter()
-                    .chain(self.trading.queue.iter())
+                    .jobs()
                     .any(|j| j.amend.as_ref().is_some_and(|o| o.id == id))
                 {
                     refuse(
@@ -906,11 +944,19 @@ impl Lighter {
         }) else {
             return;
         };
-        let queued = self.trading.active.is_some() || !self.trading.queue.is_empty();
+        let trading = &self.trading;
+        let queued =
+            trading.active.is_some() || !trading.queue.is_empty() || !trading.parked.is_empty();
         if queued && cx.park_preflight_for(&preflight, None).is_err() {
             let _ = cx.fail_preflight(&preflight, "Lighter couldn’t prepare this request");
             return;
         }
+        let cancels = sweep.is_some();
+        let asked = if places {
+            steps.iter().map(Step::orders).sum()
+        } else {
+            0
+        };
         self.trading.queue.push_back(Job {
             preflight,
             plan: None,
@@ -943,9 +989,17 @@ impl Lighter {
             unknown_reported: false,
             head_refused: false,
             sweep,
+            sent_nonce: None,
+            accepted_nonce: None,
+            asked,
+            stopped: None,
         });
         if !queued {
             self.trade_kick(cx);
+        } else if cancels && self.trading.active.is_some() {
+            self.trade_give_way(cx);
+        } else if cancels {
+            self.trade_wake_next(cx);
         }
     }
 
@@ -957,9 +1011,7 @@ impl Lighter {
     /// How a pending group's order `id` executes.
     pub(crate) fn group_leg(&self, id: &str) -> Option<placement::Shape> {
         self.trading
-            .active
-            .iter()
-            .chain(self.trading.queue.iter())
+            .jobs()
             .flat_map(|job| &job.group_legs)
             .find_map(|leg| (leg.id == id).then_some(leg.shape))
     }
@@ -1002,12 +1054,7 @@ impl Lighter {
     }
 
     pub(crate) fn invalidate_protective_account(&mut self) {
-        for job in self
-            .trading
-            .active
-            .iter_mut()
-            .chain(self.trading.queue.iter_mut())
-        {
+        for job in self.trading.jobs_mut() {
             if let Some(edit) = &mut job.protection {
                 // A later matching frame cannot revive this edit's retired binding.
                 edit.account_index = None;
@@ -1023,7 +1070,7 @@ impl Lighter {
         {
             return;
         }
-        if self.trading.active.is_none() {
+        if self.trading.active.is_none() && self.trading.parked.is_empty() {
             self.trading.active = self.trading.queue.pop_front();
         }
         let Some(job) = self.trading.active.as_ref() else {
@@ -1032,6 +1079,15 @@ impl Lighter {
         if job.waiting_plan {
             return;
         }
+        if let Some(stopped) = self.trade_stopped(cx)
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            job.steps.clear();
+            job.stopped = Some(stopped);
+        }
+        let Some(job) = self.trading.active.as_ref() else {
+            return;
+        };
         // A sweep whose last call failed first reads a nonce, which keeps its Plan alive.
         let broken = job.sweep.as_ref().is_some_and(|sweep| sweep.broken);
         if job.steps.is_empty() && job.sweep.is_some() && !broken {
@@ -1041,6 +1097,10 @@ impl Lighter {
         if job.steps.is_empty() && !broken {
             if !job.group_proven() {
                 self.trade_settle_group(cx);
+                return;
+            }
+            if let Some(stopped) = job.stopped.clone() {
+                self.trade_finish(cx, stopped);
                 return;
             }
             let job = self.trading.active.take().unwrap();
@@ -1054,6 +1114,9 @@ impl Lighter {
                     cx.done_empty_plan(&job.preflight, serde_json::to_string(&job.ids).unwrap());
             }
             self.trade_wake_next(cx);
+            return;
+        }
+        if self.trading.aside.is_some() {
             return;
         }
         if let Err(error) = self.protective_account_veto() {
@@ -1332,6 +1395,9 @@ impl Lighter {
                 return;
             };
             reserved.push((tx, nonce));
+            if let Some(job) = self.trading.active.as_mut() {
+                job.sent_nonce = Some(nonce);
+            }
             if let Some(sweep) = self
                 .trading
                 .active
@@ -1525,7 +1591,7 @@ impl Lighter {
     }
 
     pub(crate) fn trade_running(&self) -> bool {
-        self.trading.active.is_some()
+        self.trading.active.is_some() || !self.trading.parked.is_empty()
     }
 
     pub(crate) fn trade_response(
@@ -1633,7 +1699,19 @@ impl Lighter {
                             && reply.code.as_ref().and_then(Number::integer) == Some(200) =>
                     {
                         let nonce = reply.nonce.as_ref().and_then(Number::integer);
-                        let seeded = nonce.is_some_and(|n| self.trading.next_nonce.seed(ticket, n));
+                        // A parked job's doubt came after this read was sent: ask again.
+                        if nonce.is_some() && ticket != self.trading.next_nonce.ticket() {
+                            self.trade_read_finished(cx, &context);
+                            self.trade_kick(cx);
+                            return;
+                        }
+                        let seeded = nonce.is_some_and(|n| {
+                            let trading = &mut self.trading;
+                            let from = trading.nonce_from(n);
+                            trading.accepted_nonce =
+                                trading.accepted_nonce.filter(|last| *last < from);
+                            trading.next_nonce.seed(ticket, from)
+                        });
                         if !seeded && self.sweep_retry_nonce(cx) {
                             return;
                         }
@@ -1923,6 +2001,10 @@ impl Lighter {
                     }
                     return;
                 }
+                let job = self.trading.active.as_mut().unwrap();
+                job.accepted_nonce = job.sent_nonce;
+                let accepted = job.accepted_nonce;
+                self.trading.accepted_nonce = self.trading.accepted_nonce.max(accepted);
                 if self.trading.active.as_ref().unwrap().sweep.is_some() {
                     self.sweep_acked(cx, &context);
                     return;
@@ -2164,6 +2246,7 @@ impl Lighter {
             self.refresh_orders(cx);
         }
         self.proof_poll(cx);
+        self.trade_give_way(cx);
     }
 
     pub(crate) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, request: Request, error: &str) {
@@ -2397,7 +2480,7 @@ impl Lighter {
                 let _ = cx.inherit_plan_uncertainty(plan);
             }
             error.outcome = Some(Outcome::Unknown);
-            self.trading.next_nonce.invalidate();
+            self.trading.doubt_nonce();
             self.refresh_orders(cx);
         }
         if self.protective_finish(cx, &mut error) {
@@ -2440,7 +2523,7 @@ impl Lighter {
                     );
                     cx.event(event.level, event.code, event.message, event.fields);
                 }
-            } else if !job.ids.is_empty() {
+            } else if !job.ids.is_empty() && job.stopped.is_none() {
                 let indexes = job.ids.join_with(",");
                 error.message = format!("{}{PLACED_INDEXES}{indexes}", error.message);
             }
@@ -2926,7 +3009,162 @@ pub(crate) fn serial_call(operation: Operation) -> SerialCall {
         pacing: None,
     }
 }
+impl Trading {
+    fn jobs(&self) -> impl Iterator<Item = &Job> {
+        let aside = self.aside.iter().filter_map(|aside| aside.active.as_ref());
+        (self.active.iter())
+            .chain(aside)
+            .chain(self.parked.iter().map(|parked| &parked.job))
+            .chain(self.queue.iter())
+    }
+    fn jobs_mut(&mut self) -> impl Iterator<Item = &mut Job> {
+        let aside = (self.aside.iter_mut()).filter_map(|aside| aside.active.as_mut());
+        (self.active.iter_mut())
+            .chain(aside)
+            .chain(self.parked.iter_mut().map(|parked| &mut parked.job))
+            .chain(self.queue.iter_mut())
+    }
+    /// A transaction of the active job may fail without using its nonce, so the next write reads
+    /// Lighter's own. Not once Lighter accepted a later one, which proves that it was used; nor
+    /// while one is on its way: its answer tells, and a read now could miss it and give its nonce
+    /// out again.
+    fn doubt_nonce(&mut self) {
+        let own = self.active.as_ref().and_then(|job| job.sent_nonce);
+        self.doubt_nonce_from(own);
+    }
+    /// `doubt_nonce` for a transaction sent with nonce `own`.
+    fn doubt_nonce_from(&mut self, own: Option<u64>) {
+        let proven = own.is_some_and(|own| self.accepted_nonce.is_some_and(|last| last > own));
+        let sending = (self.aside.as_ref())
+            .and_then(|aside| aside.active.as_ref())
+            .is_some_and(|job| job.effect.is_some());
+        if !proven && !sending {
+            self.next_nonce.invalidate();
+        }
+    }
+    /// The nonce to go on from when Lighter says `read`: its count may not have the transactions yet
+    /// that it accepted and has not confirmed. After a nonce refusal only its own count holds.
+    fn nonce_from(&self, read: u64) -> u64 {
+        if self.active.as_ref().is_some_and(|job| job.retried_nonce) {
+            return read;
+        }
+        let unclear = self.parked.iter().map(|parked| &parked.job);
+        let unclear = unclear.filter(|job| job.waits_for_proof());
+        let last = unclear.filter_map(|job| job.accepted_nonce).max();
+        last.map_or(read, |last| read.max(last + 1))
+    }
+}
 impl Lighter {
+    /// Runs `act` on a parked job as if it were the active one. Nothing is sent meanwhile.
+    fn trade_attend(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        at: usize,
+        act: impl FnOnce(&mut Self, &mut Cx<'_, Pending>),
+    ) {
+        let trading = &mut self.trading;
+        let Parked { job, timer } = trading.parked.remove(at);
+        trading.aside = Some(Aside {
+            active: trading.active.replace(job),
+            timer: std::mem::replace(&mut trading.proof_timer, timer),
+            inflight: std::mem::take(&mut trading.inflight),
+            waiting_limits: std::mem::take(&mut trading.waiting_limits),
+            setting_wait: std::mem::take(&mut trading.setting_wait),
+            position_wait: trading.position_wait.take(),
+        });
+        act(self, cx);
+        let trading = &mut self.trading;
+        let own = trading.aside.take().expect("the active job's side");
+        let job = std::mem::replace(&mut trading.active, own.active);
+        let timer = std::mem::replace(&mut trading.proof_timer, own.timer);
+        trading.inflight = own.inflight;
+        trading.waiting_limits = own.waiting_limits;
+        trading.setting_wait = own.setting_wait;
+        trading.position_wait = own.position_wait;
+        match (job, timer) {
+            (Some(job), timer) => trading.parked.insert(at, Parked { job, timer }),
+            (None, Some(timer)) => cx.clear_timer(timer),
+            (None, None) => {}
+        }
+        if self.trading.active.is_some() {
+            self.trade_give_way(cx);
+        } else {
+            self.trade_wake_next(cx);
+        }
+    }
+
+    /// Runs `act` on the parked job that `is` names. False when none is.
+    fn trade_attend_to(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        is: impl Fn(&Parked) -> bool,
+        act: impl FnOnce(&mut Self, &mut Cx<'_, Pending>),
+    ) -> bool {
+        let Some(at) = self.trading.parked.iter().position(is) else {
+            return false;
+        };
+        self.trade_attend(cx, at, act);
+        true
+    }
+
+    /// An active job that only waits for its proof lets a waiting cancel, or a parked placement
+    /// whose next order may go, take its place.
+    fn trade_give_way(&mut self, cx: &mut Cx<'_, Pending>) {
+        let trading = &mut self.trading;
+        let wanted = trading.queue.iter().any(|job| job.sweep.is_some())
+            || trading.parked.iter().any(|parked| parked.job.may_go_on());
+        if !wanted
+            || trading.aside.is_some()
+            || trading.inflight
+            || trading.position_wait.is_some()
+            || trading.setting_wait
+            || !(trading.active.as_ref()).is_some_and(Job::waits_for_proof)
+        {
+            return;
+        }
+        if let Some(job) = trading.active.take() {
+            let timer = trading.proof_timer.take();
+            trading.parked.push(Parked { job, timer });
+        }
+        self.trade_wake_next(cx);
+    }
+
+    /// A parked job is the active one again. One whose order was confirmed goes on.
+    fn trade_unpark(&mut self, cx: &mut Cx<'_, Pending>, at: usize) {
+        let Parked { job, timer } = self.trading.parked.remove(at);
+        let goes_on = job.may_go_on();
+        self.trading.active = Some(job);
+        self.trading.proof_timer = timer;
+        if !goes_on {
+            return;
+        }
+        if self.proof_hold_for_position(cx) {
+            if let Some(timer) = self.trading.proof_timer.take() {
+                cx.clear_timer(timer);
+            }
+        } else if self.trading.proof_timer.is_none()
+            && let Some(job) = &self.trading.active
+            && let Some(wait) = &job.condition
+        {
+            let _ = cx.release_condition_wait(wait);
+        }
+    }
+
+    /// Why the active placement's next order may not go: the trader cancelled everything.
+    fn trade_stopped(&self, cx: &Cx<'_, Pending>) -> Option<VenueError> {
+        let job = self.trading.active.as_ref().filter(|job| job.asked > 0)?;
+        let unsent = job.unsent();
+        let reason = match unsent {
+            0 => return None,
+            all if all == job.asked => cx.placement_dropped(job.command),
+            _ => cx.placement_over(job.command),
+        }?;
+        let placed = job.asked - unsent;
+        Some(safe_cex_engine::stopped_early(
+            placed, job.asked, unsent, reason,
+        ))
+    }
+
     fn trade_context(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -3162,9 +3400,24 @@ impl Lighter {
             .map(|_| ())
     }
 
+    /// The next job once no other is active. While some are parked, a cancel goes first, then one
+    /// whose next order may go, then the one that waits longest; other commands wait for them all.
     fn trade_wake_next(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(job) = self.trading.queue.front() {
+        let trading = &self.trading;
+        if trading.aside.is_some() || trading.active.is_some() {
+            return;
+        }
+        let next = if trading.parked.is_empty() {
+            trading.queue.front()
+        } else {
+            trading.queue.iter().find(|job| job.sweep.is_some())
+        };
+        if let Some(job) = next {
             let _ = cx.request_preflight_ready(&job.preflight);
+        } else if !trading.parked.is_empty() {
+            let mut parked = trading.parked.iter();
+            let at = parked.position(|parked| parked.job.may_go_on());
+            self.trade_unpark(cx, at.unwrap_or(0));
         }
     }
     pub(crate) fn trade_preflight_ready(
@@ -3174,16 +3427,17 @@ impl Lighter {
     ) {
         self.settle_retired_trades(cx);
         if self.trading.active.is_none() {
-            if !self
-                .trading
-                .queue
-                .front()
-                .is_some_and(|job| job.preflight.owner() == preflight.owner())
-            {
+            let trading = &mut self.trading;
+            let mut queue = trading.queue.iter();
+            let at = queue.position(|job| job.preflight.owner() == preflight.owner());
+            let goes = at.filter(|at| {
+                *at == 0 && trading.parked.is_empty() || trading.queue[*at].sweep.is_some()
+            });
+            let Some(at) = goes else {
                 let _ = cx.park_preflight_for(preflight, None);
                 return;
-            }
-            self.trading.active = self.trading.queue.pop_front();
+            };
+            trading.active = trading.queue.remove(at);
         }
         if !self
             .trading
@@ -3215,6 +3469,12 @@ impl Lighter {
     }
     pub(crate) fn trade_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {
         self.settle_retired_trades(cx);
+        let owns = |parked: &Parked| {
+            (parked.job.plan.as_ref()).is_some_and(|own| own.owner() == plan.owner())
+        };
+        if self.trade_attend_to(cx, owns, |own, cx| own.trade_plan_ready(cx, plan)) {
+            return;
+        }
         let Some(job) = self.trading.active.as_mut().filter(|job| {
             job.plan
                 .as_ref()
@@ -3250,6 +3510,10 @@ impl Lighter {
             job.waiting_plan = false;
             if !job.group_proven() {
                 self.trade_group_unconfirmed(cx);
+                return;
+            }
+            if let Some(stopped) = job.stopped.clone() {
+                self.trade_finish(cx, stopped);
                 return;
             }
             let job = self.trading.active.take().unwrap();
@@ -3289,6 +3553,10 @@ impl Lighter {
         self.trading
             .queue
             .retain(|job| !owner.matches_preflight(&job.preflight));
+        // One that waits for its proof has nothing on its way.
+        self.trading
+            .parked
+            .retain(|parked| !owner.matches_preflight(&parked.job.preflight));
         if self
             .trading
             .active
@@ -3309,7 +3577,16 @@ impl Lighter {
             self.trading.waiting_limits = false;
             self.trading.position_wait = None;
             self.trading.setting_wait = false;
-            return self.trading.queue.front().map(|job| job.preflight.clone());
+            let trading = &mut self.trading;
+            if trading.parked.is_empty() {
+                return trading.queue.front().map(|job| job.preflight.clone());
+            }
+            if let Some(job) = trading.queue.iter().find(|job| job.sweep.is_some()) {
+                return Some(job.preflight.clone());
+            }
+            let Parked { job, timer } = trading.parked.remove(0);
+            trading.active = Some(job);
+            trading.proof_timer = timer;
         }
         None
     }
@@ -3392,6 +3669,15 @@ impl Lighter {
                 .is_some_and(|own| own.owner() == plan.owner()),
         });
         if !matches {
+            let safe_cex_engine::request_context::ConditionOwner::Plan(plan) = owner else {
+                return;
+            };
+            let owns = |parked: &Parked| {
+                (parked.job.plan.as_ref()).is_some_and(|own| own.owner() == plan.owner())
+            };
+            self.trade_attend_to(cx, owns, |own, cx| {
+                own.trade_condition_expired(cx, owner, error);
+            });
             return;
         }
         if self.sweep_ended(cx, &error) {
@@ -3407,10 +3693,16 @@ impl Lighter {
             self.trading.active.as_mut().unwrap().condition = None;
             if !proven {
                 // The unproven transaction may yet fail without consuming its nonce.
-                self.trading.next_nonce.invalidate();
+                self.trading.doubt_nonce();
             }
             self.refresh_orders(cx);
-            let error = if proven {
+            let job = self.trading.active.as_ref().unwrap();
+            let error = if proven && self.trading.position_wait.is_none() && job.asked > 0 {
+                // Cancels kept its next order waiting too long.
+                let unsent = job.unsent();
+                let placed = job.asked - unsent;
+                safe_cex_engine::stopped_early(placed, job.asked, unsent, "time ran out")
+            } else if proven {
                 // Only a held reduce-only position read outlives a concluded proof.
                 not_sent("Lighter account read timed out; reduce-only order was not sent")
             } else {
