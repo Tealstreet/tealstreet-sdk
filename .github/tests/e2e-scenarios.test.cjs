@@ -84,3 +84,24 @@ test('dispatch rejects unsupported venues for explicitly selected flip scenarios
   }
   check('all', ['okx', 'woo']);
 });
+
+test('bootstrap exemptions only use registered test titles', () => {
+  const exemptions = spec.match(/const testsWithoutPriceBootstrap = \[([\s\S]+?)\];/);
+  assert.ok(exemptions);
+  const names = [...exemptions[1].matchAll(/'([^']+)'/g)].map((match) => match[1]);
+  assert.equal(names.length, 3);
+  for (const name of names) assert.ok(TEST_NAMES.includes(name), name);
+});
+
+test('the parallel runner rejects invalid test selectors before requiring exchanges', () => {
+  for (const selection of ['', 'unknown', 'load-balance,']) {
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [path.join(root, 'scripts/run-e2e-parallel.js'), '--tests', selection], {
+          env: { PATH: '' },
+          stdio: 'pipe',
+        }),
+      (error) => error.status === 1 && /Invalid test selection/.test(error.stderr),
+    );
+  }
+});
