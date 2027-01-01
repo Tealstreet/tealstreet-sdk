@@ -65,8 +65,9 @@ and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 **A full market close is not cut where the venue was measured to fill it whole**
 (`fullCloseIgnoresResting`, TEAL-1174): a hedged position on a unified Bitget account
 or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
-venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
-and keep the cut. The Rust twin, `full_close_ignores_resting` in
+venue then cancels those orders itself. One-way mode is unmeasured and Bitget Classic
+fills only the free part, so both keep the cut. Per venue: "A full close beside resting reduce-only
+orders" in `docs/reduce-only-market.md`, pinned by `order/fullCloseBesideResting.test.ts`. The Rust twin, `full_close_ignores_resting` in
 `sdk-rs/algos/exec/src/capabilities.rs`, serves the web terminal's wasm (typed commands, hotkey
 commands, nuke) as well as the hosted server, and reads the mode from `Store::unified_account`,
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
