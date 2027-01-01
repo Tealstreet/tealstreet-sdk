@@ -72,5 +72,10 @@
  *         loaded says so (TEAL-1250).
  * 2.6.0 — `updateOrder` resolves with `UpdateOrderResult`: `sentSize`, the new
  *         total as sent, when the edit changed the size (TEAL-1400).
+ * 2.7.0 — `getTicker` may wait up to 2 seconds for a current price and rejects
+ *         when none could be read; `getTickers` leaves out the markets whose
+ *         price could not be read. Both used to answer with a price that could
+ *         be old. This happens in the web app, on accounts that stream only
+ *         the markets in use (Bybit and Bitget, TEAL-943).
  */
-export const CORE_API_VERSION = '2.6.0';
+export const CORE_API_VERSION = '2.7.0';

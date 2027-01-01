@@ -497,7 +497,9 @@ export interface CoreApi {
   getMarkets(opts?: AccountOpts): Promise<readonly Market[]>;
   getMarket(symbol: string, opts?: AccountOpts): Promise<Market | undefined>;
 
+  /** Where the stored price may be old, waits up to 2 seconds for a current one, and rejects without one. */
   getTicker(symbol: string, opts?: AccountOpts): Promise<Ticker | undefined>;
+  /** Waits the same way, and leaves out the markets whose current price could not be read. */
   getTickers(symbols: readonly string[], opts?: AccountOpts): Promise<readonly Ticker[]>;
 
   getPositions(opts?: PositionOpts): Promise<readonly Position[]>;

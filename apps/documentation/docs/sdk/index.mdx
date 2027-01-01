@@ -52,6 +52,25 @@ export default async function (args: ScriptArgs, api: CoreApi) {
 In a custom module the runtime evaluates your code with `api` already in
 scope, and you read through hooks that keep your panel live as data arrives.
 
+### Prices are current, or you get an error
+
+On Bybit and Bitget accounts connected in the browser, the app streams prices
+only for the markets in use. Any other market has a stored price that may be old,
+so the Core API never hands you that one in the browser:
+
+- `api.getTicker` waits up to 2 seconds for a current price. If none arrives, it
+  throws with the reason, so your script stops before it calculates a size from
+  an old price. Catch the error if your script can go on without that market.
+- `api.getTickers` waits as well and leaves out every market whose price could
+  not be read. Look markets up by symbol, not by their place in the list.
+
+A market that is already streaming is answered at once. `getTicker` still returns
+`undefined` for a market it doesn't know. This is new in Core API 2.7.0; earlier
+versions could return an old price.
+
+Modules and custom hotkeys can't wait. They get `null` while a price may be old; the Module API
+reference shows how to handle that.
+
 ## Declaring what a script may do
 
 A CLI script's `meta.capabilities` is a contract the runtime holds you to. It
