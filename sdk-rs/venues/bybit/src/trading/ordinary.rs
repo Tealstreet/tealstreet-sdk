@@ -781,7 +781,7 @@ impl BybitLinear {
             let planned = step.requests.pop()?;
             let intent = match planned.call {
                 // Every trading-stop leg is a position TP/SL setting (D1).
-                Call::TradingStop => LegIntent::Setting,
+                Call::TradingStop | Call::KeepPaired { .. } => LegIntent::Setting,
                 Call::Amend if amend_virtual => LegIntent::Setting,
                 Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
                 Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
@@ -1868,6 +1868,14 @@ impl BybitLinear {
                     error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                     error.message = format!("{}; re-place protection on Bybit", error.message);
                 }
+                if let Call::KeepPaired { symbol, kind } = &active.leg.planned.call {
+                    let unknown = error.outcome == Some(Outcome::Unknown);
+                    error.message = safe_cex_engine::error::with_detail(
+                        &super::pair::not_kept(symbol, *kind, unknown),
+                        &error.message,
+                    );
+                    error.presents = true;
+                }
                 let stop_lost = match &active.leg.planned.call {
                     Call::PartialStop {
                         stop: (symbol, side, kind),
@@ -2715,6 +2723,7 @@ impl BybitLinear {
         if matches!(
             active.leg.planned.call,
             Call::CancelPartialStop { .. }
+                | Call::KeepPaired { .. }
                 | Call::NativePartialStop { .. }
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
@@ -2878,6 +2887,7 @@ impl BybitLinear {
         let table = if matches!(
             planned.call,
             Call::CancelPartialStop { .. }
+                | Call::KeepPaired { .. }
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
         ) {
@@ -2910,6 +2920,7 @@ impl BybitLinear {
         let protective_rate_limit = matches!(
             planned.call,
             Call::CancelPartialStop { .. }
+                | Call::KeepPaired { .. }
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
         ) && probe.verdict().kind() == Some(ErrorKind::RateLimited);
@@ -3008,6 +3019,8 @@ impl BybitLinear {
             };
         }
         match (verdict, &planned.call) {
+            // Nothing new rests, so the cancel after it would still end both.
+            (Verdict::Satisfied(_), Call::KeepPaired { .. }) => Decision::Failed(error),
             (Verdict::Satisfied(_), call) => {
                 if let Call::Cancel { ids } = call {
                     let absent: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -3532,7 +3545,10 @@ impl BybitLinear {
                 self.schedule_amend_census(cx);
                 Decision::Next(vec![target])
             }
-            Call::TradingStop | Call::PartialStop { .. } | Call::RestorePartialStop { .. } => {
+            Call::TradingStop
+            | Call::KeepPaired { .. }
+            | Call::PartialStop { .. }
+            | Call::RestorePartialStop { .. } => {
                 if !matches!(planned.call, Call::TradingStop)
                     && ack::position_setting(result, ext).is_err()
                 {
@@ -3549,7 +3565,9 @@ impl BybitLinear {
                 // No order id comes back; the stop's row arrives on the stream.
                 if matches!(
                     planned.call,
-                    Call::PartialStop { .. } | Call::RestorePartialStop { .. }
+                    Call::KeepPaired { .. }
+                        | Call::PartialStop { .. }
+                        | Call::RestorePartialStop { .. }
                 ) {
                     self.schedule_partial_stop_refresh(cx);
                 }

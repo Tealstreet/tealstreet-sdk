@@ -3874,6 +3874,9 @@ impl Venue for BybitLinear {
             }
             state.bound.extend(account.position_bound.iter().cloned());
             state
+                .created
+                .extend(account.created.iter().map(|(id, time)| (id.clone(), *time)));
+            state
                 .trailing_profit
                 .extend(account.trailing_profit.iter().cloned());
         }
@@ -3921,6 +3924,11 @@ impl Venue for BybitLinear {
                 account.held_mode = held;
             }
             account.position_bound = state.bound.iter().cloned().collect();
+            account.created = state
+                .created
+                .iter()
+                .map(|(id, time)| (id.clone(), *time))
+                .collect();
             account.trailing_profit = state.trailing_profit.iter().cloned().collect();
         }
         for key in released {
