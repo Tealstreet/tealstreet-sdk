@@ -340,7 +340,8 @@ the box verifies `Cf-Access-Jwt-Assertion`: RS256 signature against
 It checks `nbf` when present. Team config accepts only a bare single-label team
 host under `cloudflareaccess.com`; URLs, paths, userinfo and ports are refused.
 JWKS is refreshed after five minutes, beside the requests, with a 256 KiB/64-key bound,
-a two-second HTTPS deadline, no redirects and one fetch at a time. **A failed refresh refuses
+a two-second HTTPS deadline, no redirects and one fetch at a time. Only a request that can't be
+checked without new keys waits for it. **A failed refresh refuses
 nobody:** the keys at hand stay in use for up to an hour, and it is tried again every
 5 seconds. Every lease renewal passes here. Until January 2027 the keys ended after five
 minutes, and one failed fetch refused every renewal for 30 seconds, where two in a row are

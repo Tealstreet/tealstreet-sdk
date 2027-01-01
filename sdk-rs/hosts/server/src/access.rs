@@ -50,6 +50,8 @@ struct Keys {
     set: JwkSet,
     fetched: Option<Instant>,
     attempted: Option<Instant>,
+    /// Closed when the fetch that runs now is over.
+    fetching: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 impl Keys {
@@ -99,6 +101,7 @@ impl Verifier {
                 set: JwkSet { keys: Vec::new() },
                 fetched: None,
                 attempted: None,
+                fetching: None,
             })),
         }
     }
@@ -132,25 +135,37 @@ impl Verifier {
         };
         let mut keys = self.keys.lock().await;
         let usable = !keys.older_than(KEY_MAX_AGE) && keys.set.find(&kid).is_some();
-        let wait = if keys.older_than(KEY_REFRESH_AFTER) {
+        let due = keys.older_than(KEY_REFRESH_AFTER);
+        let wait = if due {
             KEY_RETRY_EVERY
         } else {
             UNKNOWN_KEY_RETRY_EVERY
         };
-        if (!usable || keys.older_than(KEY_REFRESH_AFTER))
+        let mut fetching = keys
+            .fetching
+            .clone()
+            .filter(|running| running.has_changed().is_ok());
+        if fetching.is_none()
+            && (due || !usable)
             && keys.attempted.is_none_or(|at| at.elapsed() >= wait)
         {
             keys.attempted = Some(Instant::now());
+            let (running, over) = tokio::sync::watch::channel(());
             let fetched = fetch(client.clone(), config.issuer.clone());
-            if usable {
-                let shared = self.keys.clone();
-                tokio::spawn(async move {
-                    let set = fetched.await;
-                    shared.lock().await.store(set);
-                });
-            } else {
-                keys.store(fetched.await);
-            }
+            let shared = self.keys.clone();
+            tokio::spawn(async move {
+                let set = fetched.await;
+                shared.lock().await.store(set);
+                drop(running);
+            });
+            keys.fetching = Some(over.clone());
+            fetching = Some(over);
+        }
+        // Only who can't go on without new keys waits for them, and never with the lock.
+        if !usable && let Some(mut running) = fetching {
+            drop(keys);
+            let _ = running.changed().await;
+            keys = self.keys.lock().await;
         }
         if keys.older_than(KEY_MAX_AGE) {
             return false;
@@ -468,20 +483,71 @@ pub(crate) mod tests {
         assert!(ask(&verifier, &source, "test").await);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_refresh_holds_nobody_up() {
-        let (verifier, source) = fresh();
-        assert!(ask(&verifier, &source, "test").await);
-        tokio::time::advance(KEY_REFRESH_AFTER).await;
-        let begun = Instant::now();
-        for _ in 0..3 {
-            let slow = |_, _| async {
+    /// Verifies `kid` against a source that takes two seconds and may fail, and says how long
+    /// that took.
+    async fn ask_slow(
+        verifier: &Verifier,
+        reads: &Arc<std::sync::atomic::AtomicUsize>,
+        kid: &str,
+        up: bool,
+    ) -> (bool, Duration) {
+        let (begun, reads) = (Instant::now(), reads.clone());
+        let verified = verifier
+            .verify_with(&token(json!({}), kid), move |_, _| async move {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                None
-            };
-            assert!(verifier.verify_with(&token(json!({}), "test"), slow).await);
+                up.then(|| fixture().1)
+            })
+            .await;
+        (verified, begun.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_who_needs_new_keys_waits_for_them_and_one_fetch_runs_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let two = Duration::from_secs(2);
+        let (verifier, _) = fresh();
+        let reads = Arc::default();
+        // At the start everybody needs the keys: one fetch serves them all.
+        let (a, b) = tokio::join!(
+            ask_slow(&verifier, &reads, "test", true),
+            ask_slow(&verifier, &reads, "test", true),
+        );
+        assert_eq!((a, b), ((true, two), (true, two)));
+        assert_eq!(reads.load(SeqCst), 1);
+
+        // Due for a refresh, with an unknown key first in line.
+        for up in [false, true] {
+            tokio::time::advance(KEY_REFRESH_AFTER).await;
+            let before = reads.load(SeqCst);
+            let (unknown, known, again) = tokio::join!(
+                ask_slow(&verifier, &reads, "rotated", up),
+                ask_slow(&verifier, &reads, "test", up),
+                ask_slow(&verifier, &reads, "test", up),
+            );
+            assert_eq!(unknown, (false, two));
+            assert_eq!(known, (true, Duration::ZERO));
+            assert_eq!(again, (true, Duration::ZERO));
+            assert_eq!(reads.load(SeqCst), before + 1);
         }
-        assert_eq!(begun.elapsed(), Duration::ZERO);
+
+        // Not due: an unknown key alone asks, and still holds nobody up.
+        tokio::time::advance(UNKNOWN_KEY_RETRY_EVERY).await;
+        let (unknown, known) = tokio::join!(
+            ask_slow(&verifier, &reads, "rotated", true),
+            ask_slow(&verifier, &reads, "test", true),
+        );
+        assert_eq!((unknown, known), ((false, two), (true, Duration::ZERO)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_that_panics_does_not_end_the_refreshes() {
+        let (verifier, source) = fresh();
+        let broken = |_, _| async { panic!("the fetch broke") };
+        let token = token(json!({}), "test");
+        assert!(!verifier.verify_with(&token, broken).await);
+        tokio::time::advance(KEY_RETRY_EVERY).await;
+        assert!(ask(&verifier, &source, "test").await);
     }
 
     #[tokio::test(start_paused = true)]
