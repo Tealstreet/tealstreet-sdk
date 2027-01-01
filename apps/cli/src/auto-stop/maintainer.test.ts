@@ -249,6 +249,9 @@ let driver: AutoStopDriver;
 let venue: ReturnType<typeof fakeExchange>;
 let crate: ReturnType<typeof fakeCore>;
 let settingsCurrent: boolean;
+/** TEAL-1054: whether the setting was read just now, and the read a stop waits for when it was not. */
+let settingsConfirmed: boolean;
+let confirmSettings: () => Promise<void>;
 let autoStopLossOn: boolean;
 let accounts: () => { name: string; exchange: ExchangeLike; accountConfig: ExchangeAccountConfig }[];
 /** The core's frozen max loss record, the stored one, when settings were last read, and what was persisted. */
@@ -362,6 +365,8 @@ beforeEach(() => {
   venue = fakeExchange();
   crate = fakeCore();
   settingsCurrent = true;
+  settingsConfirmed = true;
+  confirmSettings = async () => undefined;
   autoStopLossOn = true;
   accounts = () => [{ name: 'main', exchange: venue.exchange, accountConfig }];
   frozenHeld = {};
@@ -423,6 +428,8 @@ beforeEach(() => {
     persistExcludedForget: (sides, base) => persistExcludedForget(sides, base),
     simulating: () => simulating,
     settingsCurrent: () => settingsCurrent,
+    settingsConfirmed: () => settingsConfirmed,
+    confirmSettings: () => confirmSettings(),
     settingsProblem: () => 'the server answered 503',
     owner: () => 'user-1',
     lifetime: () => 1,
@@ -586,6 +593,135 @@ describe('Auto SL in the CLI (TEAL-751 lease handover)', () => {
     venue.change();
     await run(5_000);
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+  });
+
+  describe('the last check before a stop goes out (TEAL-1054)', () => {
+    /** The read a stop waits for, answered after `ms` with what `answer` does to this process's settings. */
+    const readTakes = (ms: number, answer: () => void) => {
+      settingsConfirmed = false;
+      confirmSettings = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, ms));
+        answer();
+      });
+    };
+
+    it('asks again when the setting was not just read, then places the stop', async () => {
+      readTakes(150, () => (settingsConfirmed = true));
+      driver.start();
+      await run(4_500);
+      expect(confirmSettings).toHaveBeenCalledTimes(1);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+    });
+
+    it('places nothing when that read finds Auto SL off', async () => {
+      readTakes(150, () => {
+        settingsConfirmed = true;
+        autoStopLossOn = false;
+      });
+      driver.start();
+      await run(4_500);
+      expect(confirmSettings).toHaveBeenCalled();
+      expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+    });
+
+    it('places nothing when it goes unanswered, says so once, and places once a read lands', async () => {
+      readTakes(1_000, () => undefined);
+      driver.start();
+      await run(12_000);
+      expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+      const told = warn.mock.calls.filter(([text]) => /places and moves no stop on main for now/.test(String(text)));
+      expect(told).toHaveLength(1);
+      settingsConfirmed = true;
+      await run(4_000);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+    });
+
+    /** Another device maintains, so no round of this one is in the opening's way. */
+    const standby = async () => {
+      gateway.claim(BROWSER, true, leaseKey, false);
+      driver.start();
+      await run(3_500);
+    };
+    /** The trader's opening; how long it took, in 50 ms steps, and what came of it. */
+    const open = async () => {
+      const input = {
+        order: { symbol: 'BTCUSDT', side: OrderSide.Buy, type: 'market', amount: 1 },
+        trade: { exchangeName: 'bybit' },
+      };
+      let outcome: unknown;
+      void driver
+        .tightenThenAdmit({
+          exchange: venue.exchange,
+          account: 'main',
+          inputOf: () => input as never,
+          apply: (admit) => admit,
+        })
+        .then(
+          (answer) => (outcome = answer),
+          (error: unknown) => (outcome = error),
+        );
+      let took = 0;
+      for (; took < 3_000 && outcome === undefined; took += 50) await vi.advanceTimersByTimeAsync(50);
+      return { took, outcome };
+    };
+
+    it('an opening that needs a stop moved waits for one read at most, and goes when it is not answered', async () => {
+      await standby();
+      let answered: Promise<void> | undefined;
+      settingsConfirmed = false;
+      confirmSettings = vi.fn(() => (answered ??= new Promise((resolve) => setTimeout(resolve, 1_000))));
+      vi.mocked(venue.exchange.updateOrder!).mockClear();
+      const { took, outcome } = await open();
+      expect(outcome).toBe(admitted);
+      expect(venue.exchange.updateOrder).toHaveBeenCalled();
+      expect(took).toBeLessThanOrEqual(1_050);
+      expect(vi.mocked(confirmSettings).mock.invocationCallOrder[0]).toBeLessThan(
+        vi.mocked(crate.core.beginTighten).mock.invocationCallOrder[0],
+      );
+    });
+
+    it('an opening that needs none waits for nothing', async () => {
+      await standby();
+      vi.mocked(crate.core.beginTighten).mockReturnValue({ finished: true });
+      settingsConfirmed = false;
+      confirmSettings = vi.fn(() => new Promise<void>(() => undefined));
+      const { took, outcome } = await open();
+      expect(outcome).toBe(admitted);
+      expect(took).toBeLessThanOrEqual(50);
+    });
+
+    it('an opening whose read finds Auto SL off moves no stop', async () => {
+      await standby();
+      vi.mocked(venue.exchange.updateOrder!).mockClear();
+      readTakes(150, () => {
+        settingsConfirmed = true;
+        autoStopLossOn = false;
+      });
+      const { outcome } = await open();
+      expect(outcome).toMatchObject({ kind: 'refused', message: expect.stringMatching(/turned off while this order/) });
+      expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
+    });
+
+    it('a cancel waits for no answer', async () => {
+      readTakes(1_000, () => undefined);
+      vi.mocked(crate.core.beginRound).mockReturnValue({
+        send: { kind: 'cancel', orders: [stopOrder] },
+        symbol: 'BTCUSDT',
+        side: 'long',
+      } as never);
+      driver.start();
+      await run(4_500);
+      expect(venue.exchange.cancelOrders).toHaveBeenCalled();
+      expect(venue.exchange.updateOrder).not.toHaveBeenCalled();
+    });
+
+    it('asks nothing when the setting was just read', async () => {
+      confirmSettings = vi.fn(async () => undefined);
+      driver.start();
+      await run(4_500);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+      expect(confirmSettings).not.toHaveBeenCalled();
+    });
   });
 
   it('stands down when the socket drops, and releases on stop', async () => {
