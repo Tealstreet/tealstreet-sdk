@@ -72,5 +72,8 @@
  *         loaded says so (TEAL-1250).
  * 2.6.0 — `updateOrder` resolves with `UpdateOrderResult`: `sentSize`, the new
  *         total as sent, when the edit changed the size (TEAL-1400).
+ * 2.6.1 — The reduce-only orders of one `placeOrders` call count each other.
+ *         One the earlier orders leave nothing for is not sent and is named
+ *         in `cuts` with `sentSize: 0`, or as `notSent` in `results` (TEAL-1534).
  */
-export const CORE_API_VERSION = '2.6.0';
+export const CORE_API_VERSION = '2.6.1';
