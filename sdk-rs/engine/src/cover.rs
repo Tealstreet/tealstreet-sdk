@@ -614,6 +614,10 @@ impl Cover {
     pub fn names(&self, id: &str) -> bool {
         self.named.contains(id)
     }
+    /// Every order this command names, by ID.
+    pub fn named(&self) -> impl Iterator<Item = &str> {
+        self.named.iter().map(String::as_str)
+    }
     /// Whether it is looking after this order now: the separate stop, or the smaller one it replaces.
     pub fn handles(&self, order: &Order) -> bool {
         self.now.as_ref().is_some_and(|part| {

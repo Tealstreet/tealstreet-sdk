@@ -876,6 +876,24 @@ Only a venue that refuses with `notSent` before anything went out may turn it on
 that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
 and OKX have it.
 
+## What may pass a write without an answer (TEAL-1372)
+
+An adapter that sends one command at a time keeps the order of an account's writes, but a close, a
+stop, a target or a cancel never waits there for an opening that nobody answered. `engine/src/beside.rs`
+is the one copy of that rule: the adapter describes each command as a `Work` and asks `next` which one
+may go. Hyperliquid and Bitget use it. What an adapter keeps itself is how it finds the command an answer
+belongs to, and its own pacing and nonces.
+
+- **Another market**: closing orders, moves of closing-only stops and cancels pass.
+- **The same market**: a new closing order passes only for a position the store already shows, and never
+  beside an unanswered order of the same kind on the same side, which could make it a second copy. Where
+  the exchange does not itself hold a closing order to what is open, closes already on their way are
+  subtracted first. A cancel passes there too, unless the adapter says otherwise.
+- **Never**: an opening, a leverage, margin or mode change, and anything that names an order a command
+  before it also names.
+- At most four commands are under way, and the last free place is kept for a close or a stop. Nothing is
+  sent twice, and an answer that comes late goes to the command that asked.
+
 ## A cancel beside other commands on the same orders (TEAL-1426)
 
 With `cancel-split`, a cancel is never refused because another command has one of its orders. This

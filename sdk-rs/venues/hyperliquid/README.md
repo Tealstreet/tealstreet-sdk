@@ -95,7 +95,8 @@ against live positions). A flat one that allows cross is therefore changed as th
 Until a coin's setting is read, every market shows HL's own default: cross, at 20x or its maximum if lower. Only an
 isolated-only market starts as isolated.
 
-**A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
+**A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370; the
+rule is shared, `engine/src/beside.rs`). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is
 unanswered or still reading: reduce-only orders, stops and targets that only close, moves
 of such a stop, and cancels. Before, every coin waited up to 20 s for one lost answer.
