@@ -1,16 +1,19 @@
 import type { ExchangeLike } from '../../types';
 
 import {
+  MarginType,
   OrderSide,
   OrderStatus,
   OrderType,
   PositionMode,
   PositionSide,
   type PlaceOrderOpts,
+  type Position,
 } from '@tealstreet/safe-cex/src/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeCommand } from '../CommandExecutor';
 
+type LongRow = Pick<Position, 'symbol' | 'side' | 'contracts' | 'positionMode' | 'marginType'>;
 const market = (symbol: string) => ({
   reduceOnlyMarket: true,
   symbol,
@@ -20,7 +23,7 @@ const market = (symbol: string) => ({
   precision: { amount: 1, price: 0.0001 },
   limits: { amount: { min: 1, max: 1e9 } },
 });
-const long = (symbol: string, contracts = 100) => ({
+const long = (symbol: string, contracts = 100): LongRow => ({
   symbol,
   side: PositionSide.Long,
   contracts,
@@ -54,6 +57,8 @@ const fixture = ({
   lag = false,
   /** Its markets take no reduce-only order, so a close is a plain one. */
   plain = false,
+  /** OKX positions the list leaves out; each is listed once the one with its market and side is gone. */
+  second = [] as { symbol: string; side: PositionSide; marginType: MarginType; contracts: number }[],
 } = {}) => {
   const store = {
     markets: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ ...market(symbol), reduceOnlyMarket: !plain })),
@@ -71,6 +76,9 @@ const fixture = ({
       open = open
         .map((p) => (p.symbol === order.symbol ? { ...p, contracts: p.contracts - fill(order.amount) } : p))
         .filter((p) => p.contracts > 0);
+      const next = second.filter(({ symbol }) => !open.some((p) => p.symbol === symbol));
+      open = [...open, ...next.map((p) => ({ ...long(p.symbol, p.contracts), marginType: p.marginType }))];
+      second = second.filter((p) => !next.includes(p));
       if ((!resync || reread) && !lag) store.positions = open;
     }, 50);
     return [`${order.symbol}-id`];
@@ -86,6 +94,9 @@ const fixture = ({
   const exchange = {
     name: 'bitget',
     bitgetAccountMode: mode,
+    get secondPositions() {
+      return second;
+    },
     store,
     placeOrder,
     syncAccountState: () => {
@@ -124,6 +135,29 @@ describe('close claims success only when the position is gone', () => {
     const { result } = await run(command);
     expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 100 }));
     expect(result.success).toBe(true);
+  });
+
+  // TEAL-1317: OKX holds cross and isolated apart. Once the listed one is closed the other takes its place.
+  it.each([
+    ['close', 'Positions closed', undefined],
+    ['close', 'Positions closed', async (open: unknown[]) => ({ open, skipped: [] })],
+    ['close all', 'Closed 1 open position(s)', undefined],
+  ])('%s beside a second position closes the listed one and names the other', async (command, said, read) => {
+    const other = {
+      symbol: 'XLMUSDT',
+      side: PositionSide.Long,
+      marginType: MarginType.Isolated,
+      contracts: 40,
+    };
+    const { run, placeOrder } = fixture({
+      positions: [{ ...long('XLMUSDT'), marginType: MarginType.Cross }],
+      second: [other],
+      read,
+    });
+    const { result, printed } = await run(command);
+    expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 100 }));
+    expect(result.success).toBe(true);
+    expect(printed).toBe(`${said}\nYour other XLMUSDT long position (isolated, 40) is still open.`);
   });
 
   it.each([

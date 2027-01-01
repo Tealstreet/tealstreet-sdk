@@ -3,7 +3,7 @@
 use super::{Adapter, Host, nuke::FreshRead};
 use crate::{message_of, outcome::call_outcome, placement::nearest, protection, rows};
 use safe_cex_algos::executor::{Instant, sleep_ms};
-use safe_cex_engine::model::PositionSide;
+use safe_cex_engine::model::{MarginType, PositionSide};
 use serde_json::{Value, json};
 use std::{future::Future, pin::pin, task::Poll};
 
@@ -17,6 +17,8 @@ pub(super) const READ_LIMIT_MS: f64 = 10_000.;
 struct Sent {
     symbol: String,
     side: String,
+    /// The closed position's margin mode, if the exchange held a second one on that side.
+    margin: Option<MarginType>,
     before: f64,
     /// What a current position list last showed; `None` when nothing proved it.
     proven: Option<f64>,
@@ -83,6 +85,8 @@ struct Closes {
     placed: usize,
     ids: Vec<Value>,
     cuts: Vec<String>,
+    /// The positions the closes did not touch: each has the market and side of a closed one.
+    others: Vec<String>,
     failures: Vec<(String, Value)>,
 }
 impl Closes {
@@ -145,7 +149,7 @@ impl Closes {
         json!({"message":said.join(" "),"outcome":"notSent"})
     }
     /// One leg can be two rows, such as cross and isolated: they close as one.
-    fn accepted_full(&mut self, symbol: &str, side: &str, before: f64) {
+    fn accepted_full(&mut self, symbol: &str, side: &str, margin: Option<MarginType>, before: f64) {
         self.full += 1;
         let mut sent = self.sent.iter_mut();
         match sent.find(|close| close.symbol == symbol && close.side == side) {
@@ -153,6 +157,7 @@ impl Closes {
             None => self.sent.push(Sent {
                 symbol: symbol.into(),
                 side: side.into(),
+                margin,
                 before,
                 proven: None,
             }),
@@ -343,6 +348,10 @@ impl Adapter {
                 closes.failures.push((symbol.into(), skipped));
                 continue;
             }
+            // Before the send: the other position is listed once this one is gone.
+            let other = self.other_position(symbol, side);
+            let margin = other.as_ref().and_then(|(margin, _)| *margin);
+            closes.others.extend(other.map(|(_, text)| text));
             let leg = protection::prepare_close(position, scope["size"].as_str(), &self.snapshot())
                 .map_err(|message| json!({"message":message,"outcome":"notSent"}));
             let placement = match leg {
@@ -358,7 +367,7 @@ impl Adapter {
                     closes.ids.extend(ids);
                     if full {
                         let before = position["contracts"].as_f64().unwrap_or(0.).abs();
-                        closes.accepted_full(symbol, side, before);
+                        closes.accepted_full(symbol, side, margin, before);
                     }
                 }
                 Err(error) => closes.failures.push((symbol.into(), error)),
@@ -381,6 +390,7 @@ impl Adapter {
             placed,
             mut ids,
             cuts: mut said,
+            others,
             failures,
             ..
         } = closes;
@@ -402,6 +412,7 @@ impl Adapter {
                 (false, true) => format!("Closed {placed} listed position(s)"),
             });
         }
+        said.extend(others);
         if !none.is_empty() {
             said.push(none);
         }
@@ -573,6 +584,9 @@ impl Adapter {
                 .as_ref()
                 .filter(|read| !read.skipped.contains(&close.symbol))
                 .map(|read| {
+                    if self.lists_other(close) {
+                        return 0.;
+                    }
                     close.size_in(
                         read.open
                             .iter()
@@ -583,7 +597,42 @@ impl Adapter {
         read
     }
 
+    /// With a second position on this market and side: the listed one's margin mode, and what to say
+    /// of the other.
+    fn other_position(&self, symbol: &str, side: &str) -> Option<(Option<MarginType>, String)> {
+        let store = self.cx.port.store();
+        let mut listed = store.positions.iter();
+        let listed = listed.find(|p| p.symbol == symbol && side_text(p.side) == side);
+        let mut second = store.second_positions.iter();
+        let other = second.find(|p| p.symbol == symbol && side_text(p.side) == side)?;
+        let mode = match other.margin_type {
+            MarginType::Isolated => "isolated",
+            MarginType::Cross => "cross",
+        };
+        let market = store.markets.get(symbol);
+        let size = amount(other.contracts, market.map_or(0., |m| m.precision.amount));
+        let text = format!("Your other {symbol} {side} position ({mode}, {size}) is still open.");
+        Some((listed.and_then(|p| p.margin_type), text))
+    }
+
+    /// The closed position is gone and the second one on its market and side has taken its place.
+    fn lists_other(&self, close: &Sent) -> bool {
+        let store = self.cx.port.store();
+        let mut rows = store
+            .positions
+            .iter()
+            .filter(|p| p.symbol == close.symbol && side_text(p.side) == close.side)
+            .peekable();
+        rows.peek().is_some()
+            && rows.all(|p| {
+                close.margin.is_some() && p.margin_type.is_some() && p.margin_type != close.margin
+            })
+    }
+
     fn stored(&self, close: &Sent) -> f64 {
+        if self.lists_other(close) {
+            return 0.;
+        }
         let store = self.cx.port.store();
         close.size_in(
             store

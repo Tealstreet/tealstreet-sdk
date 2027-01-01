@@ -213,7 +213,13 @@ impl AccountPort for Port {
             let answer = venue.answer();
             let read: Value = serde_json::from_str(&answer).unwrap();
             if venue.lists && read.is_object() && !matches!(venue.read, Read::Fails | Read::Hangs) {
+                let modes = venue.store.borrow().positions.clone();
+                let mode = |symbol: &Value| {
+                    let row = modes.iter().find(|p| *symbol == *p.symbol);
+                    row.and_then(|p| p.margin_type)
+                };
                 let rows = read["open"].as_array().unwrap().iter().map(|row| Position {
+                    margin_type: mode(&row["symbol"]),
                     contracts: row["contracts"].as_f64().unwrap(),
                     side: match row["side"].as_str() {
                         Some("short") => PositionSide::Short,
@@ -267,6 +273,17 @@ impl AccountPort for Port {
                     }
                 });
                 store.positions.retain(|p| p.contracts > 0.);
+                // As OKX's engine: the second position is listed once the first is gone.
+                if held.1 <= 0.
+                    && let Some(second) = store.second_positions.pop()
+                {
+                    held.1 = second.contracts;
+                    store.positions.push(Position {
+                        margin_type: Some(second.margin_type),
+                        contracts: second.contracts,
+                        ..long(&symbol)
+                    });
+                }
             }
         });
         Box::pin(async move { Ok(reply) })
@@ -469,6 +486,44 @@ async fn a_cut_is_always_shown() {
         (result["success"].clone(), said(&sent)),
         (json!(true), "Positions closed".into())
     );
+}
+
+/// OKX can hold a cross and an isolated position on one side and we list one (TEAL-1317). Once it is
+/// closed the other takes its place, which is not a close that failed.
+#[tokio::test(start_paused = true)]
+async fn closing_one_of_two_positions_on_a_side_says_the_other_is_still_open() {
+    use safe_cex_engine::{model::MarginType, store::SecondPosition};
+    for (command, closed) in [
+        ("close", "Positions closed"),
+        ("close all", "Closed 1 open position(s)"),
+    ] {
+        for read in [Read::None, Read::Answers] {
+            for (fill, success) in [(1., true), (0.5, false)] {
+                let mut venue = Venue::new(&["XLMUSDT"]);
+                (venue.read, venue.fill) = (read, fill);
+                {
+                    let mut store = venue.store.borrow_mut();
+                    store.positions[0].margin_type = Some(MarginType::Cross);
+                    store.second_positions = vec![SecondPosition {
+                        symbol: "XLMUSDT".into(),
+                        side: PositionSide::Long,
+                        margin_type: MarginType::Isolated,
+                        contracts: 40.,
+                    }];
+                }
+                let other = "Your other XLMUSDT long position (isolated, 40) is still open.";
+                let (sent, result) = run(venue, command).await;
+                assert_eq!(*sent.sent.borrow(), [("XLMUSDT".into(), 100.)], "{command}");
+                assert_eq!(result["success"], success, "{command} {fill}: {result}");
+                if success {
+                    assert_eq!(said(&sent), format!("{closed}\n{other}"));
+                } else {
+                    failed_with(&result, other, "unknown");
+                    failed_with(&result, "50 of 100 is still open", "unknown");
+                }
+            }
+        }
+    }
 }
 
 /// Float noise between the position and its rounded size must not turn a full close into a cut one.

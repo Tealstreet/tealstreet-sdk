@@ -80,6 +80,8 @@ A delta carries that section only when it changed; a snapshot without it, or an
 undetected flag, makes the mode unknown again. It is not `StoreData` and notifies
 nobody: read it when sizing. Only ask it on a Bitget stream, since each venue
 encodes its own bytes.
+`secondPositions` is the same kind of read on an OKX stream (TEAL-1317): open positions the list leaves out
+because the listed one on that market and side has their ID. Show them beside that row; never call it protected.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;

@@ -1,3 +1,4 @@
+import type { SecondPosition } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type {
   ExchangeName,
   Market,
@@ -53,6 +54,8 @@ export interface WebSocketLike {
 export interface ExchangeLike {
   name: string;
   readonly bitgetAccountMode?: 'classic' | 'uta';
+  /** OKX positions `store.positions` leaves out: the listed one on that market and side has their ID. */
+  readonly secondPositions?: readonly SecondPosition[];
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */

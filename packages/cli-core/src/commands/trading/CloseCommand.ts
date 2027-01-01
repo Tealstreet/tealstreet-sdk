@@ -15,6 +15,8 @@ import { assertCloseLikeOrderAmount } from '@tealstreet/script-api-core/src/orde
 import { serializeCommandError, type SerializedCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { closeSelectorOf, isSizeToken, parseOrderSize } from '../../order/orderTokens';
 import { closeNeedsRead, positionsStale, provePositions, readPositionsNow } from '../../order/positionProof';
+import { otherStillOpenText } from '../../order/secondPositionText';
+import { secondPositionOf } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type { PositionList } from '../../types';
 
 type Exchange = NonNullable<CommandContext['exchange']>;
@@ -27,10 +29,12 @@ interface Closes {
   readonly refused: SerializedCommandError[];
   /** Orders the exchange accepted, also those of partial closes. */
   readonly orderIds: string[];
+  /** The positions these closes did not touch: each has the market and side of a closed one. */
+  readonly others: string[];
   placed: number;
 }
 
-const newCloses = (): Closes => ({ attempted: new Set(), full: [], refused: [], orderIds: [], placed: 0 });
+const newCloses = (): Closes => ({ attempted: new Set(), full: [], refused: [], orderIds: [], others: [], placed: 0 });
 
 /** A size other than the whole position (`100%` or more), which needs no size of its own. */
 const isPart = (sizeArg: string | null): boolean => {
@@ -245,6 +249,9 @@ export class CloseCommand extends TradingBaseCommand {
     closes: Closes,
   ): Promise<Error | undefined> {
     closes.attempted.add(legOf(position));
+    // Before the send: the other position is listed once this one is gone.
+    const other = secondPositionOf(exchange.secondPositions, position);
+    if (other) closes.others.push(otherStillOpenText(exchange, other));
     let sending = false;
     try {
       const { order, full } = this.closeOrder(exchange, position, sizeArg);
@@ -253,7 +260,7 @@ export class CloseCommand extends TradingBaseCommand {
       const orderIds = await exchange.placeOrder!(prepared);
       closes.placed++;
       closes.orderIds.push(...(orderIds ?? []));
-      if (order.amount >= full) closes.full.push(sentClose(position, orderIds));
+      if (order.amount >= full) closes.full.push(sentClose(position, orderIds, other));
       return undefined;
     } catch (e) {
       const error = serializeCommandError(e);
@@ -332,6 +339,7 @@ export class CloseCommand extends TradingBaseCommand {
   ): CommandResult | undefined {
     const failure = combineCloseFailures(closes.refused, stillOpen, closes);
     if (!failure) this.printSuccess(ctx, said());
+    closes.others.forEach((other) => this.printWarning(ctx, other));
     return failure || unsure ? this.failed(failure, unsure) : undefined;
   }
 

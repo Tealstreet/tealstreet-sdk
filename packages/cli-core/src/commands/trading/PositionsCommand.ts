@@ -1,6 +1,8 @@
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { secondPositionOf } from '@tealstreet/safe-cex/src/store/secondPosition';
 import { PositionSide } from '@tealstreet/safe-cex/src/types';
+import { alsoOpenText } from '../../order/secondPositionText';
 import { formatPositionsTable } from './MonitorCommand';
 
 /**
@@ -60,6 +62,10 @@ export class PositionsCommand extends BaseCommand {
     // Use shared formatter from MonitorCommand
     const output = formatPositionsTable(filteredExchange);
     this.print(ctx, [output]);
+    for (const listed of filteredPositions) {
+      const other = secondPositionOf(ctx.exchange?.secondPositions, listed);
+      if (other && ctx.exchange) this.printWarning(ctx, alsoOpenText(ctx.exchange, other));
+    }
     return this.success();
   }
 }
