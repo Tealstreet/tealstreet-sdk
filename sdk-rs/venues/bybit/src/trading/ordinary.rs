@@ -241,6 +241,8 @@ enum LegIntent {
     Setting,
     /// The old order of a position-bound cancel-then-recreate (D3).
     ProtectionCancel,
+    /// The half of a pair a cancel command adds again first (`pair.rs`).
+    KeepPaired,
 }
 
 struct Active {
@@ -781,7 +783,8 @@ impl BybitLinear {
             let planned = step.requests.pop()?;
             let intent = match planned.call {
                 // Every trading-stop leg is a position TP/SL setting (D1).
-                Call::TradingStop | Call::KeepPaired { .. } => LegIntent::Setting,
+                Call::TradingStop => LegIntent::Setting,
+                Call::KeepPaired { .. } => LegIntent::KeepPaired,
                 Call::Amend if amend_virtual => LegIntent::Setting,
                 Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
                 Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
@@ -1113,6 +1116,13 @@ impl BybitLinear {
                 cx.plan_leg_context_with_intent(&run.plan, &slot, Intent::Setting)
             }
             LegIntent::ProtectionCancel => cx.plan_protection_cancel_leg_context(&run.plan, &slot),
+            LegIntent::KeepPaired => {
+                let kept = match &leg.planned.call {
+                    Call::KeepPaired { order } => Some(&**order),
+                    _ => None,
+                };
+                cx.plan_cancel_cover_leg_context(&run.plan, &slot, kept)
+            }
             LegIntent::Command => cx.plan_leg_context(&run.plan, &slot),
         };
         let Ok(context) = context else {
@@ -1868,10 +1878,10 @@ impl BybitLinear {
                     error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
                     error.message = format!("{}; re-place protection on Bybit", error.message);
                 }
-                if let Call::KeepPaired { symbol, kind } = &active.leg.planned.call {
+                if let Call::KeepPaired { order } = &active.leg.planned.call {
                     let unknown = error.outcome == Some(Outcome::Unknown);
                     error.message = safe_cex_engine::error::with_detail(
-                        &super::pair::not_kept(symbol, *kind, unknown),
+                        &super::pair::not_kept(&order.symbol, order.kind, unknown),
                         &error.message,
                     );
                     error.presents = true;
@@ -3403,7 +3413,8 @@ impl BybitLinear {
                     }
                 }
                 // Bybit also cancelled orders we never named (attached TP/SL, linked legs).
-                if foreign > 0 {
+                if !foreign.is_empty() {
+                    self.tell_ended_unasked(cx, context_command(context), &foreign);
                     self.refresh_order_source(cx);
                 }
                 match outcome {
@@ -3561,6 +3572,9 @@ impl BybitLinear {
                 }
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
+                }
+                if let Call::KeepPaired { order } = &planned.call {
+                    self.trading.kept_pairs.insert(order.id.clone());
                 }
                 // No order id comes back; the stop's row arrives on the stream.
                 if matches!(

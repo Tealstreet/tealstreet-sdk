@@ -193,13 +193,15 @@ mod planned_calls {
                     let stop = cover_order(OrderType::StopLoss, true);
                     let opening = cover_order(OrderType::StopLoss, false);
                     let limit = cover_order(OrderType::Limit, true);
-                    let target = cover_order(OrderType::TakeProfit, true);
+                    // A reduce-only take profit is allowed since TEAL-1550; one that could open is not.
+                    let target = cover_order(OrderType::TakeProfit, false);
+                    let closing = cover_order(OrderType::TakeProfit, true);
                     for refused in [vec![], vec![&opening], vec![&limit], vec![&target], vec![&stop, &opening]] {
                         assert_eq!(cx.plan_cancel_cover_leg_context(plan, &slot, refused), Err(Error::Invalid));
                         assert_eq!(cx.io.core.next_id, ids);
                         assert_eq!(cx.io.core.actions.len(), actions);
                     }
-                    cx.plan_cancel_cover_leg_context(plan, &slot, [&stop]).unwrap()
+                    cx.plan_cancel_cover_leg_context(plan, &slot, [&stop, &closing]).unwrap()
                 } else if let Some(intent) = self.leg_intent.take() {
                     let result = context_with_intent(cx, plan, &slot, intent);
                     assert!(result.is_ok(), "declared Plan intent must precede journal registration: {result:?}");

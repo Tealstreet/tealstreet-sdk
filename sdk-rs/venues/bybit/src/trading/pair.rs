@@ -3,9 +3,9 @@
 //! that stays is added again as an order of its own; the cancel then ends only the old two.
 use super::{BybitLinear, Call, Planned, Step};
 use crate::Pending;
-use safe_cex_engine::Cx;
 use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::model::{Order, OrderStatus, OrderType};
+use safe_cex_engine::{CommandId, Cx};
 
 /// What an order of `kind` is called, and the other half of its pair.
 fn names(kind: OrderType) -> (&'static str, &'static str) {
@@ -31,6 +31,30 @@ pub(super) fn not_kept(symbol: &str, kind: OrderType, unknown: bool) -> String {
 }
 
 impl BybitLinear {
+    /// Bybit's cancel answer names every order it ended. One that should have stayed and was
+    /// not added again is told at once.
+    pub(super) fn tell_ended_unasked(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        ended: &[String],
+    ) {
+        for id in ended {
+            if self.trading.kept_pairs.remove(id) {
+                continue;
+            }
+            let Some(order) = cx.store.order(id).filter(|order| self.partial_stop(order)) else {
+                continue;
+            };
+            let (this, other) = names(order.kind);
+            let text = format!(
+                "Bybit removed your {} {this} together with its {other}. Check your position and add the {this} again.",
+                order.symbol
+            );
+            cx.command_error(command, text);
+        }
+    }
+
     pub(super) fn paired_edit_refusal(&self, order: &Order) -> String {
         let (this, other) = names(order.kind);
         format!(
@@ -94,7 +118,7 @@ impl BybitLinear {
                     order.kind,
                     order.price,
                     order.trigger_type,
-                    order.amount,
+                    order.amount - order.filled,
                     limit,
                 );
                 Step {
@@ -104,8 +128,11 @@ impl BybitLinear {
                         path: "/v5/position/trading-stop",
                         body,
                         call: Call::KeepPaired {
-                            symbol: order.symbol.clone(),
-                            kind: order.kind,
+                            // A position's stop or take profit only ever closes it.
+                            order: Box::new(Order {
+                                reduce_only: true,
+                                ..order.clone()
+                            }),
                         },
                     }],
                 }

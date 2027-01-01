@@ -57,8 +57,7 @@ enum Call {
     TradingStop,
     /// Adds the half of a pair that stays, before the other one is cancelled (`pair.rs`).
     KeepPaired {
-        symbol: String,
-        kind: OrderType,
+        order: Box<Order>,
     },
     PartialStop {
         /// The stop its cancel removed, named if this write then fails.
@@ -318,6 +317,8 @@ pub struct TradingState {
     /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
     price_reads: Vec<ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
+    /// Halves of a pair added again, whose old orders Bybit now ends (`pair.rs`).
+    kept_pairs: std::collections::HashSet<String>,
 }
 
 fn side_text(side: OrderSide) -> &'static str {

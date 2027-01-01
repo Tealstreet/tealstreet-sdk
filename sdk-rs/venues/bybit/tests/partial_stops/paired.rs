@@ -187,3 +187,118 @@ fn a_bound_stop_moves_in_place_and_its_size_is_refused() {
     assert!(error.contains("Cancel the take profit first"), "{error}");
     assert!(!h.has_request("/v5/order") && !h.has_request(STOP_ADDED));
 }
+
+#[test]
+fn an_order_of_its_own_still_changes_size_and_price_as_before() {
+    for (price, amount) in [(None, Some(5.)), (Some(95.), Some(5.)), (Some(95.), None)] {
+        let mut h = with(&[
+            row("sl", "PartialStopLoss", "7", "2000"),
+            row("tp", "PartialTakeProfit", "7", "1000"),
+        ]);
+        h.command(Command::AmendOrder {
+            command: 91,
+            id: "sl".into(),
+            price,
+            amount,
+        });
+        let path = if amount.is_none() {
+            "/v5/order/amend"
+        } else {
+            "/v5/order/cancel-batch"
+        };
+        let sent = h.take(path);
+        assert!(
+            body(&sent).contains(r#""orderId":"sl""#),
+            "{price:?}/{amount:?}"
+        );
+        assert!(h.result(91).is_none(), "{price:?}/{amount:?}");
+    }
+}
+
+#[test]
+fn a_half_that_already_ended_is_not_added_again() {
+    // One that triggered still counts as open until it fills, so it is added again.
+    for (status, added) in [
+        ("Triggered", true),
+        ("Filled", false),
+        ("Deactivated", false),
+    ] {
+        let mut h = pair();
+        let ended = row("sl", "PartialStopLoss", "7", "1000")
+            .replace("Untriggered", status)
+            .replace(r#""leavesQty":"7""#, r#""leavesQty":"0""#);
+        h.message(
+            "/v5/private",
+            &format!(r#"{{"topic":"order","data":[{ended}]}}"#),
+        );
+        cancel(&mut h, &["tp"]);
+        assert_eq!(h.has_request(STOP_ADDED), added, "{status}");
+        assert_eq!(h.has_request("/v5/order/cancel-batch"), !added, "{status}");
+    }
+}
+
+#[test]
+fn a_partly_filled_half_is_added_again_for_what_is_left() {
+    let part = row("sl", "PartialStopLoss", "7", "1000")
+        .replace("Untriggered", "PartiallyFilled")
+        .replace(r#""cumExecQty":"0""#, r#""cumExecQty":"3""#)
+        .replace(r#""leavesQty":"7""#, r#""leavesQty":"4""#);
+    let mut h = with(&[part, row("tp", "PartialTakeProfit", "7", "1000")]);
+    cancel(&mut h, &["tp"]);
+    let added = h.take(STOP_ADDED);
+    assert!(body(&added).contains(r#""slSize":"4""#), "{}", body(&added));
+}
+
+#[test]
+fn a_half_bybit_ends_unasked_is_told() {
+    let mut h = with(&[
+        row("sl", "PartialStopLoss", "7", "2000"),
+        row("tp", "PartialTakeProfit", "7", "1000"),
+    ]);
+    cancel(&mut h, &["tp"]);
+    let sent = cancels(&mut h);
+    h.reply(
+        sent.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"orderId":"tp"},{"orderId":"sl"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"},{"code":0,"msg":"OK"}]}}"#,
+    );
+    let logs = format!("{:?}", h.logs);
+    assert!(logs.contains("Bybit removed your BTCUSDT stop"), "{logs}");
+}
+
+#[test]
+fn an_inverse_pair_is_kept_the_same_way() {
+    for profile in [PROFILES[3], PROFILES[4]] {
+        let mut h = ready(profile);
+        let inverse = |text: &str| {
+            text.replace("linear", "inverse")
+                .replace("BTCUSDT", "BTCUSD")
+        };
+        h.message("/v5/private", &inverse(r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"Buy","size":"20","avgPrice":"100","markPrice":"100","leverage":"10","unrealisedPnl":"0","positionIdx":0}]}"#));
+        let rows = [
+            row("sl", "PartialStopLoss", "7", "1000"),
+            row("tp", "PartialTakeProfit", "7", "1000"),
+        ];
+        h.message(
+            "/v5/private",
+            &inverse(&format!(
+                r#"{{"topic":"order","data":[{}]}}"#,
+                rows.join(",")
+            )),
+        );
+        cancel(&mut h, &["tp"]);
+        let added = h.take(STOP_ADDED);
+        for part in [
+            r#""category":"inverse""#,
+            r#""symbol":"BTCUSD""#,
+            r#""slSize":"7""#,
+        ] {
+            assert!(body(&added).contains(part), "{profile:?}: {}", body(&added));
+        }
+        h.reply(added.id, 200, OK);
+        assert!(
+            body(&cancels(&mut h)).contains(r#""orderId":"tp""#),
+            "{profile:?}"
+        );
+    }
+}

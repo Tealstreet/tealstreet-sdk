@@ -1238,7 +1238,8 @@ impl<P> Cx<'_, P> {
     /// A cancel command's reduce-only stop, placed for the filled part before
     /// the order whose own stop would go with it is cancelled. Its refusals read
     /// as a placement's. `orders` is what the leg places: anything but a
-    /// reduce-only stop is refused before the leg is issued.
+    /// reduce-only stop or take profit is refused before the leg is issued.
+    /// Take profits since TEAL-1550: on Bybit one ends with the stop it was set with.
     pub fn plan_cancel_cover_leg_context<'a>(
         &mut self,
         plan: &Plan,
@@ -1247,8 +1248,10 @@ impl<P> Cx<'_, P> {
     ) -> Result<Context, Error> {
         let mut orders = orders.into_iter().peekable();
         if orders.peek().is_none()
-            || !orders
-                .all(|order| order.reduce_only && order.kind == crate::model::OrderType::StopLoss)
+            || !orders.all(|order| {
+                use crate::model::OrderType::{StopLoss, TakeProfit};
+                order.reduce_only && matches!(order.kind, StopLoss | TakeProfit)
+            })
         {
             return Err(Error::Invalid);
         }
