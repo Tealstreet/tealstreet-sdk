@@ -4170,6 +4170,10 @@ impl BitunixFutures {
                 // Stale snapshots cannot undo the just-proven baseline before the next edit.
                 self.account.generations[Axis::Tpsl.index()] += 1;
                 cx.store.invalidate_order_snapshots();
+                row.side = Str::Borrowed(match target.side {
+                    OrderSide::Buy => "BUY",
+                    OrderSide::Sell => "SELL",
+                });
                 let (rows, native) = self.map_orders(cx, &row, true, false);
                 let stale: Vec<_> = self
                     .account
