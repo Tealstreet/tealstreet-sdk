@@ -1,6 +1,7 @@
 //! Frame-fed Bitget: the page engine loads only public contracts, opens no
 //! socket, takes account state and VENUE_STATE from a data source's frames,
-//! and sends each write as its planned requests and nothing else.
+//! and sends each write as its planned requests. Only an order on a coin whose
+//! margin mode no frame has named reads it first.
 mod support;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Command, Event, HttpRequest, Method};
@@ -178,6 +179,72 @@ fn writes_wait_for_the_source_account_type() {
     h.engine.apply_frame(h.now, &frame, true).unwrap();
     h.collect();
     assert_eq!(h.requests.len(), 1, "{:?}", h.requests);
+    assert_eq!(
+        h.requests[0].method,
+        Method::Post,
+        "the frame named the mode"
+    );
+}
+
+/// A page fed by a classic source with no position, which has not read any coin's setting.
+fn fed_without_settings() -> Harness {
+    let mut source = Harness::private_started();
+    source.respond(
+        "/account/settings",
+        200,
+        r#"{"code":"40084","msg":"Classic Account mode","data":null}"#,
+    );
+    source.respond("/all-position", 200, r#"{"code":"00000","data":[]}"#);
+    source.respond("/account/accounts", 200, ACCOUNT);
+    source.orders(OPEN_ORDER);
+    source.login();
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page();
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    assert!(
+        h.engine
+            .store()
+            .setting("BTCUSDT")
+            .is_none_or(|s| s.margin_type.is_none())
+    );
+    h
+}
+
+const SETTING: &str = "/mix/account/account?symbol=BTCUSDT";
+
+#[test]
+fn an_order_on_an_unread_coin_reads_its_margin_mode_first_and_carries_it() {
+    let mut h = fed_without_settings();
+    place(&mut h);
+    let read = h.take(SETTING);
+    assert_eq!(read.method, Method::Get);
+    assert!(
+        h.requests.is_empty(),
+        "nothing is sent yet: {:?}",
+        h.requests
+    );
+    h.reply(
+        read.id,
+        200,
+        r#"{"code":"00000","data":{"posMode":"one_way_mode","marginMode":"isolated","isolatedLongLever":"7","isolatedShortLever":"7"}}"#,
+    );
+    let sent = std::mem::take(&mut h.requests);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].method, Method::Post);
+    let body: serde_json::Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["marginMode"], "isolated");
+}
+
+#[test]
+fn an_order_is_not_sent_when_its_margin_mode_cannot_be_read() {
+    let mut h = fed_without_settings();
+    place(&mut h);
+    let read = h.take(SETTING);
+    h.reply(read.id, 200, r#"{"code":"00000","data":{}}"#);
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let error = h.failures.last().expect("the order is refused");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
 /// A UTA data source, as `tests/trading.rs`, with no open orders.
