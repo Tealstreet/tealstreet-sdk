@@ -117,6 +117,9 @@ pub struct Account {
     last_fill_read: f64,
     order_times: HashMap<String, f64>,
     pub native_attachments: HashSet<String>,
+    /// Orders known to have none attached: our own placements and orders a REST row showed.
+    /// An order in neither set is not known, which is never "none".
+    pub plain_orders: HashSet<String>,
     position_times: HashMap<String, f64>,
     executions: HashSet<String>,
     execution_order: VecDeque<String>,
@@ -145,6 +148,7 @@ impl Default for Account {
             last_fill_read: f64::NEG_INFINITY,
             order_times: HashMap::new(),
             native_attachments: HashSet::new(),
+            plain_orders: HashSet::new(),
             position_times: HashMap::new(),
             executions: HashSet::new(),
             execution_order: VecDeque::new(),
@@ -673,9 +677,7 @@ impl Backpack {
                         self.report_unlisted_market(cx, &r.symbol);
                     }
                 } else {
-                    if r.attachments.linked() {
-                        self.account.native_attachments.insert(r.id.to_string());
-                    }
+                    self.note_attachments(&r.id, r.attachments.linked());
                     // Prepare a candidate without queuing any side effect. The native
                     // amount still has to pass the shared strict order mapper below.
                     let repair = if r.trigger_price.is_some() && r.trigger_by.is_none() {
@@ -979,7 +981,19 @@ impl Backpack {
         let rows = rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
         let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &unproven);
         cx.store.set_orders_loaded();
+        self.account
+            .plain_orders
+            .retain(|id| cx.store.order(id).is_some());
         true
+    }
+    /// What a source that names every attachment says of an order. A private message names only
+    /// what is attached, so its silence is not recorded here.
+    pub(crate) fn note_attachments(&mut self, id: &str, attached: bool) {
+        if attached {
+            self.account.native_attachments.insert(id.to_owned());
+        } else if !self.account.native_attachments.contains(id) {
+            self.account.plain_orders.insert(id.to_owned());
+        }
     }
     pub(crate) fn account_failed(
         &mut self,

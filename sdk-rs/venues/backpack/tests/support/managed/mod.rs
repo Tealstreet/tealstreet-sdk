@@ -153,3 +153,11 @@ pub fn identity_only_orders_mode(
     }
     Driver { inner, now: 1000. }
 }
+
+/// Answer the read an edit makes of an order only the private stream has named.
+pub fn answer_order_read(e: &mut Driver, row: &serde_json::Value) {
+    let read = requests(e).pop().expect("the order is read first");
+    assert_eq!(read.method, safe_cex_engine::Method::Get);
+    assert!(read.url.contains("/api/v1/order?"), "{}", read.url);
+    reply(e, &read, 200, &row.to_string());
+}

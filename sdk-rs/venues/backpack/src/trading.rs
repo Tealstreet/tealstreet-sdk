@@ -95,6 +95,9 @@ pub struct NativeOrder {
     stop_loss_trigger_by: Option<&'static str>,
 }
 impl NativeOrder {
+    fn attaches(&self) -> bool {
+        self.take_profit_trigger_price.is_some() || self.stop_loss_trigger_price.is_some()
+    }
     fn identity(&self, store: &safe_cex_engine::Store) -> Option<OrderIdentityReceipt> {
         Some(OrderIdentityReceipt {
             symbol: store
@@ -168,8 +171,20 @@ pub enum Step {
     OpenOrders {
         symbol: String,
     },
+    /// The order itself, before an edit that would lose a stop or take profit attached to it.
+    Attachments {
+        symbol: String,
+        id: String,
+    },
 }
 impl Step {
+    fn reads(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenOrders { .. } | Self::Read { .. } | Self::Attachments { .. }
+        )
+    }
+
     fn places(&self) -> bool {
         matches!(self, Self::Place { .. })
     }
@@ -183,6 +198,7 @@ impl Step {
         !matches!(
             self,
             Self::OpenOrders { .. }
+                | Self::Attachments { .. }
                 | Self::Read { .. }
                 | Self::Cancel {
                     link: Some(cascade::Link::Leg(..)),
@@ -300,6 +316,8 @@ struct Job {
     ids: Vec<String>,
     collect_ids: bool,
     amendment: bool,
+    /// An amend that reads its order first, so its Plan takes one call after another.
+    checks: bool,
     /// The amended order's side and kind: what its lost replacement costs.
     amended: Option<(OrderSide, OrderType)>,
     protect: Option<StopProtect>,
@@ -339,10 +357,10 @@ impl Job {
         if !self.amendment {
             return None;
         }
-        match self.steps.first()? {
-            Step::Cancel { id, .. } => Some(id),
+        self.steps.iter().find_map(|step| match step {
+            Step::Cancel { id, .. } => Some(id.as_str()),
             _ => None,
-        }
+        })
     }
 
     /// What every terminal must name: the cascade's unresolved legs, and the
@@ -555,12 +573,20 @@ fn mutation_call() -> SerialCall {
         pacing: None,
     }
 }
+/// An edit waits for this read.
+const ATTACHMENTS_READ_MS: u32 = 2_000;
+const ATTACHED: &str = "Backpack cannot safely amend native attached TP/SL or related orders. Edit this order on Backpack.";
+const ATTACHMENTS_UNREAD: &str = "Backpack hasn’t confirmed yet whether this order has a stop loss or take profit, so it wasn’t changed. Try again in a moment.";
 fn serial_call(step: &Step) -> SerialCall {
     SerialCall {
-        operation: if matches!(step, Step::OpenOrders { .. } | Step::Read { .. }) {
+        operation: if step.reads() {
             Operation::Read
         } else {
             Operation::Mutation
+        },
+        timeout_ms: match step {
+            Step::Attachments { .. } => ATTACHMENTS_READ_MS,
+            _ => mutation_call().timeout_ms,
         },
         ..mutation_call()
     }
@@ -1095,7 +1121,7 @@ impl Backpack {
                         return Err("Backpack cannot amend a terminal order".into());
                     }
                     if self.account.native_attachments.contains(&id) {
-                        return Err("Backpack cannot safely amend native attached TP/SL or related orders. Edit this order on Backpack.".into());
+                        return Err(ATTACHED.into());
                     }
                     if amount.unwrap_or(old.amount) <= 0. {
                         return Err("Backpack amended total must be positive".into());
@@ -1183,11 +1209,16 @@ impl Backpack {
                         0,
                         Step::Cancel {
                             symbol: old.symbol.clone(),
-                            id,
+                            id: id.clone(),
                             optional: false,
                             link: None,
                         },
                     );
+                    // Not known is never "none": the replacement would go out without it.
+                    if !self.account.plain_orders.contains(&id) {
+                        let symbol = old.symbol.clone();
+                        steps.insert(0, Step::Attachments { symbol, id });
+                    }
                     Ok((steps, true))
                 })();
                 (command, plan)
@@ -1221,8 +1252,10 @@ impl Backpack {
         }
         match plan {
             Ok((steps, collect_ids)) => {
-                let amendment = collect_ids && matches!(steps.first(), Some(Step::Cancel { .. }));
-                let amended = steps.first().and_then(|step| match step {
+                let checks = matches!(steps.first(), Some(Step::Attachments { .. }));
+                let amendment =
+                    checks || collect_ids && matches!(steps.first(), Some(Step::Cancel { .. }));
+                let amended = steps.get(usize::from(checks)).and_then(|step| match step {
                     Step::Cancel { id, .. } if collect_ids => {
                         cx.store.order(id).map(|o| (o.side, o.kind))
                     }
@@ -1235,8 +1268,9 @@ impl Backpack {
                     return;
                 }
                 // A cascade's reads and leg cancels follow each entry, so it runs serially.
-                let admitted = if protect.is_some() || linked.is_some() {
-                    self.admit_serial(cx, preflight)
+                let serial = protect.is_some() || linked.is_some() || checks;
+                let admitted = if serial {
+                    self.admit_serial(cx, preflight, serial_call(&steps[0]))
                 } else {
                     self.admit_trade(cx, preflight, &steps, continue_rows)
                 };
@@ -1265,6 +1299,7 @@ impl Backpack {
                         ids: vec![],
                         collect_ids,
                         amendment,
+                        checks,
                         amended,
                         protect,
                         resize,
@@ -1294,10 +1329,11 @@ impl Backpack {
         &self,
         cx: &mut Cx<'_, Pending>,
         preflight: &Preflight,
+        first: SerialCall,
     ) -> Result<Plan, VenueError> {
         cx.admit_serial_plan(
             preflight,
-            mutation_call(),
+            first,
             SerialPolicy {
                 credential: self.options.identity.as_ref().map(|identity| Credential {
                     slot: safe_cex_engine::CredentialSlot::Primary,
@@ -1470,9 +1506,9 @@ impl Backpack {
             Step::Cancel { .. } if job.amendment => Intent::Amend,
             Step::Cancel { .. } | Step::CancelAll { .. } => Intent::Cancel,
             Step::Leverage(..) => Intent::Setting,
-            Step::OpenOrders { .. } | Step::Read { .. } => Intent::Read,
+            Step::OpenOrders { .. } | Step::Read { .. } | Step::Attachments { .. } => Intent::Read,
         };
-        let context = match if matches!(step, Step::OpenOrders { .. } | Step::Read { .. }) {
+        let context = match if step.reads() {
             cx.plan_leg_context(plan, &slot)
         } else {
             cx.plan_leg_context_with_intent(plan, &slot, intent)
@@ -1617,6 +1653,24 @@ impl Backpack {
                     leverage_revision: self.account.leverage_revision,
                 };
                 self.send_managed_read(cx, delivery, "/api/v1/orders", params);
+                return;
+            }
+            Step::Attachments { symbol, id } => {
+                let params: Params = [
+                    ("symbol".into(), symbol.clone()),
+                    ("orderId".into(), id.clone()),
+                ]
+                .into();
+                let delivery = Request {
+                    managed: Some(managed),
+                    write,
+                    command,
+                    step,
+                    previous,
+                    targets,
+                    leverage_revision: self.account.leverage_revision,
+                };
+                self.send_managed_read(cx, delivery, "/api/v1/order", params);
                 return;
             }
             Step::Read { link } => {
@@ -1767,6 +1821,9 @@ impl Backpack {
             if let Step::Read { link } = request.step {
                 return self.cascade_read(cx, request, link, response);
             }
+            if matches!(request.step, Step::Attachments { .. }) {
+                return self.attachments_answer(cx, &request, response);
+            }
             if let Step::Pair(orders) = &request.step
                 && (200..300).contains(&response.status)
                 && !refused_in_body(response.body)
@@ -1852,6 +1909,7 @@ impl Backpack {
                     );
                     cx.store.invalidate_order_snapshots();
                     self.trading.links.remember(row.id, order.client_id);
+                    self.note_attachments(row.id, order.attaches());
                     if let Some(job) = self.trading.jobs.get_mut(&request.command) {
                         job.ids.push(row.id.into());
                     }
@@ -1897,11 +1955,12 @@ impl Backpack {
                     }
                     // Only a fully validated batch acknowledgement supersedes reads.
                     cx.store.invalidate_order_snapshots();
-                    if let Some(job) = self.trading.jobs.get_mut(&request.command) {
-                        for o in orders {
-                            let client = o.client_id.ok_or("Backpack missing planned client ID")?;
-                            job.ids
-                                .push(ids.remove(&client).ok_or("Backpack missing batch ID")?);
+                    for o in orders {
+                        let client = o.client_id.ok_or("Backpack missing planned client ID")?;
+                        let id = ids.remove(&client).ok_or("Backpack missing batch ID")?;
+                        self.note_attachments(&id, o.attaches());
+                        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                            job.ids.push(id);
                         }
                     }
                 }
@@ -2047,8 +2106,8 @@ impl Backpack {
                         });
                     }
                 }
-                Step::OpenOrders { .. } | Step::Read { .. } => {
-                    unreachable!("proof and cascade reads are answered apart")
+                Step::OpenOrders { .. } | Step::Read { .. } | Step::Attachments { .. } => {
+                    unreachable!("reads are answered apart")
                 }
                 Step::Leverage(leverage) => {
                     // Documented: PATCH /api/v1/account answers 200 with no content.
@@ -2094,7 +2153,7 @@ impl Backpack {
                     .trading
                     .jobs
                     .get(&request.command)
-                    .is_some_and(|job| job.cascade.is_some())
+                    .is_some_and(|job| job.cascade.is_some() || job.checks)
                 {
                     return self.advance_serial(cx, &request);
                 }
@@ -2212,7 +2271,34 @@ impl Backpack {
             }
         }
     }
-    /// An amend whose cancel landed and whose replacement is withheld.
+    /// The edit goes on only once the order itself shows nothing attached.
+    fn attachments_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        response: Response<'_>,
+    ) {
+        let Step::Attachments { symbol, id } = &request.step else {
+            return;
+        };
+        let attached = (200..300)
+            .contains(&response.status)
+            .then(|| serde_json::from_str::<crate::wire::OrderRow<'_>>(response.body).ok())
+            .flatten()
+            .filter(|row| row.id == id.as_str() && row.symbol == symbol.as_str())
+            .map(|row| row.attachments.linked());
+        if let Some(attached) = attached {
+            self.note_attachments(id, attached);
+        }
+        // A private message may have named one while the read was out.
+        let refusal = match attached {
+            _ if self.account.native_attachments.contains(id) => ATTACHED,
+            Some(_) => return self.advance_serial(cx, request),
+            None => ATTACHMENTS_UNREAD,
+        };
+        self.end_amend(cx, request, not_sent(refusal));
+    }
+    /// An amend that ends before its replacement goes out.
     fn end_amend(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, mut error: VenueError) {
         let Some(managed) = &request.managed else {
             return;
@@ -2574,6 +2660,9 @@ impl Backpack {
             error.outcome = Some(Outcome::Unknown);
         }
         error = with_unknown_guidance(error);
+        if matches!(request.step, Step::Attachments { .. }) {
+            return self.end_amend(cx, &request, not_sent(ATTACHMENTS_UNREAD));
+        }
         let managed = request.managed.as_ref().expect("foreground delivery");
         let optional = matches!(
             request.step,
@@ -3258,7 +3347,7 @@ impl Request {
             Step::Cancel { id, .. } => ("cancel", vec![id.as_str()], vec![]),
             Step::CancelAll { .. } => ("cancelAll", vec![], vec![]),
             Step::Leverage(..) => ("leverage", vec![], vec![]),
-            Step::OpenOrders { .. } | Step::Read { .. } => {
+            Step::OpenOrders { .. } | Step::Read { .. } | Step::Attachments { .. } => {
                 return Err(safe_cex_engine::request_context::Error::Invalid);
             }
         };

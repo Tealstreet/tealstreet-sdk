@@ -630,9 +630,7 @@ impl Backpack {
                 let mapped = serde_json::from_str::<crate::wire::OrderRow<'_>>(response.body)
                     .ok()
                     .and_then(|row| {
-                        if row.attachments.linked() {
-                            self.account.native_attachments.insert(row.id.to_string());
-                        }
+                        self.note_attachments(&row.id, row.attachments.linked());
                         account::order(row, cx.store).ok()
                     });
                 cx.store.invalidate_order_snapshots();
