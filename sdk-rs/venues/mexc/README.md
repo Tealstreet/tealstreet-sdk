@@ -110,7 +110,8 @@ for the endpoint classes, legacy signer-window limit and native controls.
 `triggerSide` 0 until one of them triggers. An order that holds both shows as two rows,
 `<order>__stop_loss` and `<order>__take_profit`, both with that order as `parent_id`
 (`src/stop_pair.rs`). With one price it keeps its own ID. When MEXC adds or removes a side, the rows
-change with it. Not seen live: there is no MEXC test key.
+change with it. A removed side is sent as 0: a message that leaves one out says nothing of it, so
+that side stays as the store has it. Not seen live: there is no MEXC test key.
 
 - A cancel that names one side is refused `NotSent` with `CANCEL_LINKED`, as `stoporder/cancel` ends the
   order. The trader's "cancel anyway", both sides together, and Cancel all send one request for it.
@@ -121,7 +122,8 @@ change with it. Not seen live: there is no MEXC test key.
 
 `order/get` does not document an entry's stop loss and take profit; `order/list/open_orders` does. An
 entry that only a private message named, without them, has neither `stop_loss_known` nor
-`take_profit_known`. Its edit first reads the list, 2 s at most, before anything is cancelled. Nothing
+`take_profit_known`. Its edit first reads the list, 100 orders a page and 2 s a page at most, before
+anything is cancelled. After five full pages without the entry it gives up. Nothing
 attached: it goes on. Anything else is refused `NotSent`, and the next try knows what the list said.
 
 ## Limit amends (TEAL-29)

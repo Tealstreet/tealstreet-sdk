@@ -399,7 +399,7 @@ fn a_cancel_of_one_linked_order_says_so_and_sends_nothing() {
         let error = h.result(91).unwrap().clone().unwrap_err();
         assert_eq!(
             error,
-            "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both. To cancel both, cancel them together or use Cancel all"
+            "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both. To cancel both, cancel them together or use Cancel all, which cancels every order on this coin"
         );
         cancel(&mut h, 92, &["stop", "alone"]);
         let sent = h.take(ORDER);
@@ -644,7 +644,7 @@ fn a_part_that_had_filled_without_its_stop_is_said_before_and_after() {
             assert_eq!(
                 h.result(91).unwrap().clone().unwrap_err(),
                 format!(
-                    "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both.{before} To cancel both, cancel them together or use Cancel all"
+                    "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both.{before} To cancel both, cancel them together or use Cancel all, which cancels every order on this coin"
                 )
             );
         }

@@ -21,6 +21,8 @@ const SUBMIT: &str = "/api/v1/private/order/submit";
 const BATCH: &str = "/api/v1/private/order/submit_batch";
 /// An edit waits for this read.
 pub(crate) const LEGS_READ_MS: u32 = 2_000;
+/// Each page of the coin's open orders holds 100; an edit waits for no more than this many.
+const LEGS_PAGES: u8 = 5;
 const LEGS_UNREAD: &str = "MEXC hasn’t confirmed this order’s stop loss and take profit yet, so it wasn’t changed. Try again in a moment.";
 const LEGS_FOUND: &str = "MEXC has only now confirmed this order’s stop loss and take profit, so it wasn’t changed. Please try again.";
 const PLAN: &str = "/api/v1/private/planorder/place/v2";
@@ -93,6 +95,7 @@ pub enum Call {
     LegsRead {
         id: String,
         market: String,
+        page: u8,
     },
     /// MEXC's live limit-price band, read just before an amend's cancel (TEAL-29).
     BandRead {
@@ -1249,6 +1252,7 @@ impl MexcFutures {
                             call: Call::LegsRead {
                                 id: o.id.clone(),
                                 market: market.id.clone(),
+                                page: 1,
                             },
                         });
                     }
@@ -1730,15 +1734,17 @@ impl MexcFutures {
         request: Request,
         response: Response<'_>,
     ) {
-        let Call::LegsRead { id, .. } = &request.call else {
+        let Call::LegsRead { id, market, page } = &request.call else {
             return;
         };
+        let mut full = false;
         let listed = (response.status == 200)
             .then(|| Envelope::checked(response.body).ok())
             .flatten()
             .and_then(|envelope| envelope.payload().ok())
             .and_then(|data| serde_json::from_str::<Vec<&serde_json::value::RawValue>>(data).ok())
             .and_then(|rows| {
+                full = rows.len() == 100;
                 rows.iter().find_map(|row| {
                     let raw: OrderRow<'_> = serde_json::from_str(row.get()).ok()?;
                     self.map_order(cx, &raw, Scope::Regular)
@@ -1746,6 +1752,14 @@ impl MexcFutures {
                 })
             });
         let Some(listed) = listed else {
+            if full && *page < LEGS_PAGES {
+                let call = Call::LegsRead {
+                    id: id.clone(),
+                    market: market.clone(),
+                    page: page + 1,
+                };
+                return self.read_amend(cx, Request { call, ..request });
+            }
             return self.trade_failed(cx, request.command, not_sent(LEGS_UNREAD));
         };
         cx.store.update_order(id, |order| {
@@ -1777,12 +1791,19 @@ impl MexcFutures {
             }
             _ => return,
         };
+        let payload = match &request.call {
+            Call::LegsRead { page, .. } => crate::sign::query(vec![
+                ("page_num", page.to_string()),
+                ("page_size", "100".into()),
+            ]),
+            _ => String::new(),
+        };
         self.trading.waiting = true;
         self.signed(
             cx,
             Method::Get,
             &path,
-            String::new(),
+            payload,
             false,
             Pending::Trade(request),
         );

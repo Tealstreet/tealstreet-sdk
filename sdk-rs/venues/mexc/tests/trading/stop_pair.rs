@@ -181,7 +181,7 @@ fn a_cancel_of_one_side_says_so_and_sends_nothing() {
         assert_eq!(
             error.message,
             format!(
-                "This order was not cancelled. MEXC keeps it in one order with your {other}, and cancelling one cancels both. To cancel both, cancel them together or use Cancel all"
+                "This order was not cancelled. MEXC keeps it in one order with your {other}, and cancelling one cancels both. To cancel both, cancel them together or use Cancel all, which cancels every order on this coin"
             )
         );
         shows_both(&e);
@@ -211,12 +211,12 @@ fn a_cancel_of_one_side_of_two_orders_names_both_others() {
     cancel(&mut e, 1, &[TP, "8__take_profit"]);
     assert_eq!(
         refused(&mut e).message,
-        "None of these 2 orders was cancelled. MEXC keeps some of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, your BTCUSDT stop loss at 50000, and cancelling one cancels both. Select those too, or use Cancel all"
+        "None of these 2 orders was cancelled. MEXC keeps some of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, your BTCUSDT stop loss at 50000, and cancelling one cancels both. Select those too, or use Cancel all, which cancels every order on a coin"
     );
     cancel(&mut e, 2, &[TP, "8__take_profit", "8__stop_loss"]);
     assert_eq!(
         refused(&mut e).message,
-        "None of these 3 orders was cancelled. MEXC keeps one of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, and cancelling one cancels both. Select those too, or use Cancel all"
+        "None of these 3 orders was cancelled. MEXC keeps one of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, and cancelling one cancels both. Select those too, or use Cancel all, which cancels every order on a coin"
     );
     shows_both(&e);
 }
@@ -335,7 +335,8 @@ fn a_waiting_entry_is_checked_against_the_list_before_its_cancel() {
     let read = requests(&mut e).remove(0);
     assert_eq!((read.method, read.timeout_ms), (Method::Get, Some(2_000)));
     assert!(
-        read.url.ends_with("/order/list/open_orders/BTC_USDT"),
+        read.url
+            .ends_with("/order/list/open_orders/BTC_USDT?page_num=1&page_size=100"),
         "{}",
         read.url
     );
@@ -384,4 +385,103 @@ fn a_waiting_entry_the_list_cannot_settle_stays_as_it_is() {
         },
     );
     assert_eq!(refused(&mut e).message, UNREAD);
+}
+
+/// A full page may leave the entry to the next one.
+#[test]
+fn a_waiting_entry_past_the_first_page_is_found() {
+    let others: Vec<_> = (0..100)
+        .map(|n| ENTRY.replace("\"one\"", &format!("\"other{n}\"")))
+        .collect();
+    let full = others.join(",");
+    let (mut e, private, _) = guarded_fixture();
+    push(&mut e, private, "order", ENTRY);
+    amend_entry(&mut e, 300.);
+    let first = requests(&mut e).remove(0);
+    inspect_reply(&mut e, &first, 310., &full);
+    let second = requests(&mut e).remove(0);
+    assert!(
+        second.url.ends_with("page_num=2&page_size=100"),
+        "{}",
+        second.url
+    );
+    assert_eq!(second.timeout_ms, Some(2_000));
+    inspect_reply(&mut e, &second, 320., ENTRY);
+    assert!(requests(&mut e).remove(0).url.ends_with("/order/cancel"));
+
+    // It is never read without end.
+    let (mut e, private, _) = guarded_fixture();
+    push(&mut e, private, "order", ENTRY);
+    amend_entry(&mut e, 300.);
+    for page in 1..=5 {
+        let read = requests(&mut e).remove(0);
+        assert!(
+            read.url.contains(&format!("page_num={page}&")),
+            "{}",
+            read.url
+        );
+        inspect_reply(&mut e, &read, 310. + f64::from(page), &full);
+    }
+    assert_eq!(refused(&mut e).message, UNREAD);
+}
+
+/// MEXC sends 0 for a side an order does not have, so one left out was not removed.
+#[test]
+fn a_message_that_leaves_a_side_out_keeps_it() {
+    let without = |row: String, field: &str| {
+        let mut row: serde_json::Value = serde_json::from_str(&row).unwrap();
+        row.as_object_mut().unwrap().remove(field).unwrap();
+        row
+    };
+    for field in ["stopLossPrice", "takeProfitPrice"] {
+        let (mut e, private) = pair();
+        let mut row = without(stop_order(55000., 65000., 1, 0), field);
+        push(&mut e, private, "stop.order", &row.to_string());
+        shows_both(&e);
+        row.as_object_mut()
+            .unwrap()
+            .remove(if field == "stopLossPrice" {
+                "takeProfitPrice"
+            } else {
+                "stopLossPrice"
+            });
+        push(&mut e, private, "stop.order", &row.to_string());
+        shows_both(&e);
+        // The one it does name still moves.
+        let moved = without(stop_order(54000., 66000., 1, 0), field);
+        push(&mut e, private, "stop.order", &moved.to_string());
+        let prices = [SL, TP].map(|id| open(&e, id).unwrap().price);
+        let expected = if field == "stopLossPrice" {
+            [55000., 66000.]
+        } else {
+            [54000., 65000.]
+        };
+        assert_eq!(prices, expected);
+        // Its end still ends both.
+        let ended = without(stop_order(55000., 65000., 2, 0), field);
+        push(&mut e, private, "stop.order", &ended.to_string());
+        assert!(open(&e, SL).is_none() && open(&e, TP).is_none() && open(&e, "9").is_none());
+    }
+    // Sides with sizes of their own keep them too.
+    let (mut e, private, _) = guarded_fixture();
+    let sized = stop_order(55000., 65000., 1, 0).replace(
+        "\"vol\":60",
+        "\"vol\":60,\"stopLossVol\":60,\"takeProfitVol\":20",
+    );
+    push(&mut e, private, "stop.order", &sized);
+    let before = open(&e, TP).unwrap().amount;
+    let mut row = without(sized, "takeProfitPrice");
+    row.as_object_mut().unwrap().remove("takeProfitVol");
+    push(&mut e, private, "stop.order", &row.to_string());
+    assert_eq!(open(&e, TP).unwrap().amount, before);
+    assert!(before < open(&e, SL).unwrap().amount);
+
+    // One price alone keeps its kind.
+    let (mut e, private, _) = guarded_fixture();
+    push(&mut e, private, "stop.order", &stop_order(0., 65000., 1, 0));
+    let mut row = without(stop_order(0., 65000., 1, 0), "takeProfitPrice");
+    row.as_object_mut().unwrap().remove("stopLossPrice");
+    push(&mut e, private, "stop.order", &row.to_string());
+    let only = open(&e, "9").unwrap();
+    assert_eq!((only.kind, only.price), (OrderType::TakeProfit, 65000.));
 }
