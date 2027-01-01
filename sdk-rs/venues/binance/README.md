@@ -519,10 +519,10 @@ limit for the whole size; plain USD-M and COIN-M take the same code path but are
   never a stop or take profit, and the close is sent once more with the same client order ID.
   The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
   and no other. An `orders.replaced` notice says how many limits went.
-- A cancel that is refused or unconfirmed ends the command: the close is not sent again and the
-  error says that the position is still open. So does a second refusal. A request lost without
-  any answer ends as unknown by the engine's own rule, and the caller reads the position. No
-  unanswered close is repeated. A limit that is already gone does not hold the close.
+- A cancel that is refused or unanswered ends the command: the close is not sent again and the
+  error says that the position is still open. So does a second refusal. An unanswered close,
+  first or second, is never repeated; after the second the error says that the position may
+  still be open. A limit that is already gone does not hold the close.
 - **Any other reduce-only order** is refused, never cut, and the error names the limits.
 - Without a closing limit in the store, and for a close split over the market's maximum size or
   sent in a batch, Binance's own refusal stands.

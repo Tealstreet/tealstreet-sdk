@@ -1255,12 +1255,17 @@ impl Job {
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
     }
 
-    /// What a whole close leaves that stopped after its refusal: the position, always.
+    /// What a whole close leaves that stopped after its refusal: the position, at least.
     /// `call` is the answered request, or None when the next one was never sent.
     fn still_open_text(&self, call: Option<&Call>, refused: bool) -> Option<String> {
         let closing = self.closing.as_ref()?;
+        let symbol = &closing.symbol;
         let happened = match (call, closing.again) {
-            (_, true) if !refused => return None,
+            (_, true) if !refused => {
+                return Some(format!(
+                    "Your {symbol} position may still be open. Its closing limits were cancelled, but we couldn’t confirm the close. Check your position"
+                ));
+            }
             (None, true) => "Its closing limits were cancelled, but the close was not sent again",
             (_, true) => "Its closing limits were cancelled, but the close was refused again",
             (_, false) if self.close_again.is_none() => return None,
@@ -1271,10 +1276,7 @@ impl Job {
                 "We couldn’t confirm that its closing limits were cancelled, so the close was not sent again. Check your open orders"
             }
         };
-        Some(format!(
-            "Your {} position is still open. {happened}",
-            closing.symbol
-        ))
+        Some(format!("Your {symbol} position is still open. {happened}"))
     }
 
     /// What a failed cancel of a stop being replaced leaves: its replacement was not sent.
@@ -2557,10 +2559,12 @@ impl BinanceFutures {
             } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
             }
-            // It also names a stop this command cancelled, or may have, for a new one.
+            // It also names a stop this command cancelled, or may have, for a new one, and a
+            // position that a whole close left.
             if let Some(text) = job
                 .gone_text(true)
                 .or_else(|| job.cancel_failed_text(&request.call, false))
+                .or_else(|| job.still_open_text(Some(&request.call), false))
             {
                 evidence.note(&text);
             }

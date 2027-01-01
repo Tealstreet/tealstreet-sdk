@@ -177,50 +177,65 @@ fn a_second_refusal_ends_it_and_says_the_position_is_open() {
 }
 
 #[test]
-fn a_cancel_that_is_refused_or_unanswered_sends_no_second_close() {
-    for (status, body, says) in [
-        (
-            400,
-            r#"{"code":-1102,"msg":"Mandatory parameter was not sent."}"#,
-            "Binance didn’t cancel the closing limit that reserves it, so the close was not sent again",
-        ),
-        (
-            503,
-            r#"{"code":-1007,"msg":"Timeout waiting for response from backend server."}"#,
-            "We couldn’t confirm that its closing limits were cancelled, so the close was not sent again",
-        ),
-    ] {
+fn a_refused_cancel_sends_no_second_close() {
+    let (mut h, _) = refused(&reserving());
+    let cancel = take_cancel(&mut h, 71);
+    let body = r#"{"code":-1102,"msg":"Mandatory parameter was not sent."}"#;
+    h.reply(cancel.id, 400, "", body);
+    let message = &failure(&h).message;
+    assert!(
+        message.starts_with("Your BTCUSDT position is still open. Binance didn’t cancel the closing limit that reserves it, so the close was not sent again"),
+        "{message}"
+    );
+    nothing_more(&h);
+}
+
+/// An answer that proves nothing, and none at all.
+fn unanswered(h: &mut Harness, request: &HttpRequest, lost: bool) {
+    if lost {
+        h.event(Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        });
+    } else {
+        h.reply(request.id, 503, "", "upstream timed out");
+    }
+}
+
+#[test]
+fn an_unanswered_cancel_sends_no_second_close() {
+    for lost in [true, false] {
         let (mut h, _) = refused(&reserving());
         let cancel = take_cancel(&mut h, 71);
-        h.reply(cancel.id, status, "", body);
-        let message = &failure(&h).message;
+        unanswered(&mut h, &cancel, lost);
+        let error = failure(&h);
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{lost}");
         assert!(
-            message.starts_with(&format!("Your BTCUSDT position is still open. {says}")),
-            "{message}"
+            error.message.contains("Your BTCUSDT position is still open. We couldn’t confirm that its closing limits were cancelled, so the close was not sent again"),
+            "{lost} {}",
+            error.message
         );
         nothing_more(&h);
     }
 }
 
-/// Without any answer from Binance the engine ends the command as unknown itself.
-#[test]
-fn a_cancel_lost_on_the_way_is_unknown_and_sends_no_second_close() {
-    let (mut h, _) = refused(&reserving());
-    let cancel = take_cancel(&mut h, 71);
-    h.reply(cancel.id, 503, "", "upstream timed out");
-    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
-    nothing_more(&h);
-}
-
 #[test]
 fn an_unanswered_second_close_is_unknown_and_never_repeated() {
-    let (mut h, _) = refused(&reserving());
-    let cancel = take_cancel(&mut h, 71);
-    h.reply(cancel.id, 200, "", &cancelled(71));
-    let (again, _) = sent(&mut h, "0.01");
-    h.reply(again.id, 503, "", "upstream timed out");
-    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
-    nothing_more(&h);
+    for lost in [true, false] {
+        let (mut h, _) = refused(&reserving());
+        let cancel = take_cancel(&mut h, 71);
+        h.reply(cancel.id, 200, "", &cancelled(71));
+        let (again, _) = sent(&mut h, "0.01");
+        unanswered(&mut h, &again, lost);
+        let error = failure(&h);
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{lost}");
+        assert!(
+            error.message.contains("Your BTCUSDT position may still be open. Its closing limits were cancelled, but we couldn’t confirm the close"),
+            "{lost} {}",
+            error.message
+        );
+        nothing_more(&h);
+    }
 }
 
 #[test]
