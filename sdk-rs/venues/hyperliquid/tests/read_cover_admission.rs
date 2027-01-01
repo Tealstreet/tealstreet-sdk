@@ -73,6 +73,7 @@ impl Source {
                         }
                         "clearinghouseState" => r#"{"assetPositions":[],"time":1000}"#.into(),
                         "frontendOpenOrders" => "[]".into(),
+                        "userRole" => r#"{"role":"missing"}"#.into(),
                         "userFees" => {
                             r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into()
                         }

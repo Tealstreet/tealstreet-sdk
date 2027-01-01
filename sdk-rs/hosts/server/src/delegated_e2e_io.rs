@@ -370,6 +370,7 @@ impl Transport for MockVenue {
                     "perpDexs" => json!([null]),
                     "userAbstraction" => json!("disabled"),
                     "maxBuilderFee" => json!(30),
+                    "userRole" => json!({"role":"missing"}),
                     "userFees" => json!({"userCrossRate":"0.00045","userAddRate":"0.00015"}),
                     "clearinghouseState" => {
                         assert_eq!(body["user"], self.key);

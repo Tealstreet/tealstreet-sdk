@@ -92,6 +92,10 @@ pub enum Request {
     Fees,
     /// The master account's `referral` record: whether a referrer is already set.
     Referral,
+    /// The account that owns the signer.
+    Owner,
+    /// Whether the saved main wallet is a multi-signature account.
+    OwnerShared,
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
@@ -173,6 +177,8 @@ impl Request {
             // A settings check's live approval read skips staging. An amend issues its own,
             // Foreground through `fence_read`, or raises a queued startup read (TEAL-797).
             Self::Builder { startup: false } => (ReadPriority::Background, false),
+            // A page's own engine asks too, and has no shared issuance to wait for.
+            Self::Owner | Self::OwnerShared => (ReadPriority::Background, false),
             Self::Asset { .. }
             | Self::AmendSource { .. }
             | Self::AmendQuote { .. }
@@ -200,6 +206,8 @@ impl Request {
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
             Self::Referral => "referral",
+            Self::Owner => "owner",
+            Self::OwnerShared => "ownerShared",
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
@@ -321,7 +329,7 @@ const CENSUS_AFTER_MS: f64 = 60_000.0;
 fn coin_dex(coin: &str) -> &str {
     coin.split_once(':').map_or("", |(dex, _)| dex)
 }
-fn backoff_ms(tries: u32) -> f64 {
+pub(crate) fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
 
@@ -375,6 +383,14 @@ pub struct Account {
     role_pending: bool,
     // A failed lookup is retried with backoff; its timer and the tries so far.
     role_retry: Option<TimerId>,
+    /// Whether the signer belongs to the main wallet (`account_owner.rs`).
+    pub(crate) owner: crate::account_owner::Owner,
+    pub(crate) owner_asked_at: f64,
+    /// A refused write had it asked about again.
+    pub(crate) owner_again: bool,
+    pub(crate) owner_tries: u32,
+    /// Orders sent before that was known, by coin and side.
+    pub(crate) sent_unchecked: Vec<(String, OrderSide)>,
     role_attempts: u32,
     mode_retry: Option<TimerId>,
     mode_attempts: u32,
@@ -594,7 +610,7 @@ impl Hyperliquid {
         .unwrap();
         self.queue_read(cx, body, request, streamed);
     }
-    fn read_body(&mut self, cx: &mut Cx<'_, Pending>, body: String, request: Request) {
+    pub(crate) fn read_body(&mut self, cx: &mut Cx<'_, Pending>, body: String, request: Request) {
         self.queue_read(cx, body, request, false);
     }
     fn queue_read(
@@ -610,6 +626,8 @@ impl Hyperliquid {
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
+                | Request::Owner
+                | Request::OwnerShared
                 | Request::AmendSource { .. }
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
@@ -626,6 +644,11 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
+            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // hands out, so they take nothing from the reads an order waits on.
+            Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
+            Request::Owner => 60,
+            Request::OwnerShared => 20,
             Request::Role
             | Request::AmendRole { .. }
             | Request::ChangeRole { .. }
@@ -777,7 +800,11 @@ impl Hyperliquid {
                 let ancillary = matches!(
                     &read.continuation,
                     ReadContinuation::Account(
-                        Request::Fees | Request::Referral | Request::Builder { startup: true }
+                        Request::Fees
+                            | Request::Referral
+                            | Request::Owner
+                            | Request::OwnerShared
+                            | Request::Builder { startup: true }
                     )
                 );
                 // Startup-only work follows the financial census before its 20 s
@@ -1093,6 +1120,8 @@ impl Hyperliquid {
                 self.account.mode_resolved = true;
                 self.account.builder_approved = Some(false);
             }
+            // It signs writes of its own, so it asks for itself.
+            self.check_owner(cx);
             return;
         }
         // Partial discovery may start real account reads, not an empty snapshot.
@@ -1131,6 +1160,7 @@ impl Hyperliquid {
             if !self.options.public_data_only && self.user().is_some() {
                 self.refresh_spot(cx, true);
                 self.refresh_orders_scope(cx, "");
+                self.check_owner(cx);
                 self.account.sync_timer = Some(cx.set_poll_timer_with_bounds(
                     10_000.0,
                     safe_cex_engine::PollTimerBounds {
@@ -1253,9 +1283,13 @@ impl Hyperliquid {
     pub(crate) fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.referrer_eligible(cx) {
             self.account_read(cx, "referral", None, Request::Referral, false);
-        } else if self.referrer_master().is_some() && !cx.frame_fed() {
+            return;
+        }
+        if self.referrer_master().is_some() && !cx.frame_fed() {
             self.account.referral = crate::trading::Referral::Deferred;
         }
+        // Last of the startup's small reads, one after the other.
+        self.check_owner(cx);
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool, critical: bool) -> bool {
         let user = self.options.application_id.as_deref();
@@ -2239,7 +2273,10 @@ impl Hyperliquid {
             }
             Request::Referral => {
                 self.account.referral = crate::trading::Referral::answered(raw, cx.now);
+                self.check_owner(cx);
             }
+            Request::Owner => self.owner_answered(cx, raw),
+            Request::OwnerShared => self.shared_wallet_answered(cx, raw),
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -2710,8 +2747,10 @@ impl Hyperliquid {
                     error,
                     vec![("readKind", read_kind.into())],
                 );
+                self.check_owner(cx);
                 return;
             }
+            Request::Owner | Request::OwnerShared => self.owner_failed(cx),
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);
@@ -2894,6 +2933,7 @@ impl Hyperliquid {
             self.account.role_retry = None;
             self.send_role(cx);
         }
+        self.owner_timer(cx, timer);
         if self.account.refresh_timer == Some(timer) {
             self.account.refresh_timer = None;
             self.account.last_order_refresh = cx.now;
@@ -4927,6 +4967,8 @@ mod read_class_tests {
             (orders("xyz"), Financial, true),
             (Request::Fees, Background, true),
             (Request::Referral, Background, true),
+            (Request::Owner, Background, false),
+            (Request::OwnerShared, Background, false),
             (Request::Builder { startup: true }, Background, true),
             (Request::Builder { startup: false }, Background, false),
             (

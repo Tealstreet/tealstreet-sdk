@@ -1079,6 +1079,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "perpDexs" => "[null]",
                 "userAbstraction" => r#""disabled""#,
                 "maxBuilderFee" => "30",
+                "userRole" => r#"{"role":"missing"}"#,
                 "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                 "clearinghouseState" => STATE,
                 "frontendOpenOrders" => {

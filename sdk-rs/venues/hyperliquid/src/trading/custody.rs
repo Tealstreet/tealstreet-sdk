@@ -113,6 +113,7 @@ impl Hyperliquid {
         }
         if let Some(error) = self.setup_refusal() {
             cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            self.recheck_owner(cx);
             return;
         }
         let selected = self.credentials.select(CredentialRole::Mutation);
@@ -532,6 +533,10 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        // Queued before the account's owner was known.
+        if let Some(refusal) = self.setup_refusal() {
+            return Err(refusal);
+        }
         let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials

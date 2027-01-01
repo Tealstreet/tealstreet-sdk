@@ -916,6 +916,7 @@ fn catalogue_capacity_start(
                         "perpDexs" => "[null]",
                         "userAbstraction" => "\"disabled\"",
                         "maxBuilderFee" => "0",
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "frontendOpenOrders" => resting.as_str(),
                         "clearinghouseState" => {

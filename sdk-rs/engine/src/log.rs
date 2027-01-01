@@ -257,6 +257,8 @@ pub mod code {
     pub const COMMAND_UNSUPPORTED: &str = "command.unsupported";
     /// Account options are invalid, so the venue cannot start as configured.
     pub const CONFIG_INVALID: &str = "config.invalid";
+    /// An order left before the account's setup was known to be wrong.
+    pub const ORDER_SENT_UNCHECKED: &str = "order.sent_unchecked";
     /// A setting change was applied, but may behave unexpectedly as the user asked it.
     pub const SETTING_CAUTION: &str = "setting.caution";
     /// Startup progress, such as markets loaded.
