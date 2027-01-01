@@ -209,7 +209,9 @@ describe.each([
     const own = order({ id: 'own', type: OrderType.StopLoss, side: legSide, reduceOnly: true });
     const standalone = { ...own, id: 'e__sl', extra: { stopScope: OrderStopScope.Standalone } };
     const hedged = { ...own, positionSide: side === OrderSide.Sell ? PositionSide.Short : PositionSide.Long };
-    for (const stop of [own, standalone, hedged])
+    // names a waiting entry of its own size, and the venue says it stands alone
+    const named = { ...own, reduceOnly: false, parentId: 'e', extra: { stopScope: OrderStopScope.Standalone } };
+    for (const stop of [own, standalone, hedged, named])
       expect(ordersCancelledBySide([entry, stop], { side: legSide }).cancelled).toEqual([stop]);
   });
 });
