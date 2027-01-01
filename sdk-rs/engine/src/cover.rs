@@ -175,6 +175,12 @@ impl Stops {
         }
         self.0.entry(entry.to_owned()).or_default()
     }
+    /// Whether this client knows of a separate stop for the entry, whatever became of it.
+    pub fn has_any(&self, entry: &str) -> bool {
+        self.0
+            .get(entry)
+            .is_some_and(|known| !known.sizes.is_empty())
+    }
     fn forget(&mut self, part: &Part) {
         if let Some(id) = &part.placed {
             let known = self.of(&part.entry.id);

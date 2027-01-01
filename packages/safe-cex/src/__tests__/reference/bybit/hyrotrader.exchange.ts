@@ -584,8 +584,7 @@ export class HyrotraderExchange extends BybitExchange {
   // HyroTrader rides a simulator-backed private WebSocket for both the shared
   // `/hyrotrader-demo` key and user-pasted prod challenge keys. The private WS
   // backpressure/delivery behaviour has not yet been independently verified
-  // against Bybit-mainnet reliability (see the `probe-coverage` close-out in
-  // `.cursor/plans/hyrotrader-audit_757b4e5d.plan.md`), so we keep the local
+  // against Bybit-mainnet reliability, so we keep the local
   // REST order-lifecycle fallback engaged in both modes. The base class gates
   // this on `isDemo`, which this subclass now derives from `hyrotraderMode`
   // for grading/history/UI purposes — but WS reliability is a transport
