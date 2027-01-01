@@ -3,7 +3,7 @@
 //! venue's price band, never at market and never retried, and name what stays open.
 #![cfg(all(not(target_arch = "wasm32"), feature = "options"))]
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
-use safe_cex_engine::engine::{Command, CommandId};
+use safe_cex_engine::engine::{Command, CommandId, VenueAction};
 use safe_cex_engine::error::VenueError;
 use safe_cex_engine::model::{
     Limits, Loaded, Market, Min, MinMax, OrderSide, OrderType, Position, PositionSide, Precision,
@@ -233,7 +233,7 @@ async fn a_long_option_closes_with_one_ioc_limit_at_the_lower_band_after_its_can
             let cancel = commands
                 .iter()
                 .position(
-                    |c| matches!(c, Command::CancelSymbolOrders { symbol, .. } if symbol == CALL),
+                    |c| matches!(c, Command::CancelSymbolOrders { symbol, .. } | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol == CALL),
                 )
                 .expect("the option's orders are cancelled");
             let close = commands
@@ -403,7 +403,11 @@ async fn close_all_cancels_every_option_order_first_and_only_those() {
             let cancels: Vec<&str> = commands
                 .iter()
                 .filter_map(|c| match c {
-                    Command::CancelSymbolOrders { symbol, .. } => Some(symbol.as_str()),
+                    Command::CancelSymbolOrders { symbol, .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelKnownOrders { symbol },
+                        ..
+                    } => Some(symbol.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -412,8 +416,22 @@ async fn close_all_cancels_every_option_order_first_and_only_those() {
                 [CALL, PUT],
                 "every option symbol, positionless too; a perp close-all still cancels nothing"
             );
-            assert!(matches!(commands[0], Command::CancelSymbolOrders { .. }));
-            assert!(matches!(commands[1], Command::CancelSymbolOrders { .. }));
+            assert!(matches!(
+                commands[0],
+                Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelKnownOrders { .. },
+                        ..
+                    }
+            ));
+            assert!(matches!(
+                commands[1],
+                Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelKnownOrders { .. },
+                        ..
+                    }
+            ));
         })
         .await;
 }
@@ -426,7 +444,11 @@ async fn close_all_sizes_the_option_close_from_the_position_after_its_cancels() 
             port.store.borrow_mut().orders = vec![resting(CALL)];
             // The resting buy fills while its cancel is in flight: 0.5 grows to 1.0.
             *port.responder.borrow_mut() = Box::new(|command, port| match command {
-                Command::CancelSymbolOrders { .. } => {
+                Command::CancelSymbolOrders { .. }
+                | Command::Venue {
+                    action: VenueAction::CancelKnownOrders { .. },
+                    ..
+                } => {
                     let mut store = port.store.borrow_mut();
                     store.orders.clear();
                     store.positions = vec![position(CALL, PositionSide::Long, 1.)];
@@ -464,7 +486,11 @@ async fn close_all_never_closes_an_option_that_appeared_on_a_symbol_it_did_not_c
                 store.option_symbols.insert(LATE.into());
             }
             *port.responder.borrow_mut() = Box::new(|command, port| match command {
-                Command::CancelSymbolOrders { .. } => {
+                Command::CancelSymbolOrders { .. }
+                | Command::Venue {
+                    action: VenueAction::CancelKnownOrders { .. },
+                    ..
+                } => {
                     port.store
                         .borrow_mut()
                         .positions
@@ -501,7 +527,11 @@ async fn an_option_whose_cancel_failed_is_not_closed() {
         .run_until(async {
             let port = port(vec![position(CALL, PositionSide::Long, 0.5)], Some(5.));
             *port.responder.borrow_mut() = Box::new(|command, _| match command {
-                Command::CancelSymbolOrders { .. } => Err(VenueError::new("cancel down")),
+                Command::CancelSymbolOrders { .. }
+                | Command::Venue {
+                    action: VenueAction::CancelKnownOrders { .. },
+                    ..
+                } => Err(VenueError::new("cancel down")),
                 _ => Ok(r#"["placed"]"#.into()),
             });
             let error = nuke(&port, "all").await.unwrap_err();

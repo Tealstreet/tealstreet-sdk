@@ -43,6 +43,7 @@ pub fn is_write(command: &Command) -> bool {
             | Command::Venue {
                 action: crate::VenueAction::SetAccountTier { .. }
                     | crate::VenueAction::CancelAccountOrders
+                    | crate::VenueAction::CancelAccountAtOnce
                     | crate::VenueAction::CancelLeftOrders,
                 ..
             }

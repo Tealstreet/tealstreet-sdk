@@ -7869,6 +7869,14 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The paradex TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/paradex-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 9 account.orders[0]: ts={\"id\":\"1000\",\"clientOrderId\":\"existing-paradex\",\"symbol\":\"BTC-USD-PERP\",\"status\":\"open\",\"type\":\"limit\",\"side\":\"sell\",\"price\":60000,\"takeProfit\":null,\"stopLoss\":null,\"conditionalOrderPrice\":null,\"parentId\":null,\"amount\":0.01,\"filled\":0,\"timeInForce\":\"GoodTillCancel\",\"remaining\":0.01,\"reduceOnly\":false,\"close\":false,\"trigger\":null,\"takeProfitTrigger\":null,\"stopLossTrigger\":null,\"rejectReason\":null} rust=undefined"
+          ],
+          "category": "rust-better",
+          "rationale": "Cancel of the coin answered in the recording and not in the list any more: at checkpoint 9 the exchange has accepted the cancel of every order on BTC-USD-PERP, and its complete list after that is empty. TypeScript shows order 1000 open until the stream says closed, by checkpoint 10 (TEAL-1215).",
+          "evidence": "sdk-rs/harness/tapes/paradex-private.jsonl: DELETE /v1/orders?market=BTC-USD-PERP answers {}, the next GET /v1/orders answers no order, and the stream then reports 1000 as CLOSED, USER_CANCELED."
         }
       ]
     },

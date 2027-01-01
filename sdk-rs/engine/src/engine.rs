@@ -737,6 +737,12 @@ pub enum VenueAction {
     /// meanwhile stays, which no exchange's own request allows. Without a list of the whole account
     /// (`Venue::lists_whole_account`) nothing is sent.
     CancelLeftOrders,
+    /// `CancelAccountOrders` only where the exchange has a request for it. Elsewhere nothing is sent:
+    /// for a nuke that still has positions to close, and looks at the list once they are.
+    CancelAccountAtOnce,
+    /// `Command::CancelSymbolOrders` without the look at the exchange's own list, for the same nuke
+    /// (TEAL-1215).
+    CancelKnownOrders { symbol: String },
     /// Lighter: the cached account tier as a JSON string, or `null`.
     FetchAccountTier,
     /// Lighter: switch the account tier (`standard`, `premium` or `plus`).
@@ -1136,7 +1142,11 @@ impl Command {
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
             | Self::Venue {
-                action: VenueAction::CancelAccountOrders | VenueAction::CancelLeftOrders,
+                action:
+                    VenueAction::CancelAccountOrders
+                    | VenueAction::CancelAccountAtOnce
+                    | VenueAction::CancelLeftOrders
+                    | VenueAction::CancelKnownOrders { .. },
                 ..
             } => Intent::Cancel,
             Self::AmendOrder { .. }
@@ -7851,6 +7861,10 @@ impl<V: Venue> Engine<V> {
     }
 
     pub fn handle(&mut self, now: f64, event: Event<'_>) {
+        let event = match event {
+            Event::Command(command) => Event::Command(self.without_look(command)),
+            event => event,
+        };
         // A poisoned engine traps before any expiry cleanup; then a due root
         // is sealed before this receipt can find it still live.
         self.assert_live();
@@ -7926,6 +7940,7 @@ impl<V: Venue> Engine<V> {
         command: Command,
         wait_ms: Option<u32>,
     ) -> Result<(), crate::request_context::Error> {
+        let command = self.without_look(command);
         let wait_ms = wait_ms.unwrap_or_else(|| command_entry::default_wait(&command));
         if !(1..=command_entry::MAX_COMMAND_WAIT_MS).contains(&wait_ms) {
             return Err(crate::request_context::Error::Invalid);
@@ -8035,8 +8050,36 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// Turns a nuke's first cancel into the cancel of its symbol, and notes that it takes no look.
+    fn without_look(&mut self, command: Command) -> Command {
+        match command {
+            Command::Venue {
+                command,
+                action: VenueAction::CancelKnownOrders { symbol },
+            } => {
+                #[cfg(feature = "cancel-split")]
+                {
+                    self.io.core.cancel_splits.known_only = Some(command);
+                }
+                Command::CancelSymbolOrders { command, symbol }
+            }
+            Command::Venue {
+                command,
+                action: VenueAction::CancelAccountAtOnce,
+            } if self.venue.cancels_whole_account() => Command::Venue {
+                command,
+                action: VenueAction::CancelAccountOrders,
+            },
+            command => command,
+        }
+    }
+
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
         self.assert_live();
+        #[cfg(feature = "cancel-split")]
+        {
+            self.io.core.cancel_splits.now = now;
+        }
         self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
         #[cfg(feature = "cancel-split")]
@@ -9070,6 +9113,10 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(Command::Venue {
                 command,
+                action: VenueAction::CancelAccountAtOnce,
+            }) => cx.done(command, "[]".into()),
+            Event::Command(Command::Venue {
+                command,
                 action: VenueAction::CancelLeftOrders,
             }) if !self.venue.capabilities().nuke_account_cancel
                 || !self.venue.lists_whole_account() =>
@@ -9291,7 +9338,8 @@ impl<V: Venue> Engine<V> {
                     };
                     let misses = venue.capabilities().symbol_cancel_misses_unseen;
                     let held = locked(&command);
-                    let shape = cancel_shape(venue, fenced, looks_beyond);
+                    let looks = looks_beyond && command.completion_id() != splits.known_only;
+                    let shape = cancel_shape(venue, fenced, looks);
                     let all = match &command {
                         Command::CancelSymbolOrders { command, symbol }
                             if venue.runs_own_cancel_all() =>
@@ -14519,6 +14567,77 @@ mod streaming_tests {
         }
     }
 
+    /// A nuke's first cancel ends with the answer to the orders we know, so no close waits for a list.
+    /// The one after it looks again.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_known_orders_waits_for_no_list() {
+        for answered in ["ok", "unknown"] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.needs_list = true;
+            engine.look_beyond_own_orders(true);
+            let known = r#"{"op":"cancelSymbolOrders","command":5,"symbol":"A","known":true}"#;
+            let known = crate::command::decode_command(known).unwrap();
+            engine.handle(0., Event::Command(known));
+            assert_eq!(sent(&mut engine), ["s5:A"]);
+            answer(&mut engine, 5, answered);
+            let (reads, ends) = asked(&mut engine);
+            // A lost answer has the list read as always, but the cancel does not wait for it.
+            assert!(answered != "ok" || reads.is_empty());
+            assert_eq!(ends.len(), 1, "{answered} {ends:?}");
+            assert_eq!(ends[0].1 == "done", answered == "ok");
+            cancel_all(&mut engine, 6);
+            answer(&mut engine, 6, "ok");
+            assert_eq!(asked(&mut engine).0.len(), 1, "{answered}");
+        }
+    }
+
+    /// TEAL-1469: whole lists without an order prove that it has ended only a minute after it was
+    /// accepted, or sent without an answer. Until then a second press isn't done either.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_second_cancel_all_waits_a_minute_for_an_order_no_list_shows() {
+        let press = |engine: &mut Engine<StreamVenue>, at: f64, command: CommandId| {
+            let symbol = "A".into();
+            let all = Command::CancelSymbolOrders { command, symbol };
+            engine.handle(at, Event::Command(all));
+            let mut ends = Vec::new();
+            for _ in 0..8 {
+                let (reads, ended) = asked(engine);
+                ends.extend(ended);
+                for cancel in sent(engine) {
+                    let named = cancel.starts_with('c');
+                    answer(engine, command, if named { "unsent" } else { "ok" });
+                }
+                for read in reads {
+                    lists(engine, read, &[]);
+                }
+            }
+            ends
+        };
+        for lost in [false, true] {
+            for (at, end) in [
+                (59_000., crate::error::UNHEARD_AFTER_CANCEL_ALL),
+                (61_000., "done"),
+            ] {
+                let mut engine = with_orders(&[]);
+                engine.venue.needs_list = true;
+                engine.look_beyond_own_orders(true);
+                if lost {
+                    place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+                    sent(&mut engine);
+                    answer(&mut engine, 4, "unknown");
+                    asked(&mut engine);
+                } else {
+                    engine.accept_unlisted("A", "10");
+                }
+                let unheard = crate::error::UNHEARD_AFTER_CANCEL_ALL.to_owned();
+                assert_eq!(press(&mut engine, 2., 5), [(5, unheard)], "{lost}");
+                assert_eq!(press(&mut engine, at, 6), [(6, end.into())], "{lost} {at}");
+            }
+        }
+    }
+
     /// The exchange's list may lag: while it is not whole it is read again, within the same 5 s.
     #[cfg(feature = "cancel-split")]
     #[test]
@@ -14631,6 +14750,21 @@ mod streaming_tests {
                 assert_eq!(sent(&mut engine), ["c6:8"]);
             }
         }
+    }
+
+    /// Before a nuke's closes the account's cancel reads no list, so where the exchange has no request
+    /// for it nothing is sent.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_the_account_at_once_waits_for_no_list() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
+        let asked_for = r#"{"op":"cancelAccountOrders","command":6,"known":true}"#;
+        let asked_for = crate::command::decode_command(asked_for).unwrap();
+        engine.handle(0., Event::Command(asked_for));
+        assert!(sent(&mut engine).is_empty());
+        assert_eq!(asked(&mut engine), (vec![], vec![(6, "done".into())]));
     }
 
     /// A list of one coin says nothing of the account, so without the whole one it is not confirmed.

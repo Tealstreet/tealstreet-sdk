@@ -192,9 +192,26 @@ struct Landed {
     symbols: Option<Vec<String>>,
     /// A complete list asked for since shows it, unless it has ended.
     accepted: u64,
+    at: f64,
+    left: Left,
+}
+
+/// What is known of a [`Landed`] order.
+#[derive(Clone, Copy, PartialEq)]
+enum Left {
+    Accepted,
+    /// A complete list since does not show it, which proves nothing for [`LAND_MS`].
+    Missed,
+    /// Its placement had no answer: the ID is its caller's, if any.
+    Unanswered,
 }
 
 impl Landed {
+    fn on(&self, symbol: &str) -> bool {
+        let symbols = self.symbols.as_ref();
+        symbol.is_empty() || symbols.is_none_or(|own| own.iter().any(|own| own == symbol))
+    }
+
     /// Its own row names it now, under this ID or another. The kept copy of a row that a list left out
     /// does not count, and a leg's row says nothing about its entry.
     fn shown(&self, store: &Store) -> bool {
@@ -242,7 +259,7 @@ impl Write {
     }
 
     /// The orders `answer` names that may still be open and that no row shows.
-    fn landed(self, answer: &Answer, locks: &OrderLocks) -> Vec<Landed> {
+    fn landed(self, answer: &Answer, locks: &OrderLocks, at: f64) -> Vec<Landed> {
         // A list asked for before now may have been read too early.
         let accepted = self.accepted.unwrap_or_else(|| locks.token() + 1);
         let new = |id: &String, was, symbols| Landed {
@@ -250,9 +267,21 @@ impl Write {
             was,
             symbols,
             accepted,
+            at,
+            left: Left::Accepted,
         };
         let Answer::Orders(ids) = answer else {
-            return Vec::new();
+            let lost = matches!(answer, Answer::Lost | Answer::Unnamed);
+            let rests = self.places.iter().filter(|own| lost && own.rests);
+            let unanswered = rests.map(|own| Landed {
+                left: Left::Unanswered,
+                ..new(
+                    &own.client_id.clone().unwrap_or_default(),
+                    None,
+                    Some(vec![own.symbol.clone()]),
+                )
+            });
+            return unanswered.collect();
         };
         if let Some(edited) = self.edits {
             let id = answer.renames().filter(|id| **id != edited);
@@ -417,6 +446,8 @@ pub(crate) enum Look {
 pub(crate) const LIST_WAIT_MS: f64 = 5_000.;
 /// After this long the user is told that the cancel still looks.
 pub(crate) const SAY_AFTER_MS: f64 = 1_000.;
+/// How long an accepted order can be missing from a complete list and still be open (TEAL-1469).
+pub(crate) const LAND_MS: f64 = 60_000.;
 /// An exchange's list may still show an order for a moment after its cancel: it is read again.
 pub(crate) const AGAIN_AFTER_MS: f64 = 500.;
 /// Each look follows cancels that the one before called for; the last finds nothing new.
@@ -485,6 +516,10 @@ pub(crate) struct Splits {
     doubts: Vec<(String, u64)>,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
+    /// When the engine's current event came.
+    pub(crate) now: f64,
+    /// The last cancel-all that takes no look at the exchange's list (`VenueAction::CancelKnownOrders`).
+    pub(crate) known_only: Option<CommandId>,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
@@ -579,10 +614,24 @@ impl Splits {
     /// Lets go of the accepted orders whose state the venue has told since.
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
         (self.doubts).retain(|(on, since)| !locks.listed_since(on, *since));
-        self.landed.retain(|own| !own.shown(store));
-        let listed = self.landed.iter().filter(|own| own.listed(locks));
-        let listed: Vec<String> = listed.map(|own| own.id.clone()).collect();
-        self.forget(&listed);
+        let sweeps = &mut self.sweeps;
+        self.landed.retain(|own| {
+            let shown = own.shown(store);
+            if shown && own.left == Left::Unanswered {
+                (sweeps.iter_mut()).for_each(|sweep| sweep.unheard.retain(|id| *id != own.id));
+            }
+            !shown && (own.left == Left::Accepted || self.now - own.at < LAND_MS)
+        });
+        let accepted = self
+            .landed
+            .iter_mut()
+            .filter(|own| own.left == Left::Accepted);
+        let mut listed = Vec::new();
+        for own in accepted.filter(|own| own.listed(locks)) {
+            own.left = Left::Missed;
+            listed.push(own.id.clone());
+        }
+        self.leave(&listed);
     }
 
     /// Nothing of `ids` is open any more.
@@ -591,6 +640,11 @@ impl Splits {
             return;
         }
         self.landed.retain(|own| !ids.contains(&own.id));
+        self.leave(ids);
+    }
+
+    /// No cancel-all under way waits for `ids` any more.
+    fn leave(&mut self, ids: &[String]) {
         for own in &mut self.sweeps {
             own.unlisted.retain(|id| !ids.contains(id));
             own.strays.retain(|own| !ids.contains(&own.id));
@@ -611,7 +665,8 @@ impl Splits {
     /// ended Unknown: what the next cancel-all would not be sure of either.
     pub(crate) fn unconfirmed(&self, store: &Store, locks: &OrderLocks) -> Vec<String> {
         let account = [String::new()];
-        let landed = (self.landed.iter()).filter(|own| !own.shown(store) && !own.listed(locks));
+        let landed = (self.landed.iter())
+            .filter(|own| own.left == Left::Accepted && !own.shown(store) && !own.listed(locks));
         let doubts = (self.doubts.iter()).filter(|(on, since)| !locks.listed_since(on, *since));
         let mut on: Vec<String> = landed
             .flat_map(|own| own.symbols.as_deref().unwrap_or(&account).to_vec())
@@ -713,6 +768,17 @@ impl Splits {
         own.covers = covers;
         let alone = beside.is_empty() && !(locked && locks.repairs_on(symbol));
         for landed in &self.landed {
+            match landed.left {
+                Left::Accepted => {}
+                _ if !shape.needs_list => continue,
+                Left::Missed => {}
+                Left::Unanswered => {
+                    if landed.on(symbol) {
+                        own.unheard.push(landed.id.clone());
+                    }
+                    continue;
+                }
+            }
             // A venue may take the row of a leg for that of its entry.
             let legs = |row: &Order| row.parent_id.as_ref() == Some(&landed.id);
             let named = shape.names_accepted && !store.orders().iter().any(legs);
@@ -1000,6 +1066,8 @@ impl Splits {
             was: None,
             symbols: Some(vec![symbol.to_owned()]),
             accepted: locks.token() + 1,
+            at: self.now,
+            left: Left::Accepted,
         });
     }
 
@@ -1167,7 +1235,7 @@ impl Splits {
                 let ids: Vec<String> = ids.iter().filter(still).cloned().collect();
                 self.renamed.extend(ids);
             }
-            self.landed.extend(write.landed(&answer, locks));
+            self.landed.extend(write.landed(&answer, locks, self.now));
             let over: Vec<String> = self.over.iter().map(|(_, id)| id.clone()).collect();
             self.forget(&over);
             // Only a write that was under way when it was told may yet name one.

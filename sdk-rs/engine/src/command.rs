@@ -125,6 +125,7 @@ enum CommandIn {
     CancelSymbolOrders {
         command: u32,
         symbol: String,
+        known: bool,
     },
     SetLeverage {
         command: u32,
@@ -204,6 +205,7 @@ enum CommandIn {
     CancelAccountOrders {
         command: u32,
         keep_new_stops: bool,
+        known: bool,
     },
     FetchClosedPositions {
         command: u32,
@@ -522,10 +524,13 @@ struct AmendOrderWithSymbolIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelSymbolOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelSymbolOrders with 3 elements")]
 struct CancelSymbolOrdersIn {
     command: u32,
     symbol: String,
+    /// Only the orders our list shows (`VenueAction::CancelKnownOrders`).
+    #[serde(default)]
+    known: bool,
 }
 
 #[derive(Deserialize)]
@@ -674,13 +679,16 @@ struct ReadTickerIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelAccountOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelAccountOrders with 3 elements")]
 #[serde(rename_all = "camelCase")]
 struct CancelAccountOrdersIn {
     command: u32,
     /// A plain cancel-all: `VenueAction::CancelLeftOrders`.
     #[serde(default)]
     keep_new_stops: bool,
+    /// Before a nuke's closes: `VenueAction::CancelAccountAtOnce`.
+    #[serde(default)]
+    known: bool,
 }
 
 #[derive(Deserialize)]
@@ -959,8 +967,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             }
         }
         Op::CancelSymbolOrders => {
-            let CancelSymbolOrdersIn { command, symbol } = payload(json)?;
-            CommandIn::CancelSymbolOrders { command, symbol }
+            let CancelSymbolOrdersIn {
+                command,
+                symbol,
+                known,
+            } = payload(json)?;
+            CommandIn::CancelSymbolOrders {
+                command,
+                symbol,
+                known,
+            }
         }
         Op::SetLeverage => {
             let SetLeverageIn {
@@ -1091,10 +1107,12 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let CancelAccountOrdersIn {
                 command,
                 keep_new_stops,
+                known,
             } = payload(json)?;
             CommandIn::CancelAccountOrders {
                 command,
                 keep_new_stops,
+                known,
             }
         }
         Op::FetchClosedPositions => {
@@ -1431,11 +1449,13 @@ impl From<CommandIn> for Command {
             CommandIn::CancelAccountOrders {
                 command,
                 keep_new_stops,
+                known,
             } => Self::Venue {
                 command,
-                action: match keep_new_stops {
-                    true => crate::VenueAction::CancelLeftOrders,
-                    false => crate::VenueAction::CancelAccountOrders,
+                action: match (keep_new_stops, known) {
+                    (true, _) => crate::VenueAction::CancelLeftOrders,
+                    (false, true) => crate::VenueAction::CancelAccountAtOnce,
+                    (false, false) => crate::VenueAction::CancelAccountOrders,
                 },
             },
             CommandIn::FetchClosedPositions {
@@ -1530,9 +1550,17 @@ impl From<CommandIn> for Command {
             CommandIn::CancelVisibleOrder { command, order } => {
                 Self::CancelVisibleOrder { command, order }
             }
-            CommandIn::CancelSymbolOrders { command, symbol } => {
-                Self::CancelSymbolOrders { command, symbol }
-            }
+            CommandIn::CancelSymbolOrders {
+                command,
+                symbol,
+                known: true,
+            } => Self::Venue {
+                command,
+                action: crate::VenueAction::CancelKnownOrders { symbol },
+            },
+            CommandIn::CancelSymbolOrders {
+                command, symbol, ..
+            } => Self::CancelSymbolOrders { command, symbol },
             CommandIn::SetLeverage {
                 command,
                 symbol,
