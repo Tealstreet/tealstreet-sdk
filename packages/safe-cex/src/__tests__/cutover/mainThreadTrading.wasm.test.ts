@@ -1,6 +1,7 @@
 // Rule 5: pin the calmer message; refusal, dispatch and ownership assertions stay intact.
 // @vitest-environment node
 import type { Transport } from '@tealstreet/safe-cex-wasm/host';
+import type { PlaceOrderOpts, SizedOrderOpts } from '../../types';
 import type { AppSettingsWorkerType } from '../../webworker/AppSettingsWorkerType';
 import type { ExchangeMetadataWorkerType } from '../../webworker/ExchangeMetadataWorkerType';
 
@@ -11,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpPreparationError } from '@tealstreet/safe-cex-wasm/host';
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
+import { sentSizesOf } from '../../sentSizes';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
 import { virtualClock } from '../../utils/virtualClock';
@@ -94,7 +96,11 @@ const RESPONSES: Record<string, string> = {
 };
 
 /** Canned Binance USD-M venue; records every request the worker's engine sends. */
-const venue = (positionRead?: (closes: number) => { status: number; body: string }, streamDelayed = false) => {
+const venue = (
+  positionRead?: (closes: number) => { status: number; body: string },
+  streamDelayed = false,
+  batchAnswer?: string,
+) => {
   const requests: string[] = [];
   let closes = 0;
   // A market close flattens the account: Nuke reads flat back from the stream before it reports.
@@ -143,7 +149,9 @@ const venue = (positionRead?: (closes: number) => { status: number; body: string
                 origQty: parsed.searchParams.get('quantity'),
                 executedQty: '0',
               })
-            : RESPONSES[name];
+            : name === 'batchOrders'
+              ? batchAnswer
+              : RESPONSES[name];
       return { status: body ? 200 : 404, headers: '', body: new TextEncoder().encode(body ?? '{}') };
     },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -187,11 +195,16 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
   });
 
   // The web posts full `store` payloads today; `acceptsFrames` is the opt-in frame mode.
-  const start = async (frames: boolean, positionRead?: Parameters<typeof venue>[0], streamDelayed = false) => {
+  const start = async (
+    frames: boolean,
+    positionRead?: Parameters<typeof venue>[0],
+    streamDelayed = false,
+    batchAnswer?: string,
+  ) => {
     // SDK setup supplies a minimal window in Node; the engine generates Binance
     // client order IDs from the first crypto source it finds there.
     Object.defineProperty(window, 'crypto', { configurable: true, value: webcrypto });
-    const tape = venue(positionRead, streamDelayed);
+    const tape = venue(positionRead, streamDelayed, batchAnswer);
     const loader = vi.fn(loadNodeEngine);
     setWasmEngineLoader(loader);
     setRustEngineTransport(() => tape.transport);
@@ -275,6 +288,35 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
       expect(nuke.some((write) => write.startsWith('DELETE') && write.includes('BTCUSDT'))).toBe(true);
     },
   );
+
+  // TEAL-1400: the engine tells every size as the batch starts, so what an error says depends on what became of it.
+  const refused = '{"code":-2019,"msg":"Margin is insufficient."}';
+  it.each([
+    ['the first order is sent and the second is not', '{"orderId":4242,"status":"NEW"}', ['placed', 'notSent'], [0, 1]],
+    ['no order is sent', refused, ['notSent', 'notSent'], []],
+  ])('sizes on the error of a batch in coins: %s', async (_case, first, statuses, places) => {
+    const { tape } = await start(true, undefined, false, `[${first},${refused}]`);
+    const order = (value: number): SizedOrderOpts => ({
+      symbol: 'BTCUSDT',
+      type: OrderType.Limit,
+      side: OrderSide.Buy,
+      price: 90,
+      size: { unit: 'base', value },
+    });
+
+    const error = await main!.placeOrders([order(0.1234), order(0.2345)] as unknown as PlaceOrderOpts[]).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(tape.writes()).toHaveLength(1);
+    expect((error as { elements?: { status: string }[] }).elements?.map((element) => element.status)).toEqual(statuses);
+    const sizes = [
+      { index: 0, symbol: 'BTCUSDT', unit: 'base', entered: 0.1234, sent: 0.123 },
+      { index: 1, symbol: 'BTCUSDT', unit: 'base', entered: 0.2345, sent: 0.234 },
+    ];
+    expect(sentSizesOf(error)).toEqual(sizes.filter(({ index }) => places.includes(index)));
+  });
 
   const closesIn = (writes: string[]) => writes.filter((write) => write.includes('type=MARKET'));
 

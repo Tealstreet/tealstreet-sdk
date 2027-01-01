@@ -250,10 +250,9 @@ describe.each([
   ];
   const rounded = [{ index: 0, symbol: 'BTCUSDT', entered: 1.23, rounded: 1.2 }];
 
-  it.each(['placeOrders', 'updateOrder'] as const)('reach the caller of %s', async (method) => {
+  /** The worker's own exchange answers; its reply is copied, as a message to the page is. */
+  const connected = (method: 'placeOrders' | 'updateOrder', answered: () => Promise<string[]>) => {
     const page = account(true, { publicDataOnly: true });
-    // The worker's own exchange answers; its reply is copied, as a message to the page is.
-    const answered = vi.fn(async () => withSentSizes(withRoundedSizes(['a', 'b'], rounded), sent));
     const replies = vi.fn(({ op, data }: { op: string; data: unknown }) => page.emitter.emit(op as never, copy(data)));
     const worker = new CallMethodHandler(
       'main',
@@ -266,7 +265,22 @@ describe.each([
     page.on('callMethod', (call: { requestId: string; args: unknown[] }) =>
       worker.handleCallMethod(call.requestId, method, call.args),
     );
+    return { page, replies };
+  };
 
+  it('reach the caller on the error of a batch sent in part', async () => {
+    const failure = { partialOrderIds: ['a'], kind: 'invalidInput', sentSizes: [...sent, { index: 2, sent: 'x' }] };
+    const { page } = connected('placeOrders', async () => {
+      throw Object.assign(new Error('Too small.'), failure);
+    });
+    const error = await page.callMethodInWorker('placeOrders', []).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ message: 'Too small.', partialOrderIds: ['a'], kind: 'invalidInput' });
+    expect(sentSizesOf(error)).toEqual(sent);
+  });
+
+  it.each(['placeOrders', 'updateOrder'] as const)('reach the caller of %s', async (method) => {
+    const answered = vi.fn(async () => withSentSizes(withRoundedSizes(['a', 'b'], rounded), sent));
+    const { page, replies } = connected(method, answered);
     const ids =
       method === 'placeOrders'
         ? await page.callMethodInWorker('placeOrders', [])
