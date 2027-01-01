@@ -3213,6 +3213,50 @@ async fn a_delivered_policy_publishes_its_revision_before_the_host_reads_it() {
         .await;
 }
 
+/// TEAL-1054: saved settings reach an account only under the name a page gave it, never older than
+/// what is known, and the same ones once.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn saved_settings_reach_an_account_a_page_named_and_only_as_news() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            let row =
+                |revision: u64, mode: serde_json::Value| -> crate::event_link::risk_settings::Row {
+                    serde_json::from_value(serde_json::json!({
+                        "owner": "A", "revision": revision, "mode": mode,
+                        "plannedStops": {}, "frozen": {}, "excluded": {}, "owned": {},
+                        "autoStopOffAt": 5.0,
+                    }))
+                    .unwrap()
+                };
+            let on = serde_json::json!({ "enabled": true, "autoStopLoss": true });
+            let mut heard = || match inbox.try_recv() {
+                Ok(crate::algos::AlgoInput::RiskPolicy(policy)) => Some((
+                    policy.revision,
+                    policy.mode["autoStopLoss"] == true,
+                    policy.saved,
+                )),
+                _ => None,
+            };
+            account.take_saved_risk_settings(&row(3, on.clone()));
+            assert_eq!(heard(), None, "no page named it yet");
+            account.running.note_page_risk("main");
+            account.take_saved_risk_settings(&row(3, on.clone()));
+            assert_eq!(heard(), Some((3, true, true)));
+            account.take_saved_risk_settings(&row(3, on.clone()));
+            assert_eq!(heard(), None, "the same again");
+            // no saved row is revision 0 and reads as off: it never outranks what is known
+            account.take_saved_risk_settings(&row(0, serde_json::Value::Null));
+            assert_eq!(heard(), None);
+            account.take_saved_risk_settings(&row(4, serde_json::json!({ "enabled": false })));
+            assert_eq!(heard(), Some((4, false, true)));
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 /// #4464 review A3/B3: an entry whose resident confirmed stops is kept for a rebuild that disposes
 /// the old account before building the new one, when no account holds the entry meanwhile. Its
 /// control is an entry with nothing held or confirmed, which is dropped.

@@ -349,6 +349,8 @@ impl RiskPolicy {
                 .lease
                 .clone()
                 .filter(|key| tealstreet_events::v1::valid_lease_key(key)),
+            saved: false,
+            auto_stop_off_at: None,
             transit: None,
         }
     }

@@ -1097,6 +1097,26 @@ impl Account {
         })
     }
 
+    /// The user's saved settings, read with no page's help (TEAL-1054). Like a page's report: an
+    /// older revision than the one known is no news, and an equal one brings the records.
+    pub(crate) fn take_saved_risk_settings(&self, row: &crate::event_link::risk_settings::Row) {
+        let Some(label) = self.running.risk_label() else {
+            return;
+        };
+        let known = self.running.automation_risk_policy();
+        if !self.running.io_allowed() || known.is_some_and(|(known, _)| known > row.revision) {
+            return;
+        }
+        let delivery = crate::resident_auto_stop::Delivery {
+            saved: true,
+            auto_stop_off_at: row.auto_stop_off_at,
+            ..row.policy(&label).delivery(&self.name)
+        };
+        if self.running.take_saved_risk(&delivery) {
+            self.deliver_risk_policy(delivery);
+        }
+    }
+
     /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
     /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
     /// under its own lock, so the joiner never counts as a writer for a moment;
@@ -4732,6 +4752,25 @@ impl Registry {
             .values()
             .filter(|account| account.user == user && !account.public_only)
             .cloned()
+            .collect()
+    }
+
+    /// The accounts whose resident acts on saved risk settings, once a page named them.
+    pub(crate) fn saved_risk_settings_accounts(&self) -> Vec<Arc<Account>> {
+        if self.stopping.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Ok(accounts) = self.accounts.lock() else {
+            return Vec::new();
+        };
+        let accounts: Vec<_> = accounts.values().cloned().collect();
+        accounts
+            .into_iter()
+            .filter(|account| {
+                !account.public_only
+                    && account.running.risk_label().is_some()
+                    && crate::event_link::delegated_resident(account)
+            })
             .collect()
     }
 

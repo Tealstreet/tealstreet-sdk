@@ -11261,3 +11261,204 @@ async fn a_stop_blofin_replaces_on_a_move_is_known_by_its_row() {
     world.round(true).await;
     assert!(world.resident.held().is_empty(), "its row settles it");
 }
+
+// --- Auto SL turned off while a stop is on its way (TEAL-1054) ---------------
+
+const PLACED_AT: f64 = 1_000_000.0;
+
+/// What the box itself read: Auto SL off since `off_at`, at `revision`.
+fn saved_off(revision: u64, off_at: Option<f64>) -> Delivery {
+    Delivery {
+        saved: true,
+        auto_stop_off_at: off_at,
+        ..delivery(revision, false)
+    }
+}
+
+/// The resident placed `auto-1` at `PLACED_AT` and the store lists it, as `change` left it.
+async fn placed_and_listed(change: impl Fn(&mut engine::Order)) -> (World, ClockGuard, f64) {
+    let clock = ClockGuard::at(PLACED_AT);
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
+    let price = world.placed()[0].trigger_price.unwrap();
+    let mut stop = full_stop_at("auto-1", price);
+    stop.extra.get_or_insert_default().stop_scope = Some(engine::StopScope::Position);
+    change(&mut stop);
+    world.venue.store.borrow_mut().orders.push(stop);
+    (world, clock, price)
+}
+
+fn taken_back(world: &World) -> Vec<Value> {
+    let frames = world.frames.borrow();
+    let told = frames
+        .iter()
+        .filter(|frame| frame["d"]["op"] == "auto-stop-taken-back");
+    told.flat_map(|frame| {
+        let stops = &frame["d"]["data"]["autoStopTakenBack"];
+        stops.as_array().unwrap().clone()
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_stop_still_queued_when_the_off_arrives_is_never_sent() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, true));
+    // the account heard of the off, and its host has yet to apply it
+    let delivered = world.delivered.clone();
+    delivered.store(2, std::sync::atomic::Ordering::SeqCst);
+    world.round(true).await;
+    assert!(world.writes().is_empty());
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    assert!(world.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_placed_after_the_off_was_saved_is_taken_back_and_only_that_one() {
+    let (mut world, clock, price) = placed_and_listed(|_| {}).await;
+    with_two_own_stops(&world);
+    clock.set(PLACED_AT + 150.0);
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT - 80.0)));
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "cancel"]);
+    let sent = world.venue.sent.borrow();
+    let cancelled = format!("{:?}", sent.last().unwrap());
+    assert!(cancelled.contains("auto-1"), "{cancelled}");
+    assert!(!cancelled.contains("\"a\"") && !cancelled.contains("\"b\""));
+    drop(sent);
+    assert_eq!(
+        taken_back(&world),
+        [json!({
+            "symbol": SYMBOL, "side": "long", "price": price, "at": PLACED_AT + 150.0,
+        })]
+    );
+    world.round(true).await;
+    assert_eq!(world.writes().len(), 2, "once");
+}
+
+#[tokio::test]
+async fn an_answer_that_came_after_the_off_counts_as_placed_after_it() {
+    let (mut world, _clock, _) = placed_and_listed(|_| {}).await;
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "cancel"]);
+}
+
+#[tokio::test]
+async fn a_stop_from_before_the_off_stays_and_so_does_one_with_no_known_time() {
+    for off_at in [Some(PLACED_AT + 1.0), None] {
+        let (mut world, clock, _) = placed_and_listed(|_| {}).await;
+        clock.set(PLACED_AT + 5_000.0);
+        world.resident.deliver(&saved_off(2, off_at));
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place"], "{off_at:?}");
+        assert!(taken_back(&world).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_stop_the_trader_moved_or_took_over_since_is_theirs() {
+    let (mut world, _clock, _) = placed_and_listed(|stop| stop.price -= 500.0).await;
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
+
+    let (mut world, _clock, _) = placed_and_listed(|_| {}).await;
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    let policy = world.resident.policy.as_mut().unwrap();
+    policy
+        .state
+        .disown_auto_stops(&["auto-1".to_owned()], ACCOUNT, PLACED_AT + 1.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"]);
+}
+
+#[tokio::test]
+async fn a_page_that_reported_the_off_first_changes_nothing_about_it() {
+    let (mut world, _clock, _) = placed_and_listed(|_| {}).await;
+    world.resident.deliver(&delivery(2, false));
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place"], "a page knows no time");
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "cancel"]);
+}
+
+#[tokio::test]
+async fn a_refused_cancel_is_tried_again_and_told_only_once_it_is_taken() {
+    let (mut world, clock, _) = placed_and_listed(|_| {}).await;
+    world.held.set(true);
+    world.stands_down.set(true);
+    *world.venue.answer.borrow_mut() =
+        Some(Box::new(|_| Err(refusal(Some(Outcome::Rejected), &[]))));
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "cancel"], "not at once");
+    assert!(taken_back(&world).is_empty());
+    *world.venue.answer.borrow_mut() = None;
+    clock.set(PLACED_AT + TAKE_BACK_RETRY_MS + 1.0);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "cancel", "cancel"]);
+    assert_eq!(taken_back(&world).len(), 1);
+}
+
+#[tokio::test]
+async fn with_no_page_open_the_next_one_hears_of_it() {
+    let (mut world, _clock, _) = placed_and_listed(|_| {}).await;
+    world.resident.deliver(&saved_off(2, Some(PLACED_AT)));
+    world.round(true).await;
+    assert!(taken_back(&world).is_empty());
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    assert_eq!(taken_back(&world).len(), 1);
+    world.resident.take_input(Input::Joined);
+    assert_eq!(taken_back(&world).len(), 1, "once");
+}
+
+#[tokio::test]
+async fn settings_read_without_a_page_turn_it_on_and_change_the_max_loss_too() {
+    let mut world = world();
+    world.resident.deliver(&delivery(1, false));
+    world.round(true).await;
+    assert!(world.writes().is_empty());
+    let mut on = delivery(2, true);
+    on.saved = true;
+    on.mode["maxLoss"]["value"] = json!(50);
+    world.resident.deliver(&on);
+    world.round(true).await;
+    let near = world.placed()[0].trigger_price.unwrap();
+    let mut control = self::world();
+    control.resident.deliver(&delivery(1, true));
+    control.round(true).await;
+    let far = control.placed()[0].trigger_price.unwrap();
+    assert!(near > far, "half the max loss stops nearer: {near} {far}");
+}
+
+// nobody saves what a resident freezes with no page open, so a later read must not loosen the trade
+#[tokio::test]
+async fn a_read_without_a_page_keeps_the_open_trades_own_frozen_max_loss() {
+    let mut world = world();
+    world.resident.deliver(&frozen_long(1));
+    let mut read = delivery(2, true);
+    read.saved = true;
+    world.resident.deliver(&read);
+    assert_eq!(frozen_value(&world.resident), Some(25.0));
+    // frozen from another max loss than the one set now: the stored record decides
+    let mut changed = delivery(3, true);
+    changed.saved = true;
+    changed.mode["maxLoss"]["value"] = json!(40);
+    world.resident.deliver(&changed);
+    assert_eq!(frozen_value(&world.resident), None);
+    // a page's report still replaces it
+    let mut world = self::world();
+    world.resident.deliver(&frozen_long(1));
+    world.resident.deliver(&delivery(2, true));
+    assert_eq!(frozen_value(&world.resident), None);
+}

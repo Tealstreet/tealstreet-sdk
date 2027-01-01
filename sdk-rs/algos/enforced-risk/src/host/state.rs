@@ -857,6 +857,42 @@ impl AutoStopState {
         &self.owned
     }
 
+    /// `stored` with this host's own freeze of each open trade kept (TEAL-1054). A resident that
+    /// writes with no page open freezes a trade's max loss itself and nobody saves it, so the
+    /// stored record may lack it or hold an older trade's. One frozen from another max loss than
+    /// the current setting yields to the stored one.
+    pub fn frozen_with_own(&self, stored: &Value, account: &str) -> Value {
+        let mut merged = stored.as_object().cloned().unwrap_or_default();
+        let AccountPolicy::Enforced(policy) = resolve_enforced_risk_account(&self.mode, account)
+        else {
+            return Value::Object(merged);
+        };
+        let own = self.frozen.get(account).and_then(Value::as_object);
+        for (symbol, sides) in own.into_iter().flatten() {
+            for side in [PositionSide::Long, PositionSide::Short] {
+                let valid = frozen_max_loss_for(
+                    Some(&self.frozen),
+                    account,
+                    symbol,
+                    side,
+                    &policy.max_loss,
+                );
+                let key = side_name(side);
+                let Some(row) = valid.and_then(|_| sides.get(key)) else {
+                    continue;
+                };
+                let rows = merged
+                    .entry(account)
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !rows.is_object() {
+                    *rows = Value::Object(Map::new());
+                }
+                rows[symbol.as_str()][key] = row.clone();
+            }
+        }
+        Value::Object(merged)
+    }
+
     /// The frozen max loss record as stored (`trade.enforcedRiskAutoStopFrozen`).
     pub fn frozen(&self) -> &Value {
         &self.frozen

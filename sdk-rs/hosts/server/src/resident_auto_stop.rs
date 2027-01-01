@@ -191,6 +191,13 @@ pub struct Delivery {
     /// The key the account's pages know it by between devices (`envelope::RiskPolicy::lease`).
     #[serde(skip)]
     pub lease: Option<String>,
+    /// Read from the saved settings with no page's help (TEAL-1054), so its frozen max loss may be
+    /// older than the resident's own.
+    #[serde(skip)]
+    pub saved: bool,
+    /// When the save that turned Auto SL off was made, epoch ms. Only a `saved` one knows.
+    #[serde(skip)]
+    pub auto_stop_off_at: Option<f64>,
     /// Held until the resident applied it (`Running::risk_policy_in_transit`).
     #[serde(skip)]
     pub transit: Option<Arc<()>>,
@@ -489,6 +496,8 @@ struct Policy {
     revision: u64,
     state: AutoStopState,
     planned: PlannedStops,
+    /// When Auto SL was turned off (`Delivery::auto_stop_off_at`).
+    off_at: Option<f64>,
 }
 
 impl Policy {
@@ -505,6 +514,7 @@ impl Policy {
             revision: delivery.revision,
             state,
             planned: delivery.planned_stops.clone(),
+            off_at: delivery.auto_stop_off_at,
         }
     }
 
@@ -518,6 +528,9 @@ impl Policy {
         if delivery.revision < self.revision {
             return;
         }
+        if delivery.saved || delivery.revision > self.revision {
+            self.off_at = delivery.auto_stop_off_at;
+        }
         if delivery.revision == self.revision {
             self.state.set_auto_stop_excluded(&delivery.excluded);
             self.planned = delivery.planned_stops.clone();
@@ -525,11 +538,43 @@ impl Policy {
         }
         self.revision = delivery.revision;
         self.state.mode = with_enforced_risk_defaults(&delivery.mode);
-        self.state.set_frozen_max_loss(&delivery.frozen);
+        if delivery.saved {
+            let frozen = self.state.frozen_with_own(&delivery.frozen, account);
+            self.state.set_frozen_max_loss(&frozen);
+        } else {
+            self.state.set_frozen_max_loss(&delivery.frozen);
+        }
         self.state.set_auto_stop_excluded(&delivery.excluded);
         self.planned = delivery.planned_stops.clone();
     }
 }
+
+/// A first stop the resident placed, kept while the news that Auto SL was off before it may still
+/// come (TEAL-1054). Never one that took another's place, nor a filled part's: taking either back
+/// would leave less than the trader had when they turned Auto SL off.
+struct PlacedStop {
+    symbol: String,
+    side: engine::OrderSide,
+    price: f64,
+    amount: f64,
+    /// Empty where its outcome is unknown: it is found among the confirmed ones once it shows.
+    ids: BTreeSet<String>,
+    /// When its answer came, epoch ms: one on its way as Auto SL went off counts as placed after.
+    answered_at: f64,
+    /// The next try of its cancel, and the wait after that.
+    retry_at: f64,
+    delay: f64,
+}
+
+/// As long as a change of the settings can go unheard (`event_link::risk_settings`), with room for
+/// a few failed reads.
+const PLACED_KEPT_MS: f64 = 10.0 * 60_000.0;
+const TAKE_BACK_RECHECK: &str = "takeBack";
+const TAKE_BACK_RETRY_MS: f64 = 2_000.0;
+const TAKE_BACK_MAX_RETRY_MS: f64 = 30_000.0;
+/// Taken-back stops kept for a page that was not there to hear of them.
+const TOLD_LATER_MS: f64 = 24.0 * 3_600_000.0;
+const MAX_TOLD_LATER: usize = 32;
 
 /// One read of the store in the crate's types (TS `exchange.store`), with one symbol's market and
 /// book.
@@ -1018,6 +1063,10 @@ pub(crate) struct Resident {
     followed: Option<Followed>,
     /// That refusal was logged for this account.
     venue_refusal_logged: bool,
+    /// First stops it placed lately (`PlacedStop`).
+    placed_lately: Vec<PlacedStop>,
+    /// Stops it took back while no page was there to hear it, with when.
+    taken_back: Vec<(f64, Value)>,
     /// Read by `run`, and by `send` so a delivery queued during a round ends that round.
     inputs: Option<mpsc::UnboundedReceiver<Input>>,
     /// Deliveries taken during a round, applied before the next.
@@ -1798,6 +1847,8 @@ impl Resident {
             delivered: false,
             lost_asked_at: f64::NEG_INFINITY,
             mode_only: None,
+            placed_lately: Vec::new(),
+            taken_back: Vec::new(),
             maintainer: MaintainerState::arriving_by_id().reading_before_first_stop(),
             read_namespace: read_namespace(),
             reads: BTreeMap::new(),
@@ -2463,6 +2514,7 @@ impl Resident {
                     self.publish_holds();
                 }
                 self.advertise(writer);
+                self.tell_taken_back_to_pages();
                 false
             }
             Input::Left => false,
@@ -2762,6 +2814,7 @@ impl Resident {
             return;
         };
         self.round_revision = policy.revision;
+        self.take_back(&mut policy).await;
         self.maintain(&mut policy).await;
         self.cover_filled_parts(&mut policy.state).await;
         if self
@@ -2784,6 +2837,144 @@ impl Resident {
         policy.state.take_owned_changes();
         policy.state.take_ownership_reads();
         self.policy = Some(policy);
+    }
+
+    /// Cancels each first stop the resident placed after Auto SL was turned off (TEAL-1054): the one
+    /// cancel nobody asked for, so only that stop, by its id, while it is still the resident's own
+    /// and as it was placed. One the trader moved, resized or took over is theirs and stays.
+    async fn take_back(&mut self, policy: &mut Policy) {
+        let now = executor::now_ms();
+        self.rechecks.remove(TAKE_BACK_RECHECK);
+        self.placed_lately
+            .retain(|stop| now - stop.answered_at < PLACED_KEPT_MS);
+        let Some(off_at) = policy
+            .off_at
+            .filter(|_| !policy.state.auto_stop_setting_on(&self.account))
+        else {
+            return;
+        };
+        for mut stop in std::mem::take(&mut self.placed_lately) {
+            if stop.answered_at < off_at {
+                continue;
+            }
+            let Some(order) = self.placed_row(&stop) else {
+                // not listed yet, or gone: looked for until it is too old to matter
+                self.placed_lately.push(stop);
+                continue;
+            };
+            if !self.rests_as_placed(&policy.state, &stop, &order) {
+                continue;
+            }
+            if stop.retry_at > now {
+                self.recheck_take_back(stop.retry_at);
+                self.placed_lately.push(stop);
+                continue;
+            }
+            let cancel = Action::Cancel {
+                orders: vec![order.clone()],
+            };
+            match self.send(&mut policy.state, cancel).await {
+                SendResult::Done { .. } => self.tell_taken_back(&stop),
+                // the next round or answer decides: nothing was proven refused
+                SendResult::AccountChanged => self.placed_lately.push(stop),
+                SendResult::Failed { message, .. } => {
+                    crate::state::Log::warn(&format!(
+                        "{}: resident auto stop: a {} stop placed after Auto SL was turned off could not be cancelled: {message}",
+                        self.account, stop.symbol
+                    ));
+                    stop.retry_at = executor::now_ms() + stop.delay;
+                    stop.delay = (stop.delay * 2.0).min(TAKE_BACK_MAX_RETRY_MS);
+                    self.recheck_take_back(stop.retry_at);
+                    self.placed_lately.push(stop);
+                }
+            }
+        }
+    }
+
+    fn recheck_take_back(&mut self, at: f64) {
+        let due = self.rechecks.get(TAKE_BACK_RECHECK).copied();
+        let at = due.map_or(at, |due| due.min(at));
+        self.rechecks.insert(TAKE_BACK_RECHECK.to_owned(), at);
+    }
+
+    /// The working row of a stop the resident placed.
+    fn placed_row(&self, stop: &PlacedStop) -> Option<Rc<Order>> {
+        let confirmed = self.held().confirmed();
+        let is_it = |id: &str| {
+            if !stop.ids.is_empty() {
+                return stop.ids.contains(id);
+            }
+            confirmed.iter().any(|known| {
+                known.id == id && known.symbol == stop.symbol && known.at >= stop.answered_at
+            })
+        };
+        let store = self.port.store();
+        let mut rows = store.orders.iter();
+        rows.find(|row| row.status == engine::OrderStatus::Open && is_it(&row.id))
+            .map(|row| Rc::new(order_of(row)))
+    }
+
+    fn rests_as_placed(&self, state: &AutoStopState, stop: &PlacedStop, order: &Order) -> bool {
+        let tick = self
+            .port
+            .store()
+            .markets
+            .get(&stop.symbol)
+            .map_or(0.0, |market| market.precision.price);
+        let same_price = (order.price - stop.price).abs() <= tick / 2.0 + 1e-9 * stop.price.abs();
+        // a whole stop's row may show the position's size; a sized one's is compared in the unit it
+        // was sent in
+        let native = {
+            let store = self.port.store();
+            let row = store.orders.iter().find(|row| row.id == order.id);
+            row.map(|row| {
+                let extra = row.extra.as_ref();
+                extra
+                    .and_then(|extra| extra.remaining_native)
+                    .unwrap_or(row.remaining)
+            })
+        };
+        let same_size = stop.amount == 0.0
+            || native.is_some_and(|native| (native - stop.amount).abs() <= 1e-9 * stop.amount);
+        same_price
+            && same_size
+            && self
+                .owned_working_stops(state, &stop.symbol, guarded(stop.side))
+                .contains(&order.id)
+    }
+
+    fn tell_taken_back(&mut self, stop: &PlacedStop) {
+        let side = side_name(guarded(stop.side));
+        crate::state::Log::info(&format!(
+            "{}: resident auto stop: took back a {} {side} stop placed after Auto SL was turned off",
+            self.account, stop.symbol
+        ));
+        let told = json!({ "symbol": stop.symbol, "side": side, "price": stop.price });
+        self.taken_back.push((executor::now_ms(), told));
+        let over = self.taken_back.len().saturating_sub(MAX_TOLD_LATER);
+        self.taken_back.drain(..over);
+        self.tell_taken_back_to_pages();
+    }
+
+    /// The page words it. Kept a day for the next page when none is there.
+    fn tell_taken_back_to_pages(&mut self) {
+        let now = executor::now_ms();
+        self.taken_back.retain(|(at, _)| now - at < TOLD_LATER_MS);
+        if self.taken_back.is_empty() || !(self.held_live)().live {
+            return;
+        }
+        let stops: Vec<Value> = std::mem::take(&mut self.taken_back)
+            .into_iter()
+            .map(|(at, mut stop)| {
+                stop["at"] = json!(at);
+                stop
+            })
+            .collect();
+        (self.broadcast)(crate::envelope::msg(
+            &self.account,
+            "auto-stop-taken-back",
+            json!({ "autoStopTakenBack": stops }),
+        ));
     }
 
     /// The symbols whose stop was lost (`Unresolved::lost`), with when each may be looked for.
@@ -4138,6 +4329,22 @@ impl Resident {
             Action::PlaceStop { replaces, .. } => replaces.clone(),
             _ => None,
         };
+        // with none of its own resting there, which it would be taking the place of
+        let first = match &action {
+            Action::PlaceStop {
+                symbol,
+                side,
+                price,
+                amount,
+                ..
+            } if self
+                .owned_working_stops(state, symbol, guarded(engine_side(*side)))
+                .is_empty() =>
+            {
+                Some((symbol.clone(), engine_side(*side), *price, *amount))
+            }
+            _ => None,
+        };
         // an amend the venue performs as cancel and re-place answers with the replacement's id
         let amended = match &action {
             Action::Amend { order, .. } => Some((
@@ -4400,6 +4607,23 @@ impl Resident {
                 Some(ends) => self.unplaced.insert(side, ends),
                 None => self.unplaced.remove(&side),
             };
+        }
+        let placed = match &result {
+            SendResult::Done { ids } => Some(ids.iter().cloned().collect()),
+            _ if uncertain => Some(placed_ids.clone().unwrap_or_default()),
+            _ => None,
+        };
+        if let Some(((symbol, side, price, amount), ids)) = first.zip(placed) {
+            self.placed_lately.push(PlacedStop {
+                symbol,
+                side,
+                price,
+                amount,
+                ids,
+                answered_at: executor::now_ms(),
+                retry_at: 0.0,
+                delay: TAKE_BACK_RETRY_MS,
+            });
         }
         // a cancel too: the engine shows the stop as cancelling until a list leaves it out
         let ask = uncertain || matches!(result, SendResult::Done { .. });

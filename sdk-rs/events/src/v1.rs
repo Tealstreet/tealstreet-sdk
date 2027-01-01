@@ -2140,6 +2140,14 @@ pub enum HubFrame {
     /// Re-read the venue's fills for a window an abnormally ended epoch could
     /// not report (§10.4).
     Replay(LinkReplay),
+    /// The saved risk settings of these users changed, or of anyone with `all`: the box reads
+    /// the saved rows again. It says that they did, never what they are (TEAL-1054).
+    RiskSettings {
+        #[serde(default)]
+        owners: Vec<String>,
+        #[serde(default)]
+        all: bool,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -2358,6 +2366,11 @@ impl std::fmt::Debug for HubFrame {
                 .field("from_ms", &replay.from_ms)
                 .field("to_ms", &replay.to_ms)
                 .finish_non_exhaustive(),
+            Self::RiskSettings { owners, all } => f
+                .debug_struct("RiskSettings")
+                .field("count", &owners.len())
+                .field("all", all)
+                .finish(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -2538,6 +2551,13 @@ impl HubFrame {
                     replay.from_ms < replay.to_ms
                         && replay.to_ms - replay.from_ms <= MAX_REPLAY_WINDOW_MS,
                     Invalid::Bounds,
+                )
+            }
+            Self::RiskSettings { owners, .. } => {
+                check(owners.len() <= MAX_WRITERS, Invalid::Bounds)?;
+                check(
+                    owners.iter().all(|owner| valid_owner(owner)),
+                    Invalid::Owner,
                 )
             }
             Self::Unknown => Ok(()),

@@ -2554,6 +2554,7 @@ impl Session {
         {
             return;
         }
+        joined.account.running.note_page_risk(name);
         joined
             .account
             .deliver_risk_policy(policy.delivery(&joined.account.name));

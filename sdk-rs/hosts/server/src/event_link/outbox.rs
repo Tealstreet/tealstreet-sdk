@@ -246,6 +246,8 @@ pub struct Outbox {
     settled: tokio::sync::Notify,
     /// §10.4 replay windows the hub asked for, for the router.
     pub(crate) replays: super::replay::Requests,
+    /// Whose saved risk settings changed (TEAL-1054).
+    pub(crate) risk_settings: super::risk_settings::Changes,
 }
 
 impl Outbox {
@@ -257,6 +259,7 @@ impl Outbox {
             wake: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
             replays: Default::default(),
+            risk_settings: Default::default(),
         })
     }
 
@@ -637,6 +640,8 @@ impl Outbox {
     /// A new link resends everything unacked.
     pub fn reconnected(&self) {
         self.writers.reconnected();
+        // what changed while the link was down was told to nobody here
+        self.risk_settings.note(Vec::new(), true);
         let mut state = self.state.lock().unwrap();
         for queued in &mut state.queue.items {
             queued.sent = false;

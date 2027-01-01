@@ -27,6 +27,7 @@ mod interest;
 mod outbox;
 mod positions;
 pub(crate) mod replay;
+pub(crate) mod risk_settings;
 #[cfg(test)]
 mod tests;
 mod writers;
@@ -177,13 +178,15 @@ pub struct EventLink {
     task: tokio::task::JoinHandle<()>,
     /// Hands the hub's `replay` windows to residents (§10.4).
     replays: Option<tokio::task::JoinHandle<()>>,
+    /// Reads saved risk settings for residents (TEAL-1054).
+    risk_settings: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for EventLink {
     fn drop(&mut self) {
         self.task.abort();
-        if let Some(replays) = &self.replays {
-            replays.abort();
+        for task in self.replays.iter().chain(&self.risk_settings) {
+            task.abort();
         }
     }
 }
@@ -192,7 +195,19 @@ impl EventLink {
     /// Drains `outbox`, the registry's (`Registry::with_events`).
     pub fn start(config: Config, registry: Arc<Registry>, outbox: Arc<Outbox>) -> Self {
         let source = registry_source(registry.clone(), outbox.clone());
+        let reading = match risk_settings::Reader::new(&config) {
+            Ok(reader) => Some(tokio::spawn(risk_settings::run(
+                registry.clone(),
+                outbox.clone(),
+                reader,
+            ))),
+            Err(why) => {
+                Log::warn(&format!("saved risk settings cannot be read: {why}"));
+                None
+            }
+        };
         let mut link = Self::start_with(config, source, outbox.clone(), TICK);
+        link.risk_settings = reading;
         link.replays = Some(tokio::spawn(replay::route(registry, outbox)));
         link
     }
@@ -208,6 +223,7 @@ impl EventLink {
             outbox,
             task,
             replays: None,
+            risk_settings: None,
         }
     }
 
@@ -895,6 +911,7 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) 
         HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
         HubFrame::Pages { pages } => outbox.hear_pages(pages, received),
         HubFrame::Replay(replay) => outbox.replays.request(replay),
+        HubFrame::RiskSettings { owners, all } => outbox.risk_settings.note(owners, all),
         HubFrame::Unknown => {}
     }
     Change::default()
@@ -1022,7 +1039,7 @@ fn lease_custody(leases: &crate::router_lease::Users, owner: &str) -> Option<(u6
 /// (`Running::lease_current`), whether leases are enforced or only shadowed: a
 /// resident that outlived a fence or an owner-epoch change keeps a retired
 /// generation, so a newer grant never makes it current.
-fn delegated_resident(account: &Account) -> bool {
+pub(crate) fn delegated_resident(account: &Account) -> bool {
     account.signing_generation().is_multiple_of(2)
         && account.delegated().is_some()
         && account.handle.disposal_cause().is_none()

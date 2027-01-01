@@ -218,6 +218,7 @@ pub struct Running {
     automation_risk_policy: Mutex<Option<(u64, bool)>>,
     /// Cloned into each delivery on its way to the resident, which drops it once applied.
     risk_transit: Arc<()>,
+    saved_risk: Mutex<SavedRisk>,
     /// Holds the resident (DELEGATED) signer for one background write; None while the
     /// browser signs, so a COSIGNED browser is never asked to sign the referral code.
     resident_signer: OnceLock<ResidentSigner>,
@@ -227,6 +228,14 @@ pub struct Running {
     signing_generation: OnceLock<SigningGeneration>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
+}
+
+/// What the account knows of its user's saved risk settings beside what pages report (TEAL-1054).
+#[derive(Default)]
+struct SavedRisk {
+    label: Option<String>,
+    /// The last one read without a page and handed to the resident.
+    delivered: Option<crate::resident_auto_stop::Delivery>,
 }
 
 /// `AccountSigner::hold_resident` for one account, without keeping its signer alive.
@@ -264,6 +273,7 @@ impl Running {
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             automation_risk_policy: Mutex::new(None),
             risk_transit: Arc::new(()),
+            saved_risk: Mutex::default(),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
             signing_generation: OnceLock::new(),
@@ -285,6 +295,32 @@ impl Running {
     /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
     pub fn automation_risk_policy(&self) -> Option<(u64, bool)> {
         *self.automation_risk_policy.lock().unwrap()
+    }
+
+    /// A page reported on the account, which its settings call `label`. What was read without one
+    /// is delivered again afterwards, since the page's copy may be the older.
+    pub(crate) fn note_page_risk(&self, label: &str) {
+        let mut saved = self.saved_risk.lock().unwrap();
+        *saved = SavedRisk {
+            label: Some(label.to_owned()),
+            delivered: None,
+        };
+    }
+
+    /// The name the user's settings file the account under, once a page said it.
+    pub(crate) fn risk_label(&self) -> Option<String> {
+        self.saved_risk.lock().unwrap().label.clone()
+    }
+
+    /// Whether `delivery`, read without a page, is news: each one ends the resident's round, so the
+    /// same one read every minute is delivered once.
+    pub(crate) fn take_saved_risk(&self, delivery: &crate::resident_auto_stop::Delivery) -> bool {
+        let mut saved = self.saved_risk.lock().unwrap();
+        if saved.delivered.as_ref() == Some(delivery) {
+            return false;
+        }
+        saved.delivered = Some(delivery.clone());
+        true
     }
 
     pub(crate) fn risk_transit(&self) -> Arc<()> {
