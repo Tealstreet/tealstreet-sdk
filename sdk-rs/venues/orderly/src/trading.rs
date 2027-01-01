@@ -109,6 +109,8 @@ fn legs_named(stop: bool, take: bool) -> (&'static str, &'static str) {
         _ => ("stop", "stop"),
     }
 }
+/// How long an order or a change waits for the account's margin modes.
+const MODES_READ_MS: f64 = 5_000.0;
 struct Job {
     command: CommandId,
     steps: VecDeque<Step>,
@@ -139,6 +141,10 @@ pub struct Trading {
     /// A long placement that lets a queued command run between two of its orders.
     paused: Option<Job>,
     queue: VecDeque<Queued>,
+    /// Commands that wait for the account's margin modes, which they would have to guess.
+    unread: VecDeque<Queued>,
+    /// Ends that wait.
+    modes_timer: Option<safe_cex_engine::TimerId>,
     detached: Vec<(Waiting, HashSet<String>)>,
     /// O1 interim: a managed account delivery cannot complete a legacy trading
     /// command, so its reconcile runs from this zero-delay timer (O2 deletes it).
@@ -275,6 +281,79 @@ impl Orderly {
             .first()
             .and_then(|p| p.margin_type)
             .unwrap_or(self.selected_mode(cx, &opts.symbol)))
+    }
+    /// Whether `command` names a margin mode the account has not told us yet.
+    fn needs_modes(&self, cx: &Cx<'_, Pending>, command: &Command) -> bool {
+        match command {
+            Command::PlaceOrders { orders, .. } => orders.iter().any(|o| {
+                let closing = o.reduce_only == Some(true)
+                    || matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
+                // The one position an order closes names the mode itself.
+                let named = || {
+                    let side = if o.side == OrderSide::Buy {
+                        PositionSide::Short
+                    } else {
+                        PositionSide::Long
+                    };
+                    let held = (cx.store.positions().iter())
+                        .filter(|p| p.symbol == o.symbol && p.side == side && p.contracts > 0.0);
+                    held.count() == 1
+                };
+                self.mode_unread(&o.symbol) && !(closing && named())
+            }),
+            Command::SetLeverage { symbol, .. } | Command::FetchLeverage { symbol, .. } => {
+                self.mode_unread(symbol)
+            }
+            _ => false,
+        }
+    }
+    /// Reads the margin modes again and keeps the command until they are here.
+    fn await_modes(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId, command: Command) {
+        if self.trading.unread.len() >= 100 {
+            cx.fail(id, not_sent("Orderly trading queue is full"));
+            return;
+        }
+        let deadline = cx.command_deadline(id);
+        self.trading.unread.push_back(Queued { command, deadline });
+        if self.trading.modes_timer.is_none() {
+            self.trading.modes_timer = Some(cx.set_timer(MODES_READ_MS));
+            self.read_modes(cx);
+        }
+    }
+    pub(crate) fn modes_awaited(&self) -> bool {
+        !self.trading.unread.is_empty()
+    }
+    /// The read ended. The commands go on from the timer: none may end inside its delivery.
+    pub(crate) fn modes_answered(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(timer) = self.trading.modes_timer {
+            cx.clear_timer(timer);
+            self.trading.modes_timer = Some(cx.set_timer(0.0));
+        }
+    }
+    /// Sends what waited for the margin modes, and refuses what would still have to guess.
+    fn modes_settled(&mut self, cx: &mut Cx<'_, Pending>) {
+        let mut ready = VecDeque::new();
+        for queued in std::mem::take(&mut self.trading.unread) {
+            if !self.needs_modes(cx, &queued.command) {
+                ready.push_back(queued);
+                continue;
+            }
+            let text = match &queued.command {
+                Command::PlaceOrders { .. } => "The order wasn't sent. Please try again.",
+                Command::SetLeverage { .. } => "The change wasn't sent. Please try again.",
+                _ => "The leverage couldn't be read. Please try again.",
+            };
+            let id = trade_id(&queued.command).expect("a waiting trade");
+            let error = VenueError::new(text).kind(ErrorKind::VenueUnavailable);
+            Self::refuse(cx, id, error);
+        }
+        ready.append(&mut self.trading.queue);
+        self.trading.queue = ready;
+        match &self.trading.active {
+            None => self.trade_queued(cx),
+            Some(job) if job.ladder && self.trading.turn.is_some() => self.trade_next(cx),
+            Some(_) => {}
+        }
     }
     fn pair(
         &self,
@@ -1101,7 +1180,13 @@ impl Orderly {
             cx.fail(id, not_sent("Orderly private account is not ready"));
             return;
         }
+        if self.needs_modes(cx, &command) {
+            self.await_modes(cx, id, command);
+            return;
+        }
         if let Command::CancelSymbolOrders { symbol, .. } = &command {
+            // It also covers the orders that wait for their margin mode.
+            self.trading.queue.append(&mut self.trading.unread);
             let mut keep = VecDeque::new();
             for waiting in self.trading.queue.drain(..) {
                 let Queued {
@@ -2033,6 +2118,11 @@ impl Orderly {
             {
                 self.trade_next(cx);
             }
+            return true;
+        }
+        if self.trading.modes_timer == Some(timer) {
+            self.trading.modes_timer = None;
+            self.modes_settled(cx);
             return true;
         }
         if self.trading.deferred == Some(timer) {
