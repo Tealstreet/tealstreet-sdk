@@ -134,6 +134,16 @@ export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly stri
   phemex: ['api.phemex.com', 'testnet-api.phemex.com'],
 };
 
+/**
+ * Venues whose public REST host the public proxy does not carry but which answers any browser
+ * (`access-control-allow-origin`). Only an engine without a key reads them directly: an account
+ * with a key keeps its proxy, and a signed-out page has no token for the exchange proxy (TEAL-1483).
+ */
+export const KEYLESS_DIRECT_READ_HOSTS: Partial<Record<ExchangeName, readonly string[]>> = {
+  cryptocom: ['api.crypto.com'],
+  krakenspot: ['api.kraken.com'],
+};
+
 const hostOf = (url: string): string | undefined => {
   try {
     return new URL(url).host.toLowerCase();
@@ -146,4 +156,10 @@ const hostOf = (url: string): string | undefined => {
 export const readsViaPublicProxy = (exchange: ExchangeName, url: string): boolean => {
   const host = hostOf(url);
   return host !== undefined && (PUBLIC_PROXY_READ_HOSTS[exchange]?.includes(host) ?? false);
+};
+
+/** Whether an engine without a key reads `url` directly on `exchange`. */
+export const readsKeylessDirect = (exchange: ExchangeName, url: string): boolean => {
+  const host = hostOf(url);
+  return host !== undefined && (KEYLESS_DIRECT_READ_HOSTS[exchange]?.includes(host) ?? false);
 };

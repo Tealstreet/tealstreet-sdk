@@ -77,18 +77,58 @@ describe('a keyless public-data engine reads through the public CORS proxy, off 
     expect(request.url.startsWith(`${getPublicCorsProxy()}/`)).toBe(false);
   });
 
-  // /api/public_proxy is a host allowlist: Crypto.com and BloFin demo are not on it (403).
+  // /api/public_proxy is a host allowlist: BloFin demo is not on it (403). Crypto.com is not either, but it
+  // answers browsers, so it moved to the keyless direct test below (TEAL-1483).
   it('keeps a venue or host the public proxy refuses on the exchange proxy', async () => {
     const exchangeProxy = getPrivateProxyHost('asia');
-    for (const [exchange, url] of [
-      ['cryptocom', 'https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=BTCUSD-PERP'],
-      ['blofin', 'https://demo-trading-openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT'],
-    ] as const) {
-      const request = await sent(exchange, chartSource({ tealstreetTunnel: false }), 'GET', url);
-      expect(request.url, exchange).toBe(`${exchangeProxy}/${url}`);
-    }
+    const demo = 'https://demo-trading-openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT';
+    expect((await sent('blofin', chartSource({ tealstreetTunnel: false }), 'GET', demo)).url).toBe(
+      `${exchangeProxy}/${demo}`,
+    );
     const mainnet = 'https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT';
     expect((await sent('blofin', chartSource(), 'GET', mainnet)).url).toBe(`${getPublicCorsProxy()}/${mainnet}`);
+  });
+
+  // A signed-out page has no token for the exchange proxy, and the public proxy does not carry these hosts.
+  describe.each([
+    ['cryptocom', 'https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=BTCUSD-PERP'],
+    ['krakenspot', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=5'],
+  ] as const)('%s, which answers browsers', (exchange, url) => {
+    it('is read directly, without the proxy token, only while the engine has no key', async () => {
+      for (const tealstreetTunnel of [true, false]) {
+        const request = await sent(exchange, chartSource({ tealstreetTunnel }), 'GET', url);
+        expect(request.url).toBe(url);
+        expect(Object.keys(request.headers).some((name) => name.toLowerCase() === 'authorization')).toBe(false);
+      }
+      expect(mocks.token).not.toHaveBeenCalled();
+      const keyed = chartSource({ key: 'venue-key', secret: 'venue-secret', tealstreetTunnel: false });
+      expect((await sent(exchange, keyed, 'GET', url)).url).toBe(`${getPrivateProxyHost('asia')}/${url}`);
+    });
+
+    it('moves to the exchange proxy once the browser cannot reach it', async () => {
+      const urls: string[] = [];
+      const bind = vi.fn((packet: Parameters<Transport['request']>[0]) => ({
+        ready: () => true,
+        dispatch: async () => {
+          urls.push(packet.url);
+          if (packet.url === url) throw new TypeError('Failed to fetch');
+          return { status: 200, body: new Uint8Array() };
+        },
+      }));
+      const raw = { ...makeRaw(), prepareHttp: async () => ({ bind }) };
+      const routed = createEngineTransport(exchange, chartSource({ tealstreetTunnel: false }), raw);
+      const read = async (request: number) => {
+        const packet = { request, method: 'GET', url, headers: {} };
+        return (await routed.prepareHttp!({ ...packet, intent: 'public' })).bind(packet).dispatch();
+      };
+      try {
+        await expect(read(1)).rejects.toThrow(TypeError);
+        await read(2);
+        expect(urls).toEqual([url, `${getPrivateProxyHost('asia')}/${url}`]);
+      } finally {
+        routed.dispose?.();
+      }
+    });
   });
 
   // A tunnel-only account's chart source has no tunnel on MEXC or BingX (public data only), so

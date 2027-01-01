@@ -61,7 +61,13 @@ import { HyperliquidStartupFacts } from './hyperliquidStartupFacts';
 import { payloadSignedViaPublicProxy, refuseSignedPublicProxy } from './publicProxyGuard';
 import { getTransport } from './registry';
 import { proxyFleetForwards } from './tealstreet/proxyFleetAllowlist';
-import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './tealstreet/publicCorsAllowlist';
+import {
+  KEYLESS_DIRECT_READ_HOSTS,
+  PUBLIC_CORS_HOSTS,
+  PUBLIC_PROXY_READ_HOSTS,
+  readsKeylessDirect,
+  readsViaPublicProxy,
+} from './tealstreet/publicCorsAllowlist';
 import {
   isTealstreetProxyAuthFailureBody,
   proxyAuthorizationHeader,
@@ -1760,6 +1766,12 @@ export const createEngineTransport = (
         infoFacts,
       )
     : undefined;
+  const keylessOffDirect =
+    options.publicDataOnly === true &&
+    !options.key &&
+    !options.secret &&
+    !options.passphrase &&
+    (options.tealstreetProxy === true || tunnelFlagOn(exchange, options));
   // A keyless public-data engine (a mirror's chart source) on an opted-in venue holds no
   // credential, so its reads to allowlisted hosts leave through the public CORS proxy, off the
   // trading fleet's IPs, unless the account is plain direct; the signed-packet guard still
@@ -1767,12 +1779,26 @@ export const createEngineTransport = (
   const keylessPublicReads =
     publicCorsHttp !== undefined &&
     PUBLIC_PROXY_READ_HOSTS[exchange] !== undefined &&
-    options.publicDataOnly === true &&
-    !options.key &&
-    !options.secret &&
-    !options.passphrase &&
-    (options.tealstreetProxy === true || tunnelFlagOn(exchange, options)) &&
+    keylessOffDirect &&
     !DIRECT_PUBLIC_READS.has(exchange);
+  // The public proxy does not carry these hosts, but they answer browsers, so a keyless engine
+  // reads them as a plain direct account does, with that account's failover to the exchange proxy.
+  const keylessDirectOptions = { ...options, tealstreetProxy: false, tealstreetTunnel: false };
+  const keylessDirectHttp =
+    keylessOffDirect && KEYLESS_DIRECT_READ_HOSTS[exchange] !== undefined
+      ? httpTransport(
+          exchange,
+          keylessDirectOptions,
+          transport,
+          provider,
+          resolved(exchange, keylessDirectOptions, provider).restRouting,
+          undefined,
+          proxyAuthorization,
+          onTunnelProxyFallback,
+          onBybitPublicRateLimit,
+          infoFacts,
+        )
+      : undefined;
   const readOptions =
     SECONDARY_READ_KEYS_ENABLED && credentials?.hasSecondary
       ? { ...options, overrideProxyUrl: options.secondaryProxyUrl || provider.publicCorsProxy() }
@@ -1818,6 +1844,7 @@ export const createEngineTransport = (
       publicCorsHttp?.invalidateCatalogue();
       readHttp?.invalidateCatalogue();
       publicReadHttp?.invalidateCatalogue();
+      keylessDirectHttp?.invalidateCatalogue();
     },
     ...(DIRECT_PUBLIC_READS.has(exchange) ? { backgroundReadAdmission: directHttp.backgroundReadAdmission } : {}),
     httpMode: http.mode,
@@ -1854,13 +1881,15 @@ export const createEngineTransport = (
                   ? directHttp
                   : intent === 'public' && keylessPublicReads && readsViaPublicProxy(exchange, packet.url)
                     ? publicCorsHttp
-                    : intent === 'public' &&
-                      readHttp &&
-                      !['binance', 'binancepm', 'binanceinverse', 'asterdex'].includes(exchange)
-                    ? readHttp
-                    : intent === 'public' && publicReadHttp && isGet(packet.method) && publicReadEligible(exchange)
-                      ? publicReadHttp
-                      : http;
+                    : intent === 'public' && keylessDirectHttp && readsKeylessDirect(exchange, packet.url)
+                      ? keylessDirectHttp
+                      : intent === 'public' &&
+                          readHttp &&
+                          !['binance', 'binancepm', 'binanceinverse', 'asterdex'].includes(exchange)
+                        ? readHttp
+                        : intent === 'public' && publicReadHttp && isGet(packet.method) && publicReadEligible(exchange)
+                          ? publicReadHttp
+                          : http;
       if (!selected) throw new HttpPreparationError('unsupported');
       return selected.prepareHttp({ ...packet, route, intent });
     },
@@ -1881,12 +1910,15 @@ export const createEngineTransport = (
         ? readHttp.request(nativeRequest)
         : keylessPublicReads && readsViaPublicProxy(exchange, request.url)
           ? publicCorsHttp!.request(nativeRequest)
-          : http.request(nativeRequest);
+          : keylessDirectHttp && readsKeylessDirect(exchange, request.url)
+            ? keylessDirectHttp.request(nativeRequest)
+            : http.request(nativeRequest);
     },
     dispose: () => {
       http.dispose();
       readHttp?.dispose();
       publicReadHttp?.dispose();
+      keylessDirectHttp?.dispose();
       directHttp.dispose();
       publicCorsHttp?.dispose();
       transport.dispose?.();
