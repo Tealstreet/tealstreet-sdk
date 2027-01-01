@@ -1731,3 +1731,11 @@ fn a_placed_orders_first_execution_is_announced_even_without_its_last_quantity()
     assert!(!announced(999));
     assert!(!announced(1000), "never seen, and not placed here");
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "E-BTC-USDT", |_| None).is_not_done_unasked();
+}

@@ -806,3 +806,11 @@ fn a_cancel_by_symbol_leaves_out_an_order_already_cancelled_whose_row_is_back() 
     .unwrap();
     assert_eq!(v.sent, [42, 43]);
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = ready();
+    cancel_all_with_an_empty_list(&mut e, NOW, "ETH", |_| None).is_not_done_unasked();
+}

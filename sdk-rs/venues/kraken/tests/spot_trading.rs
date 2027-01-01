@@ -2403,3 +2403,11 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
     assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(refused.message, "This wasn’t sent because time ran out.");
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _, _) = ready(false);
+    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |_| None).is_not_done_unasked();
+}

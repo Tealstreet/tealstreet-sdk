@@ -6038,3 +6038,12 @@ fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
     assert_eq!(p(whole, "orderQtyRq"), None);
     assert_eq!(p(whole, "closeOnTrigger").as_deref(), Some("true"));
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, socket) = authenticated("OneWay");
+    ws_orders(&mut e, socket, vec![]);
+    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |_| None).is_not_done_unasked();
+}

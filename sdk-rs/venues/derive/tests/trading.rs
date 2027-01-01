@@ -1484,3 +1484,15 @@ fn an_id_that_forges_the_mark_or_leaves_it_no_room_is_not_sent() {
         (json!(full), false, Some(full.clone()))
     );
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "ETHUSDC", |r| {
+        let sweep = r.url.ends_with("/private/cancel_by_instrument");
+        sweep.then_some(r#"{"result":0}"#)
+    })
+    .is_not_done_unasked();
+}

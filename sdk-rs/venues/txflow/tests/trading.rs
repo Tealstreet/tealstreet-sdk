@@ -1536,3 +1536,13 @@ fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
         "{out:?}"
     );
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut e = engine();
+    e.store_mut().set_orders(vec![]);
+    let symbol = e.store().markets()[0].symbol.clone();
+    cancel_all_with_an_empty_list(&mut e, NOW, &symbol, |_| None).is_not_done_unasked();
+}

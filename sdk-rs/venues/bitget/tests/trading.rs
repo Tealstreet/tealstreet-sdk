@@ -2970,3 +2970,17 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
         assert_eq!(asks, kept, "after {wait} ms: {:?}", h.failures);
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    for (mut h, name) in [(Harness::classic(), "classic"), (uta(), "unified")] {
+        let run = cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSDT", |r| {
+            let sweep = r.url.ends_with("/cancel-symbol-order");
+            sweep.then_some(r#"{"code":"00000","data":{"list":[]}}"#)
+        });
+        println!("{name}");
+        run.is_not_done_unasked();
+    }
+}

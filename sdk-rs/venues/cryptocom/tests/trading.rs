@@ -766,3 +766,16 @@ fn unknown_middle_native_error_or_malformed_ack_stops_after_accepted_prefix() {
         );
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.load();
+    cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
+        let sweep = r.url.ends_with("private/cancel-all-orders");
+        sweep.then_some(r#"{"code":0}"#)
+    })
+    .is_not_done_unasked();
+}

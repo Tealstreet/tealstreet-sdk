@@ -1272,3 +1272,98 @@ pub fn balances_are_read_again_after_a_reconnect<V: Venue>(
     }
     panic!("the venue never read its balances again");
 }
+
+/// How a cancel-all of a coin ended, and every request that left before it did.
+pub struct CancelAllRun {
+    pub asked: Vec<HttpRequest>,
+    pub ended: Option<Result<String, crate::VenueError>>,
+}
+
+impl CancelAllRun {
+    /// It may not end well while nobody asked the exchange what is open: a read is not answered here.
+    pub fn is_not_done_unasked(&self) {
+        let asked: Vec<_> = self.asked.iter().map(|r| r.url.as_str()).collect();
+        assert!(
+            !matches!(self.ended, Some(Ok(_))),
+            "done, though an order the list lacks may be open: {asked:?}"
+        );
+    }
+}
+
+/// Cancels all of `symbol` while the engine's own list, loaded, shows no order at all. `answer`
+/// answers what leaves; `None` leaves that request open.
+pub fn cancel_all_with_an_empty_list<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    symbol: &str,
+    answer: impl Fn(&HttpRequest) -> Option<&'static str>,
+) -> CancelAllRun {
+    const COMMAND: crate::CommandId = 90_001;
+    let known: Vec<String> = engine
+        .store()
+        .orders()
+        .iter()
+        .map(|o| o.id.clone())
+        .collect();
+    engine.store_mut().set_orders(Vec::new());
+    let known: Vec<&str> = known.iter().map(String::as_str).collect();
+    engine.store_mut().forget_lost_orders(&known);
+    assert!(engine.store().loaded().orders, "the list must be loaded");
+    assert!(engine.store().market(symbol).is_some(), "unknown {symbol}");
+    drop(prepared_actions(engine, now));
+    let command = crate::Command::CancelSymbolOrders {
+        command: COMMAND,
+        symbol: symbol.into(),
+    };
+    engine.handle(now, Event::Command(command));
+    let mut run = CancelAllRun {
+        asked: Vec::new(),
+        ended: None,
+    };
+    let (mut at, mut timers) = (now, Vec::new());
+    for _ in 0..200 {
+        let actions = prepared_actions(engine, at);
+        let idle = actions.is_empty();
+        for action in actions {
+            match action {
+                Action::Http(request) => {
+                    if let Some(body) = answer(&request) {
+                        let response = crate::Response {
+                            status: 200,
+                            headers: "",
+                            body,
+                        };
+                        let request = request.id;
+                        engine.handle(at, Event::HttpResponse { request, response });
+                    }
+                    run.asked.push(request);
+                }
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(id, _)| *id != timer),
+                Action::Notice(crate::Notice::CommandDone { command, result })
+                    if command == COMMAND =>
+                {
+                    run.ended = Some(Ok(result));
+                }
+                Action::Notice(crate::Notice::CommandFailed { command, error })
+                    if command == COMMAND =>
+                {
+                    run.ended = Some(Err(error));
+                }
+                _ => {}
+            }
+        }
+        if run.ended.is_some() {
+            break;
+        }
+        if idle {
+            timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let Some((timer, due)) = timers.pop_if(|(_, due)| *due <= now + 3_000.) else {
+                break;
+            };
+            at = at.max(due);
+            engine.handle(at, Event::TimerFired { timer });
+        }
+    }
+    run
+}

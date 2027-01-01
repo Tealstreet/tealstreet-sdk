@@ -5410,3 +5410,15 @@ fn a_refused_put_back_is_told_once_as_no_stop_whatever_its_reads_show() {
     );
     assert_eq!(order_posts(&h), 0);
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = private();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "BTC-USD-PERP", |r| {
+        let sweep = r.method == Method::Delete;
+        sweep.then_some(r#"{"message":"cancel requests queued"}"#)
+    })
+    .is_not_done_unasked();
+}

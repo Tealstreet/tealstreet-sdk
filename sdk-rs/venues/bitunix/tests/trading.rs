@@ -3436,3 +3436,15 @@ fn a_leg_of_an_entry_already_gone_is_not_reported_removed() {
         );
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = startup();
+    cancel_all_with_an_empty_list(&mut e, 1., "BTCUSDT", |r| {
+        let sweep = r.url.ends_with("/cancel_all_orders");
+        sweep.then_some(r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#)
+    })
+    .is_not_done_unasked();
+}
