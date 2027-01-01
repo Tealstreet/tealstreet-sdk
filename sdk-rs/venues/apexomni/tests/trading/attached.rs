@@ -59,7 +59,7 @@ fn only_the_stop_or_the_take_profit_cancels_nothing_and_names_what_would_go() {
                 "Nothing was cancelled",
                 order,
                 "and cancelling one",
-                "cancels both",
+                "cancels all of them",
             ],
         ),
         (
@@ -70,6 +70,16 @@ fn only_the_stop_or_the_take_profit_cancels_nothing_and_names_what_would_go() {
                 order,
                 "4 BTC of it has filled",
                 "would get no new stop",
+            ],
+        ),
+        (
+            &[TAKE][..],
+            4.0,
+            [
+                "was not cancelled",
+                order,
+                "4 BTC of it has filled",
+                "would get a stop of its own first",
             ],
         ),
     ] {
@@ -83,7 +93,9 @@ fn only_the_stop_or_the_take_profit_cancels_nothing_and_names_what_would_go() {
         assert_eq!(error.message.contains("has filled"), filled > 0.0);
         assert_eq!(error.outcome, Some(Outcome::NotSent));
         assert_eq!(error.kind, Some(ErrorKind::Unsupported));
-        assert!(e.store().order("parent").is_some());
+        for id in ["parent", STOP, TAKE] {
+            assert!(e.store().order(id).is_some(), "{id}");
+        }
     }
 }
 
@@ -97,6 +109,24 @@ fn a_leg_among_other_orders_keeps_them_all() {
             .message
             .starts_with("Nothing was cancelled.")
     );
+}
+
+/// "Cancel anyway" would end every one of them, so every one is named.
+#[test]
+fn legs_of_two_orders_name_both() {
+    let mut e = waiting(0.0);
+    let mut second = e.store().order("parent").unwrap().clone();
+    (second.id, second.price) = ("second".into(), 59000.0);
+    e.store_mut().upsert_order(second);
+    let out = cancel(&mut e, &[STOP, "second__stop_loss"], false);
+    assert!(sent(&out).is_empty());
+    let message = failure_of(&out).message;
+    for text in [
+        "buy order at 60000",
+        "The same goes for your BTCUSDT buy order at 59000",
+    ] {
+        assert!(message.contains(text), "{message}");
+    }
 }
 
 #[test]
@@ -132,6 +162,9 @@ fn cancel_anyway_ends_the_order_and_says_so() {
             told,
             "{warning}"
         );
+        for id in ["parent", STOP, TAKE] {
+            assert!(e.store().order(id).is_none(), "{id}");
+        }
     }
 }
 

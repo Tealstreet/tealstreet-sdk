@@ -365,6 +365,7 @@ impl ApexOmni {
         let (mut plain, mut entries) = (vec![], vec![]);
         for id in named.iter().map(|id| parent_id(id)) {
             if unique.insert(id) {
+                let without_stop = without_stop && attached::gives_up_stop(id, named);
                 if without_stop || named.contains(&format!("{id}__stop_loss")) {
                     self.trading.memory.settle(id);
                 }
@@ -572,6 +573,7 @@ impl ApexOmni {
         placed: Option<String>,
     ) {
         if let Some(id) = call.cancels() {
+            self.tell_also_ended(cx, std::slice::from_ref(id));
             self.note_cancel(cx, std::slice::from_ref(id));
         }
         let Some(mut job) = self.trading.active.take() else {
