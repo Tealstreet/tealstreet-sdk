@@ -14545,6 +14545,7 @@ mod streaming_tests {
         );
         let (mut reads, mut together, mut ends, mut shown) = (0, 0, Vec::new(), false);
         let (mut closed, mut timers) = (false, Vec::<(TimerId, f64)>::new());
+        let mut found = false;
         for step in 0..1_000 {
             let now = f64::from(step) * 10.;
             while let Some(at) = timers.iter().position(|(_, at)| *at <= now) {
@@ -14611,9 +14612,12 @@ mod streaming_tests {
             }
             together = together.max(lists.len());
             let sent = std::mem::take(&mut engine.venue.commands);
+            found |= (sent.iter()).any(|own| {
+                matches!(own, Command::CancelOrders { command: 115, ids } if ids == &["late"])
+            });
             cancels.extend(sent.iter().filter_map(Command::completion_id));
         }
-        assert!(closed);
+        assert!(closed && found == shown, "the late order was not cancelled");
         (reads, together, ends)
     }
 
@@ -14628,7 +14632,7 @@ mod streaming_tests {
         let done = (ends.iter()).filter(|(id, how)| *id > 100 && how == "done");
         assert_eq!((done.count(), ends.len()), (19, 21), "{ends:?}");
         assert!(engine.store.order("late").is_some());
-        assert_eq!((reads, together), (3, 1));
+        assert_eq!((reads, together), (2, 1));
     }
 
     /// Where each coin has a list of its own, only a few are read at once.
