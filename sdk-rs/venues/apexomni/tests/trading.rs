@@ -1,4 +1,6 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+#[path = "trading/attached.rs"]
+mod attached;
 #[path = "trading/filled_part_stop.rs"]
 mod filled_part_stop;
 mod support;
@@ -555,13 +557,14 @@ fn a_leverage_change_answered_with_only_time_cost_is_done() {
     assert!(done(&out, 9), "{out:?}");
 }
 
-/// Legacy cancels an attached TP/SL by its parent's id; the venue answers an empty body.
+/// The venue answers the cancel of an order with an attached TP/SL with an empty body. Naming only the leg now needs
+/// the trader's "cancel anyway" (TEAL-1548, `trading/attached.rs`).
 #[test]
 fn a_tpsl_cancel_answered_with_an_empty_body_is_done() {
     let mut e = ready();
     e.handle(
         NOW + 10.0,
-        Event::Command(Command::CancelOrders {
+        Event::Command(Command::CancelOrdersWithoutStop {
             command: 7,
             ids: vec!["abc__stop_loss".into()],
         }),

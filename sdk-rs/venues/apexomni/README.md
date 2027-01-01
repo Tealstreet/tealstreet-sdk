@@ -217,6 +217,15 @@ every host shows to the user. `setting.caution` reaches only the log.
 `/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a
 new socket's first frame, every row of it read, ends one it does not list.
 
+## Cancelling only the stop of a waiting order (TEAL-1548)
+
+ApeX keeps the stop loss and take profit of a waiting order on that order. We show them as `<order>__stop_loss` and
+`<order>__take_profit`, and ApeX's only cancel ends all three (live 2027-01-01). A cancel that names a leg but not its order
+is therefore refused NotSent with `CANCEL_LINKED` and names the order, its other leg and what of it has filled
+(`src/trading/attached.rs`). With several orders named, none is cancelled. The trader's "cancel anyway"
+(`CancelOrdersWithoutStop`) sends it, and a warning then names the order that ended. Naming the order itself, alone or with
+its legs, works as before.
+
 ## A stop for the filled part (TEAL-1431)
 
 A stop attached to an ApeX order works only once the whole order has filled. Until then the filled part gets a separate
