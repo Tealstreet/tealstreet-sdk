@@ -8499,23 +8499,25 @@ impl<V: Venue> Engine<V> {
     /// Asks for the exchange's own order list that a cancel-all waits for. False when none does.
     #[cfg(feature = "cancel-split")]
     fn ask_cancel_all_list(&mut self, now: f64) -> bool {
-        use crate::cancel_split::Look;
+        let apart = self.venue.refreshes_orders() && !self.venue.refreshes_account_orders();
         let core = &mut self.io.core;
-        let Some(symbol) = core.cancel_splits.owes_list(&core.order_locks) else {
-            return false;
-        };
+        let (splits, locks) = (&mut core.cancel_splits, &mut core.order_locks);
+        let new = splits.note_owed(now, locks);
+        let symbols = splits.lists_to_ask(now, locks, apart);
+        if symbols.is_empty() {
+            if new {
+                self.reconcile_uncertain(now);
+            }
+            return new;
+        }
         // A page reads through its source, and only one with read covers says when it read.
-        let look = if !core.frame_fed || self.source_read_covers {
-            let until = now + crate::cancel_split::LIST_WAIT_MS;
-            Look::Asked(core.order_locks.advance(), until)
-        } else {
-            Look::Missed
-        };
-        (core.cancel_splits).asked_list(&symbol, look, now, &core.order_locks);
-        if !matches!(look, Look::Asked(..)) {
+        let asks = !core.frame_fed || self.source_read_covers;
+        let at = asks.then(|| locks.advance());
+        splits.asked_lists(&symbols, at, now, core.frame_fed, locks);
+        if !asks {
             return true;
         }
-        let scope = (!symbol.is_empty()).then(|| vec![symbol]);
+        let scope = (!symbols.iter().any(String::is_empty)).then_some(symbols);
         if core.frame_fed {
             core.ask_source_orders(scope, "A cancel of every order asks what is still open");
         } else {
@@ -8552,20 +8554,8 @@ impl<V: Venue> Engine<V> {
             let splits = &mut self.io.core.cancel_splits;
             splits.expire_lists(now);
             let slow = splits.slow_lists(now);
-            let paged = self.io.core.frame_fed;
-            let splits = &mut self.io.core.cancel_splits;
-            for symbol in splits.lists_again(now, paged) {
-                let scope = (!symbol.is_empty()).then(|| vec![symbol]);
-                match self.io.core.frame_fed {
-                    true => (self.io.core).ask_source_orders(
-                        scope,
-                        "A cancel of every order asks again what is open",
-                    ),
-                    false => self.io.queue_reconcile(scope, now),
-                }
-            }
-            let splits = &self.io.core.cancel_splits;
-            let due = splits.lists_due();
+            splits.lists_again(now);
+            let due = splits.lists_due(now);
             for symbol in slow {
                 Cx {
                     now,
@@ -12503,6 +12493,8 @@ mod streaming_tests {
         /// Its list misses something it knows to be there.
         #[cfg_attr(not(feature = "order-locks"), allow(dead_code))]
         short: bool,
+        /// One list shows the whole account; `Some(false)`: each coin has its own.
+        whole: Option<bool>,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12529,15 +12521,25 @@ mod streaming_tests {
             cx: &mut Cx<'_, Self::Pending>,
             symbols: Option<&[String]>,
         ) {
-            if self.needs_list {
+            let coins = match (self.whole, symbols) {
+                (None | Some(false), Some(coins)) => coins,
+                _ => &[String::new()],
+            };
+            for coin in coins.iter().filter(|_| self.needs_list) {
                 cx.request(
                     Method::Get,
                     "https://example.test/orders".into(),
                     Vec::new(),
                     None,
-                    vec![format!("reconcile:{}", symbols.map_or("", |own| &own[0]))],
+                    vec![format!("reconcile:{coin}")],
                 );
             }
+        }
+        fn refreshes_orders(&self) -> bool {
+            self.whole.is_some()
+        }
+        fn refreshes_account_orders(&self) -> bool {
+            self.whole == Some(true)
         }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
@@ -12658,7 +12660,7 @@ mod streaming_tests {
                 if self.short {
                     _cx.orders_list_lacks_only(&[symbol.to_owned()]);
                 }
-                _cx.orders_reconciled((!symbol.is_empty()).then_some(symbol));
+                _cx.orders_reconciled(Some(symbol).filter(|own| !own.is_empty()));
                 return;
             }
             self.rows = pending;
@@ -14592,6 +14594,163 @@ mod streaming_tests {
         }
     }
 
+    /// Cancels all orders of 20 coins at once. The venue answers one coin each 50 ms and a list after
+    /// 100 ms; a list asked for after `late` also shows one more order. Returns the reads, the most that
+    /// waited together, and how each cancel ended.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_twenty_coins(
+        engine: &mut Engine<StreamVenue>,
+        late: f64,
+    ) -> (usize, usize, Vec<(CommandId, String)>) {
+        const COINS: u32 = 20;
+        let coin = |n: u32| if n == 0 { "A".into() } else { format!("C{n}") };
+        let row = |id: String, symbol: String| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "status": "open", "symbol": symbol, "type": "limit", "side": "buy",
+                "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false, "lastUpdate": 0
+            }))
+            .unwrap()
+        };
+        let rows = (0..COINS).map(|n| row(n.to_string(), coin(n))).collect();
+        engine.store.set_orders(rows);
+        engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
+        for n in 0..COINS {
+            let (command, symbol) = (100 + n, coin(n));
+            engine.handle(
+                0.,
+                Event::Command(Command::CancelSymbolOrders { command, symbol }),
+            );
+        }
+        let (mut cancels, mut lists) = (
+            std::collections::VecDeque::new(),
+            Vec::<(f64, f64, RequestId)>::new(),
+        );
+        let (mut reads, mut together, mut ends, mut shown) = (0, 0, Vec::new(), false);
+        let (mut closed, mut timers) = (false, Vec::<(TimerId, f64)>::new());
+        let mut found = false;
+        for step in 0..1_000 {
+            let now = f64::from(step) * 10.;
+            while let Some(at) = timers.iter().position(|(_, at)| *at <= now) {
+                let (timer, _) = timers.swap_remove(at);
+                engine.handle(now, Event::TimerFired { timer });
+            }
+            if step % 5 == 4
+                && let Some(command) = cancels.pop_front()
+            {
+                let (socket, text) = (SocketId(1), format!("complete:{command}:ok"));
+                engine.handle(
+                    now,
+                    Event::WsMessage {
+                        socket,
+                        text: &text,
+                    },
+                );
+            }
+            while let Some(at) = lists.iter().position(|(_, due, _)| *due <= now) {
+                let (asked, _, request) = lists.remove(at);
+                if asked >= late && !shown {
+                    shown = true;
+                    engine.store.upsert_order(row("late".into(), coin(15)));
+                }
+                let (status, headers, body) = (200, "", "[]");
+                let response = Response {
+                    status,
+                    headers,
+                    body,
+                };
+                engine.handle(now, Event::HttpResponse { request, response });
+            }
+            // A close pressed while a list is on its way leaves at once.
+            if !closed && !lists.is_empty() {
+                closed = true;
+                let close =
+                    r#"{"symbol":"A","type":"market","side":"sell","amount":1,"reduceOnly":true}"#;
+                let orders = vec![serde_json::from_str(close).unwrap()];
+                engine.handle(
+                    now,
+                    Event::Command(Command::PlaceOrders { command: 9, orders }),
+                );
+                let _ = engine.has_actions();
+                let close = |own: &Command| own.completion_id() == Some(9);
+                assert!(engine.venue.commands.iter().any(close), "the close waited");
+            }
+            let _ = engine.has_actions();
+            for action in engine.drain_actions().collect::<Vec<_>>() {
+                match action {
+                    Action::Http(request) => {
+                        reads += 1;
+                        lists.push((now, now + 100., request.id));
+                    }
+                    Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                    Action::ClearTimer { timer } => timers.retain(|(own, _)| *own != timer),
+                    Action::Notice(Notice::CommandDone { command, .. }) => {
+                        ends.push((command, "done".into()));
+                    }
+                    Action::Notice(Notice::CommandFailed { command, error }) => {
+                        ends.push((command, error.message));
+                    }
+                    _ => {}
+                }
+            }
+            together = together.max(lists.len());
+            let sent = std::mem::take(&mut engine.venue.commands);
+            found |= (sent.iter()).any(|own| {
+                matches!(own, Command::CancelOrders { command: 115, ids } if ids == &["late"])
+            });
+            cancels.extend(sent.iter().filter_map(Command::completion_id));
+        }
+        assert!(closed && found == shown, "the late order was not cancelled");
+        (reads, together, ends)
+    }
+
+    /// The coins of one cancel-all share their lists, and an order that arrived late is still found.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn twenty_coins_share_the_lists_of_the_account() {
+        let mut engine = with_orders(&[]);
+        engine.venue.whole = Some(true);
+        let (reads, together, ends) = cancel_twenty_coins(&mut engine, 500.);
+        // A, coin 100, has the close beside its cancel, whose answer names no order.
+        let done = (ends.iter()).filter(|(id, how)| *id > 100 && how == "done");
+        assert_eq!((done.count(), ends.len()), (19, 21), "{ends:?}");
+        assert!(engine.store.order("late").is_some());
+        assert_eq!((reads, together), (2, 1));
+    }
+
+    /// Where each coin has a list of its own, only a few are read at once.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn twenty_coins_read_their_own_lists_a_few_at_a_time() {
+        let mut engine = with_orders(&[]);
+        engine.venue.whole = Some(false);
+        let (reads, together, ends) = cancel_twenty_coins(&mut engine, 500.);
+        // A, coin 100, has the close beside its cancel, whose answer names no order.
+        let done = (ends.iter()).filter(|(id, how)| *id > 100 && how == "done");
+        assert_eq!((done.count(), ends.len()), (19, 21), "{ends:?}");
+        assert_eq!((reads, together), (21, crate::cancel_split::LISTS_AT_ONCE));
+    }
+
+    /// A list that is never whole is read a few times, each time later, and then it is not confirmed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_list_that_is_never_whole_is_read_only_a_few_times() {
+        let mut engine = with_orders(&[]);
+        engine.venue.whole = Some(true);
+        engine.venue.short = true;
+        let (reads, together, ends) = cancel_twenty_coins(&mut engine, f64::INFINITY);
+        assert!(
+            ends.iter().all(|(id, how)| *id < 100 || how != "done"),
+            "{ends:?}"
+        );
+        assert_eq!(ends.iter().filter(|(id, _)| *id >= 100).count(), 20);
+        let most = usize::from(crate::cancel_split::MAX_READS);
+        assert!(
+            reads <= most && together == 1,
+            "{reads} reads, {together} at once"
+        );
+    }
+
     /// TEAL-1469: whole lists without an order prove that it has ended only a minute after it was
     /// accepted, or sent without an answer. Until then a second press isn't done either.
     #[cfg(feature = "cancel-split")]
@@ -16329,6 +16488,7 @@ mod streaming_tests {
             names_accepted: false,
             needs_list: false,
             short: false,
+            whole: None,
             full: false,
             commands: Vec::new(),
         });
@@ -16374,6 +16534,7 @@ mod streaming_tests {
             names_accepted: false,
             needs_list: false,
             short: false,
+            whole: None,
             full: false,
             commands: Vec::new(),
         })

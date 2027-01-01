@@ -103,6 +103,8 @@ const venue = (
 ) => {
   const requests: string[] = [];
   let closes = 0;
+  // Once the coin's orders are cancelled, the exchange lists none: a nuke looks at that list last.
+  let cancelled = false;
   // A market close flattens the account: Nuke reads flat back from the stream before it reports.
   const flatten: Array<() => void> = [];
   const transport: Transport = {
@@ -125,6 +127,9 @@ const venue = (
         closes += 1;
         if (!streamDelayed) setTimeout(() => flatten.forEach((send) => send()), 0);
       }
+      cancelled ||= method === 'DELETE' && name === 'allOpenOrders';
+      if (cancelled && name === 'openOrders')
+        return { status: 200, headers: '', body: new TextEncoder().encode('[]') };
       if (name === 'positionRisk' && closes > 0) {
         const { status, body } = positionRead?.(closes) ?? { status: 200, body: positionRisk('0') };
         return { status, headers: '', body: new TextEncoder().encode(body) };

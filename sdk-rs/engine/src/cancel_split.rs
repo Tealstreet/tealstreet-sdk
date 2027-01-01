@@ -420,6 +420,10 @@ struct Sweep {
     held: Vec<(String, crate::model::PositionSide, f64)>,
     /// How often it asked for the exchange's list.
     looks: u8,
+    /// The same with each repeat of a list that was not whole.
+    reads: u8,
+    /// Since when it waits for the list it is owed.
+    owed_at: Option<f64>,
     /// When the user is told that it still looks, once.
     say_at: Option<f64>,
     /// When the list is asked for again: the last one was not whole, or a page's source said nothing.
@@ -434,6 +438,8 @@ pub(crate) enum Look {
     /// The exchange's own request reaches every order.
     Never,
     Owed,
+    /// The last one was not whole, so it is owed once more.
+    Again,
     /// Asked for in this epoch, and waited for until then.
     Asked(u64, f64),
     /// It came whole.
@@ -448,8 +454,15 @@ pub(crate) const LIST_WAIT_MS: f64 = 5_000.;
 pub(crate) const SAY_AFTER_MS: f64 = 1_000.;
 /// How long an accepted order can be missing from a complete list and still be open (TEAL-1469).
 pub(crate) const LAND_MS: f64 = 60_000.;
-/// An exchange's list may still show an order for a moment after its cancel: it is read again.
+/// An exchange's list may still show an order for a moment after its cancel: it is read again, after
+/// twice as long each time.
 pub(crate) const AGAIN_AFTER_MS: f64 = 500.;
+/// How long a list waits for the cancels of other coins that are still being answered, to serve them too.
+pub(crate) const GATHER_MS: f64 = 1_000.;
+/// The most reads one cancel-all of a coin may take; then it is not confirmed.
+pub(crate) const MAX_READS: u8 = 6;
+/// The most coins asked for at once where the exchange only lists one coin at a time.
+pub(crate) const LISTS_AT_ONCE: usize = 4;
 /// Each look follows cancels that the one before called for; the last finds nothing new.
 const LOOKS: u8 = 3;
 
@@ -1007,7 +1020,8 @@ impl Splits {
             || self
                 .sweeps
                 .iter()
-                .any(|own| own.due(locks) || self.may_look(own, locks))
+                .any(|own| own.due(locks) || own.owed_at.is_none() && self.may_look(own, locks))
+            || !self.lists_to_ask(self.now, locks, false).is_empty()
     }
 
     /// Whether `own` may have the exchange's list read now. The cancel of what is left on the account
@@ -1077,24 +1091,75 @@ impl Splits {
         self.sweeps.iter().any(|own| own.looks > 0)
     }
 
-    /// The symbol (empty: the account) whose list a cancel-all waits for and nobody asked for yet.
-    pub(crate) fn owes_list(&self, locks: &OrderLocks) -> Option<String> {
-        let own = self.sweeps.iter().find(|own| self.may_look(own, locks))?;
-        Some(own.symbol.clone())
+    /// Notes which cancel-alls are owed a list since now. False when none is new.
+    pub(crate) fn note_owed(&mut self, now: f64, locks: &OrderLocks) -> bool {
+        let new = self.looking(locks, |own| own.owed_at.is_none());
+        for own in (self.sweeps.iter_mut()).filter(|own| new.contains(&own.command)) {
+            own.owed_at = Some(now);
+            if own.looks == 0 {
+                own.say_at = Some(now + SAY_AFTER_MS);
+            }
+        }
+        !new.is_empty()
     }
 
-    /// The list on `symbol` was asked for, or why it was not.
-    pub(crate) fn asked_list(&mut self, symbol: &str, look: Look, now: f64, locks: &OrderLocks) {
-        let owed = |own: &&Sweep| own.symbol == symbol && self.may_look(own, locks);
-        let owed: Vec<CommandId> = (self.sweeps.iter().filter(owed))
+    /// The cancel-alls that may have a list read now, those of them that are `so`.
+    fn looking(&self, locks: &OrderLocks, so: impl Fn(&Sweep) -> bool) -> Vec<CommandId> {
+        (self.sweeps.iter())
+            .filter(|own| self.may_look(own, locks) && so(own))
             .map(|own| own.command)
-            .collect();
+            .collect()
+    }
+
+    /// The symbols (empty: the account) whose list is asked for now, with one read for all of them.
+    /// Nobody asks while a list is on its way: it was asked for too early for who waits now.
+    pub(crate) fn lists_to_ask(&self, now: f64, locks: &OrderLocks, apart: bool) -> Vec<String> {
+        let mut symbols = Vec::new();
+        let mut first = f64::INFINITY;
+        for own in self.sweeps.iter().filter(|own| self.may_look(own, locks)) {
+            first = first.min(own.owed_at.unwrap_or(now));
+            if !symbols.contains(&own.symbol) {
+                symbols.push(own.symbol.clone());
+            }
+        }
+        let gathers =
+            now < first + GATHER_MS && self.sweeps.iter().any(|own| own.will_owe_list(locks));
+        if gathers || self.reads_list() {
+            return Vec::new();
+        }
+        if apart {
+            symbols.truncate(LISTS_AT_ONCE);
+        }
+        symbols
+    }
+
+    fn reads_list(&self) -> bool {
+        let reads = |own: &Sweep| matches!(own.look, Look::Asked(..));
+        self.sweeps.iter().any(reads)
+    }
+
+    /// The list on `symbols` was asked for in epoch `at`; `None`: nobody here can ask. A page hears of
+    /// whole lists only, so there `repeats` keeps asking.
+    pub(crate) fn asked_lists(
+        &mut self,
+        symbols: &[String],
+        at: Option<u64>,
+        now: f64,
+        repeats: bool,
+        locks: &OrderLocks,
+    ) {
+        let owed = self.looking(locks, |own| symbols.contains(&own.symbol));
         for own in (self.sweeps.iter_mut()).filter(|own| owed.contains(&own.command)) {
-            own.looks += 1;
-            own.look = look;
+            own.looks += u8::from(own.look == Look::Owed);
             own.again_at = None;
-            if own.looks == 1 {
-                own.say_at = Some(now + SAY_AFTER_MS);
+            let until = own.owed_at.unwrap_or(now) + LIST_WAIT_MS;
+            own.look = match at {
+                Some(at) if own.reads < MAX_READS => Look::Asked(at, until),
+                _ => Look::Missed,
+            };
+            own.reads = own.reads.saturating_add(1);
+            if repeats {
+                own.again_at = Some(now + 2. * own.gap());
             }
         }
     }
@@ -1112,40 +1177,42 @@ impl Splits {
     pub(crate) fn lists_read(&mut self, at: u64, now: f64, whole: impl Fn(&str) -> bool) {
         let asked = |own: &&mut Sweep| matches!(own.look, Look::Asked(since, _) if since <= at);
         for own in self.sweeps.iter_mut().filter(asked) {
-            match whole(&own.symbol) {
-                true => own.look = Look::Seen,
-                false => own.again_at = own.again_at.or(Some(now + AGAIN_AFTER_MS)),
+            if whole(&own.symbol) {
+                own.look = Look::Seen;
+                own.owed_at = None;
+            } else if own.again_at.is_none() {
+                own.again_at = Some(now + own.gap());
             }
         }
     }
 
-    /// The symbols (empty: the account) whose list is due to be asked for again. A page hears of whole
-    /// lists only, so there `repeats` keeps asking.
-    pub(crate) fn lists_again(&mut self, now: f64, repeats: bool) -> Vec<String> {
-        let mut due = Vec::new();
+    /// Notes the lists that are due to be asked for again.
+    pub(crate) fn lists_again(&mut self, now: f64) {
         for own in &mut self.sweeps {
-            if !matches!(own.look, Look::Asked(..)) {
-                continue;
-            }
-            if own.again_at.take_if(|at| *at <= now).is_some() {
-                due.push(own.symbol.clone());
-            }
-            if repeats && own.again_at.is_none() {
-                own.again_at = Some(now + 2. * AGAIN_AFTER_MS);
+            if matches!(own.look, Look::Asked(..))
+                && own.again_at.take_if(|at| *at <= now).is_some()
+            {
+                own.look = Look::Again;
             }
         }
-        due
     }
 
     /// When the next list is given up or the user is told that one is waited for.
-    pub(crate) fn lists_due(&self) -> Option<f64> {
+    pub(crate) fn lists_due(&self, now: f64) -> Option<f64> {
+        let reads = self.reads_list();
         (self.sweeps.iter())
-            .filter_map(|own| match own.look {
-                Look::Asked(_, until) => {
-                    let first = [own.say_at, own.again_at].into_iter().flatten();
-                    Some(first.fold(until, f64::min))
-                }
-                _ => None,
+            .filter_map(|own| {
+                let (until, gathered) = match own.look {
+                    Look::Asked(_, until) => (until, None),
+                    Look::Owed | Look::Again => {
+                        let at = own.owed_at?;
+                        let gathered = Some(at + GATHER_MS).filter(|at| !reads && *at > now);
+                        (at + LIST_WAIT_MS, gathered)
+                    }
+                    _ => return None,
+                };
+                let first = [own.say_at, own.again_at, gathered].into_iter().flatten();
+                Some(first.fold(until, f64::min))
             })
             .min_by(f64::total_cmp)
     }
@@ -1153,7 +1220,7 @@ impl Splits {
     /// The symbols (empty: the account) whose cancel-all has looked for a while, each once.
     pub(crate) fn slow_lists(&mut self, now: f64) -> Vec<String> {
         (self.sweeps.iter_mut())
-            .filter(|own| matches!(own.look, Look::Asked(..)))
+            .filter(|own| matches!(own.look, Look::Owed | Look::Again | Look::Asked(..)))
             .filter_map(|own| {
                 own.say_at.take_if(|at| *at <= now)?;
                 Some(own.symbol.clone())
@@ -1164,7 +1231,12 @@ impl Splits {
     /// Gives up the lists that did not come in time.
     pub(crate) fn expire_lists(&mut self, now: f64) {
         for own in &mut self.sweeps {
-            if matches!(own.look, Look::Asked(_, until) if until <= now) {
+            let late = match own.look {
+                Look::Asked(_, until) => until <= now,
+                Look::Owed | Look::Again => own.owed_at.is_some_and(|at| at + LIST_WAIT_MS <= now),
+                _ => false,
+            };
+            if late {
                 own.look = Look::Missed;
             }
         }
@@ -1669,6 +1741,8 @@ impl Sweep {
             filled_mark: 0,
             held: Vec::new(),
             looks: 0,
+            reads: 0,
+            owed_at: None,
             say_at: None,
             again_at: None,
             stage: Stage::Whole,
@@ -1840,12 +1914,22 @@ impl Sweep {
     }
 
     fn due(&self, locks: &OrderLocks) -> bool {
-        let looks = matches!(self.look, Look::Owed | Look::Asked(..));
+        let looks = matches!(self.look, Look::Owed | Look::Again | Look::Asked(..));
         self.turn(locks) && (!looks || self.names_unlisted())
     }
 
+    /// How long it leaves the exchange before the list is read again.
+    fn gap(&self) -> f64 {
+        AGAIN_AFTER_MS * f64::from(1u32 << self.reads.saturating_sub(1).min(3))
+    }
+
     fn owes_list(&self, locks: &OrderLocks) -> bool {
-        self.look == Look::Owed && self.turn(locks) && !self.names_unlisted()
+        matches!(self.look, Look::Owed | Look::Again) && self.turn(locks) && !self.names_unlisted()
+    }
+
+    /// Its orders are still being cancelled, and then it is owed a list.
+    fn will_owe_list(&self, locks: &OrderLocks) -> bool {
+        matches!(self.look, Look::Owed | Look::Again | Look::Seen) && !self.owes_list(locks)
     }
 
     /// Before the first list, an accepted order without a row is cancelled by its ID: a list may not

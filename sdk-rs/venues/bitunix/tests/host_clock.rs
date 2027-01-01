@@ -13,6 +13,7 @@ fn bitunix_uses_the_shared_engine_clock_without_a_capability_opt_in() {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
+            nuke_account_cancel: true,
             attached_stop_starts_when_whole: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
