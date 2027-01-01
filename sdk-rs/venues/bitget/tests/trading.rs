@@ -2976,8 +2976,8 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_after;
     for (mut h, needle) in [
-        (Harness::classic(), "orders-plan-pending"),
-        (uta(), "unfilled-strategy-orders"),
+        (Harness::classic(), "/orders-pending"),
+        (uta(), "/unfilled-orders"),
     ] {
         let timers = lists_read(&mut h);
         let run = cancel_all_after(&mut h.engine, h.now, timers, "BTCUSDT", |r| {

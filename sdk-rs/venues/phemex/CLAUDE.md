@@ -172,3 +172,7 @@ Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`)
 but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
 No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
 has no entry.
+
+A cancel of a whole symbol names the orders we know by ID first, then sends Phemex's own cancel of the symbol
+(`DELETE /g-orders/all?symbol=`, untriggered stops and then the rest), so an order our list lacks goes too (TEAL-1215).
+It needs no loaded list. This replaces the earlier rule that it cancels our own rows only.
