@@ -4,7 +4,7 @@ import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/s
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { assertMinimumPrice, roundOrderPrice } from '@tealstreet/script-api-core/src/order/orderPricing';
-import { cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
+import { BatchOrderLeftOutError, cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-api-core/src/order/positionSizing';
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
@@ -40,6 +40,8 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   notice: (cut: string) => void,
   // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
+  // The orders of the same command sized so far (`ReduceOnlyClampContext.batch`).
+  batch?: PlaceOrderOpts[],
 ): PlaceOrderOpts => {
   const market = requireCliMarket(exchange, opts.symbol);
   const exchangeName = exchange.name as ExchangeName;
@@ -54,7 +56,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   const tradfiMsg = tradfiPreflightMessage(opts.symbol, exchangeName, classifyMarket(exchangeName, market));
   if (tradfiMsg) throw new ScriptValidationError(tradfiMsg);
 
-  return prepareUnasked(exchange, opts, notice, replacing);
+  return prepareUnasked(exchange, opts, notice, replacing, batch);
 };
 
 /**
@@ -74,6 +76,7 @@ const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']
   opts: T,
   notice: (cut: string) => void,
   replacing: readonly Order[],
+  batch?: PlaceOrderOpts[],
 ): PlaceOrderOpts => {
   const market = requireCliMarket(exchange, opts.symbol);
 
@@ -90,6 +93,7 @@ const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,
+    batch,
     onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
@@ -101,7 +105,8 @@ const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']
 /**
  * The plural form, for a caller that sends a whole ladder in one venue call —
  * `scale`, via `exchange.placeOrders`. A throw from ANY rung rejects the batch,
- * which is right there: one `placeOrders` either goes or it does not.
+ * which is right there: one `placeOrders` either goes or it does not. Only a
+ * close the rungs before it left nothing for is dropped, and the trader told.
  *
  * `swarm` deliberately does NOT use this. It fires each slice as its own
  * `placeOrder` and settles them independently, so it prepares per slice inside
@@ -113,8 +118,16 @@ export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpt
   notice: (cut: string) => void,
 ): PlaceOrderOpts[] => {
   const prepared: PlaceOrderOpts[] = [];
+  const batch: PlaceOrderOpts[] = [];
   try {
-    for (const order of orders) prepared.push(prepareCliOrder(exchange, order, notice));
+    for (const order of orders) {
+      try {
+        prepared.push(prepareCliOrder(exchange, order, notice, [], batch));
+      } catch (error) {
+        if (!(error instanceof BatchOrderLeftOutError)) throw error;
+        notice(error.message);
+      }
+    }
   } catch (error) {
     // the batch will not go, so the rungs already admitted hold nothing
     releaseUnsentCliOrders(prepared);

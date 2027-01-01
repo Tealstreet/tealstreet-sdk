@@ -573,10 +573,13 @@ impl Backpack {
         if state.generation != generation || !matches!(state.sync, Sync::Waiting(_)) {
             return;
         }
-        let Ok(depth) = serde_json::from_str::<Depth>(response.body) else {
+        let Ok(mut depth) = serde_json::from_str::<Depth>(response.body) else {
             self.recover_book(cx, &symbol);
             return;
         };
+        // Backpack answers both sides in ascending price, so its best bid comes last.
+        depth.bids.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        depth.asks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let Sync::Waiting(buffer) = std::mem::replace(
             &mut state.sync,
             Sync::Live {

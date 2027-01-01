@@ -216,6 +216,15 @@ impl BitunixFutures {
             |order: &&Order| matches!(order.status, OrderStatus::Open | OrderStatus::Updating);
         if let Some(entry) = cx.store.order(&id).filter(rests).cloned() {
             let native = self.account.native.get(&id);
+            if native.is_some_and(|native| native.legs_unread.is_some()) {
+                keep.plan.entries.push(entry);
+                keep.plan.unread();
+                keep.judged = true;
+                if let Some(live) = self.trading.live.get_mut(&command) {
+                    live.keep = Some(keep);
+                }
+                return;
+            }
             let attached = native.and_then(|native| {
                 Some(Attached {
                     id: format!("{id}__sl"),

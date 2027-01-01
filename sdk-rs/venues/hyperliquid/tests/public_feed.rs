@@ -108,15 +108,14 @@ fn non_direct_account_socket_retains_private_topics_and_skips_public_topics_on_r
         assert_eq!(engine.store().balance().used, 30.);
         prepared_now(&mut engine).into_iter().for_each(drop);
         engine.handle(4000., Event::WsClosed { socket, code: 1006 });
-        let timer = prepared_now(&mut engine)
+        // The later one tells the trader if the stream stays away.
+        let (timer, _) = prepared_now(&mut engine)
             .into_iter()
-            .find_map(|action| {
-                if let Action::SetTimer { timer, .. } = action {
-                    Some(timer)
-                } else {
-                    None
-                }
+            .filter_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+                _ => None,
             })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
         engine.handle(6000., Event::TimerFired { timer });
         let replacement = prepared_now(&mut engine)

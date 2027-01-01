@@ -52,10 +52,13 @@ pub fn placement(error: &VenueError) -> Placement {
     let retryable = transient(error);
     match error.outcome {
         None | Some(Outcome::Unknown) => Placement::Unknown,
+        Some(Outcome::NotSent) if error.kind == Some(ErrorKind::Timeout) => Placement::NeverLeft,
         Some(Outcome::NotSent) => Placement::NotSent { retryable },
         Some(Outcome::Rejected) if error.cause_code == Some(ErrorCause::PostOnlyWouldTake) => {
             Placement::PostOnlyCross
         }
+        // The exchange itself said that it came too late (`Action already expired`).
+        Some(Outcome::Rejected) if error.kind == Some(ErrorKind::Timeout) => Placement::Expired,
         Some(Outcome::Rejected) if retryable => Placement::NotSent { retryable: true },
         Some(Outcome::Rejected) => Placement::Rejected,
     }
@@ -355,11 +358,15 @@ mod tests {
             ErrorKind::Timeout,
         ] {
             for outcome in [Outcome::NotSent, Outcome::Rejected] {
-                assert_eq!(
-                    placement(&error(Some(outcome), Some(kind))),
-                    Placement::NotSent { retryable: true },
-                    "{kind:?} {outcome:?}"
-                );
+                // Too late has its own rules for stops: refused by the exchange (lead, 2026-12-31), or
+                // never sent.
+                let expected = match (outcome, kind) {
+                    (Outcome::NotSent, ErrorKind::Timeout) => Placement::NeverLeft,
+                    (Outcome::Rejected, ErrorKind::Timeout) => Placement::Expired,
+                    _ => Placement::NotSent { retryable: true },
+                };
+                let answer = placement(&error(Some(outcome), Some(kind)));
+                assert_eq!(answer, expected, "{kind:?} {outcome:?}");
             }
         }
         for cause in [ErrorCause::StaleNonce, ErrorCause::OrderFenced] {

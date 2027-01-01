@@ -671,12 +671,13 @@ impl Kucoin {
             cx.order_accepted(&order.id);
             return;
         }
-        let Some(sent) = sent else {
-            return;
-        };
         if self.account.terminal.contains(&order.id) || row.event != "canceled" {
             return;
         }
+        let Some(sent) = sent else {
+            self.notice_cancelled_on_firing(cx, &order.id);
+            return;
+        };
         let side = if order.side == OrderSide::Buy {
             "buy"
         } else {
@@ -711,6 +712,61 @@ impl Kucoin {
             reason,
             &error.kind(ErrorKind::Rejected).outcome(Outcome::Rejected),
         );
+    }
+    /// A stop or take profit KuCoin cancelled as it fired (TEAL-1543). One cancelled before that is
+    /// called `cancel`, on the stop topic; a stop-limit that rests has left the stop book.
+    fn notice_cancelled_on_firing(&self, cx: &mut Cx<'_, Pending>, id: &str) {
+        let Some(order) = cx.store.order(id) else {
+            return;
+        };
+        if self.account.order_books.get(id) != Some(&true)
+            || !order.reduce_only
+            || !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        {
+            return;
+        }
+        let closes = if order.side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let open: f64 = cx
+            .store
+            .positions()
+            .iter()
+            .filter(|position| position.symbol == order.symbol && position.side == closes)
+            .map(|position| position.contracts)
+            .sum();
+        if open <= 0.0 {
+            return;
+        }
+        let word = if order.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop loss"
+        };
+        let reason = if order.remaining > open * (1.0 + 1e-9) {
+            "it was larger than the open position"
+        } else {
+            "it gave no reason"
+        };
+        let message = format!(
+            "Your {} {word} was triggered, but KuCoin cancelled it ({reason}). Your position may \
+             still be open. Check your position.",
+            order.symbol
+        );
+        let mut fields = vec![
+            ("symbol", order.symbol.clone().into()),
+            ("orderId", id.into()),
+            ("orderType", order.kind.as_str().into()),
+            ("reduceOnly", true.into()),
+            ("status", "canceled".into()),
+            ("fired", true.into()),
+        ];
+        if let Some(client_order_id) = order.client_order_id.clone() {
+            fields.push(("clientOrderId", client_order_id.into()));
+        }
+        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;

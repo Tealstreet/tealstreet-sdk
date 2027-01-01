@@ -578,6 +578,11 @@ struct CancelWire {
     o: u64,
 }
 #[derive(Serialize)]
+struct CancelByCloidWire {
+    asset: u32,
+    cloid: String,
+}
+#[derive(Serialize)]
 #[serde(tag = "type")]
 enum Action {
     #[serde(rename = "scheduleCancel")]
@@ -594,6 +599,9 @@ enum Action {
     },
     #[serde(rename = "cancel")]
     Cancel { cancels: Vec<CancelWire> },
+    /// Of a grid's stop whose order ID the exchange never gave.
+    #[serde(rename = "cancelByCloid")]
+    CancelByCloid { cancels: Vec<CancelByCloidWire> },
     /// Never carries `always_place` (`a`): it can place after a failed cancel, and HL
     /// refuses an action hashed with `a: false`.
     #[serde(rename = "batchModify")]
@@ -607,6 +615,29 @@ enum Action {
         is_cross: bool,
         leverage: u32,
     },
+}
+impl Action {
+    /// The time after which Hyperliquid must refuse it: only for a grid's own shared stop, which
+    /// always goes alone. Without one the action is signed and sent as before.
+    fn expiry(&self) -> Result<Option<u64>, VenueError> {
+        use safe_cex_engine::client_order_id::expiry;
+        let Self::Order { orders, .. } = self else {
+            return Ok(None);
+        };
+        let own = |order: &OrderWire| expiry(&order.c);
+        match orders.as_slice() {
+            [order] => match &order.t {
+                WireType::Trigger { trigger } if order.r && trigger.tpsl == "sl" => Ok(own(order)),
+                _ => Ok(None),
+            },
+            // The others would expire with it, and without it the grid could take a stop that
+            // rests for dead.
+            all if all.iter().any(|order| own(order).is_some()) => Err(not_sent(
+                "A stop that expires can’t be sent with other orders",
+            )),
+            _ => Ok(None),
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Reply<'a> {
@@ -769,6 +800,13 @@ impl Hyperliquid {
                             Ok(order) => Ok(order.clone()),
                             // The stand-in is cancelled by oid, which a client ID is not.
                             Err(_) if own_orders && !valid_cloid(&named.id) => {
+                                Ok(named.limit_stand_in())
+                            }
+                            // A grid's stop that the exchange never named goes by its client ID,
+                            // but not while open orders have that: which one is meant isn't sure.
+                            Err(_)
+                                if own_orders && self.names_unlisted_grid_order(cx, &named.id) =>
+                            {
                                 Ok(named.limit_stand_in())
                             }
                             Err(error) => Err(error),
@@ -1166,8 +1204,13 @@ impl Hyperliquid {
     /// The orders that may share an action: plain ones, or reduce-only stops of their own size,
     /// never both, on one DEX: core perps, spot, or one HIP-3 DEX. Without a confirmed
     /// approval a reducing order carries no builder where an opening one must, so the two
-    /// never share an action then (the builder is per action).
+    /// never share an action then (the builder is per action). A stop that expires shares none:
+    /// the expiry is per action too, and the others would expire with it (`Action::expiry`).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
+        let id = order.client_order_id.as_deref();
+        if (id.and_then(safe_cex_engine::client_order_id::expiry)).is_some() {
+            return None;
+        }
         let plain = matches!(order.kind, OrderType::Limit | OrderType::Market)
             && [order.stop_loss, order.take_profit]
                 .into_iter()
@@ -1833,6 +1876,25 @@ impl Hyperliquid {
                     },
                 ))
             }
+            // Only `names_unlisted_grid_order` gives a cancel an order whose ID is a client ID.
+            Step::Cancel(orders) if orders.iter().any(|order| valid_cloid(&order.id)) => {
+                let cancels = orders
+                    .iter()
+                    .map(|order| {
+                        if !valid_cloid(&order.id) {
+                            return Err("A cancel names either order IDs or client IDs".into());
+                        }
+                        Ok(CancelByCloidWire {
+                            asset: *self
+                                .assets
+                                .get(&order.symbol)
+                                .ok_or("Unknown cancel market")?,
+                            cloid: order.id.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok((Action::CancelByCloid { cancels }, Effect::Cancel(orders)))
+            }
             Step::Cancel(orders) => {
                 let cancels = orders
                     .iter()
@@ -2019,6 +2081,8 @@ impl Hyperliquid {
             }
         });
         self.note_builder_refusal(cx, &parsed);
+        #[cfg(not(target_arch = "wasm32"))]
+        note_requests_refused(cx, &parsed);
         let (kind, statuses) = match parsed {
             Ok(s) => s,
             Err(e) => {
@@ -2462,6 +2526,12 @@ impl Hyperliquid {
                 self.unmatched_client_id(cx, id, "cancelled")
                     .unwrap_or_else(|| unreconciled_cancel(cx.store, id))
             })
+    }
+    fn names_unlisted_grid_order(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        let same = |order: &Order| order.client_order_id.as_deref() == Some(id);
+        valid_cloid(id)
+            && id.starts_with(safe_cex_engine::client_order_id::GRID_MARKER)
+            && !cx.store.orders().iter().any(same)
     }
     /// Why a cloid names no single open order, when the account can tell (TEAL-1121).
     fn unmatched_client_id(&self, cx: &Cx<'_, Pending>, id: &str, done: &str) -> Option<String> {
@@ -3169,6 +3239,23 @@ impl ReplyError {
         }
     }
 }
+/// The account has used up its requests. Each write that arrives after its expiry would cost five.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_requests_refused(
+    cx: &mut Cx<'_, Pending>,
+    parsed: &Result<(String, Vec<Status>), ReplyError>,
+) {
+    let refused = |text: &str| text.starts_with(custody::REQUESTS_USED_UP);
+    let refused = match parsed {
+        Ok((_, statuses)) => statuses
+            .iter()
+            .any(|status| matches!(status, Status::Error { error } if refused(error))),
+        Err(error) => refused(&error.message),
+    };
+    if refused {
+        cx.store.exchange_time.requests_refused_at = Some(cx.now);
+    }
+}
 fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
     let reply = serde_json::from_str::<Reply>(raw)
         .map_err(|_| ReplyError::uncertain("Invalid response from Hyperliquid API"))?;
@@ -3684,7 +3771,7 @@ mod signing_tests {
         let vault = "0x1719884eb866cb12b2287399b15f7db5e7d775ea";
         let derive = |action: &str, vault: Option<&str>| {
             let json = serde_json::value::RawValue::from_string(action.into()).unwrap();
-            let statement = sign::statement::encode(&json, 7, vault, true).unwrap();
+            let statement = sign::statement::encode(&json, 7, vault, None, true).unwrap();
             sign::statement::derive(
                 &statement,
                 &sign::statement::Account {
@@ -3725,7 +3812,8 @@ mod signing_tests {
                     continue;
                 }
                 for nonce in [0, 1_700_000_000_123, u64::MAX] {
-                    let statement = sign::statement::encode(&json, nonce, vault, mainnet).unwrap();
+                    let statement =
+                        sign::statement::encode(&json, nonce, vault, None, mainnet).unwrap();
                     let local = sign::agent_digest(
                         sign::action_hash(&action, vault, nonce).unwrap(),
                         mainnet,
@@ -3790,6 +3878,37 @@ mod signing_tests {
                 sign::statement::derive(&refused, &account).is_err(),
                 "{refused}"
             );
+        }
+    }
+
+    #[test]
+    fn only_one_grid_stop_may_carry_an_expiry() {
+        let account = sign::statement::Account {
+            mainnet: true,
+            vault: None,
+        };
+        let stop = r#"{"a":5,"b":false,"p":"90","s":"0.13","r":true,"t":{"trigger":{"isMarket":true,"triggerPx":"100","tpsl":"sl"}},"c":"0x74736764f00000000000000000000001"}"#;
+        let derive = |orders: &str, expiry: &str| {
+            let statement = format!(
+                r#"{{"kind":"l1","action":{{"type":"order","orders":[{orders}],"grouping":"na"}},"nonce":1{expiry},"isMainnet":true}}"#
+            );
+            sign::statement::derive(&statement, &account)
+        };
+        let expiry = r#","expiresAfter":2"#;
+        let signed = derive(stop, expiry).unwrap();
+        // The device signs the very time it was shown.
+        assert_ne!(signed, derive(stop, "").unwrap());
+        assert_ne!(signed, derive(stop, r#","expiresAfter":3"#).unwrap());
+        for other in [
+            stop.replace(r#""r":true"#, r#""r":false"#),
+            stop.replace(r#""sl""#, r#""tp""#),
+            stop.replace("0x74736764", "0x74736173"),
+            stop.replace(r#","c":"0x74736764f00000000000000000000001""#, ""),
+            format!("{stop},{stop}"),
+            String::new(),
+        ] {
+            assert!(derive(&other, "").is_ok(), "{other}");
+            assert!(derive(&other, expiry).is_err(), "{other}");
         }
     }
 }

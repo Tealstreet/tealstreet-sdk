@@ -141,7 +141,7 @@ pub(super) enum Declared {
     Nothing,
     /// `Cx::http_write_protection_cancel_leg`.
     ProtectionCancel,
-    /// `Cx::plan_cancel_cover_leg_context`.
+    /// `Cx::plan_cancel_cover_leg_context` and its `_setting_` form.
     CancelCover,
 }
 
@@ -175,7 +175,9 @@ impl CommandOwner {
         }
         let allowed = match (self.intent, intent) {
             (Some(Intent::Amend), Intent::Cancel) => declared == Declared::ProtectionCancel,
-            (Some(Intent::Cancel), Intent::Place) => declared == Declared::CancelCover,
+            (Some(Intent::Cancel), Intent::Place | Intent::Setting) => {
+                declared == Declared::CancelCover
+            }
             (Some(Intent::Amend), Intent::Place | Intent::Setting)
             | (Some(Intent::Place), Intent::Cancel | Intent::Setting) => {
                 declared == Declared::Nothing
@@ -4788,6 +4790,8 @@ mod write_tests {
             // An amend's own cancel leg never borrows cancel success generically.
             (Intent::Amend, Intent::Cancel, false),
             (Intent::Cancel, Intent::Place, false),
+            // Nor a setting: only a declared cover may be one (TEAL-1550).
+            (Intent::Cancel, Intent::Setting, false),
             (Intent::Setting, Intent::Cancel, false),
         ] {
             let mut io = super::super::Io::<()>::default();
