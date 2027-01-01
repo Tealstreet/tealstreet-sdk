@@ -118,7 +118,8 @@ itself moves with the new one first and the position always has one (`src/tradin
    `FILLED` when its price was reached at once. Without proof, also when only part of it filled, the old stop stays.
 3. **Cancel** the old one and read it until it has ended. A refused cancel is read too: the stop may just have fired.
 4. **If the old stop filled meanwhile**, the new one stays and the trader is told. A stop can be smaller than the position, so
-   what is left keeps a stop; once the position is flat, ApeX ends every reduce-only order itself.
+   what is left keeps a stop. Two full-size stops stay when half the position is closed, and ApeX ends both itself once it is
+   flat (`REDUCE_ONLY_CANCELED`, live 2027-01-01).
 
 Every other edit still cancels first and puts the original back when its replacement is refused: a take profit, a stop
 attached to an order, one that is not reduce-only (two of those could both open), one that has partly filled, and one too
