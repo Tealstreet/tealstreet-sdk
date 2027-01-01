@@ -169,7 +169,7 @@ ended, not as left open.
 
 **A stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158), a whole-position one
 and a sized reduce-only one that nothing has filled. Both kinds rest side by side on HL (whole: live, TEAL-1182;
-sized: two of 32 SUI on a position of 40, live 2027-01-01), so the old one is cancelled only
+sized: two that together exceed the position, live 2027-01-01), so the old one is cancelled only
 once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
 (TEAL-1087). While it waits (up to `stop_move::SHOWN_WAIT_MS`, 10 s, shared with Auto SL) the job sits
 in the queue and other trades go out. A refused new stop leaves the old one untouched. One never
