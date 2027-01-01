@@ -28,6 +28,7 @@ const PUBLIC_STREAMS: &[&str] = &[
 ];
 /// Refusals named per socket; a capped IP refuses every later subscription.
 const REFUSAL_NOTICES: u8 = 3;
+const ACCOUNT_REFUSED: &str = "No live updates from Hyperliquid right now. Auto SL and algos may not react in time; you can still close and set stops yourself.";
 
 /// Only public market data proves the public streams alive; account frames
 /// sharing the socket and subscription replies are delivered without counting.
@@ -73,6 +74,25 @@ fn canonical_subscription(raw: &str) -> Option<String> {
         .then(|| serde_json::to_string(&fields).ok())?
 }
 
+/// The topics that tell of an account's orders, fills, positions and balance.
+fn carries_account(key: &str) -> bool {
+    key.contains("\"user\":")
+        && [
+            "orderUpdates",
+            "openOrders",
+            "userEvents",
+            "userFills",
+            "clearinghouseState",
+            "spotState",
+        ]
+        .contains(
+            &subscription_label(key)
+                .split(' ')
+                .next()
+                .unwrap_or_default(),
+        )
+}
+
 /// The refused subscription's label for a notice: its type and market, never the user.
 fn subscription_label(key: &str) -> String {
     #[derive(serde::Deserialize)]
@@ -97,12 +117,23 @@ fn subscription_label(key: &str) -> String {
         .join(" ")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum AccountOutage {
+    Refused,
+    /// The socket opened and brought no account state.
+    Silent,
+}
+
 #[derive(Default)]
 pub(super) struct PrivateBootstrap {
     epoch: Option<Epoch>,
     timer: Option<TimerId>,
     deadline: Option<f64>,
     pending: bool,
+    /// On this socket, so a snapshot of another topic does not end the wait.
+    refused: bool,
+    /// The account's state came on this socket.
+    delivered: bool,
 }
 
 impl PrivateBootstrap {
@@ -230,7 +261,63 @@ impl Hyperliquid {
             timer: None,
             deadline: None,
             pending: true,
+            refused: false,
+            delivered: false,
         };
+    }
+
+    /// Hyperliquid streams at most so many accounts per address, and refuses each topic of another
+    /// one. The lists stay out of date until it delivers, and the account asks again on a new
+    /// socket, each time later.
+    fn account_stream_refused(&mut self, cx: &mut Cx<'_, Pending>, topic: &str, reason: &str) {
+        let Some(epoch) = self.connection.feed.and_then(|feed| cx.socket_epoch(feed)) else {
+            return;
+        };
+        let before = (self.connection.account_outage).replace(AccountOutage::Refused);
+        if before != Some(AccountOutage::Refused) {
+            cx.set_account_stream_refused(true);
+            cx.notice(
+                safe_cex_engine::Level::Warn,
+                code::SUBSCRIPTION_REJECTED,
+                ACCOUNT_REFUSED,
+            );
+        }
+        if self.connection.private_bootstrap.refused {
+            return;
+        }
+        cx.event(
+            safe_cex_engine::Level::Info,
+            code::SUBSCRIPTION_REJECTED,
+            format!("Hyperliquid refused {topic}: {reason}"),
+            vec![],
+        );
+        let watch = &mut self.connection.private_bootstrap;
+        watch.epoch = Some(epoch);
+        watch.pending = true;
+        watch.refused = true;
+        self.watch_private_snapshots(cx, epoch);
+    }
+
+    /// Ends a refusal once the account's state streams and no topic of it waits for an answer.
+    pub(super) fn account_stream_accepted(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(outage) = self.connection.account_outage else {
+            return;
+        };
+        if self.connection.private_bootstrap.refused
+            || !self.connection.private_bootstrap.delivered
+            || outage == AccountOutage::Refused
+                && (self.connection.unanswered.borrow().iter())
+                    .any(|frame| frame.subscribe && carries_account(&frame.key))
+        {
+            return;
+        }
+        self.connection.account_outage = None;
+        self.connection.private_bootstrap_misses = 0;
+        cx.set_account_stream_refused(false);
+        // What was read while it was refused proves nothing about what came after.
+        cx.orders_stream_resumed();
+        self.owe_orders_behind_open_reads(cx);
+        self.refresh_account(cx);
     }
 
     /// The initial-state deadline starts when the private subscriptions are released.
@@ -267,7 +354,12 @@ impl Hyperliquid {
         if let Some(epoch) = epoch
             && cx.socket_epoch(epoch.feed()) == Some(epoch)
         {
-            if self.connection.private_bootstrap_misses == 0 {
+            if self.connection.account_outage.is_none() {
+                self.connection.account_outage = Some(AccountOutage::Silent);
+                // Spot is read again every 10 s, so it stays current without a stream.
+                if !self.spot {
+                    cx.set_account_stream_refused(true);
+                }
                 cx.notice(
                     safe_cex_engine::Level::Warn,
                     code::STREAM_UNAVAILABLE,
@@ -345,8 +437,12 @@ impl Hyperliquid {
             }
             _ => {}
         }
+        watch.delivered |= !watch.pending;
+        watch.pending |= watch.refused;
         if !watch.pending() {
-            self.connection.private_bootstrap_misses = 0;
+            if self.connection.account_outage.is_none() {
+                self.connection.private_bootstrap_misses = 0;
+            }
             if let Some(timer) = watch.timer.take() {
                 cx.clear_timer(timer);
             }
@@ -621,7 +717,9 @@ impl Hyperliquid {
                 .filter(|(subscribe, _)| *subscribe)
                 .map(|(_, key)| key.to_string()),
         };
-        if self.connection.refusal_notices < REFUSAL_NOTICES {
+        if let Some(key) = refused.as_deref().filter(|key| carries_account(key)) {
+            self.account_stream_refused(cx, &subscription_label(key), message);
+        } else if self.connection.refusal_notices < REFUSAL_NOTICES {
             self.connection.refusal_notices += 1;
             let label = refused
                 .as_deref()
