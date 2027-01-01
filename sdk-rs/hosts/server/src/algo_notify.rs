@@ -13,7 +13,7 @@ use safe_cex_engine::LogEvent;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::Outcome;
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide as Held};
-use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal};
+use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal, Triggered};
 use safe_cex_native::own_placements::{Placements, Resolved};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
@@ -686,10 +686,10 @@ impl Tap {
                     OrderSide::Sell => PositionSide::Long,
                     OrderSide::Buy => PositionSide::Short,
                 },
-                stop: if refused.take_profit {
-                    StopKind::TakeProfit
-                } else {
-                    StopKind::StopLoss
+                stop: match refused.triggered {
+                    Triggered::StopLoss => StopKind::StopLoss,
+                    Triggered::TakeProfit => StopKind::TakeProfit,
+                    Triggered::Pair => StopKind::Pair,
                 },
                 reason: reason.into(),
                 minimum_value,

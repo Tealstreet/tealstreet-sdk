@@ -5482,10 +5482,10 @@ mod tests {
             stop.client_order_id = Some(LONG_CLIENT_ID.into());
             let error = VenueError::new("refused");
             let why = TriggerRefusal::InsufficientMargin;
-            cx.trigger_refused(std::slice::from_ref(&stop), true, why, &error);
-            cx.trigger_refused(std::slice::from_ref(&stop), true, why, &error);
+            cx.trigger_refused(std::slice::from_ref(&stop), None, true, why, &error);
+            cx.trigger_refused(std::slice::from_ref(&stop), None, true, why, &error);
             stop.id = "entry".into();
-            cx.trigger_refused(std::slice::from_ref(&stop), false, why, &error);
+            cx.trigger_refused(std::slice::from_ref(&stop), None, false, why, &error);
             stop.id = "cancelled".into();
             cx.exchange_cancelled_row(Some(&stop), &error);
         }

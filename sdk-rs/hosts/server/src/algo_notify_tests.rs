@@ -1673,6 +1673,10 @@ async fn a_stop_refused_as_it_triggered_is_told_once() {
         "stop_market",
         TriggerRefusal::Other,
     ));
+    // A stop and target in one order, without the side that triggered.
+    let mut pair = refused_notice("10", None, "", TriggerRefusal::Other);
+    pair.fields.retain(|(name, _)| *name != "orderType");
+    tap.hear(&pair);
     tokio::time::advance(REFUSED_STOP_WAIT - Duration::from_millis(1)).await;
     tap.flush(&open, false);
     assert!(sent(&notifier).is_empty(), "the position may still close");
@@ -1695,7 +1699,8 @@ async fn a_stop_refused_as_it_triggered_is_told_once() {
         [
             &first,
             &expected("takeProfit", "insufficientMargin"),
-            &expected("stopLoss", "other")
+            &expected("stopLoss", "other"),
+            &expected("pair", "other")
         ]
     );
     for event in &told {

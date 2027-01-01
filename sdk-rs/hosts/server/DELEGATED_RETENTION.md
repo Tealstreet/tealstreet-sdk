@@ -221,7 +221,7 @@ never from a snapshot or a rejoin replay:
   `clientPresent` is as it was at the refusal, not when the wait ends: a client that connects in between
   never got the live warning, and the gateway skips what a client saw.
   The event holds our closed reason; the venue's own words are in the box's log beside it, scrubbed
-  ("stop refused as it triggered"). **Roll a gateway that knows the kind first**: an older one refuses it
+  ("stop refused as it triggered"). **Roll a gateway that knows the kind first, and its `stop: pair`**: an older one refuses it
   and nobody is told. The host takes the refusal from
   `AccountHandle::take_refused_triggers`, never from the encoded notice: that one has long ids blanked, which hides
   Auto SL's tag and makes two orders look like one. A refusal while the box restarts is lost.
