@@ -4851,6 +4851,32 @@ fn blofin_resizes_only_the_stop_of_its_own_beside_a_shared_one() {
 }
 
 #[test]
+fn blofin_gives_the_missing_part_its_own_stop_after_two_clear_refusals() {
+    let mut orders = vec![sized("5", 0.002, 58_000.0)];
+    orders.extend(pair(0.001, 58_000.0));
+    let mut world = blofin_pair_world(0.004, orders);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { .. } => fail("amend refused"),
+        _ => ok_venue(action, orders),
+    });
+    world.pass();
+    assert!(world.placed().is_empty());
+    for _ in 0..4 {
+        world.advance(2_500.0);
+        world.pass();
+    }
+    // once the other stop is known to be the trader's
+    world.advance(OWNERSHIP_GIVE_UP_MS + 500.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 2);
+    assert_amounts(
+        world.placed().iter().map(|(_, amount)| *amount).collect(),
+        &[0.001],
+    );
+    assert!(world.cancelled().is_empty());
+}
+
+#[test]
 fn blofin_keeps_a_shared_stop_beside_its_own_whole_one() {
     let mut orders = pair(0.002, 58_000.0);
     orders.push(Order {

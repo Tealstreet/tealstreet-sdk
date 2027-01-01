@@ -7636,7 +7636,7 @@ impl SidePass {
             }
             ctx.maintainer.last_sent_price.remove(&k); // a size change, as below
             self.note_asking(ctx, &order.id, None);
-            self.growing = rests_sized(plan, view.exchange_name)
+            self.growing = counts_parts(&view, plan)
                 .then(|| (order.id.clone(), (sized - group.covered, sized)));
             self.stage = Stage::AwaitAmend(After::Done);
             return Ok(Some(Action::Amend {
