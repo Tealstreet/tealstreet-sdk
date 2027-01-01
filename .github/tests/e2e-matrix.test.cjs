@@ -62,6 +62,25 @@ test('Slack summary requires the whole matrix and successful job and download ou
   incomplete(report({ E2E_DOWNLOAD_RESULT: 'failure' }), /Artifact download did not succeed/);
   incomplete(report({ E2E_EXPECTED_EXCHANGES: '{' }), /No valid exchange matrix/);
   incomplete(report({ E2E_EXPECTED_EXCHANGES: '[]' }), /No valid exchange matrix/);
+  const actions = { GITHUB_ACTIONS: 'true' };
+  incomplete(report({ ...actions, E2E_JOB_RESULT: undefined }), /Exchange job did not succeed/);
+  incomplete(report({ ...actions, E2E_DOWNLOAD_RESULT: undefined }), /Artifact download did not succeed/);
+  incomplete(report({ ...actions, E2E_EXPECTED_EXCHANGES: undefined }), /No valid exchange matrix/);
+  write('bybit');
+  incomplete(report(), /Invalid or partial result: bybit/);
+  fs.unlinkSync(path.join(dir, 'bybit.json'));
+  for (const state of ['skipped', 'pending']) {
+    write('woo', {
+      tests: [
+        { state: 'passed', name: 'test', duration: 1 },
+        { state, name: 'unfinished', duration: 0 },
+      ],
+    });
+    incomplete(report(), /Skipped or pending tests: woo/);
+  }
+  write('woo', { totalPassed: 0, tests: [] });
+  incomplete(report(), /spec crashed/i);
+  write('woo');
   assert.equal(report().status, 0);
   assert.match(report().stdout, /E2E Tests Passed/);
   write('woo', { totalPassed: 0, totalFailed: 1, tests: [{ state: 'failed', name: 'test', duration: 50 }] });

@@ -475,7 +475,8 @@ async function main() {
     }
   }
   const { E2E_JOB_RESULT: job, E2E_DOWNLOAD_RESULT: download } = process.env;
-  if (download !== undefined && download !== 'success') issues.push('Artifact download did not succeed');
+  const inActions = process.env.GITHUB_ACTIONS === 'true';
+  if ((inActions || download !== undefined) && download !== 'success') issues.push('Artifact download did not succeed');
   for (const file of fs.existsSync(resultsDir) ? fs.readdirSync(resultsDir) : []) {
     if (file === 'detailed-diagnostics.txt') continue;
     try {
@@ -496,6 +497,9 @@ async function main() {
         totalFailed !== tests.filter((t) => ['failed', 'blocked'].includes(t.state)).length
       ) {
         throw new Error('Invalid exchange result');
+      }
+      if (tests.some((test) => ['skipped', 'pending'].includes(test.state))) {
+        issues.push('Skipped or pending tests: ' + exchange);
       }
       exchanges.push(data);
       seen.add(exchange);
@@ -525,7 +529,7 @@ async function main() {
   const crashedSpecs = exchanges.filter((ex) => ex.totalPassed + ex.totalFailed === 0).length;
   // A normal test failure already explains a red job. A red job with only
   // passing results means the files alone are insufficient evidence.
-  if (job !== undefined && job !== 'success' && !(job === 'failure' && (totalFailed || crashedSpecs))) {
+  if ((inActions || job !== undefined) && job !== 'success' && !(job === 'failure' && (totalFailed || crashedSpecs))) {
     issues.push('Exchange job did not succeed');
   }
   const allPassed = !issues.length && totalFailed === 0 && crashedSpecs === 0;
