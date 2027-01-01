@@ -302,7 +302,10 @@ Hyperliquid can refuse an account's topics while reads still answer. Orders and 
 answer: a read alone never makes them current.
 - Auto SL, grids and hosts go by those flags, as after a lost stream; Auto SL still places a missing first stop after
   its wait. Chase and TWAP do not read them. Orders a trader sends are never held back by them.
-- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes. The trader is told once.
+- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes.
+- The trader is told once per outage, after 30 s without the account's stream, whatever ended it
+  (`account.updates_missing`). `account.updates_back`, with the same `since`, says that it streams again. Warnings that
+  hosts show are the engine's `log::code::SHOWN`; any other warning reaches only the log.
 - A perps socket that opens but brings no account state is treated the same. Spot is read again every 10 s, so silence
   alone leaves it current.
 - A refused setting topic (`activeAssetData`) or market topic loses only itself, with its own notice.
