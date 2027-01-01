@@ -60,10 +60,26 @@ function runClose(name, contractsNative, options = {}) {
   };
   exch.cancelOrders = async (batch) => orders.push(...batch);
   const accountName = 'synthetic-account';
-  const eac = { getExchanges: () => new Map([[accountName, exch]]) };
+  const getStores = () => {
+    const current = win.__getStoreSnapshot();
+    if (!current) return current;
+    return Object.fromEntries(
+      Object.entries(current).map(([name, data]) => [
+        name,
+        {
+          orders: data.orders,
+          displayedPositions: data.positions,
+          loaded: { orders: true, positions: true, positionsComplete: true, ...options.loaded },
+        },
+      ]),
+    );
+  };
+  if (options.prepare) exch.setMaxSlippage = options.prepare;
+  const eac = { getExchanges: () => new Map([[accountName, exch]]), getStores };
   const win = {
     exchangeAccountController: eac,
-    __getStoreSnapshot: options.snapshot || (() => ({ [accountName]: { orders: [], positions: [position(contractsNative)] } })),
+    __getStoreSnapshot:
+      options.snapshot || (() => ({ [accountName]: { orders: [], positions: [position(contractsNative)] } })),
   };
   const cy = {
     window: () => ({
@@ -78,7 +94,10 @@ function runClose(name, contractsNative, options = {}) {
       logs.push(message);
     },
   };
-  const guard = source.slice(source.indexOf('const allowForeignFlatten ='), source.indexOf('const closeAllPositionsViaController ='));
+  const guard = source.slice(
+    source.indexOf('const allowForeignFlatten ='),
+    source.indexOf('const closeAllPositionsViaController ='),
+  );
   runInNewContext(`${sizeHelper}; ${guard}; ${declaration(name)}; ${name}('long');`, {
     Cypress: { env: () => options.maintenance },
     getAccount: () => ({ name: accountName }),
@@ -123,7 +142,6 @@ test('Paradex close submits the exact native size when known', async () => {
   assert.equal(result.orders[0].reduceOnly, true);
 });
 
-
 const snapshot = (overrides = {}) => ({
   'synthetic-account': { orders: [{ status: 'open', symbol: 'BTCUSDT' }], positions: [position(1)], ...overrides },
 });
@@ -131,14 +149,33 @@ const snapshot = (overrides = {}) => ({
 for (const action of ['cancelAllOrdersViaController', 'closeAllPositionsViaController']) {
   test(action + ' checks account, orders and positions before any mutation', async () => {
     for (const state of [
-      null, {}, { other: snapshot()['synthetic-account'] }, { ...snapshot(), other: {} },
-      snapshot({ orders: null }), snapshot({ positions: undefined }),
+      null,
+      {},
+      { other: snapshot()['synthetic-account'] },
+      { ...snapshot(), other: {} },
+      snapshot({ orders: [{ status: 'creating', symbol: 'BTCUSDT' }] }),
+      snapshot({ orders: null }),
+      snapshot({ positions: undefined }),
       snapshot({ positions: [{ ...position(1), contracts: null }] }),
       snapshot({ positions: [position(1), { ...position(1), symbol: 'OTHER' }] }),
       snapshot({ orders: [{ status: 'open', symbol: 'OTHER' }] }),
     ]) {
       const result = runClose(action, 1, { snapshot: () => state, maintenance: 'false' });
       await assert.rejects(result.done, /Refusing cleanup/);
+      assert.equal(result.orders.length, 0);
+    }
+  });
+
+  test(action + ' refuses stale or incomplete tables even during maintenance', async () => {
+    for (const loaded of [
+      { orders: false },
+      { positions: false },
+      { positionsComplete: undefined },
+      { ordersStale: true },
+      { positionsStale: true },
+    ]) {
+      const result = runClose(action, 1, { snapshot, loaded, maintenance: 'true' });
+      await assert.rejects(result.done, /stale or incomplete/);
       assert.equal(result.orders.length, 0);
     }
   });
@@ -167,4 +204,18 @@ test('maintenance permits foreign positions only, never another account or unrel
     await assert.rejects(denied.done, /Refusing cleanup/);
     assert.equal(denied.orders.length, 0);
   }
+});
+
+test('a change during asynchronous close preparation prevents submission', async () => {
+  const loaded = {};
+  const result = runClose('closeAllPositionsViaController', 1, {
+    snapshot,
+    loaded,
+    prepare: async () => {
+      loaded.positionsStale = true;
+    },
+  });
+  await result.done;
+  assert.equal(result.orders.length, 0);
+  assert.ok(result.logs.some((message) => message.includes('stale or incomplete')));
 });

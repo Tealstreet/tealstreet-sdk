@@ -789,17 +789,33 @@ const ensureOpenOrdersLengthForE2E = (length: number, timeout = 30000) => {
 const allowForeignFlatten = String(Cypress.env('allowForeignFlatten')) === 'true';
 
 const cleanupSnapshot = (win: any): Record<string, any> => {
-  const snap = win.__getStoreSnapshot?.();
+  // The diagnostic snapshot substitutes [] for missing data and omits
+  // freshness. Read the controller's actual store for this decision.
+  const stores = win.exchangeAccountController?.getStores?.();
   const account = getAccount().name;
-  if (!snap || Object.keys(snap).length !== 1 || !Object.prototype.hasOwnProperty.call(snap, account)) {
+  if (!stores || Object.keys(stores).length !== 1 || !Object.prototype.hasOwnProperty.call(stores, account)) {
     throw new Error('Refusing cleanup: expected only the configured test account');
   }
-  const data = snap[account];
-  if (!symbol || !Array.isArray(data?.orders) || !Array.isArray(data?.positions)) {
+  const store = stores[account];
+  const loaded = store?.loaded;
+  if (
+    loaded?.orders !== true ||
+    loaded.positions !== true ||
+    loaded.positionsComplete !== true ||
+    loaded.ordersStale ||
+    loaded.positionsStale
+  ) {
+    throw new Error('Refusing cleanup: stale or incomplete account state');
+  }
+  const data = { orders: store.orders, positions: store.displayedPositions };
+  if (!symbol || !Array.isArray(data.orders) || !Array.isArray(data.positions)) {
     throw new Error('Refusing cleanup: missing test symbol, orders or positions');
   }
   for (const order of data.orders) {
-    if (!order?.status || (order.status === 'open' && order.symbol !== symbol)) {
+    if (
+      !['open', 'closed', 'canceled'].includes(order?.status) ||
+      (order.status === 'open' && order.symbol !== symbol)
+    ) {
       throw new Error('Refusing cleanup: unknown order state or open order outside the test symbol');
     }
   }
@@ -812,7 +828,7 @@ const cleanupSnapshot = (win: any): Record<string, any> => {
       console.warn('[flatten:foreign] manual maintenance enabled for', position.symbol);
     }
   }
-  return snap;
+  return { [account]: data };
 };
 
 const closeAllPositionsViaController = () => {
@@ -856,6 +872,17 @@ const closeAllPositionsViaController = () => {
             try {
               if (exchangeConfig.exchange === 'paradex' && typeof exch.setMaxSlippage === 'function') {
                 await exch.setMaxSlippage('0.2', symbol);
+                // The account can change during the asynchronous setup.
+                const current = cleanupSnapshot(win)[acct];
+                if (
+                  !current?.positions.some(
+                    (p: any) => p.symbol === symbol && p.side === side && p.contracts === contracts,
+                  ) ||
+                  eac.getExchanges().get(acct) !== exch ||
+                  nativeCloseSize(exch, symbol, side) !== amount
+                ) {
+                  throw new Error('Refusing cleanup: position changed during preparation');
+                }
               }
               await exch.placeOrder({
                 symbol,
