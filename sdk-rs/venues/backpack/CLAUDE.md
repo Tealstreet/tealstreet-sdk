@@ -1,5 +1,8 @@
 # Backpack agent notes
 
+Backpack's `/api/v1/depth` lists bids from the lowest price up, so the best bid is last (TEAL-1566). `apply_depth_seed`
+sorts both sides itself: `Book` needs bids from high to low and never sorts. Keep test books in Backpack's real order.
+
 Cancelling an unfilled Backpack limit bracket entry also cancels its linked TP/SL legs
 (TEAL-180), as on OKX; a partly filled entry keeps them. Link and failure rules:
 `sdk-rs/venues/backpack/README.md` "Entry-cancel TP/SL cascade".
@@ -13,6 +16,3 @@ whole total (TEAL-1160). See `README.md` "Amend size and put-back".
 
 Backpack declares `closing_orders_only_close` (TEAL-1409): it shrinks or expires a reduce-only order rather than let it turn
 a position. `enforces_reduce_only` stays false, since attached legs are not proven.
-
-Backpack's `/api/v1/depth` lists bids from the lowest price up, so the best bid is last (TEAL-1566). `apply_depth_seed`
-sorts both sides itself: `Book` needs bids from high to low and never sorts. Keep test books in Backpack's real order.
