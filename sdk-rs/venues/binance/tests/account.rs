@@ -2308,18 +2308,75 @@ fn a_take_profit_moved_past_the_price_is_refused_before_its_cancel() {
     assert!(error.message.contains("take profit"), "{}", error.message);
 }
 
+/// Price 95000. A move, and a placement that replaces the whole-position order already there,
+/// follow one rule before the old order is canceled (TEAL-1509).
 #[test]
-fn a_stop_moved_to_another_symbols_price_is_refused_before_its_cancel() {
-    use safe_cex_engine::model::StopTriggerType::MarkPrice;
-    let mut h = ready();
-    let id = protective(&mut h, OrderType::StopLoss, MarkPrice);
-    // The right side of the price, but 1/19th of it: a price meant for another symbol.
-    amend(&mut h, &id, 5_000.0);
-    assert!(!h.has_request("/fapi/v1/algoOrder"));
-    assert_eq!(
-        failure(&h).outcome,
-        Some(safe_cex_engine::error::Outcome::NotSent)
-    );
+fn a_far_take_profit_is_moved_and_placed_and_a_far_stop_is_not() {
+    use OrderSide::{Buy, Sell};
+    use OrderType::{StopLoss, TakeProfit};
+    use safe_cex_engine::model::StopTriggerType::LastPrice;
+    for (position, kind, side, trigger, refused) in [
+        ("long", TakeProfit, Sell, 1_000_000.0, false),
+        ("long", TakeProfit, Sell, 5_000.0, true),
+        ("long", StopLoss, Sell, 5_000.0, true),
+        ("long", StopLoss, Sell, 40_000.0, false),
+        ("short", TakeProfit, Buy, 5_000.0, false),
+        ("short", TakeProfit, Buy, 1_000_000.0, true),
+        ("short", StopLoss, Buy, 1_000_000.0, true),
+        ("short", StopLoss, Buy, 200_000.0, false),
+    ] {
+        for places in [false, true] {
+            let case = format!("{position} {kind:?} at {trigger}, places {places}");
+            let mut h = ready();
+            let id = protective(&mut h, kind, LastPrice);
+            if side == Buy {
+                h.engine
+                    .store_mut()
+                    .update_positions(|position| position.side = PositionSide::Short);
+            }
+            h.engine.store_mut().update_order(&id, |order| {
+                order.side = side;
+                if side == Buy {
+                    order.price = if kind == TakeProfit {
+                        91_000.0
+                    } else {
+                        99_000.0
+                    };
+                }
+            });
+            if places {
+                let order = serde_json::from_value(serde_json::json!({
+                    "symbol": "BTCUSDT", "type": kind, "side": side, "price": trigger,
+                    "amount": 0, "reduceOnly": true, "close": true,
+                }))
+                .unwrap();
+                place(&mut h, 12, vec![order]);
+            } else {
+                amend(&mut h, &id, trigger);
+            }
+            if refused {
+                assert!(!h.has_request("/fapi/v1/algoOrder"), "{case}");
+                let error = failure(&h);
+                assert_eq!(
+                    error.outcome,
+                    Some(safe_cex_engine::error::Outcome::NotSent),
+                    "{case}"
+                );
+                assert!(
+                    error
+                        .message
+                        .contains("x away from the BTCUSDT price 95000;"),
+                    "{case}: {}",
+                    error.message
+                );
+            } else {
+                let refusals: Vec<_> = h.failures.iter().map(|(_, e)| &e.message).collect();
+                assert!(refusals.is_empty(), "{case}: {refusals:?}");
+                let first = h.take("/fapi/v1/algoOrder");
+                assert_eq!(first.method, Method::Delete, "{case}");
+            }
+        }
+    }
 }
 
 /// On a stale ticker nothing is refused up front; a refused replacement puts the old order back.

@@ -2219,7 +2219,7 @@ fn a_filled_entry_whose_protection_reads_otherwise_stays_unconfirmed() {
 }
 
 /// A filled entry's stop names its entry but is an order of its own (TEAL-1252): its edit keeps
-/// the guard against a price that would trigger at once or belongs to another symbol.
+/// the guard against a price that would trigger at once or lies over 10x away.
 #[test]
 fn a_filled_entrys_stop_edit_keeps_the_price_guard() {
     let stop = |h: &mut Harness| {

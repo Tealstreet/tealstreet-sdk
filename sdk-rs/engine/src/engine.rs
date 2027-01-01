@@ -6185,7 +6185,7 @@ pub trait Venue {
     }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
     /// the order into the other kind by where the new price lies, or check a native
-    /// kind the stored one does not show. The engine then keeps only its implausible-price guard.
+    /// kind the stored one does not show. The engine then keeps only its distance guard.
     fn judges_protective_amend(&self, _store: &Store, _order: &crate::model::Order) -> bool {
         false
     }
