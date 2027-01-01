@@ -1342,11 +1342,10 @@ export class HyperliquidExchange extends BaseExchange {
       this.log(`Failed to fetch initial orders: ${error}`, LogSeverity.Warning);
     });
 
-    // Fetch HIP-3 positions asynchronously (fire and forget)
-    // This ensures users see their existing HIP-3 positions on startup
-    // Prevent immediate duplicate periodic sweep on the first tick.
+    // Existing HIP-3 positions are part of the start, as in the Rust engine: they name their coin's margin
+    // mode and leverage. Prevent immediate duplicate periodic sweep on the first tick.
     this._lastPositionRefreshTime = Date.now();
-    this.fetchAllHip3Positions().catch((error) => {
+    await this.fetchAllHip3Positions().catch((error) => {
       this.log(`Failed to fetch initial HIP-3 positions: ${error}`, LogSeverity.Warning);
     });
 
