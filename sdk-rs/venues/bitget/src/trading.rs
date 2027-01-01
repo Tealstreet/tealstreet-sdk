@@ -442,7 +442,7 @@ enum Effect {
     },
     /// Before a Classic TP/SL amend with no recorded execution price: its plan row.
     ExecutionRead(Box<Order>),
-    /// An entry's own row of the open-orders list, before a change that depends on its presets (TEAL-1560).
+    /// An entry's own row of the open-orders list, before a change that depends on its presets.
     PresetRead(Box<Order>),
     /// After Bitget refused to take one leg off a pair larger than the position (25157): that position's
     /// size, which `edit` then carries. Read from Bitget, as a stale one would leave the rest uncovered.
@@ -5851,7 +5851,8 @@ impl BitgetFutures {
         }
         let plan = job.plan.clone().expect("live Plan");
         if request.call.read() {
-            if released && request.read_retries < 3 {
+            let once = matches!(&request.call.effect, Effect::PresetRead(_));
+            if released && !once && request.read_retries < 3 {
                 let delay = 250 * (u32::from(request.read_retries) + 1);
                 if cx
                     .continue_serial_plan_after(
@@ -5893,8 +5894,9 @@ impl BitgetFutures {
             if matches!(request.call.effect, Effect::ExecutionRead(_)) {
                 return self.end(cx, job, None, execution_unavailable());
             }
-            if matches!(request.call.effect, Effect::PresetRead(_)) {
-                return self.end(cx, job, None, not_sent(presets::UNREAD));
+            // Planning keeps what depends on it. Another order of the same cancel does not.
+            if let Effect::PresetRead(_) = request.call.effect {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             let resolve = request.call.is_resolve();
             let error = if resolve {

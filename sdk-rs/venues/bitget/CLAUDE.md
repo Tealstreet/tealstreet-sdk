@@ -56,9 +56,11 @@ A stop may move while another order is unconfirmed only when it can only close (
 position or partial TP/SL plan that is no leg of an entry, or a UTA stop whose own row says so (`Account::closing`, VENUE_STATE
 version 3; older versions still read and keep those stops held).
 
-**A classic entry's stop loss and take profit can be "not known", which is never "none" (TEAL-1560).** The open-orders list
-names the ones an entry has. A private message that leaves the fields out says nothing, so such an entry goes into
+**A classic entry's stop loss and take profit can be "not known", which is never "none".** The open-orders list names
+the ones an entry has. A private message that leaves the fields out says nothing, so such an entry goes into
 `Account::presets_unread`, even if it was known to have none: the message may be about one just added elsewhere. Two
-messages are no such news: the first one of an entry we placed or moved ourselves without any, and one that tells of a fill.
-`VENUE_STATE` version 4 tells a page. Its edit, or a cancel of only one of the two, first reads it from the list, 2 s at
-most, and is refused if that proves nothing. Whether Bitget ever leaves them out is not measured: the team account is UTA-only. See `src/presets.rs`.
+messages are no such news: the first one of an entry we placed or moved ourselves without any, and one that tells of a
+fill. Neither is excused if it shows a stop loss or take profit. `VENUE_STATE` version 4 tells a page. Its edit, or a
+cancel of only one of the two, first reads it from the list, once and 2 s at most. If that proves nothing, the edit is
+refused, and of a cancel only that leg stays. Whether Bitget ever leaves them out is not measured: the team account is
+UTA-only. See `src/presets.rs`.

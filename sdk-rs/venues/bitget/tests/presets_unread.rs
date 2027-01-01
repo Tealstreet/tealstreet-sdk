@@ -1,6 +1,6 @@
 //! Bitget's open-orders list names an entry's attached stop loss and take profit. A private
 //! message that leaves them out says nothing: a classic edit, or a cancel of only one of them,
-//! first reads the entry from the list. Not known is never "none" (TEAL-1560).
+//! first reads the entry from the list. Not known is never "none".
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Command, HttpRequest, Method, Outcome};
@@ -342,4 +342,87 @@ fn a_fill_of_an_entry_known_to_have_none_needs_no_read() {
         amend(&mut h, 1, "7");
         assert_eq!(h.requests.iter().any(|r| r.url.contains(LIST)), reads);
     }
+}
+
+/// The fill and the change can come in one message: one side shown, the other left out.
+#[test]
+fn a_fill_or_a_first_message_that_shows_one_side_is_read_too() {
+    for side in ["presetStopLossPrice", "presetStopSurplusPrice"] {
+        let mut h = streamed(json!({"presetStopLossPrice":"","presetStopSurplusPrice":""}));
+        let price = if side == "presetStopLossPrice" {
+            "80"
+        } else {
+            "120"
+        };
+        let mut message = json!({"baseVolume":"1","status":"partially_filled"});
+        message[side] = json!(price);
+        stream(&mut h, message);
+        h.requests.clear();
+        amend(&mut h, 1, "7");
+        wrote_nothing(&h);
+        h.take(LIST);
+
+        let mut h = Harness::classic();
+        h.requests.clear();
+        let order: PlaceOrderOpts = serde_json::from_str(
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":90,"clientOrderId":"mine"}"#,
+        )
+        .unwrap();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order],
+        });
+        let sent = h.take("/batch-place-order");
+        h.reply(
+            sent.id,
+            200,
+            r#"{"code":"00000","data":{"successList":[{"orderId":"7","clientOid":"mine"}],"failureList":[]}}"#,
+        );
+        let mut message = json!({"clientOid":"mine"});
+        message[side] = json!(price);
+        stream(&mut h, message);
+        h.requests.clear();
+        amend(&mut h, 2, "7");
+        wrote_nothing(&h);
+        h.take(LIST);
+    }
+}
+
+/// A read without an answer holds back only the leg that needs it, and is not repeated.
+#[test]
+fn a_failed_read_leaves_the_other_cancels_alone() {
+    let mut h = streamed(json!({"presetStopLossPrice":"80","presetStopSurplusPrice":"120"}));
+    stream(&mut h, json!({}));
+    h.requests.clear();
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["7__stop_loss".into(), "1".into()],
+    });
+    for _ in 0..4 {
+        if let Some(at) = h.requests.iter().position(|r| r.url.contains(LIST)) {
+            let read = h.requests.remove(at);
+            h.event(safe_cex_engine::Event::HttpFailed {
+                request: read.id,
+                error: "timeout",
+            });
+            assert!(!h.requests.iter().any(|r| r.url.contains(LIST)));
+        } else if h.requests.iter().any(|r| r.url.contains("/batch-cancel")) {
+            let cancel = h.take("/batch-cancel-orders");
+            assert!(cancel.body.as_deref().unwrap().contains(r#""orderId":"1""#));
+            h.reply(
+                cancel.id,
+                200,
+                r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
+            );
+        }
+    }
+    let status = |id: &str| h.engine.store().order(id).map(|order| order.status);
+    assert_eq!(status("7__stop_loss"), Some(OrderStatus::Open));
+    assert!(status("1").is_none_or(|status| status == OrderStatus::Canceled));
+    let (_, result) = h.done.iter().find(|(id, _)| *id == 1).expect("done");
+    let error = result.as_ref().unwrap_err();
+    assert!(
+        error.contains("The stop-loss on order 7 wasn’t cancelled"),
+        "{error}"
+    );
 }
