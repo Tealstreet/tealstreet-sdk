@@ -129,7 +129,7 @@ jobs:
         env:
           ENTRY_STOP_RUNS: '40000'
         run: >-
-          corepack yarn -s vitest run src/order/enforcedRisk.test.ts --reporter=verbose
+          corepack yarn -s vitest run src/order/enforcedRisk.openingSends.test.ts --reporter=verbose
           -t 'unread entry-stop amends count venue truth'
 
   ci:

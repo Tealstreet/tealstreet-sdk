@@ -231,6 +231,57 @@ describe('a keyless public-data engine reads through the public CORS proxy, off 
     expect((await sent('blofin', chartSource(), 'GET', mainnet)).url).toBe(`${getPublicCorsProxy()}/${mainnet}`);
   });
 
+  // A signed-out page has no token for the exchange proxy, and the public proxy does not carry these hosts.
+  describe.each([
+    ['krakenspot', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=5'],
+    ['okxdemo', 'https://openapi.okx.com/api/v5/market/candles?instId=BTC-USDT-SWAP&bar=5m'],
+  ] as const)('%s, which answers browsers', (exchange, url) => {
+    it('is read directly, without the proxy token, only while the engine has no key', async () => {
+      for (const tealstreetTunnel of [true, false]) {
+        const request = await sent(exchange, chartSource({ tealstreetTunnel }), 'GET', url);
+        expect(request.url).toBe(url);
+        expect(Object.keys(request.headers).some((name) => name.toLowerCase() === 'authorization')).toBe(false);
+      }
+      expect(mocks.token).not.toHaveBeenCalled();
+      const keyed = chartSource({ key: 'venue-key', secret: 'venue-secret', tealstreetTunnel: false });
+      expect((await sent(exchange, keyed, 'GET', url)).url).toBe(`${getPrivateProxyHost('asia')}/${url}`);
+    });
+
+    it('moves to the exchange proxy once the browser cannot reach it', async () => {
+      const urls: string[] = [];
+      const bind = vi.fn((packet: Parameters<Transport['request']>[0]) => ({
+        ready: () => true,
+        dispatch: async () => {
+          urls.push(packet.url);
+          if (packet.url === url) throw new TypeError('Failed to fetch');
+          return { status: 200, body: new Uint8Array() };
+        },
+      }));
+      const raw = { ...makeRaw(), prepareHttp: async () => ({ bind }) };
+      const routed = createEngineTransport(exchange, chartSource({ tealstreetTunnel: false }), raw);
+      const read = async (request: number) => {
+        const packet = { request, method: 'GET', url, headers: {} };
+        return (await routed.prepareHttp!({ ...packet, intent: 'public' })).bind(packet).dispatch();
+      };
+      try {
+        await expect(read(1)).rejects.toThrow(TypeError);
+        await read(2);
+        expect(urls).toEqual([url, `${getPrivateProxyHost('asia')}/${url}`]);
+      } finally {
+        routed.dispose?.();
+      }
+    });
+  });
+
+  it('reads Binance spot through the public proxy without waiting for a proxy token, whatever the flags', async () => {
+    const url = 'https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=500';
+    for (const tealstreetProxy of [true, false]) {
+      const request = await sent('binancespot', chartSource({ tealstreetProxy, tealstreetTunnel: false }), 'GET', url);
+      expect(request.url).toBe(`${getPublicCorsProxy()}/${url}`);
+    }
+    expect(mocks.token).not.toHaveBeenCalled();
+  });
+
   // A tunnel-only account's chart source has no tunnel on MEXC or BingX (public data only), so
   // it reads through the public proxy too; only a plain direct account stays direct.
   it('moves a tunnel-only account off the trading fleet and keeps a direct account direct', async () => {

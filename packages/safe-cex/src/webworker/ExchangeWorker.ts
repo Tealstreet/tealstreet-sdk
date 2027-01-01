@@ -30,7 +30,7 @@ import { DevHandler } from './handlers/DevHandler';
 import { OHLCVSubscriptionsHandler } from './handlers/OHLCVSubscriptionsHandler';
 import { OrderBookSubscriptionsHandler } from './handlers/OrderBookSubscriptionsHandler';
 import { TwapHandler } from './handlers/TwapHandler';
-import { builderFeeBpsOf, tickerInterestOf, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
+import { builderFeeBpsOf, PageTickerInterest, tickerReceiptsOf, UiStateHandler } from './handlers/UiStateHandler';
 import { UpdatePositionsHandler } from './handlers/UpdatePositionsHandler';
 import { captureTwapOwner } from './twap/TwapOwner';
 import { redactWorkerError } from './workerErrorSerialization';
@@ -166,7 +166,7 @@ export class ExchangeWorker {
    * construction and once recovery ends.
    */
   private readonly _optionInterest = new Map<string, string[]>();
-  private _tickerInterest?: ReturnType<typeof tickerInterestOf>;
+  private readonly _tickerInterest = new PageTickerInterest();
   private _builderFeeBps?: number | null;
   private _tickerReceipts?: string[];
   private _latestUiState: StoreWorkerPayload | null = null;
@@ -639,7 +639,7 @@ export class ExchangeWorker {
     this._publicDemand.clear();
     this._latestUiState = null;
     this._optionInterest.clear();
-    this._tickerInterest = undefined;
+    this._tickerInterest.clear();
     this._builderFeeBps = undefined;
     this._tickerReceipts = undefined;
     this._deferInterruptedRequests({
@@ -685,9 +685,11 @@ export class ExchangeWorker {
     }
     const isDemand = this._recordPublicDemand(payload);
     const isUiState = payload.op === 'ui:state';
+    let namedTickers = false;
     if (isUiState) {
       this._latestUiState = { ...payload, data: { ...payload.data } };
       this._recordInterest(payload.data);
+      namedTickers = this._tickerInterest.record(payload.data);
     }
     if (this._recovering || (this._exchange instanceof RustEngineExchange && this._exchange.isEngineDead)) {
       // Subscription state is safe to retain; trading/query requests are never replayed.
@@ -737,6 +739,7 @@ export class ExchangeWorker {
         for (let i = 0; i < this._handlers.length; i++) {
           this._handlers[i].handle(payload);
         }
+        if (namedTickers) this._applyTickerInterest();
         if (this._routeHeld && payload.op === 'callMethod' && payload.data?.method === 'reconnect') {
           void this._resumeHeldRoute();
         }
@@ -967,7 +970,7 @@ export class ExchangeWorker {
     }, 500);
   }
 
-  /** The page's ticker interest, and its chain views exactly as the map has them: closed ones close. */
+  /** Every page's ticker interest, and the chain views exactly as the map has them: closed ones close. */
   private _replayInterest() {
     const exchange = this._exchange;
     // Both are instance fields, so an engine faked from the prototype alone lacks them.
@@ -975,23 +978,25 @@ export class ExchangeWorker {
     for (const [viewId] of exchange.getOptionInterest())
       if (!this._optionInterest.has(viewId)) exchange.setOptionInterest(viewId, []);
     for (const [viewId, symbols] of this._optionInterest) exchange.setOptionInterest(viewId, symbols);
-    if (this._tickerInterest) exchange.setTickerInterest(...this._tickerInterest);
+    this._applyTickerInterest();
     if (this._builderFeeBps !== undefined) exchange.setBuilderFeeBps(this._builderFeeBps);
     if (this._tickerReceipts) exchange.setTickerReceipts(this._tickerReceipts);
+  }
+
+  private _applyTickerInterest() {
+    const interest = this._tickerInterest.union();
+    if (interest) this._exchange?.setTickerInterest?.(...interest);
   }
 
   private _recordInterest(
     data:
       | {
           optionInterest?: { viewId?: unknown; symbols?: unknown };
-          tickerInterest?: unknown;
-          visibleTickers?: unknown;
           builderFeeBps?: unknown;
           tickerReceipts?: unknown;
         }
       | undefined,
   ) {
-    this._tickerInterest = tickerInterestOf(data) ?? this._tickerInterest;
     const bps = builderFeeBpsOf(data);
     // As the exchange: a failed read never clears a rate already known.
     if (bps !== undefined) this._builderFeeBps = bps ?? this._builderFeeBps ?? null;

@@ -31,7 +31,7 @@ const READ_COMMANDS: ReadonlySet<string> = new Set([
   'fetchClosedPnl', 'fetchClosedPositions', 'fetchFills', 'fetchIncome', 'fetchLeverage', 'fetchMarkets',
   'fetchMaxLeverage', 'fetchOptionChain', 'fetchOptionChains', 'fetchOrderBook', 'fetchOrderHistory',
   'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'filledPartsDue', 'findOrderByClientOrderId', 'readPositions',
-  'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
+  'readTicker', 'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
 ]);
 const readCommandOf = (value: unknown): string | undefined =>
   typeof value === 'string' && READ_COMMANDS.has(value) ? value : undefined;

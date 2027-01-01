@@ -950,6 +950,12 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** Whether the stored price of `symbol` may be old because nothing streams it. */
+  tickerStale(symbol) {
+    if (this.disposed || typeof this.engine.tickerStale !== 'function') return false;
+    return this.invoke(this.engine.tickerStale, symbol, this.transport.now());
+  }
+
   /** The symbols a frame-fed engine still holds for an uncertain write, comma-joined as `orders.held`
    * names them (`''`: the account); `undefined` when none, disposed, or on an older build. */
   heldOrders() {
