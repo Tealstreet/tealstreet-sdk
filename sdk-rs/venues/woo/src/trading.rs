@@ -1766,6 +1766,13 @@ impl Woo {
                     Step::Cascade(call) => call.pending(),
                     _ => None,
                 }));
+            // Its entry's cancel went through, so this one call failing says nothing of WOO itself.
+            if job.effective
+                && !job.notes.is_empty()
+                && error.kind == Some(ErrorKind::VenueUnavailable)
+            {
+                error.kind = None;
+            }
             if !job.notes.is_empty() {
                 error.message = cascade::with_notes(std::mem::take(&mut error.message), &job.notes);
                 if job.notes.iter().any(|(_, lost)| *lost) {

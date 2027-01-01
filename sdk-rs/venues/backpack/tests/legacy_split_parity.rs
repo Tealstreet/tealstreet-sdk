@@ -83,7 +83,8 @@ const ENGINE_UNKNOWN_TEXT: &str =
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts:991-1025,1072-1079,1207-1229.
 fn unknown_stop(path: &str) -> Result {
     for status in [Some(400), Some(200), Some(503), None] {
-        if path == "pair" && status != Some(200) {
+        // A cancel refused with a code is a plain refusal, which stops no other (TEAL-1306).
+        if path == "pair" && status != Some(200) || path == "cancel" && status == Some(400) {
             continue;
         }
         let rows = ["123", "456", "789"].map(|id| ORDER.replace("\"123\"", &format!("\"{id}\"")));
@@ -186,7 +187,7 @@ fn unknown_stop(path: &str) -> Result {
         let elements = error.elements.as_ref().ok_or("missing journal")?;
         assert_eq!(elements.len(), count);
         assert!(
-            matches!(&elements[unknown].result,ElementResult::Unknown { error } if error.message.contains(ENGINE_UNKNOWN_TEXT))
+            matches!(&elements[unknown].result,ElementResult::Unknown { error } if error.message.contains(ENGINE_UNKNOWN_TEXT) || path == "cancel")
         );
         assert!(
             elements[unknown + 1..]

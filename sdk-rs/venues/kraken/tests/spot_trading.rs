@@ -396,38 +396,33 @@ fn a_cancel_of_a_gone_order_goes_on_and_does_not_remove_store_orders() {
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
     // Beside a listed order only the missing one is refused (`several_cancelled`).
-    for ids in [vec!["O-777"]] {
-        let (mut e, _, _) = ready(false);
-        e.handle(
-            NOW,
-            Event::Command(Command::CancelOrdersWithSymbols {
-                command: 11,
-                orders: ids
-                    .iter()
-                    .map(|id| safe_cex_engine::model::CancelOrderRef {
-                        id: (*id).into(),
-                        symbol: "ETH/USD".into(),
-                    })
-                    .collect(),
-                own_orders: false,
-            }),
-        );
-        let actions: Vec<_> = e.drain_actions().collect();
-        assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
-            "{actions:?}"
-        );
-        let error = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
-                _ => None,
-            })
-            .expect("rowless cancel must be refused");
-        assert!(error.message.contains("Order O-777 not found"), "{error:?}");
-        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-        assert!(e.store().order("O-100").is_some());
-    }
+    let (mut e, _, _) = ready(false);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 11,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "O-777".into(),
+                symbol: "ETH/USD".into(),
+            }],
+            own_orders: false,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 11, error }) => Some(error),
+            _ => None,
+        })
+        .expect("rowless cancel must be refused");
+    assert!(error.message.contains("Order O-777 not found"), "{error:?}");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(e.store().order("O-100").is_some());
 }
 
 #[test]

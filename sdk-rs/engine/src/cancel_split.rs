@@ -1444,8 +1444,10 @@ impl Sweep {
                     self.settled.push(id.clone());
                     self.begun = true;
                 }
-                // It filled before its cancel, so nothing of it is left.
-                Err(error) if filled_first(&error) => self.settled.push(id.clone()),
+                // It filled before its cancel, or the exchange says it is gone: nothing of it is left.
+                Err(error) if filled_first(&error) || found_gone(&error) => {
+                    self.settled.push(id.clone());
+                }
                 // It says which orders it cancelled before it stopped, so the rest had no turn.
                 Err(_) if partway => {}
                 Err(error) if matches!(error.outcome, Some(Outcome::Unknown) | None) => {
@@ -2211,7 +2213,7 @@ impl Split {
     }
 
     /// What one part answered: the IDs of the orders its venue placed again go to the caller together.
-    fn hear(&mut self, data: String) {
+    fn collect(&mut self, data: String) {
         use crate::exchange_cancel::venue_ids;
         let mut ids = self.done.as_deref().map_or_else(Vec::new, venue_ids);
         self.done = Some(match ids.is_empty() {
@@ -2227,7 +2229,7 @@ impl Split {
         let part = std::mem::take(&mut self.running);
         let mut error = match result {
             Ok(data) => {
-                self.hear(data);
+                self.collect(data);
                 for at in part {
                     self.targets[at].ending = Some(Ending::Cancelled);
                 }

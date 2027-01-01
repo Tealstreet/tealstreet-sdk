@@ -480,7 +480,7 @@ fn the_users_own_cancel_of_a_live_leg_must_prove_it_cancelled() {
 }
 
 #[test]
-fn an_unknown_entry_cancel_reports_every_cancel_it_never_attempted() {
+fn a_refused_entry_cancel_keeps_the_next_cancel_going() {
     let (mut e, _) = ready_orders(&format!(
         "[{},{}]",
         entry_row(Some(ENTRY), "0"),
@@ -495,10 +495,15 @@ fn an_unknown_entry_cancel_reports_every_cancel_it_never_attempted() {
         400,
         r#"{"code":"INVALID_ORDER","message":"nope"}"#,
     );
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "300"));
+    let plain = cancel_reply("300", 0, "Cancelled", "0");
+    let plain = plain.replace(r#""clientId":0"#, r#""clientId":null"#);
+    reply(&mut e, &r, 200, &plain);
     let error = finished(&idle(&mut e)).unwrap_err();
     let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
-    assert_eq!(rows[0]["status"], "unknown", "{rows}");
-    assert_eq!(rows[1]["status"], "notSent", "{rows}");
+    assert_eq!(rows[0]["status"], "notSent", "{rows}");
+    assert_eq!(rows[1]["status"], "applied", "{rows}");
 }
 
 #[test]

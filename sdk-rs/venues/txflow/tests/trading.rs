@@ -257,42 +257,37 @@ fn unknown_and_notional_margin_modes_still_allow_cancelling_native_ids() {
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
     // Beside a listed order only the missing one is refused (`several_cancelled`).
-    for ids in [vec!["77"]] {
-        let mut e = engine();
-        resting_order(&mut e);
-        e.handle(
-            NOW,
-            Event::Command(Command::CancelOrdersWithSymbols {
+    let mut e = engine();
+    resting_order(&mut e);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 709,
+            orders: vec![CancelOrderRef {
+                id: "77".into(),
+                symbol: "BTC-USDC".into(),
+            }],
+            own_orders: false,
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
                 command: 709,
-                orders: ids
-                    .iter()
-                    .map(|id| CancelOrderRef {
-                        id: (*id).into(),
-                        symbol: "BTC-USDC".into(),
-                    })
-                    .collect(),
-                own_orders: false,
-            }),
-        );
-        let actions: Vec<_> = e.drain_actions().collect();
-        assert!(
-            !actions.iter().any(|a| matches!(a, Action::Http(_))),
-            "{actions:?}"
-        );
-        let error = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Notice(Notice::CommandFailed {
-                    command: 709,
-                    error,
-                }) => Some(error),
-                _ => None,
-            })
-            .expect("rowless cancel must be refused");
-        assert!(error.message.contains("Order 77 not found"), "{error:?}");
-        assert_eq!(error.outcome, Some(Outcome::NotSent));
-        assert!(e.store().order("99").is_some());
-    }
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("rowless cancel must be refused");
+    assert!(error.message.contains("Order 77 not found"), "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(e.store().order("99").is_some());
 }
 
 #[test]
