@@ -129,6 +129,9 @@ it closes what is open when it fires. Measured live 2027-01-01, in one-way and i
 | `closeOrder`, the position closed by hand | KuCoin cancels the order itself |
 | Sized, larger than the position           | cancelled whole, position stays |
 
+A `closeOrder` stop that fires while its position is gone never opens anything. In hedge mode and on a flat coin KuCoin
+cancels it. In one-way mode it closes an opposite position if one is open.
+
 KuCoin accepts a `closeOrder` stop while no position is open yet. When one of two fires, it cancels the other.
 
 - A reduce-only stop or take profit at least as large as the position is sent as `closeOrder`. The rule is shared with
@@ -136,6 +139,14 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   `attachedStopScope: "order"` keeps its size, and so does a smaller one.
 - A size edit decides again; one of a whole-position stop with its own limit price is refused. A price edit keeps what
   the stop was, and so does putting the old stop back.
+- A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
+- KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
+  that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop once, when a complete list asked at least
+  2 s after the stop was first listed shows its position gone, and reports `STOP_WITHOUT_POSITION`. It does so only for stops this
+  engine sent: one from KuCoin's site, or from before a reload, stays. So does one placed before any position, until
+  a position was seen. An account with a position on an unlisted market has no complete list, so nothing is cancelled.
+- `GET /api/v1/stopOrders` lists a resting `closeOrder` stop with `status: "done"` and size 0. Only `cancelExist` and
+  `stopTriggered` say it has ended.
 - KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
   `tradeOrders`, without a reason. While the position is shown open that is reported as `CHILD_LEG_FAILED` with
   `fired: true`. A stop cancelled before it fires is called `cancel`, on `advancedOrders`, and stays silent.

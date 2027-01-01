@@ -3498,4 +3498,24 @@ mod tests {
         assert_eq!(model.committed_loss, f64::INFINITY);
         assert!(model.unknown.is_none());
     }
+
+    // TEAL-1543: KuCoin lists a stop for the whole position with size 0
+    #[test]
+    fn a_whole_stop_without_a_size_covers_the_position_as_it_grows() {
+        let whole = Order {
+            close: Some(true),
+            ..order("stop", OrderType::StopLoss, OrderSide::Sell, 90.0, 0.0)
+        };
+        for (contracts, loss) in [(1.0, 10.0), (2.0, 20.0)] {
+            let open = book(vec![long_at(100.0, contracts)], vec![whole.clone()], None);
+            let model = walked(&open, &ModelOptions::default());
+            assert_eq!(model.stop_state, StopState::Fully);
+            assert!((model.committed_loss - loss).abs() < 1e-9);
+        }
+
+        let sized = order("stop", OrderType::StopLoss, OrderSide::Sell, 90.0, 1.0);
+        let grown = book(vec![long_at(100.0, 2.0)], vec![sized], None);
+        let model = walked(&grown, &ModelOptions::default());
+        assert_ne!(model.stop_state, StopState::Fully);
+    }
 }
