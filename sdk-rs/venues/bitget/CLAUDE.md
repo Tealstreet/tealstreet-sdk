@@ -61,3 +61,8 @@ names the ones an entry has. A private message that leaves the fields out says n
 `Account::presets_unread` (`VENUE_STATE` version 4 tells a page). Its edit, or a cancel of only one of the two, first reads
 it from the list, 2 s at most, and is refused if that proves nothing. Whether Bitget ever leaves them out is not measured:
 the team account is UTA-only. See `src/presets.rs`.
+
+**A classic price or size edit is read back (TEAL-1560, `src/trading/edit_check.rs`).** Bitget documents an attached stop
+loss or take profit as kept, and that is not proven. A dropped one is set again or goes on the position, and the trader is
+told. A page engine sees no messages, so it tells a stop the trader removed by the rows its source sent
+(`framed_stops_shown`). See README.md.

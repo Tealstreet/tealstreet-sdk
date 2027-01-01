@@ -1,0 +1,531 @@
+//! A classic entry's price or size edit does not name its stop loss and take profit. Bitget
+//! documents them as kept, so the new order is read back: one that is gone is set again, or goes
+//! on the position if the order has filled, and the trader is told (TEAL-1560).
+mod support;
+use safe_cex_engine::model::*;
+use safe_cex_engine::{Command, HttpRequest, Method, Outcome};
+use serde_json::{Value, json};
+use support::*;
+
+const LIST: &str = "/orders-pending?symbol=BTCUSDT&productType=usdt-futures&orderId=2";
+const DETAIL: &str = "/detail?symbol=BTCUSDT&productType=usdt-futures&orderId=2";
+const PLANS: &str =
+    "/orders-plan-pending?symbol=BTCUSDT&productType=usdt-futures&planType=profit_loss";
+
+fn row(id: &str, more: Value) -> Value {
+    let mut row = json!({
+        "orderId":id,"symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"95",
+        "side":"buy","orderType":"limit","status":"live"
+    });
+    for (key, value) in more.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+fn stops(stop_loss: &str, take_profit: &str) -> Value {
+    json!({"presetStopLossPrice":stop_loss,"presetStopSurplusPrice":take_profit})
+}
+
+fn with(mut row: Value, more: Value) -> Value {
+    for (key, value) in more.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+fn stream(h: &mut Harness, row: Value) {
+    h.private_message(&json!({"arg":{"channel":"orders"},"data":[row]}).to_string());
+}
+
+/// An entry with these, whose edit to 95 Bitget took as order 2.
+fn edited(presets: Value) -> Harness {
+    let mut h = Harness::classic();
+    stream(&mut h, with(row("1", presets), json!({"price":"90"})));
+    h.requests.clear();
+    h.events.clear();
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "1".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let modify = h.take("/modify-order");
+    assert!(!modify.body.as_deref().unwrap().contains("Preset"));
+    h.reply(modify.id, 200, r#"{"code":"00000","data":{"orderId":"2"}}"#);
+    assert!(h.done.is_empty());
+    h
+}
+
+fn listed(h: &mut Harness, rows: Vec<Value>) {
+    let read = h.take(LIST);
+    assert_eq!((read.method, read.timeout_ms), (Method::Get, Some(2_000)));
+    let body = json!({"code":"00000","data":{"entrustedList":rows}}).to_string();
+    h.reply(read.id, 200, &body);
+}
+
+fn detail(h: &mut Harness, state: &str, filled: &str, presets: Value) {
+    let order = with(
+        row("2", presets),
+        json!({"state":state,"status":state,"baseVolume":filled}),
+    );
+    h.respond(
+        DETAIL,
+        200,
+        &json!({"code":"00000","data":order}).to_string(),
+    );
+}
+
+fn plans(h: &mut Harness, rows: Vec<Value>) {
+    let body = json!({"code":"00000","data":{"entrustedList":rows}}).to_string();
+    h.respond(PLANS, 200, &body);
+}
+
+fn plan(kind: &str, price: &str) -> Value {
+    json!({"orderId":"9","symbol":"BTCUSDT","size":"2","planType":kind,"triggerPrice":price,
+        "side":"sell","holdSide":"buy","posSide":"net","planStatus":"live","orderType":"market"})
+}
+
+fn write(h: &mut Harness, path: &str) -> (HttpRequest, Value) {
+    let request = h.take(path);
+    let body = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    (request, body)
+}
+
+fn accept(h: &mut Harness, request: &HttpRequest, id: &str) {
+    let body = json!({"code":"00000","data":{"orderId":id}}).to_string();
+    h.reply(request.id, 200, &body);
+}
+
+fn refuse(h: &mut Harness, request: &HttpRequest) {
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"40017","msg":"refused","data":null}"#,
+    );
+}
+
+/// The command ended well, and `said` is the one thing the trader was told.
+fn told(h: &Harness, said: Option<&str>) {
+    assert_eq!(h.done, [(7, Ok(r#"["2"]"#.to_owned()))]);
+    let notices: Vec<_> = (h.events.iter())
+        .filter(|event| event.code == "order.partially_filled")
+        .map(|event| event.message.as_str())
+        .collect();
+    assert_eq!(notices, said.into_iter().collect::<Vec<_>>());
+    wrote_nothing_more(h);
+}
+
+/// The command ended with this error, and nothing else was said.
+fn failed(h: &Harness, said: &str) {
+    let [(7, Err(error))] = h.done.as_slice() else {
+        panic!("{:?}", h.done);
+    };
+    assert!(error.contains(said), "{error}");
+    assert!(!h.events.iter().any(|e| e.code == "order.partially_filled"));
+    wrote_nothing_more(h);
+}
+
+fn wrote_nothing_more(h: &Harness) {
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+/// How often it was counted, and as what: no account data goes with it.
+fn counted(h: &Harness) -> Vec<String> {
+    (h.events.iter())
+        .filter(|event| event.code == "bitget.edit.stop_dropped")
+        .map(|event| format!("{:?}", event.fields))
+        .collect()
+}
+
+fn count(result: &str) -> String {
+    format!(
+        "{:?}",
+        vec![("result", safe_cex_engine::log::Value::from(result))]
+    )
+}
+
+#[test]
+fn stops_that_are_still_there_say_nothing() {
+    let mut h = edited(stops("80", "120"));
+    listed(&mut h, vec![row("2", stops("80", "120"))]);
+    told(&h, None);
+    assert!(counted(&h).is_empty());
+}
+
+#[test]
+fn an_entry_without_any_is_not_read_back() {
+    let mut h = Harness::classic();
+    stream(&mut h, with(row("1", stops("", "")), json!({"price":"90"})));
+    h.requests.clear();
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "1".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let (modify, _) = write(&mut h, "/modify-order");
+    accept(&mut h, &modify, "2");
+    assert!(h.done[0].1.is_ok());
+    assert!(!h.requests.iter().any(|r| r.url.contains(LIST)));
+}
+
+#[test]
+fn a_dropped_stop_is_set_again_with_the_take_profit_and_read_once_more() {
+    let mut h = edited(stops("80", "120"));
+    listed(&mut h, vec![row("2", stops("", "120"))]);
+    let (modify, body) = write(&mut h, "/modify-order");
+    assert_eq!(body["orderId"], "2");
+    assert_eq!(body["newPresetStopLossPrice"], "80");
+    assert_eq!(body["newPresetStopSurplusPrice"], "120");
+    assert!(body.get("newPrice").is_none() && body.get("newSize").is_none());
+    accept(&mut h, &modify, "2");
+    assert!(h.done.is_empty());
+    listed(&mut h, vec![row("2", stops("80", "120"))]);
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed. Bitget dropped its stop loss at 80 with the change, so we set it again.",
+        ),
+    );
+    assert_eq!(counted(&h), [count("present")]);
+    let store = h.engine.store();
+    assert_eq!(store.order("2").unwrap().stop_loss, Some(80.0));
+    let leg = store.order("2__stop_loss").unwrap();
+    assert_eq!((leg.status, leg.price), (OrderStatus::Open, 80.0));
+}
+
+#[test]
+fn both_dropped_are_both_set_again() {
+    let mut h = edited(stops("80", "120"));
+    // Bitget's own message of the new order comes first and names neither.
+    stream(&mut h, row("2", stops("", "")));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, body) = write(&mut h, "/modify-order");
+    assert_eq!(body["newPresetStopLossPrice"], "80");
+    assert_eq!(body["newPresetStopSurplusPrice"], "120");
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![row("2", stops("80", "120"))]);
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed. Bitget dropped its stop loss at 80 and take profit at 120 with the change, so we set them again.",
+        ),
+    );
+    for id in ["2__stop_loss", "2__take_profit"] {
+        assert_eq!(
+            h.engine.store().order(id).unwrap().status,
+            OrderStatus::Open
+        );
+    }
+}
+
+#[test]
+fn a_stop_still_missing_after_that_is_told() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, body) = write(&mut h, "/modify-order");
+    assert!(body.get("newPresetStopSurplusPrice").is_none());
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.",
+        ),
+    );
+    assert_eq!(counted(&h), [count("absent")]);
+}
+
+#[test]
+fn a_refusal_to_set_it_again_is_told_if_the_order_still_rests() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    refuse(&mut h, &modify);
+    detail(&mut h, "live", "0", stops("", ""));
+    failed(
+        &h,
+        "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.",
+    );
+    assert_eq!(counted(&h), [count("absent")]);
+}
+
+#[test]
+fn no_answer_to_setting_it_again_is_never_sent_twice() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    h.reply(modify.id, 503, "busy");
+    let said = "we couldn’t confirm that it went back. Check your open orders and position";
+    failed(&h, said);
+    assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown));
+}
+
+#[test]
+fn a_stop_the_trader_removed_is_not_put_back() {
+    let mut h = edited(stops("80", "120"));
+    stream(&mut h, row("2", stops("80", "120")));
+    stream(&mut h, row("2", stops("", "120")));
+    listed(&mut h, vec![row("2", stops("", "120"))]);
+    told(&h, None);
+    assert!(counted(&h).is_empty());
+}
+
+#[test]
+fn a_stop_the_trader_removed_while_the_edit_was_out_is_not_expected() {
+    let mut h = Harness::classic();
+    stream(
+        &mut h,
+        with(row("1", stops("80", "120")), json!({"price":"90"})),
+    );
+    h.requests.clear();
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "1".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let (modify, _) = write(&mut h, "/modify-order");
+    stream(
+        &mut h,
+        with(row("1", stops("", "120")), json!({"price":"90"})),
+    );
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![row("2", stops("", "120"))]);
+    told(&h, None);
+}
+
+#[test]
+fn a_stop_the_trader_moved_stays_where_it_is() {
+    let mut h = edited(stops("80", "120"));
+    listed(&mut h, vec![row("2", stops("85", "120"))]);
+    told(&h, None);
+    let store = h.engine.store();
+    assert_eq!(store.order("2__stop_loss").unwrap().price, 85.0);
+}
+
+#[test]
+fn a_dropped_stop_of_an_order_that_has_filled_goes_on_the_position() {
+    let mut h = edited(stops("80", "120"));
+    listed(&mut h, vec![]);
+    detail(&mut h, "filled", "2", stops("", "120"));
+    plans(&mut h, vec![plan("profit_plan", "120")]);
+    let (place, body) = write(&mut h, "/place-tpsl-order");
+    assert_eq!(body["planType"], "loss_plan");
+    assert_eq!(body["triggerPrice"], "80");
+    assert_eq!(body["holdSide"], "buy");
+    // The position known here is 1: the fill is not in it yet.
+    assert_eq!(body["size"], "2");
+    accept(&mut h, &place, "50");
+    told(
+        &h,
+        Some(
+            "Bitget dropped the stop loss at 80 of your BTCUSDT order when you changed it, and 2 BTC has filled. We placed it on your position for that size.",
+        ),
+    );
+    assert_eq!(counted(&h), [count("present")]);
+}
+
+#[test]
+fn an_order_that_fills_before_its_stop_is_set_again_gets_it_on_the_position() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    refuse(&mut h, &modify);
+    detail(&mut h, "filled", "2", stops("", ""));
+    plans(&mut h, vec![]);
+    let (place, _) = write(&mut h, "/place-tpsl-order");
+    accept(&mut h, &place, "50");
+    failed(&h, "We placed it on your position for that size.");
+    assert_eq!(counted(&h), [count("present")]);
+}
+
+#[test]
+fn a_refused_position_stop_is_told_at_once() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![]);
+    detail(&mut h, "filled", "2", stops("", ""));
+    plans(&mut h, vec![]);
+    let (place, _) = write(&mut h, "/place-tpsl-order");
+    refuse(&mut h, &place);
+    failed(
+        &h,
+        "Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.",
+    );
+}
+
+#[test]
+fn only_the_one_that_was_not_placed_is_named() {
+    let mut h = edited(stops("80", "120"));
+    listed(&mut h, vec![]);
+    detail(&mut h, "filled", "2", stops("", ""));
+    plans(&mut h, vec![]);
+    let (place, _) = write(&mut h, "/place-tpsl-order");
+    accept(&mut h, &place, "50");
+    let (place, body) = write(&mut h, "/place-tpsl-order");
+    assert_eq!(body["planType"], "profit_plan");
+    refuse(&mut h, &place);
+    failed(&h, "dropped its take profit at 120, and we couldn’t");
+}
+
+#[test]
+fn what_had_filled_of_a_resting_order_gets_its_own_stop() {
+    let mut h = edited(stops("80", ""));
+    let partly = |presets| with(row("2", presets), json!({"baseVolume":"0.5"}));
+    listed(&mut h, vec![partly(stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    accept(&mut h, &modify, "2");
+    listed(&mut h, vec![partly(stops("80", ""))]);
+    plans(&mut h, vec![]);
+    let (place, body) = write(&mut h, "/place-tpsl-order");
+    assert_eq!(body["size"], "0.5");
+    accept(&mut h, &place, "50");
+    told(
+        &h,
+        Some(
+            "Bitget dropped the stop loss at 80 of your BTCUSDT order when you changed it, and 0.5 BTC has filled. We placed it on your position for that size.",
+        ),
+    );
+}
+
+#[test]
+fn a_position_that_has_the_stop_gets_no_second_one() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![]);
+    // Nothing in the detail says what it carried: not known is not dropped.
+    detail(&mut h, "filled", "2", json!({}));
+    plans(&mut h, vec![plan("loss_plan", "80")]);
+    told(&h, None);
+}
+
+#[test]
+fn a_filled_order_that_does_not_say_is_told_and_not_guessed() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![]);
+    detail(&mut h, "filled", "2", json!({}));
+    plans(&mut h, vec![]);
+    told(&h, Some(UNCONFIRMED));
+    assert!(counted(&h).is_empty());
+}
+
+const UNCONFIRMED: &str = "Your BTCUSDT order was changed, but we couldn’t confirm that it still has its stop loss at 80. Check your open orders and position.";
+
+#[test]
+fn an_order_cancelled_meanwhile_needs_nothing() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![]);
+    detail(&mut h, "canceled", "0", stops("", ""));
+    told(&h, None);
+}
+
+#[test]
+fn a_list_that_is_late_is_read_once_more() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![]);
+    detail(&mut h, "live", "0", stops("80", ""));
+    listed(&mut h, vec![row("2", stops("80", ""))]);
+    told(&h, None);
+
+    let mut h = edited(stops("80", ""));
+    for _ in 0..2 {
+        listed(&mut h, vec![]);
+        detail(&mut h, "live", "0", stops("80", ""));
+    }
+    told(&h, Some(UNCONFIRMED));
+}
+
+#[test]
+fn a_read_that_proves_nothing_says_so_and_sends_nothing() {
+    for (status, body) in [
+        (
+            200,
+            r#"{"code":"40010","msg":"timeout","data":null}"#.to_owned(),
+        ),
+        (200, "{}".into()),
+        (
+            200,
+            json!({"code":"00000","data":{"entrustedList":[{"orderId":"2"}]}}).to_string(),
+        ),
+    ] {
+        let mut h = edited(stops("80", ""));
+        h.respond(LIST, status, &body);
+        told(&h, Some(UNCONFIRMED));
+        // The edit holds, and the next order goes out.
+        assert_eq!(h.engine.store().order("2").unwrap().price, 95.0);
+    }
+}
+
+/// A page's write engine gets its rows from a source, never Bitget's messages.
+#[test]
+fn a_page_does_not_put_back_a_stop_the_trader_removed_either() {
+    for removed in [true, false] {
+        let mut source = Harness::classic();
+        stream(
+            &mut source,
+            with(
+                row("1", stops("80", "")),
+                json!({"price":"90","uTime":"100"}),
+            ),
+        );
+        let mut page = Harness::started_configure(
+            FixtureOptions {
+                key: Some("key".into()),
+                secret: Some("secret".into()),
+                passphrase: Some("pass".into()),
+                ..FixtureOptions::default()
+            },
+            false,
+            |engine| engine.set_frame_fed().unwrap(),
+        );
+        page.respond("/contracts", 200, CONTRACTS);
+        let feed = |source: &mut Harness, page: &mut Harness| {
+            source.now += 10.0;
+            page.now = source.now;
+            let frame = source.engine.snapshot_frame(source.now).to_vec();
+            page.engine.apply_frame(page.now, &frame, true).unwrap();
+            page.collect();
+        };
+        feed(&mut source, &mut page);
+        page.command(Command::AmendOrder {
+            command: 7,
+            id: "1".into(),
+            price: Some(95.0),
+            amount: None,
+        });
+        let (modify, _) = write(&mut page, "/modify-order");
+        accept(&mut page, &modify, "2");
+        if removed {
+            stream(
+                &mut source,
+                with(row("2", stops("80", "")), json!({"uTime":"200"})),
+            );
+            feed(&mut source, &mut page);
+        }
+        stream(
+            &mut source,
+            with(row("2", stops("", "")), json!({"uTime":"300"})),
+        );
+        feed(&mut source, &mut page);
+        listed(&mut page, vec![row("2", stops("", ""))]);
+        if removed {
+            told(&page, None);
+        } else {
+            write(&mut page, "/modify-order");
+        }
+    }
+}
+
+#[test]
+fn a_read_without_an_answer_after_a_drop_leaves_it_open() {
+    let mut h = edited(stops("80", ""));
+    listed(&mut h, vec![row("2", stops("", ""))]);
+    let (modify, _) = write(&mut h, "/modify-order");
+    accept(&mut h, &modify, "2");
+    let read = h.take(LIST);
+    h.event(safe_cex_engine::Event::HttpFailed {
+        request: read.id,
+        error: "timeout",
+    });
+    failed(&h, "we couldn’t confirm that it went back");
+}

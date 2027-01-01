@@ -238,6 +238,8 @@ pub struct Account {
     pub closing: HashSet<String>,
     /// Classic entries whose rows have not said which stop loss and take profit they carry.
     pub presets_unread: HashSet<String>,
+    /// The stop loss and take profit each classic entry was seen with while a command is at work.
+    pub presets_shown: HashMap<String, [Option<f64>; 2]>,
     /// Classic entries this engine placed or moved itself with neither, and when.
     pub plain_entries: HashMap<String, f64>,
     ws_order_clock: u64,
