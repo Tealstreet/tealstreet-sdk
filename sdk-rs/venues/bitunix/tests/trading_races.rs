@@ -330,7 +330,7 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
     assert_eq!(done(&mut e, 7).unwrap(), "[]");
 }
 
-/// Recorded live 2027-01-01: a one-way full close that ends resting reduce-only orders is accepted with no IDs.
+/// The answer Bitunix gave live on 2027-01-01 to a plain one-way reduce-only close that ended resting orders: no IDs.
 #[test]
 fn a_full_close_accepted_without_ids_answers_with_our_client_id() {
     let (mut e, _) = startup();

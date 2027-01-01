@@ -101,11 +101,14 @@ const SENT_WHOLE = [
   'bitgetinverse',
 ];
 
-describe.each([PositionMode.Hedged, PositionMode.OneWay])('a full market close beside a stop and a limit (%s)', (mode) => {
-  it.each(SENT_WHOLE)('is sent whole on %s', (name) => {
-    expect(close(name, [stop, takeProfitLimit], { mode })).toEqual({ sent: SIZE, cuts: [] });
-  });
-});
+describe.each([PositionMode.Hedged, PositionMode.OneWay])(
+  'a full market close beside a stop and a limit (%s)',
+  (mode) => {
+    it.each(SENT_WHOLE)('is sent whole on %s', (name) => {
+      expect(close(name, [stop, takeProfitLimit], { mode })).toEqual({ sent: SIZE, cuts: [] });
+    });
+  },
+);
 
 describe('Bitget and Bitunix', () => {
   it.each([
@@ -129,6 +132,19 @@ describe('Bitget and Bitunix', () => {
     expect(sent).toBeCloseTo(SIZE - held, 9);
     expect(cuts).toEqual([expect.objectContaining({ locked: held, total: SIZE })]);
   });
+});
+
+// An order priced through the market fills first. Unified Bitget was measured to fill the whole close beside any
+// resting order, in both modes. Bitunix was in hedge mode only: its one-way close keeps the cut, and says so.
+it.each([
+  ['bitget', { mode: PositionMode.Hedged, bitget: 'uta' }, true],
+  ['bitget', { mode: PositionMode.OneWay, bitget: 'uta' }, true],
+  ['bitunix', { mode: PositionMode.Hedged }, true],
+  ['bitunix', { mode: PositionMode.OneWay }, false],
+] as const)('beside a limit that fills first, %s %o goes whole: %s', (name, account, whole) => {
+  const { sent, cuts } = close(name, [stop, takeProfitLimit, limitAhead], account);
+  expect(sent).toBeCloseTo(whole ? SIZE : SIZE - LIMIT, 9);
+  expect(cuts).toEqual(whole ? [] : [expect.objectContaining({ locked: LIMIT, orders: 1 })]);
 });
 
 // The only cut outside Bitget: an order priced through the market, which fills first.

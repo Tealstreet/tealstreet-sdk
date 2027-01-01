@@ -409,6 +409,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
         && crate::capabilities::full_close_ignores_resting(
             store["venue"].as_str().unwrap_or(""),
             store["unifiedAccount"] == true,
+            position["positionMode"] == "hedged",
         );
     let (mut reserved, mut ahead) = (0., 0);
     for o in rows(store, "orders").iter().filter(|o| {
