@@ -2228,7 +2228,7 @@ impl Split {
             true => data,
             false => {
                 ids.extend(venue_ids(&data));
-                serde_json::Value::from(ids).to_string()
+                serde_json::to_string(&ids).expect("strings serialize")
             }
         });
     }
