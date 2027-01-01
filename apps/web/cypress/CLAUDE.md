@@ -168,8 +168,9 @@ Neither path falls back to base size or notional (mirrors NX #9405).
 Before a cancellation or close, `cleanupSnapshot()` checks that the controller has
 one exchange with the configured account's store, that the data is fresh and that
 open orders and positions are in scope. Retries and final assertions recheck this.
-Manual maintenance can expand the position scope. The CI task log records the
-affected account and symbol under `[flatten:foreign]` before the close attempt.
+Manual maintenance can expand the position scope. Before a close attempt the
+`[flatten:foreign]` task records the account and symbol locally. Public CI with
+output filtering enabled shows only a fixed maintenance notice.
 
 This is not hypothetical. Wiring up Kraken and running a single `load-balance`
 test closed two unrelated positions eleven seconds apart — `PF_HYPEUSD` sitting on
