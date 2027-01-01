@@ -1327,7 +1327,7 @@ impl CancelAllRun {
         let names = |r: &HttpRequest| {
             r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
         };
-        let asked: Vec<_> = self.asked.iter().map(|r| r.url.as_str()).collect();
+        let asked: Vec<_> = self.asked.iter().map(|r| (&r.url, &r.body)).collect();
         assert!(
             self.asked.iter().any(names),
             "{id}: {asked:?}, {:?}",
@@ -1488,6 +1488,7 @@ pub fn cancel_all_after_placing<V: Venue>(
 ) -> CancelAllRun {
     const PLACED: crate::CommandId = 90_000;
     drop(prepared_actions(engine, now));
+    engine.store_mut().set_orders(Vec::new());
     let order: crate::model::PlaceOrderOpts = serde_json::from_str(order).unwrap();
     let symbol = order.symbol.clone();
     let place = Command::PlaceOrders {
@@ -1518,7 +1519,7 @@ pub fn cancel_all_after_placing<V: Venue>(
                     command: PLACED, ..
                 }) => placed = true,
                 Action::Notice(crate::Notice::CommandFailed { command, error }) => {
-                    panic!("{command} failed: {error:?}")
+                    panic!("{command} failed: {} after {asked:?}", error.legacy_text())
                 }
                 _ => {}
             }
