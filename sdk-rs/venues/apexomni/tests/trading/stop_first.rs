@@ -27,11 +27,12 @@ fn moving(e: &mut TestEngine, socket: SocketId) -> HttpRequest {
 /// Answers the next read of `id`, after its pause.
 fn read(e: &mut TestEngine, id: &str, status: &str, filled: &str) {
     let out = actions(e);
-    let (timer, at) = (out.into_iter())
-        .find_map(|action| match action {
-            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
-            _ => None,
-        })
+    let timers = out.into_iter().filter_map(|action| match action {
+        Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+        _ => None,
+    });
+    let (timer, at) = timers
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("a pause before the read");
     e.handle(at, Event::TimerFired { timer });
     let read = without_reconcile_read(requests(e)).remove(0);
