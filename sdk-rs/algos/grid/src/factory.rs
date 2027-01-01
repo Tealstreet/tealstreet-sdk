@@ -19,6 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+pub mod ended;
+
 use crate::answer::{self, Content};
 use crate::book::{
     Allowance, Effect, GridBook, Key, OnDuration, OpenStop, RESTORE_STOPS_MS, Saved, Settings, View,
@@ -105,6 +107,17 @@ struct Inner {
     /// The IDs of grids that ended, here or on another device, so that an older copy can't bring
     /// one back. The oldest go first. Lost when the server restarts.
     ended: RefCell<VecDeque<String>>,
+    /// The router keeps that list too ([`ended`]). Off: everything ends with this server.
+    lists: Cell<bool>,
+    /// The router's list is here.
+    known: Cell<bool>,
+    /// Copies saved by then are refused: the router has forgotten grids that ended before.
+    refuse_until: Cell<f64>,
+    records: RefCell<Vec<ended::Record>>,
+    /// Copies that wait for the list.
+    held: RefCell<Vec<Restore>>,
+    told_late: Cell<bool>,
+    reports: Notify,
     epochs: Cell<u64>,
 }
 
@@ -279,6 +292,13 @@ impl GridFactory {
             frozen: Cell::new(false),
             newer: RefCell::default(),
             ended: RefCell::default(),
+            lists: Cell::new(false),
+            known: Cell::new(false),
+            refuse_until: Cell::new(0.0),
+            records: RefCell::default(),
+            held: RefCell::default(),
+            told_late: Cell::new(false),
+            reports: Notify::new(),
             epochs: Cell::new(0),
         }))
     }
@@ -288,10 +308,10 @@ impl GridFactory {
         let grids = self.0.grids.borrow();
         let frame = |grid: &GridBook| {
             let mut state = self.0.state(grid);
-            state["saved"] = pack(&grid.saved());
+            state["saved"] = pack(&grid.saved(self.0.cx.now_ms()));
             state
         };
-        grids.iter().map(frame).collect()
+        grids.iter().map(frame).chain(self.0.unstored()).collect()
     }
 
     /// Cancels every grid's levels before the account goes, all at once. Positions and their
@@ -445,6 +465,9 @@ impl AlgoFactory for GridFactory {
                         symbol: row.symbol,
                         status: row.status,
                     });
+                }
+                if inner.lists.get() && !inner.known.get() {
+                    return inner.hold(rows);
                 }
                 inner.restore(rows)
             }
@@ -601,6 +624,9 @@ impl Inner {
                 if grid.id != row.id {
                     continue;
                 }
+                if let Some(saved) = &row.saved {
+                    grid.note_copy(self.copy_time(saved));
+                }
                 if row.status == "stopped" {
                     grid.refuse_stopped();
                 } else {
@@ -617,7 +643,18 @@ impl Inner {
                 continue;
             }
             if row.status == "stopped" {
+                let known = self.ended.borrow().contains(&row.id);
                 self.remember_ended(&row.id);
+                if self.lists.get() && self.find(&row.id).is_err() {
+                    if known {
+                        // The device may forget its copy.
+                        let state =
+                            json!({"id": row.id, "symbol": row.symbol, "status": "stopped"});
+                        self.cx.port.emit("grid:complete", state.to_string());
+                    } else {
+                        self.record_stopped(&row);
+                    }
+                }
                 continue;
             }
             if self.find(&row.id).is_ok() {
@@ -628,11 +665,17 @@ impl Inner {
                 refused.push(format!("{symbol}: This grid has already ended"));
                 continue;
             }
+            if self.is_forgotten(row.saved.as_ref()) {
+                refused.push(format!(
+                    "{symbol}: This copy is too old to tell whether the grid has ended"
+                ));
+                continue;
+            }
             if let Err(error) = self.restore_one(row) {
                 refused.push(format!("{symbol}: {error}"));
             }
         }
-        if !self.grids.borrow().is_empty() {
+        if !self.grids.borrow().is_empty() || !self.records.borrow().is_empty() {
             self.ensure_driver();
             self.advance(|_, _| {});
         }
@@ -714,7 +757,10 @@ impl Inner {
         Ok(())
     }
 
-    fn book(&self, row: Restore) -> Result<GridBook, String> {
+    fn book(&self, mut row: Restore) -> Result<GridBook, String> {
+        if let Some(saved) = &mut row.saved {
+            saved.saved_at = self.copy_time(saved);
+        }
         let terms = self.host.terms(&row.symbol)?;
         let now = self.cx.now_ms();
         let mut grid =
@@ -795,6 +841,14 @@ impl Inner {
     }
 
     fn start(self: &Rc<Self>, start: Start) -> Result<(), String> {
+        if self.lists.get() {
+            if !self.known.get() {
+                return Err(ended::STILL_CHECKING.into());
+            }
+            if !ended::valid_id(&start.id) {
+                return Err("The grid’s ID isn’t valid".into());
+            }
+        }
         let params = start.range.params()?;
         let symbol = start.symbol;
         let duration_ms = valid_duration(start.duration_ms)?;
@@ -1107,14 +1161,19 @@ impl Inner {
     }
 
     fn publish(&self) {
+        self.follow_ended();
         self.leaving.borrow_mut().retain(GridBook::has_missing);
         let mut states: Vec<Value> = {
             let grids = self.grids.borrow();
             grids.iter().map(|grid| self.state(grid)).collect()
         };
+        let running = states.len();
+        states.extend(self.unstored());
         let mut settled = json!(states);
         for state in settled.as_array_mut().into_iter().flatten() {
             state["unrealizedPnl"] = Value::Null;
+            // Only an ended one has it here already.
+            state.as_object_mut().map(|state| state.remove("saved"));
         }
         if *self.published.borrow() == settled {
             return;
@@ -1122,11 +1181,12 @@ impl Inner {
         self.published.replace(settled);
         // Built only for a frame that goes out: this runs on every price.
         for (state, grid) in states.iter_mut().zip(self.grids.borrow().iter()) {
-            state["saved"] = pack(&grid.saved());
+            state["saved"] = pack(&grid.saved(self.cx.now_ms()));
         }
         self.cx
             .port
             .emit("grid:stateUpdate", json!({ "grids": states }).to_string());
+        states.truncate(running);
         let stopped: Vec<Value> = states
             .into_iter()
             .filter(|state| state["status"] == "stopped")
@@ -1141,11 +1201,17 @@ impl Inner {
         *grids = left;
         drop(grids);
         let ended: Vec<GridBook> = ended;
+        if self.lists.get() {
+            self.record_ended(&ended, &stopped);
+        }
         let missing = ended.into_iter().filter(GridBook::has_missing);
         self.leaving.borrow_mut().extend(missing);
         for state in stopped {
             self.remember_ended(state["id"].as_str().unwrap_or_default());
-            self.cx.port.emit("grid:complete", state.to_string());
+            // With the router's list, only once that has stored it.
+            if !self.lists.get() {
+                self.cx.port.emit("grid:complete", state.to_string());
+            }
         }
     }
 
@@ -1192,7 +1258,8 @@ impl Inner {
     }
 
     fn changed(self: &Rc<Self>, change: &Change) {
-        if self.grids.borrow().is_empty() && self.leaving.borrow().is_empty() {
+        let unread = || self.records.borrow().is_empty();
+        if self.grids.borrow().is_empty() && self.leaving.borrow().is_empty() && unread() {
             return;
         }
         let (rows, unlisted) = if change.orders || change.resync {

@@ -4,10 +4,11 @@
 
 mod support;
 
+use safe_cex_algo_grid::factory::ended::{EndedGrid, EndedStop};
 use safe_cex_algo_grid::{
     GridParams, GridSide, ORDERS_PER_LEVEL, SHARED_STOPS, StopReason, UNPACKED_MAX, pack, unpack,
 };
-use safe_cex_algos::Change;
+use safe_cex_algos::{AlgoFactory, Change};
 use safe_cex_engine::engine::Fill;
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
@@ -6530,4 +6531,265 @@ async fn no_cancel_by_client_id_while_the_stop_could_still_arrive() {
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
     })
     .await;
+}
+
+// ---- the router's list of ended grids (contract, section 9; lead, 2027-01-01) ----
+
+/// The same account on another server, which has to ask the router for the list first.
+fn moved_with_list(grid: Grid) -> Grid {
+    let grid = grid.moved();
+    grid.factory.use_ended_list();
+    grid
+}
+
+/// The router stores what it is sent. Returns that.
+fn store_reports(grid: &Grid) -> Vec<EndedGrid> {
+    let reports = grid.factory.ended_reports();
+    grid.factory.ended_stored(&reports);
+    reports
+}
+
+fn completed(grid: &Grid) -> usize {
+    let emits = grid.sim.emits.borrow();
+    emits.iter().filter(|(op, _)| op == "grid:complete").count()
+}
+
+fn frames(grid: &Grid) -> Vec<(String, String)> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let rows = grid.factory.active_grids();
+    rows.iter()
+        .map(|row| (text(&row["id"]), text(&row["status"])))
+        .collect()
+}
+
+/// Until the router has answered, a copy could be of a grid that ended. So it waits, and no grid starts.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_taken_up_before_the_list_is_here() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![]).await;
+        wait(3_000).await;
+        let kept = saved(&grid);
+        let grid = moved_with_list(grid);
+        let writes = grid.sim.writes.borrow().len();
+        grid.op("grid:state", kept).unwrap();
+        wait(30_000).await;
+        assert!(grid.factory.jobs().is_empty());
+        let mut start = grid.start_json(params());
+        start["id"] = json!("next");
+        let refused = grid.op("grid:start", start).unwrap_err();
+        assert!(refused.contains("still checking which"), "{refused}");
+        for _ in 0..2 {
+            grid.factory.ended_list_late();
+        }
+        let said = |text: &str| {
+            let emits = grid.sim.emits.borrow();
+            emits
+                .iter()
+                .filter(|(_, data)| data.to_string().contains(text))
+                .count()
+        };
+        assert_eq!(said("so your grids stay paused"), 1);
+        assert_eq!(grid.sim.writes.borrow().len(), writes);
+        grid.factory.ended_list(vec![], 0.0);
+        wait(5_000).await;
+        status(&grid, "paused", "serverRestart");
+    })
+    .await;
+}
+
+/// Its end counts only once the router has it: until then the grid is listed as stopped, and no
+/// device forgets its copy. That holds up neither a new grid nor a server that restarts.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grid_is_listed_until_the_router_has_it() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.factory.use_ended_list();
+        grid.factory.ended_list(vec![], 0.0);
+        grid.start();
+        wait(1_000).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        let stopped = ("g".to_owned(), "stopped".to_owned());
+        assert_eq!(frames(&grid), std::slice::from_ref(&stopped));
+        assert_eq!(completed(&grid), 0);
+        assert!(grid.factory.jobs().is_empty());
+        let mut next = grid.start_json(params());
+        next["id"] = json!("next");
+        grid.op("grid:start", next).unwrap();
+        wait(1_000).await;
+        assert_eq!(frames(&grid), [("next".into(), "running".into()), stopped]);
+        let reports = store_reports(&grid);
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].id.as_str(), reports[0].stops.len()), ("g", 0));
+        assert!(reports[0].ended_at as f64 <= now_ms());
+        assert_eq!(completed(&grid), 1);
+        assert_eq!(frames(&grid), [("next".into(), "running".into())]);
+        assert!(grid.factory.ended_reports().is_empty());
+        let mut again = grid.start_json(params());
+        again["id"] = json!("not valid");
+        assert!(grid.op("grid:start", again).unwrap_err().contains("ID"));
+    })
+    .await;
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.factory.use_ended_list();
+        grid.factory.ended_list(vec![], 0.0);
+        grid.start();
+        wait(1_000).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        let from = now_ms();
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert!(now_ms() - from < 1_000.0);
+    })
+    .await;
+}
+
+/// An ended grid's missing stop outlives the server. The next one cancels it if nothing needs it and
+/// leaves it otherwise, and tells the router which.
+#[tokio::test(start_paused = true)]
+async fn another_server_looks_after_an_ended_grids_missing_stop() {
+    for (flat, whole) in [(true, false), (false, false), (true, true), (false, true)] {
+        run(async {
+            let (grid, first) = with_a_nameless_stop().await;
+            grid.factory.use_ended_list();
+            grid.op("grid:stop", json!({"id": "g", "close": false}))
+                .unwrap();
+            wait(20_000).await;
+            for (id, row) in grid.sim.open(Kind::Stop) {
+                if id != first && !row.waiting {
+                    grid.sim.remove(id);
+                }
+            }
+            let mut ended = store_reports(&grid);
+            assert_eq!(ended[0].stops.len(), 1);
+            if whole {
+                let mut rows = grid.sim.rows.borrow_mut();
+                let row = rows.get_mut(&first).unwrap();
+                (row.whole, row.amount) = (true, 0.0);
+                let EndedStop::Open { size, .. } = &mut ended[0].stops[0] else {
+                    panic!("it is open");
+                };
+                *size = None;
+            }
+            if flat {
+                grid.sim.trader_adds(-0.4);
+            }
+            // As the router gives it back.
+            let text = serde_json::to_string(&ended).unwrap();
+            let grid = moved_with_list(grid);
+            grid.factory
+                .ended_list(serde_json::from_str(&text).unwrap(), 0.0);
+            wait(20_000).await;
+            assert!(grid.sim.rows.borrow()[&first].open);
+            assert!(grid.factory.jobs().is_empty());
+            let places =
+                [Kind::Level, Kind::Close, Kind::Stop, Kind::Market].map(|of| grid.sim.sent(of));
+            show_stops(&grid);
+            orders_change(&grid);
+            wait(20_000).await;
+            assert_eq!(grid.sim.rows.borrow()[&first].open, !flat, "{flat} {whole}");
+            assert_eq!(grid.sim.told("It is yours now"), !flat);
+            let reports = store_reports(&grid);
+            let done = if flat { "gone" } else { "left" };
+            assert_eq!(json!(reports)[0]["stops"][0]["done"], done);
+            let after =
+                [Kind::Level, Kind::Close, Kind::Stop, Kind::Market].map(|of| grid.sim.sent(of));
+            assert_eq!(after, places, "it never places anything");
+        })
+        .await;
+    }
+}
+
+/// A copy of a grid that ended is refused, and so is one from before the router began to forget.
+#[tokio::test(start_paused = true)]
+async fn a_copy_of_an_ended_or_forgotten_grid_is_refused() {
+    let list = |id: &str| EndedGrid {
+        id: id.into(),
+        ended_at: 1,
+        stops: vec![],
+    };
+    for (ended, after, taken) in [
+        (vec![], 0.0, true),
+        (vec![list("other")], -1.0, true),
+        (vec![list("g")], 0.0, false),
+        (vec![], 1_000_000.0, false),
+    ] {
+        run(async {
+            let grid = resting().await;
+            let kept = saved(&grid);
+            let at = kept[0]["saved"]["savedAt"].as_f64().unwrap();
+            assert!(at > 0.0 && at <= now_ms());
+            let until = if after == 0.0 { 0.0 } else { at + after };
+            let grid = moved_with_list(grid);
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(ended, until);
+            wait(5_000).await;
+            assert_eq!(grid.factory.jobs().len(), usize::from(taken), "{after}");
+        })
+        .await;
+    }
+}
+
+/// The trader stopped the grid, but the server went before the router knew. The device says so.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_a_device_says_was_stopped_is_reported() {
+    run(async {
+        let (grid, first) = with_a_nameless_stop().await;
+        grid.factory.use_ended_list();
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(20_000).await;
+        let kept = json!(grid.factory.active_grids());
+        assert_eq!(kept[0]["status"], "stopped");
+        let grid = moved_with_list(grid);
+        grid.factory
+            .handle("grid:state", &kept.to_string(), &grid.cx)
+            .unwrap();
+        grid.factory.ended_list(vec![], 0.0);
+        let before = completed(&grid);
+        let reports = grid.factory.ended_reports();
+        assert_eq!((reports.len(), reports[0].stops.len()), (1, 1));
+        grid.factory.ended_stored(&reports);
+        assert_eq!(completed(&grid), before + 1);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(20_000).await;
+        assert!(!grid.sim.rows.borrow()[&first].open);
+        assert_eq!(json!(store_reports(&grid))[0]["stops"][0]["done"], "gone");
+        // The router has it by now, so the device may forget it at once.
+        grid.factory
+            .handle("grid:state", &kept.to_string(), &grid.cx)
+            .unwrap();
+        assert_eq!(completed(&grid), before + 2);
+        assert!(grid.factory.ended_reports().is_empty());
+    })
+    .await;
+}
+
+/// The end is never earlier than a copy that was seen, whichever server's clock that has. A time that
+/// no server's clock could have is not believed.
+#[tokio::test(start_paused = true)]
+async fn a_grids_end_is_not_earlier_than_its_copies() {
+    for (ahead, recorded) in [(60_000.0, 60_000.0), (1e12, 240_000.0)] {
+        run(async {
+            let grid = resting().await;
+            let mut kept = saved(&grid);
+            let at = now_ms() + ahead;
+            kept[0]["saved"]["savedAt"] = json!(at);
+            let grid = moved_with_list(grid);
+            let from = now_ms();
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(vec![], 0.0);
+            grid.op("grid:stop", json!({"id": "g"})).unwrap();
+            wait(20_000).await;
+            let ended_at = grid.factory.ended_reports()[0].ended_at as f64;
+            assert!(
+                (ended_at - from - recorded).abs() < 2_000.0,
+                "{}",
+                ended_at - from
+            );
+        })
+        .await;
+    }
 }
