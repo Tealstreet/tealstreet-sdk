@@ -1018,20 +1018,19 @@ mod stream_address_tests {
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
                 let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-                let _ = ws.send(Message::Text(first.into())).await;
+                let said = ws.send(Message::Text(first.into()));
+                let _ = tokio::time::timeout(Duration::from_secs(5), said).await;
                 tokio::spawn(async move { while ws.next().await.is_some() {} });
             }
         });
         address
     }
 
-    async fn first_event(
-        transport: &NetworkTransport,
-        socket: u32,
-    ) -> (HostEvent, mpsc::UnboundedSender<String>) {
+    async fn first_event(transport: &NetworkTransport, socket: u64) -> (HostEvent, impl Sized) {
         let (events, mut heard) = mpsc::unbounded_channel();
         // Nothing resolves this name, so only a dial through an address can open it.
-        let outgoing = transport.connect(
+        let connection = transport.connect_socket(
+            false,
             SocketId(socket),
             "ws://streams.invalid/ws".into(),
             vec![],
@@ -1045,7 +1044,8 @@ mod stream_address_tests {
                 .unwrap()
                 .unwrap();
             if !matches!(event, HostEvent::WsOpened(_)) {
-                return (event, outgoing);
+                // The socket lives as long as both of these.
+                return (event, (connection, heard));
             }
         }
     }
