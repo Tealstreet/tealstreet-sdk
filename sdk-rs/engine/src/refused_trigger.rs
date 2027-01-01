@@ -33,9 +33,19 @@ impl TriggerRefusal {
     }
 }
 
+/// Which order triggered, as far as the venue says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Triggered {
+    StopLoss,
+    TakeProfit,
+    /// One of a stop and target in one order; the venue does not say which.
+    Pair,
+}
+
 /// The mark's fields, for a venue whose notice has words of its own. That notice also carries
-/// `symbol`, `side`, `orderId` and, where known, `orderType` and `clientOrderId`. `closes` is false
-/// for a trigger that opens a position: nothing was waiting for it.
+/// `symbol`, `side`, `orderId`, `orderType` (without it the order reads as [`Triggered::Pair`]) and,
+/// where known, `clientOrderId`. `closes` is false for a trigger that opens a position: nothing was
+/// waiting for it.
 pub fn mark(refusal: TriggerRefusal, closes: bool) -> Vec<(&'static str, Value)> {
     let mut fields = vec![
         (FIRED, true.into()),
@@ -57,16 +67,19 @@ pub(crate) fn side_word(side: OrderSide) -> Value {
 
 impl<P> Cx<'_, P> {
     /// Tells that the venue refused this trigger order as it fired, once per order. `legs` is the
-    /// one order, or both of a stop and target pair that ended together, which then names neither.
-    /// `error` is what the venue said.
+    /// one order, or both of a stop and target pair that ended together. `fired` is the side of a
+    /// pair the venue says had triggered (OKX and BloFin name it in `actualSide`), `None` where it
+    /// does not say; for one order it is not read. `error` is what the venue said.
     pub fn trigger_refused(
         &mut self,
         legs: &[Order],
+        fired: Option<OrderType>,
         closes: bool,
         refusal: TriggerRefusal,
         error: &VenueError,
     ) {
-        self.core().trigger_refused(legs, closes, refusal, error)
+        self.core()
+            .trigger_refused(legs, fired, closes, refusal, error)
     }
 }
 
@@ -75,6 +88,7 @@ impl CoreCx<'_> {
     fn trigger_refused(
         &mut self,
         legs: &[Order],
+        fired: Option<OrderType>,
         closes: bool,
         refusal: TriggerRefusal,
         error: &VenueError,
@@ -93,6 +107,9 @@ impl CoreCx<'_> {
                 fields.push(("orderId", first.id.as_str().into()));
                 fields.push(("symbol", first.symbol.as_str().into()));
                 fields.push(("side", side_word(first.side)));
+                if let Some(kind) = fired {
+                    fields.push(("orderType", Value::StaticStr(kind.as_str())));
+                }
                 if let Some(id) = &first.client_order_id {
                     fields.push(("clientOrderId", id.as_str().into()));
                 }
@@ -110,8 +127,7 @@ pub struct RefusedTrigger {
     pub client_order_id: Option<String>,
     /// The order's side, opposite to the position it was to close.
     pub side: OrderSide,
-    /// False too for a pair that ended together: its stop is gone with it.
-    pub take_profit: bool,
+    pub triggered: Triggered,
     pub refusal: TriggerRefusal,
 }
 
@@ -140,7 +156,11 @@ impl RefusedTrigger {
                 "sell" => OrderSide::Sell,
                 _ => return None,
             },
-            take_profit: text("orderType") == Some(OrderType::TakeProfit.as_str()),
+            triggered: match text("orderType") {
+                None => Triggered::Pair,
+                Some(kind) if kind == OrderType::TakeProfit.as_str() => Triggered::TakeProfit,
+                Some(_) => Triggered::StopLoss,
+            },
             refusal: match text(REFUSAL)? {
                 "belowMinimum" => TriggerRefusal::BelowMinimum(minimum),
                 "insufficientMargin" => TriggerRefusal::InsufficientMargin,

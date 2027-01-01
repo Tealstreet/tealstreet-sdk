@@ -1567,7 +1567,8 @@ fn a_failed_algo_is_reported_once_and_ends() {
 /// TEAL-1318: a failed stop or take profit is marked for the server, a failed entry is not.
 #[test]
 fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
-    use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal as Why};
+    use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal as Why, Triggered};
+    let (stop, target) = (Triggered::StopLoss, Triggered::TakeProfit);
     let row = |kind: &str, prices: &str, rest: &str, code: &str, state: &str| {
         format!(
             r#"{{"instId":"BTC-USDT-SWAP","algoId":"algo5","algoClOrdId":"mine","ordType":"{kind}","state":"{state}","side":"sell","sz":"4",{prices},{rest},"failCode":"{code}"}}"#
@@ -1583,14 +1584,14 @@ fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
             sl,
             closing,
             "51008",
-            Some((false, Why::InsufficientMargin)),
+            Some((stop, Why::InsufficientMargin)),
         ),
         (
             "conditional",
             tp,
             closing,
             "51020",
-            Some((true, Why::BelowMinimum(None))),
+            Some((target, Why::BelowMinimum(None))),
         ),
         // OKX answered this beside an open position too.
         (
@@ -1598,15 +1599,37 @@ fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
             sl,
             closing,
             "51169",
-            Some((false, Why::Other)),
+            Some((stop, Why::Other)),
         ),
-        ("conditional", sl, closing, "", Some((false, Why::Other))),
+        ("conditional", sl, closing, "", Some((stop, Why::Other))),
+        // A pair is the leg OKX says triggered, and neither when it does not say.
+        (
+            "oco",
+            &both,
+            r#""reduceOnly":"true","actualSide":"tp""#,
+            "51008",
+            Some((target, Why::InsufficientMargin)),
+        ),
+        (
+            "oco",
+            &both,
+            r#""reduceOnly":"true","actualSide":"sl""#,
+            "51008",
+            Some((stop, Why::InsufficientMargin)),
+        ),
+        (
+            "oco",
+            &both,
+            r#""reduceOnly":"true","actualSide":"""#,
+            "51008",
+            Some((Triggered::Pair, Why::InsufficientMargin)),
+        ),
         (
             "oco",
             &both,
             closing,
             "51008",
-            Some((false, Why::InsufficientMargin)),
+            Some((Triggered::Pair, Why::InsufficientMargin)),
         ),
         // Hedge mode, placed elsewhere without the flag.
         (
@@ -1614,7 +1637,7 @@ fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
             sl,
             r#""posSide":"long""#,
             "51008",
-            Some((false, Why::InsufficientMargin)),
+            Some((stop, Why::InsufficientMargin)),
         ),
         ("conditional", sl, r#""posSide":"short""#, "51008", None),
         (
@@ -1642,7 +1665,7 @@ fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
                 _ => None,
             })
             .collect();
-        let told = marked.iter().map(|m| (m.take_profit, m.refusal));
+        let told = marked.iter().map(|m| (m.triggered, m.refusal));
         assert_eq!(
             told.collect::<Vec<_>>(),
             expected.into_iter().collect::<Vec<_>>(),

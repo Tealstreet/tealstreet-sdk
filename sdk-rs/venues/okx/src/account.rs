@@ -2739,7 +2739,13 @@ impl Okx {
                             "51020" => TriggerRefusal::BelowMinimum(None),
                             _ => TriggerRefusal::Other,
                         };
-                        cx.trigger_refused(&orders, closes, refusal, &error);
+                        // https://www.okx.com/docs-v5/en/#order-book-trading-algo-trading-ws-algo-orders-channel
+                        let fired = match row.actual_side {
+                            "sl" => Some(OrderType::StopLoss),
+                            "tp" => Some(OrderType::TakeProfit),
+                            _ => None,
+                        };
+                        cx.trigger_refused(&orders, fired, closes, refusal, &error);
                     }
                     if !terminal
                         && !triggered
