@@ -180,9 +180,11 @@ Nonfinite transport clocks omit timing fields rather than publishing invalid num
 ## Rust margin settings and standalone spot orders
 
 HIP-3 assets get no `activeAssetData` subscription (channel limit), so the Rust
-engine's startup settings seed is what leverage/margin writes start from. Assets
-with `onlyIsolated` or `marginMode: strictIsolated | noCross` seed isolated, and
-every seed caps leverage at the market maximum. Cross on such an asset is refused
+engine reads a coin's setting when it is selected and again before a change of leverage
+or margin mode, because one action carries both. Until then **the mode is unknown and stays
+empty** in the store (TEAL-1489): never fill in cross. Only assets with `onlyIsolated` or
+`marginMode: strictIsolated | noCross` start as isolated, and cross stays the value where
+there is no account or the market is spot. Every seed caps leverage at the market maximum. Cross on such an asset is refused
 before signing. The same meta sets `Market.isolatedOnly: true` (MARKETS flag
 `ISOLATED_ONLY`), so a margin toggle can hide cross instead of meeting the refusal. The standalone `hyperliquidspot` engine ignores `orderUpdates`, so
 it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
@@ -203,7 +205,8 @@ it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
 | `hyperliquid.utils.ts`       | `symbolToCoin()` (display symbol to API coin format), `calculatePricePrecision()` (CCXT-compatible price precision algorithm).                                                                                                                                                                                      |
 | `hyperliquid.errors.ts`      | `HyperliquidAPIError` class and `handleApiError()` utility.                                                                                                                                                                                                                                                         |
 | `hyperliquid.rateLimiter.ts` | Shared weighted REST limiter (1200 weight/minute) plus request-weight classification for `/info` and `/exchange`.                                                                                                                                                                                                   |
-| `hyperliquid.agent.ts`       | Agent wallet (API wallet) creation and approval via browser wallet (MetaMask). Handles EIP-712 `ApproveAgent` signing, network switching (Arbitrum One / Sepolia).                                                                                                                                                  |
+| `hyperliquid.agent.ts`       | Agent wallet (API wallet) creation and approval via browser wallet (MetaMask). Handles EIP-712 `ApproveAgent` signing on the chain the wallet is on.                                                                                                                                                                |
+| `hyperliquid.approvals.ts`   | The messages of `ApproveAgent` and `ApproveBuilderFee`, and sending them. No wallet and no `ethers`: `hyperliquid.agent.ts`, `hyperliquid.builderFee.ts` and the browser client share it.                                                                                                                           |
 | `hyperliquid.builderFee.ts`  | Builder fee approval and checking. EIP-712 `ApproveBuilderFee` signing, `checkBuilderFeeApproved()` REST check, `approveBuilderFeeWithBrowserWallet()` full browser flow.                                                                                                                                           |
 | `hyperliquid.cross-cache.ts` | Cross-context singleton cache for order identification and fill deduplication. Uses `sessionStorage` + `BroadcastChannel` for cross-worker/iframe synchronization. Manages the cloid placement records, pre-placement cache, pending orders cache, and seen fills set.                                                                      |
 | `hyperliquid.cloid.ts`       | Client order IDs (cloids): `mintHyperliquidCloid`, the caller-ID rule (`hyperliquidClientOrderIdRule`), and `placementRecordFromWire`, which turns a sent wire into the record the WS handler reads. See "Client order ID" below. |
@@ -329,8 +332,9 @@ Resilience contract:
    - Reference: `hyperliquid.signing.ts:signUserSignedAction`
 
 3. **User-Signed Action (browser-wallet)** — Used for browser-based agent/builder-fee approval via MetaMask:
-   - EIP-712 sign with domain `chainId: 42161` (Arbitrum One) for mainnet, `chainId: 421614` (Arbitrum Sepolia) for testnet
-   - Submission payload uses `signatureChainId: "0xa4b1"` for mainnet, `"0x66eee"` for testnet
+   - EIP-712 sign with the domain `chainId` of the chain that the wallet is on, and submit the same one as `signatureChainId`
+   - Hyperliquid takes any chain, on both networks (checked 2026-12-31). Without a `chainId` the signing functions keep Arbitrum
+     (One, or Sepolia for testnet): a caller whose message several people sign needs one fixed chain
    - Reference: `hyperliquid.builderFee.ts:signBuilderFeeApproval`, `hyperliquid.agent.ts:signAgentApproval`
 
 ### Agent Wallets
@@ -338,8 +342,9 @@ Resilience contract:
 Agent wallets are limited-permission wallets that can trade on behalf of the main wallet but cannot withdraw or transfer funds. Created via `hyperliquid.agent.ts`:
 
 1. Generate random `ethers.Wallet` locally
-2. Switch browser wallet to correct Arbitrum network (One for mainnet, Sepolia for testnet)
-3. Sign `ApproveAgent` message with main wallet via `signTypedData`
+2. Read the chain that the browser wallet is on. Hyperliquid takes any, so never ask the wallet to switch
+   (`answeringWallet` first gives what a wallet answers by itself 10 s: `ethers` would ask for the chain without end)
+3. Sign `ApproveAgent` message with main wallet via `signTypedData`, for that chain
 4. Submit to Hyperliquid `/exchange` with action type `approveAgent`
 5. Return agent address + private key
 
@@ -417,7 +422,7 @@ check became configurable, a 3bp user would sign `0.01%`, the venue would record
 10, the check would demand 30, and the approval prompt would reappear forever
 with no way out.
 
-**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink turns that into the `/api/logger/builder-fee` POST.
+**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink only logs it, without the wallet.
 
 `HyperliquidExchange.getBuilderInfo()` is the only order-path builder-info gate. Keep it tied to the live `maxBuilderFee` approval state; do not reintroduce environment-based signing helpers.
 
@@ -437,8 +442,8 @@ fallback behavior for accounts whose builder approval predates any split.
 | ------------------------------ | ---------------------------- | ------- | --------------------------- | -------------------------------------------------------------------- |
 | Phantom Agent                  | `Exchange`                   | `1`     | `1337`                      | Trading operations (place/cancel/modify orders, leverage)            |
 | User-Signed (wallet-key)       | `HyperliquidSignTransaction` | `1`     | `421614` (always)           | Agent approval, builder fee, USD send, withdraw (via exchange class) |
-| User-Signed (browser, mainnet) | `HyperliquidSignTransaction` | `1`     | `42161` (Arbitrum One)      | Agent/builder-fee approval via MetaMask (mainnet)                    |
-| User-Signed (browser, testnet) | `HyperliquidSignTransaction` | `1`     | `421614` (Arbitrum Sepolia) | Agent/builder-fee approval via MetaMask (testnet)                    |
+| User-Signed (browser, mainnet) | `HyperliquidSignTransaction` | `1`     | the wallet's own            | Agent/builder-fee approval via MetaMask (mainnet)                    |
+| User-Signed (browser, testnet) | `HyperliquidSignTransaction` | `1`     | the wallet's own            | Agent/builder-fee approval via MetaMask (testnet)                    |
 
 ## Startup Sequence
 
@@ -1388,7 +1393,7 @@ Entries expire after 60 seconds.
 
 - **HIP-3 DEX whitelist**: Only these DEXes are fetched on testnet: `['vntls', 'xyz', 'VOLMEX', 'flx']` (`TESTNET_HIP3_WHITELIST`). This constrains the large testnet catalog to four metadata calls.
 - **Signing differences**: Phantom agent `source: "b"` (vs `"a"` for mainnet), `hyperliquidChain: "Testnet"` (vs `"Mainnet"`). The wallet-key signing path (`signUserSignedAction`) uses the same `chainId: 421614` and `signatureChainId: "0x66eee"` on both mainnet and testnet. The browser-wallet path uses `chainId: 421614` (Arbitrum Sepolia) for testnet vs `42161` (Arbitrum One) for mainnet.
-- **Leverage defaults**: Defaults to 20x cross margin until WebSocket delivers leverage info.
+- **Leverage defaults**: 20x (or the market maximum) until the coin's setting is read; the margin mode is empty until then.
 
 ## Known Quirks / Implementation Notes
 

@@ -30,6 +30,9 @@ mod native_amend;
 #[path = "partial_stops/not_open.rs"]
 mod not_open;
 
+#[path = "partial_stops/part_filled_entry.rs"]
+mod part_filled_entry;
+
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
 use safe_cex_venue_bybit::{Endpoints, Variant};

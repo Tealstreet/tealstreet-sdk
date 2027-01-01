@@ -77,7 +77,6 @@ struct PositionsAsked {
     parts: Vec<(Box<str>, f64)>,
     /// The same for a part never listed.
     first: f64,
-    #[cfg(not(target_arch = "wasm32"))]
     proven: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
     undated: u64,
@@ -90,7 +89,6 @@ impl Default for PositionsAsked {
             oldest: f64::INFINITY,
             parts: Vec::new(),
             first: f64::INFINITY,
-            #[cfg(not(target_arch = "wasm32"))]
             proven: None,
             #[cfg(not(target_arch = "wasm32"))]
             undated: 0,
@@ -132,13 +130,13 @@ impl PositionsAsked {
 
     fn proved(&mut self) {
         let asked = self.asked();
-        #[cfg(not(target_arch = "wasm32"))]
-        match asked {
-            Some(_) => self.proven = asked,
-            None => self.undated += 1,
-        }
         if asked.is_some() {
+            self.proven = asked;
             self.oldest = f64::INFINITY;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if asked.is_none() {
+            self.undated += 1;
         }
     }
 }
@@ -280,6 +278,9 @@ pub struct Store {
     /// Source-domain provenance, never the local protective-veto receipt clock.
     ticker_observed_at: Vec<[f64; 3]>,
     pub(crate) export_ticker_observations: bool,
+    /// Frame-fed: the tickers the data source streams; `None` until it narrows them.
+    #[cfg(feature = "command-ticker-interest")]
+    source_streams: Option<std::collections::BTreeSet<String>>,
     /// The engine's current host time, set at each entry, so rows can be dated.
     clock: f64,
     dirty_tickers: Vec<u32>,
@@ -1000,6 +1001,42 @@ impl Store {
         }
     }
 
+    /// Frame-fed: whether a host narrowed the data source's tickers.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn source_narrowed(&self) -> bool {
+        self.source_streams.is_some()
+    }
+
+    /// Frame-fed: whether the data source streams `symbol`; `None` when it never said.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn source_streams(&self, symbol: &str) -> Option<bool> {
+        self.source_streams
+            .as_ref()
+            .map(|streams| streams.contains(symbol))
+    }
+
+    /// Frame-fed: the source's streamed tickers. A row that leaves them is only to show.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn set_source_streams(&mut self, streams: Option<std::collections::BTreeSet<String>>) {
+        let before = std::mem::replace(&mut self.source_streams, streams);
+        for index in 0..self.tickers.len() {
+            let symbol = &self.tickers[index].symbol;
+            if before.as_ref().is_none_or(|before| before.contains(symbol)) {
+                self.date_source_ticker(index);
+            }
+        }
+    }
+
+    /// A frame's row the source does not stream never counts as seen, as in `show_ticker`.
+    #[cfg(feature = "command-ticker-interest")]
+    pub(crate) fn date_source_ticker(&mut self, index: usize) {
+        let row = self.tickers.get(index);
+        if row.is_some_and(|row| self.source_streams(&row.symbol) == Some(false)) {
+            self.ticker_seen_at[index] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index as u32, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
     fn without_receipt(&mut self, symbol: &str, update: impl FnOnce(&mut Self)) {
         let before = self.ticker_receipts.get(symbol).copied();
         update(self);
@@ -1664,10 +1701,7 @@ impl Store {
         self.loaded.positions_stale = false;
         self.positions_gap = None;
         self.currencies_gap = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.positions_asked.proven = None;
-        }
+        self.positions_asked.proven = None;
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1812,7 +1846,6 @@ impl Store {
 
     /// When the last read that proved the positions complete was asked for, on the engine's clock, or earlier:
     /// what a list says holds only from then. None while no read has proved them since the account was reset.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn positions_requested_at(&self) -> Option<f64> {
         self.positions_asked.proven
     }

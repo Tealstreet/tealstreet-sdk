@@ -22,6 +22,10 @@ What differs from Bybit, measured live 2026-12-24:
 - Bulk rows go in through `Store::show_ticker` and never count as fresh. An algo's
   `ReadTicker` and a trailing stop, measured from the last price, read the one-symbol
   endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.
+- The end of `VENUE_STATE` names the streamed symbols, so a page engine agrees on what is live
+  (see the Bybit note).
+  A Bitget page built before that list was added rejects the whole section, unlike Bybit's. That is
+  safe only while a page and a worker that narrows come from the same build.
 - A public engine that names no symbol at all has no reader (the page's candle source, the
   CLI's book recorder): it reads nothing either.
 
@@ -42,3 +46,8 @@ A UTA whole-position TP/SL moves in place through `modify-strategy-order` with n
 one (TEAL-1158, live 2026-12-24): the order ID, `clientOid` and trigger source are kept, it still follows
 the position, and a refusal (`25590`) leaves it resting. Giving it a size is still cancel and re-place, so
 that replacement gets a generated ID, per the client order ID contract.
+
+A classic order row may have no price of its own for a fill, only the order's average (`priceAvg`), rounded to the price
+step. It prices an order's first fill only, and every later one is "not known" (TEAL-1453, rule in
+packages/safe-cex/src/exchanges/CLAUDE.md). On inverse markets there is a second reason: contracts are worth dollars, so
+an average there is not the total in dollars over the size, and no difference of two averages is a price.

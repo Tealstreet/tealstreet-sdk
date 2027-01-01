@@ -10,7 +10,7 @@ use crate::{
     ChaserRequest, OrderKind, SliceFailure, TwapEffect, TwapEnd, TwapEnv, TwapMarketView,
     TwapOrderRequest,
 };
-use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, Outcome, VenueError};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
 use serde_json::Map;
 
@@ -35,6 +35,7 @@ struct PendingSlice {
     schedule_revision: u64,
     token: u64,
     element_index: usize,
+    size: f64,
     /// A direct limit slice's `(price, size)`: what lands of it rests on the book.
     limit: Option<(f64, f64)>,
     executed_before: u32,
@@ -62,7 +63,8 @@ pub struct TwapInstance {
     chaser_watch_at: Option<f64>,
     slice_timeouts: Vec<SliceTimeout>,
     pending: Vec<PendingSlice>,
-    pending_remainders: Vec<usize>,
+    /// A timed-out chase's remainder sent to market: its element and size.
+    pending_remainders: Vec<(usize, f64)>,
     chaser_elements: Vec<usize>,
     next_token: u64,
     state_changed: bool,
@@ -238,7 +240,9 @@ impl TwapInstance {
         result: Result<Vec<String>, SliceFailure>,
         effects: &mut Vec<TwapEffect>,
     ) {
-        self.pending_remainders.retain(|pending| *pending != index);
+        let size = (self.pending_remainders.iter())
+            .position(|(pending, _)| *pending == index)
+            .map(|at| self.pending_remainders.remove(at).1);
         match result {
             Ok(ids) => self.record_success(index, &ids, effects),
             Err(error) if crate::known_refusal(&error) => {
@@ -252,10 +256,17 @@ impl TwapInstance {
                 self.record(
                     index,
                     ElementResult::NotSent {
-                        error: Some(Box::new(error)),
+                        error: Some(Box::new(error.clone())),
                     },
                     effects,
                 );
+                if error.cause_code == Some(ErrorCause::AccountSetup) {
+                    if self.keep_refused(size.unwrap_or(0.0), &error, effects) {
+                        // Its chase had counted as placed.
+                        self.state.orders_executed = self.state.orders_executed.saturating_sub(1);
+                    }
+                    self.pause_refused(&error.message, effects);
+                }
             }
             Err(error) => {
                 self.halt_unknown(index, error, effects);
@@ -395,6 +406,18 @@ impl TwapInstance {
         }
     }
 
+    /// A setup that refuses this slice refuses every other one, so the first is enough.
+    fn pause_refused(&mut self, reason: &str, effects: &mut Vec<TwapEffect>) {
+        if self.state.status != TwapStatus::Running {
+            return;
+        }
+        self.consecutive_refusals = 0;
+        self.pause();
+        effects.push(TwapEffect::Log {
+            message: format!("TWAP {} paused: {reason}", self.options.symbol()),
+        });
+    }
+
     fn set_status(&mut self, status: TwapStatus) {
         self.state.status = status;
         self.state_changed = true;
@@ -464,30 +487,8 @@ impl TwapInstance {
                 return Err("Invalid TWAP amendment".into());
             }
         }
-        // Retain every issued child and result; only unissued reporting slots change.
-        let past: Vec<_> = self
-            .journal
-            .outcomes()
-            .into_iter()
-            .filter(|row| row.element.index < self.next_element_index)
-            .collect();
-        let mut elements: Vec<_> = past.iter().map(|row| row.element.clone()).collect();
-        elements.extend(
-            (self.next_element_index
-                ..self.next_element_index + sizes.len() * self.elements_per_slice)
-                .map(|index| Element {
-                    index,
-                    client_order_id: None,
-                    role: None,
-                }),
-        );
-        let mut journal = WritePlan::new(elements);
-        for row in past {
-            journal
-                .record(row.element.index, row.result)
-                .map_err(|_| "Invalid TWAP amendment: issued journal differs")?;
-        }
-        self.journal = journal;
+        self.reissue_journal(sizes.len())
+            .map_err(|_| "Invalid TWAP amendment: issued journal differs")?;
         self.state.orders_sizes = sizes;
         self.state.orders_count = total;
         self.options.orders_count = total;
@@ -499,6 +500,96 @@ impl TwapInstance {
         }
         self.state_changed = true;
         Ok(())
+    }
+
+    /// Retains every issued child and result; only the unissued reporting slots change.
+    fn reissue_journal(&mut self, slices: usize) -> Result<(), String> {
+        let past: Vec<_> = self
+            .journal
+            .outcomes()
+            .into_iter()
+            .filter(|row| row.element.index < self.next_element_index)
+            .collect();
+        let mut elements: Vec<_> = past.iter().map(|row| row.element.clone()).collect();
+        elements.extend(
+            (self.next_element_index..self.next_element_index + slices * self.elements_per_slice)
+                .map(|index| Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                }),
+        );
+        let mut journal = WritePlan::new(elements);
+        for row in past {
+            journal
+                .record(row.element.index, row.result)
+                .map_err(|error| error.to_string())?;
+        }
+        self.journal = journal;
+        Ok(())
+    }
+
+    /// Schedules what was refused before it was sent again, as the next slice.
+    fn put_back(&mut self, size: f64, effects: &mut Vec<TwapEffect>) {
+        self.state.orders_sizes.insert(0, size);
+        self.state_changed = true;
+        if let Err(error) = self.reissue_journal(self.state.orders_sizes.len()) {
+            effects.push(TwapEffect::Diagnostic {
+                message: format!("TWAP outcome journal: {error}"),
+            });
+        }
+    }
+
+    /// Puts a slice the account's setup refused back, unless part of it may have been sent.
+    fn keep_refused(
+        &mut self,
+        size: f64,
+        failure: &SliceFailure,
+        effects: &mut Vec<TwapEffect>,
+    ) -> bool {
+        if self.state.status == TwapStatus::Completed || size.is_nan() || size <= 0.0 {
+            return false;
+        }
+        if !crate::surely_unsent(failure) {
+            effects.push(TwapEffect::Log {
+                message: format!(
+                    "TWAP {} may have sent part of the refused slice of {size}, so it won't send that slice again",
+                    self.options.symbol()
+                ),
+            });
+            return false;
+        }
+        self.put_back(size, effects);
+        true
+    }
+
+    /// A chase the account's setup stopped has named the cause. Once it has ended its remainder is
+    /// final and goes back, and a resume must not find it again.
+    fn take_refused_chases(&mut self, view: &dyn TwapMarketView, effects: &mut Vec<TwapEffect>) {
+        let mut found = false;
+        // Backwards: the earliest slice is put back last, so it goes first.
+        for at in (0..self.tracked_chaser_ids.len()).rev() {
+            let id = &self.tracked_chaser_ids[at];
+            let Some(chaser) =
+                (view.chaser(id)).filter(|chaser| chaser.account_refused && chaser.ended)
+            else {
+                continue;
+            };
+            let id = self.tracked_chaser_ids.remove(at);
+            self.chaser_elements.remove(at);
+            found = true;
+            if self.state.status == TwapStatus::Completed || chaser.remaining_size <= 0.0 {
+                continue;
+            }
+            // Its timeout would send the same remainder to market.
+            self.slice_timeouts
+                .retain(|timeout| timeout.chaser_id != id);
+            self.state.orders_executed = self.state.orders_executed.saturating_sub(1);
+            self.put_back(chaser.remaining_size, effects);
+        }
+        if found {
+            self.pause_refused("this account can't send orders", effects);
+        }
     }
 
     pub fn start(
@@ -670,6 +761,7 @@ impl TwapInstance {
             schedule_revision: self.schedule_revision,
             token,
             element_index,
+            size: order_size,
             limit: priced.then_some((price, order_size)),
             executed_before,
             next_order_at,
@@ -804,7 +896,11 @@ impl TwapInstance {
                     ),
                 });
                 // A partial failure that placed orders is a placed slice, not a refusal.
-                if placed_some {
+                let setup = failure.cause_code == Some(ErrorCause::AccountSetup);
+                if setup {
+                    self.keep_refused(pending.size, &failure, effects);
+                }
+                if placed_some && !setup {
                     self.consecutive_refusals = 0;
                 } else {
                     refusal = Some(failure);
@@ -834,7 +930,11 @@ impl TwapInstance {
         self.finish_slice(executed, next_at, wait_ms, now);
         self.report_shortfall(effects);
         if let Some(failure) = refusal {
-            self.note_refusal(&failure.message, effects);
+            if failure.cause_code == Some(ErrorCause::AccountSetup) {
+                self.pause_refused(&failure.message, effects);
+            } else {
+                self.note_refusal(&failure.message, effects);
+            }
         }
     }
 
@@ -987,7 +1087,7 @@ impl TwapInstance {
         element_index: usize,
         effects: &mut Vec<TwapEffect>,
     ) {
-        self.pending_remainders.push(element_index);
+        self.pending_remainders.push((element_index, amount));
         self.record(
             element_index,
             ElementResult::Unknown {
@@ -1035,6 +1135,7 @@ impl TwapInstance {
             );
             return;
         }
+        self.take_refused_chases(view, effects);
         let now = env.now_ms();
         if self.chaser_watch_at.is_some_and(|due| due <= now) {
             self.chaser_watch_at = self

@@ -311,7 +311,32 @@ impl Harness {
             }
         }
     }
+    /// Answers the reads a cancel or an attached leg's edit starts with (`filled_part_stop.rs`):
+    /// these suites' entries have nothing filled there. Each answer goes through `reply`.
+    pub fn cover_reads_with(&mut self, mut reply: impl FnMut(&mut Self, HttpRequest, &str)) {
+        let listed = |r: &HttpRequest| r.url.contains("orders-pending?instId=");
+        let Some(index) = self.pending.iter().position(listed) else {
+            return;
+        };
+        let read = self.pending.remove(index);
+        reply(self, read, r#"{"code":"0","data":[]}"#);
+        let gone = |r: &HttpRequest| r.url.contains("order-detail?");
+        while let Some(index) = self.pending.iter().position(gone) {
+            let read = self.pending.remove(index);
+            let id = read.url.rsplit('=').next().unwrap();
+            let row = format!(
+                r#"{{"code":"0","data":{{"instId":"BTC-USDT","orderId":"{id}","orderCategory":"normal","orderType":"limit","side":"buy","size":"10","filledSize":"0","price":"60000","state":"live"}}}}"#
+            );
+            reply(self, read, &row);
+        }
+    }
+    pub fn cover_reads(&mut self) {
+        self.cover_reads_with(|h, read, body| h.respond(read, body));
+    }
     pub fn take(&mut self, path: &str) -> HttpRequest {
+        if path == "cancel-batch-orders" {
+            self.cover_reads();
+        }
         let i = self
             .pending
             .iter()

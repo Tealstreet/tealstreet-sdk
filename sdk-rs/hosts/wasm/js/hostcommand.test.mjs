@@ -875,6 +875,25 @@ test('what a sized order went out as rides the order IDs of its own command (TEA
   assert.deepEqual(Object.keys(ids), ['0', '1']);
   assert.equal(ids.roundedSizes, undefined);
   assert.deepEqual(events, [], 'no listener is told');
+
+  // A batch that fails after some of it was sent says so on its error.
+  const size = { op: 'event', level: 'info', code: 'order.size_sent', message: 'sent' };
+  const partly = r.host.command({ op: 'placeOrders' });
+  const unsized = r.host.command({ op: 'placeOrders' });
+  r.host.run(
+    JSON.stringify([
+      { ...size, fields: { command: 2, ...sizes[1] } },
+      ...[2, 3].map((command) => ({
+        op: 'done',
+        command,
+        error: 'Too small.',
+        detail: { message: 'Too small.', partial: { orderIds: ['a'], total: 2 } },
+      })),
+    ]),
+  );
+  const failure = await partly.catch((error) => error);
+  assert.deepEqual([failure.message, failure.partialOrderIds, failure.sentSizes], ['Too small.', ['a'], [sizes[1]]]);
+  assert.ok(!('sentSizes' in (await unsized.catch((error) => error))));
 });
 
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {
@@ -1089,7 +1108,7 @@ test('malformed later-page metadata cannot smuggle values or mark ordinary resul
     assert.equal((await promise).historyFailure, undefined);
   }
 });
-for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
+for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode',
   'setStpMode', 'setAccountTier', 'scheduleCancel']) {
   test(`settled write errors retain only the captured command name: ${op}`, async () => {

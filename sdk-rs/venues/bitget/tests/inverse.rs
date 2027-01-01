@@ -243,6 +243,23 @@ fn inverse_position_row_mark_sizes_coin_quantity_before_any_ticker_loads() {
 }
 
 #[test]
+fn an_inverse_average_prices_the_first_fill_only() {
+    let mut h = ready();
+    h.login();
+    h.engine.take_frame(h.now);
+    for (total, average, price) in [("100", "49000", 49000.0), ("200", "49500", 0.0)] {
+        let mut row = order("averaged", "50000");
+        row["tradeId"] = json!(total);
+        row["accBaseVolume"] = json!(total);
+        row["priceAvg"] = json!(average);
+        ws_order(&mut h, row);
+        let fills = wire::fills(h.engine.take_frame(h.now).unwrap()).unwrap();
+        let fills: Vec<_> = fills.iter().map(|f| (f.price, f.amount)).collect();
+        assert_eq!(fills, [(price, 100.0)], "{total}");
+    }
+}
+
+#[test]
 fn inverse_orders_convert_only_remaining_and_keep_native_extra_and_fill_units() {
     let mut h = ready();
     h.login();
@@ -250,6 +267,7 @@ fn inverse_orders_convert_only_remaining_and_keep_native_extra_and_fill_units() 
     let mut row = order("native-fill", "50000");
     row["tradeId"] = json!("exec-1");
     row["priceAvg"] = json!("49000");
+    row["accBaseVolume"] = json!("100");
     ws_order(&mut h, row.clone());
     ws_order(&mut h, row);
     let o = h.engine.store().order("native-fill").unwrap();

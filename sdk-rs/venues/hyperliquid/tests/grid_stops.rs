@@ -267,6 +267,7 @@ impl Exchange {
                 .collect(),
             "spotClearinghouseState" => json!({"balances":
                 [{"coin":"USDC","total":"100000","hold":"0"}]}),
+            "userRole" => json!({"role":"missing"}),
             other => panic!("unexpected read {other}"),
         }
     }

@@ -1333,3 +1333,60 @@ fn a_stand_in_leaves_nothing_behind_once_the_position_is_read() {
     host.observe(&[fill]);
     assert_eq!(host.heard(), [(60_000.0, 10.0)]);
 }
+
+/// Another order's update may show first. Only an answer asked for after the fill settles its size, and a store that
+/// dates no read takes it from the host (`note_read`).
+#[test]
+fn only_an_answer_asked_for_after_the_fill_confirms_it_where_no_read_is_dated() {
+    for direction in DIRECTIONS {
+        for sized in [true, false] {
+            let when = format!("{} {sized}", direction.name);
+            let mut host = Host::inverse("okx", direction);
+            if sized {
+                host.prices(60_000.0, 0.0);
+            }
+            let fill = host.unpriced(10.0, 60_000.0);
+            host.observe(&[fill]);
+            let heard = host.clock;
+            host.hold_contracts(HELD + 3.0);
+            host.observe(&[]);
+            assert!(host.unread(), "{when}: another order's update");
+            for (asked, answer) in [
+                (heard - 1.0, SidePosition::Open),
+                (heard + 1.0, SidePosition::Unlisted),
+            ] {
+                host.landed.note_read(asked, &|_, _| answer);
+                host.observe(&[]);
+                assert!(host.unread(), "{when}");
+            }
+            host.hold_contracts(HELD + 13.0);
+            host.landed.note_read(heard, &|_, _| SidePosition::Open);
+            host.observe(&[]);
+            assert!(!host.unread() && host.heard().is_empty(), "{when}");
+        }
+    }
+}
+
+#[test]
+fn a_fill_nothing_sizes_is_asked_for_at_once_whatever_an_earlier_read_waits_for() {
+    for direction in DIRECTIONS {
+        let mut host = Host::inverse("okx", direction);
+        host.prices(60_000.0, 0.0);
+        let fill = host.unpriced(1.0, 60_000.0);
+        host.observe(&[fill]);
+        for _ in 0..5 {
+            let due = host.landed.ask_due().unwrap();
+            assert!(host.landed.take_ask(due));
+        }
+        assert!(host.landed.ask_due().unwrap() > host.clock + 30_000.0);
+        host.store.tickers.clear();
+        let fill = host.unpriced(1.0, 60_000.0);
+        host.observe(&[fill]);
+        assert_eq!(
+            host.landed.ask_due(),
+            Some(host.clock),
+            "{}",
+            direction.name
+        );
+    }
+}

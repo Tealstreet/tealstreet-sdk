@@ -83,6 +83,15 @@ enum CommandIn {
         ids: Vec<String>,
         without_stop: bool,
     },
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart {
+        command: u32,
+        id: String,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue {
+        command: u32,
+    },
     CancelVisibleOrder {
         command: u32,
         order: Box<crate::model::Order>,
@@ -187,6 +196,11 @@ enum CommandIn {
     ReadPositions {
         command: u32,
     },
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker {
+        command: u32,
+        symbol: String,
+    },
     CancelAccountOrders {
         command: u32,
     },
@@ -279,6 +293,10 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart,
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue,
     CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
@@ -310,6 +328,8 @@ enum Op {
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks,
     ReadPositions,
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker,
     CancelAccountOrders,
     FetchClosedPositions,
     FetchClosedPnl,
@@ -426,6 +446,21 @@ struct CancelOrdersIn {
     /// Absent from every caller but the trader's own "cancel anyway" (TEAL-1267).
     #[serde(default, rename = "withoutStop")]
     without_stop: bool,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CoverFilledPart with 2 elements")]
+struct CoverFilledPartIn {
+    command: u32,
+    id: String,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::FilledPartsDue with 1 element")]
+struct FilledPartsDueIn {
+    command: u32,
 }
 
 #[derive(Deserialize)]
@@ -627,6 +662,14 @@ struct RegisterCancelChecksIn {
 #[serde(expecting = "struct variant CommandIn::ReadPositions with 1 element")]
 struct ReadPositionsIn {
     command: u32,
+}
+
+#[cfg(feature = "command-ticker-interest")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::ReadTicker with 2 elements")]
+struct ReadTickerIn {
+    command: u32,
+    symbol: String,
 }
 
 #[derive(Deserialize)]
@@ -843,6 +886,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 without_stop,
             }
         }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::CoverFilledPart => {
+            let CoverFilledPartIn { command, id } = payload(json)?;
+            CommandIn::CoverFilledPart { command, id }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::FilledPartsDue => {
+            let FilledPartsDueIn { command } = payload(json)?;
+            CommandIn::FilledPartsDue { command }
+        }
         Op::CancelVisibleOrder => {
             let CancelVisibleOrderIn { command, order } = payload(json)?;
             CommandIn::CancelVisibleOrder { command, order }
@@ -1023,6 +1076,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::ReadPositions => {
             let ReadPositionsIn { command } = payload(json)?;
             CommandIn::ReadPositions { command }
+        }
+        #[cfg(feature = "command-ticker-interest")]
+        Op::ReadTicker => {
+            let ReadTickerIn { command, symbol } = payload(json)?;
+            CommandIn::ReadTicker { command, symbol }
         }
         Op::CancelAccountOrders => {
             let CancelAccountOrdersIn { command } = payload(json)?;
@@ -1231,6 +1289,13 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids, .. } => {
                 Self::CancelOrdersWithoutStop { command, ids }
             }
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::FilledPartsDue { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::FilledPartsDue,
+            },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
                 Self::CancelOrdersWithSymbols {
@@ -1346,6 +1411,11 @@ impl From<CommandIn> for Command {
             CommandIn::ReadPositions { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::ReadPositions,
+            },
+            #[cfg(feature = "command-ticker-interest")]
+            CommandIn::ReadTicker { command, symbol } => Self::Venue {
+                command,
+                action: crate::VenueAction::ReadTicker { symbol },
             },
             CommandIn::CancelAccountOrders { command } => Self::Venue {
                 command,

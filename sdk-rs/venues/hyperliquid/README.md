@@ -41,6 +41,29 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**Every engine checks that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
+question (`userRole` of the signer) goes out last among the startup's small reads, takes
+nothing from the read budget orders use, and no write waits for it. Only
+proof that it does not refuses every write, queued ones and cancels included, with `WRONG_MAIN_WALLET`:
+- the signer is an API wallet of another account (`agent`), or a wallet itself (`user`), and
+- `userToMultiSigSigners` answers `null` for the main wallet. A multi-signature account reads as an ordinary `user`, so
+  it is asked about by name, and is never held.
+
+`vault`, `subAccount`, `missing`, an unknown role, an unreadable answer, and no answer after four tries hold nothing. An
+account with a vault or sub-account address, or whose main wallet signs for itself, is not asked about. A page's own
+engine asks for itself, because it sends writes of its own. Every engine tells the trader as soon as it knows, a page's
+own included: the host shows one text once.
+
+An order that went out before the answer is named with its coin and side (`order.sent_unchecked`), each once and at most
+20. Its bracket legs go with it.
+
+**A refused write has it asked again, at most every ten seconds**, because the trader can put it right on the exchange
+itself. The refused write is over and is never sent by itself. Only a clear answer lifts the refusal, and then the next
+write goes out without a reload: the API wallet belongs to the main wallet, the main wallet's signers are listed (a
+multi-signature account), or the role is `missing` (Hyperliquid refuses such a key itself). Any other answer, or none,
+keeps the refusal. These reads count in the budget, unlike the
+first ones. Another signer or main wallet always comes with another engine, which asks for itself.
+
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
 beside it. Other coins, closes, reduce-only orders, cancels, and stops and targets that are reduce-only
@@ -55,6 +78,22 @@ change the engine reads the coin's settings back (`activeAssetData`), a frame-fe
 asks its source. Until that read lands, an engine that reads its own account refuses the coin's next
 change. A page refuses only the other kind, however long it takes, because it may have no address to
 read with; setting the unknown one again ends that. A proven refusal leaves a page as it was before.
+
+**A leverage or margin change first reads the half it was not given** (`trading/setting_read.rs`, TEAL-1470).
+`activeAssetData` for the account being changed says what is in force; the store only says what was last heard,
+and is never sent. The read goes out when nothing before the change can hold it back any more. Until the answer
+the change waits in the queue: everything passes it that would pass a sent one, and only orders that could open
+its coin wait. No answer in 5 s, a failed read or an unreadable one ends the change `NotSent`
+(`CHANGE_NOT_SENT`), and those orders then go out, since nothing changed. An answer that disagrees with a change
+confirmed less than 2 s ago is asked for again after 300 ms, then after twice as long each time, because HL's reads
+can lag its writes. From then on only an answer that shows the confirmed change counts: without one by the limit the
+change ends `NotSent` too. An answer older than
+2 s when the change's turn comes is read again. No read goes out for a change that is refused anyway, or for the
+leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
+Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31
+against live positions). A flat one that allows cross is therefore changed as the account has it, not isolated as TS did.
+Until a coin's setting is read, every market shows HL's own default: cross, at 20x or its maximum if lower. Only an
+isolated-only market starts as isolated.
 
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is
@@ -597,7 +636,8 @@ never guessed onto an asset:
 An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
 Hyperliquid cancels it with a partly filled entry (mainnet 2026-12-27; evidence in
 `docs/plans/callers/teal-478-attached-stop-scope.md`). So `CancelOrders` and
-`CancelOrdersWithSymbols` protect the filled part first (`src/trading/cover.rs`):
+`CancelOrdersWithSymbols` protect the filled part first. The engine's `cover` module decides and words it, for BloFin too; the
+reads, writes and waits here are in `src/trading/cover.rs`:
 
 1. Orders that need nothing go at once. An opening perp limit in a market with a sized stop resting on
    the other side, or any such limit while the order list is unloaded or stale, is read first:
@@ -622,9 +662,12 @@ the command fails with a message that names what was cancelled and contains `CAN
 a person, and an unknown stop is never sent again. `Command::CancelOrdersWithoutStop` (wire
 `cancelOrders` with `withoutStop: true`) is the trader's "cancel anyway". A filled part worth
 under $10 at the stop's price is cancelled with a notice and gets no stop: Hyperliquid would accept one
-and refuse it only when it fires (TEAL-1298). What fills during the cancel is valued the same way. When
+and refuse it only when it fires (TEAL-1298), unless it closes the whole position by itself. For the same
+reason a stop that small on the list counts as none. What fills during the cancel is valued the same way. When
 the first part was too small, both parts are valued together: one stop for all of it if that is enough,
 else the notice names all that has no stop.
+A separate stop under $10 that was the whole position stops counting once more fills. One stop for all of it is
+placed then, and the small one is cancelled only when that is listed.
 
 **Each order of the cancel has its own result, found by its order ID** (TEAL-1306, `Cover::outcomes`):
 the journal has one row per write, and a separate stop's comes before its entry's cancel. A stop that
@@ -637,7 +680,49 @@ cancel names them all and is unchanged. An entry cut elsewhere (another client, 
 raises a warning that its filled part has no stop, except `marginCanceled`, where Hyperliquid places
 the stop itself. A take profit cancelled with the entry is named in the notice, not replaced (TEAL-1269).
 
-A resting, partly filled entry that nobody cancels still has no working stop for the filled part.
+### While the entry still rests
+
+`CoverFilledPart { id }` (`coverFilledPart`, TEAL-1292) places the same stop without cancelling the entry. It is
+safe to repeat: each call reads the open orders, `historicalOrders` and the position, and places at most one stop
+for what is not covered yet. The engine never sends it by itself. The holder of the account's Auto SL lease asks
+`filledPartsDue` and sends it: the hosted resident (`hosts/server/DESIGN.md`) or the web page.
+
+- An entry is due about 1 s after a fill, on a current order list only, unless a whole-position stop as near is
+  listed. A refused or unknown one is due again after 5 s, doubling; a further fill is due at once. After the
+  entry ends it is due up to three times while a separate stop rests, so its own stop can take over. It is due once
+  more when our stops add up to more than has filled, when one turns up within 10 min of the end, and when the position
+  has closed.
+- A dormant attached leg names its entry in `parentId`, from the entry's `children`, until that entry has filled
+  whole or is no longer listed. A client reads from it that the stop still waits.
+
+- Its `cloid` keeps the attached stop's first eight hex digits, then `f9`, a hash of the entry's ID, the lots of
+  smaller stops it replaced, and a random rest. Any client can tell from the venue's rows what the part was given.
+- One the trader cancelled still counts as given, so none is put back; history is asked at most once a minute per
+  entry, and at once when one of ours leaves the list. A definite refusal does not count.
+- One whose answer was **lost**, or that no list showed, counts too while it may still land. A later command
+  then fails with "may still be open" instead of ending as done (`NotSent`, as it sends nothing itself). It stops counting only once an order list and `historicalOrders`, both asked for after it was sent,
+  miss it twice, 60 s apart; `orderStatus` alone never proves it. A full history (2,000 orders) must reach back a minute
+  before the send. The part then gets its stop. A cancel, and on BloFin an edit, waits for the same proof.
+- Should it land after all, or two clients have placed one each, ours can add up to more than has filled. The extra
+  ones are cancelled and the trader is told, once those that stay are listed and cover the whole filled part. One
+  that fits by itself stays alone; else price, size and then the client ID decide, so every client makes the same
+  choice. Where no choice fits, one for all of it is listed first. Should the one that stays go within 60 s of that, the
+  part gets one again, once. Beside a position that has shrunk since it may have fired, so that waits until the history
+  says how it ended, and is asked again meanwhile. Seen later than 60 s, or never
+  explained, the trader is told instead, as it can be their own cancel. Once the position is closed, by the read and by
+  the stream, all of ours go. The trader's own stops are never cancelled. A client that takes over sees this from the venue's rows alone
+  while the entry rests; it cannot name the entry of a stop that lands after both the entry's end and the handover.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
+- Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10
+  for a short; "Small stops and take profits" below), or closes the whole position, which has no minimum. A cancel places
+  from $10 on: nothing more fills after it, and one that may be refused beats none.
+- A partial stop worth less than that minimum, whoever placed it, does not count as cover. One of ours is replaced: the
+  larger one is placed and listed first, and only then is the smaller one cancelled. The trader's own are never cancelled.
+- A whole-position stop on the list means nothing is placed.
+- Once the entry has filled whole and its own stop is listed, the separate ones are cancelled.
+- A cancel of the same entry waits for a stop still being placed, and counts it.
 
 ## Protective-edit mark freshness
 
@@ -782,6 +867,29 @@ one egress, including a public candle read with a two-second deadline during
 bootstrap and a concurrent critical amend read. A critical read can still consume
 the reserved headroom; staging grants no candle priority over reconciliation.
 
+## A saved setting nothing can be signed with (TEAL-1452)
+
+Hyperliquid's reads take an address in any mix of upper and lower case, and need no private key. So an account
+whose vault has a wrong checksum, or whose private key has the wrong length, loads and shows its orders while
+nothing it asks for can be signed. `setup_problem.rs` names the field: once as an `error` notice while the account
+loads, and again on every refused write, `notSent`.
+
+| Saved value                                                                      | Result                                                |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| vault in lower case, upper case or with its right checksum, with or without `0x` | signs, sent as saved                                  |
+| spaces around the vault                                                          | left out, then as above                               |
+| vault in mixed case with a wrong checksum, or not an address                     | "The vault address of this account isn't valid."      |
+| no main wallet, and an API wallet field that holds a vault with a wrong checksum | "The API wallet address of this account isn't valid." |
+| private key of 40, 62 or 66 digits, zero, or outside the curve                   | "The private key of this account isn't valid."        |
+| private key with a space, an odd number of digits or no hex                      | the same words, but the account can't start           |
+
+- It refuses exactly what signing refuses. A wrong checksum in the main wallet, or in an API wallet field that
+  names the agent, never kept an order from going out and is not mentioned.
+- The engine that reads the account gives the notice. A page's frame-fed engine only refuses.
+- A signing failure that no setting explains (credentials replaced while a write waits, a lost signing handover,
+  an unusable clock) reads "The order wasn't sent. Please try again."
+- Forms ask `invalidAccountField` (safe-cex) before they save, which judges a vault and a key the same way.
+
 ## Stop-entry brackets (AGT-115)
 
 `wires` groups legs (`normalTpsl`) only with a limit or market entry. A stop or take-profit
@@ -854,7 +962,7 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   that joins while the stop still is too small, until one client has heard it. So an entry's stop is fine while that entry is the whole position, and an
   add that makes it a small part is told.
 - The stop for an entry's filled part (`trading/cover.rs`) is still placed from $10 at its trigger: one that may be
-  refused beats none.
+  refused beats none. While a cancel looks after such a stop, the watch above says nothing about it.
 - A resting stop or take profit that the venue refuses as it fires raises `child_leg.failed` with
   `fired: true`, `orderType`, `reduceOnly` and, for a value refusal, `minimumValue` (`MIN_ORDER_VALUE`), so
   hosts need no minimum of their own. The message gives the reason in plain words; `status` keeps

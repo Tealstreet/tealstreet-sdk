@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// Private REST pause after a 418/429 that carries no usable `Retry-After`.
 /// While the private stream is live, REST re-reads the account only this often.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
+/// How long an order that triggered before it was listed may take to show that it rests on.
+const FIRED_MS: f64 = 60_000.0;
 /// The retry of a failed order list while `loaded.orders_stale`.
 const ORDERS_RELIST_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
@@ -224,6 +226,9 @@ pub struct Account {
     position_connection_seen: bool,
     position_repair_owed: bool,
     terminal: HashMap<String, f64>,
+    /// Those of them that only triggered, so far as Bitget said, and when. One may rest on under the
+    /// same ID, so its placement's answer still gives it a cancel route.
+    fired: HashMap<String, f64>,
     opened: HashMap<String, f64>,
     pub plans: HashMap<String, String>,
     pub trailing: HashMap<String, (String, f64)>,
@@ -1504,6 +1509,7 @@ impl BitgetFutures {
                         cx.store.set_orders_loaded();
                         if !snapshot.virtual_only {
                             unproven.extend(refused);
+                            self.retire_fired(cx.store, snapshot.started, &unproven);
                             cx.orders_reconciled_except(&unproven, u64::MAX);
                         }
                     }
@@ -2814,6 +2820,15 @@ impl BitgetFutures {
                                     .terminal
                                     .insert(order.id.clone(), cx.now + 10_000.0);
                                 self.account.opened.remove(&order.id);
+                                // One that triggered may rest on under the same ID.
+                                if order.status == OrderStatus::Canceled
+                                    || matches!(status, "filled" | "full_fill")
+                                {
+                                    self.account.fired.remove(&order.id);
+                                    cx.order_ended(&order.id);
+                                } else if cx.store.order(&order.id).is_none() {
+                                    self.account.fired.insert(order.id.clone(), cx.now);
+                                }
                                 // A first sight of a terminal row (a post-only that crossed) still shows.
                                 if cx.store.order(&order.id).is_none()
                                     && order
@@ -2984,8 +2999,9 @@ impl BitgetFutures {
         // The first that is stated: 0 states none, and a negative one makes the report invalid.
         let prices = [raw.fill_price, raw.price_avg, raw.avg_price].map(|n| n.0.unwrap_or(0.0));
         let invalid = prices.into_iter().find(|price| *price < 0.0);
-        let stated = prices.into_iter().find(|price| *price > 0.0);
-        let price = invalid.or(stated).unwrap_or(0.0);
+        let [own, averages @ ..] = prices;
+        let price = invalid.unwrap_or(own);
+        let average = averages.into_iter().find(|price| *price > 0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -3001,6 +3017,7 @@ impl BitgetFutures {
         let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
+        let prepared = previous.with_average(prepared, cumulative, average);
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();
         let key = if execution.is_empty() {
             format!(
@@ -3016,14 +3033,16 @@ impl BitgetFutures {
         if !self.remember_execution(key) {
             return;
         }
-        cx.fill(Fill {
+        let fill = Fill {
             id: (raw.base_volume.0.is_some() && !execution.is_empty()).then_some(execution),
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
             side: order.side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        let limit = order.limit_price().filter(|_| own == 0.0);
+        cx.fill(cx.within_limit(fill, limit));
         self.account
             .filled
             .insert(order.id.clone(), (prepared.next(), cx.now));
@@ -3067,6 +3086,26 @@ impl BitgetFutures {
             .terminal
             .get(id)
             .is_some_and(|until| *until > now)
+    }
+
+    /// Bitget said that this order is over, not just that it triggered.
+    pub(crate) fn order_ended(&self, id: &str) -> bool {
+        self.order_terminal(id) && !self.account.fired.contains_key(id)
+    }
+
+    /// Drops what neither an order in `waits`, whose row is still to come, nor one that is still to
+    /// be answered needs.
+    pub(crate) fn prune_fired(&mut self, waits: &[String], now: f64) {
+        self.account
+            .fired
+            .retain(|id, at| waits.contains(id) || now - *at < FIRED_MS);
+    }
+
+    /// Whether this order had triggered long enough before `then` for a list read since to show it, if
+    /// it rests on.
+    pub(crate) fn fired_before(&self, id: &str, then: f64) -> bool {
+        let at = self.account.fired.get(id);
+        at.is_some_and(|at| then - *at >= FIRED_MS)
     }
 
     pub(crate) fn order_terminal(&self, id: &str) -> bool {

@@ -686,6 +686,10 @@ impl Venue for Blofin {
         self.read_setting(cx, account::StartupRead::Mode);
         self.refresh_account(cx);
     }
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -701,6 +705,7 @@ impl Venue for Blofin {
             symbol_cancel_misses_unseen: true,
             // Every census commits its covers and answers a refresh ask.
             order_read_covers: true,
+            attached_stop_starts_when_whole: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

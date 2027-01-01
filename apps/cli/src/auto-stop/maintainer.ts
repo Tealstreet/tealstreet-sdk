@@ -85,6 +85,8 @@ const START_POLL_MS = 50;
 const MAX_ABORT_ANSWERS = 8;
 /** No run takes more steps than this; past it the host stops answering and says so. */
 const MAX_RUN_STEPS = 500;
+/** How soon a round looks again while a stop waits for the settings to be read. */
+const STOPS_HELD_RETRY_MS = 2_000;
 /** A round under a new grant checks again this often until a settings read after the grant has landed. */
 const GRANT_READ_WAIT_MS = 1_000;
 /**
@@ -238,6 +240,9 @@ export interface AutoStopDriverEnv {
   readonly readSettings: () => AutoStopSettingsRead | null;
   /** TEAL-647: false while the stored read is older than a pushed revision or than the freshness bound. */
   readonly settingsCurrent: () => boolean;
+  /** TEAL-1054: whether the setting was read just now, and the short read a stop waits for when it was not. */
+  readonly settingsConfirmed: () => boolean;
+  readonly confirmSettings: () => Promise<void>;
   /** A pushed revision is newer than the read (the crate words a refused tighten by it). */
   readonly settingsBehindPush?: () => boolean;
   /** Why the settings are not current, as a clause. */
@@ -310,6 +315,11 @@ interface WriteTarget {
   /** The account and login are still the ones the run started for. */
   readonly current: () => boolean;
   readonly mayWrite: () => boolean;
+  /**
+   * What a check with no answer does to its stops (TEAL-1054). A round's wait for the next read. One moved for the
+   * trader's own opening goes: that order was admitted on settings already judged current and is never refused for it.
+   */
+  readonly unanswered: 'wait' | 'send';
   readonly noteAction: (text: string) => void;
 }
 
@@ -1282,6 +1292,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       exchange: entry.account.exchange,
       current: () => running && tracked.get(entry.account.name) === entry && env.sessionCurrent(),
       mayWrite: () => writable(entry) && entry.grants === grant,
+      unanswered: 'wait',
       noteAction: (text) => (entry.lastAction = { text, at: now() }),
     };
   };
@@ -1360,6 +1371,17 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
     }
   };
 
+  /** Told once per account until one of its stops goes out again. */
+  const stopsHeldWarned = new Set<string>();
+  const stopsHeld = (name: string): void => {
+    scheduleRound(name, STOPS_HELD_RETRY_MS);
+    if (!autoStopOn() || stopsHeldWarned.has(name)) return;
+    stopsHeldWarned.add(name);
+    env.warn(
+      `Auto stop loss places and moves no stop on ${name} for now: it could not check that it is still on (${env.settingsProblem?.() ?? 'the server did not answer'}). Stops already placed stay.`,
+    );
+  };
+
   /**
    * Runs one crate run (a round or a tighten) from its first step to the end. Before every send the target's write
    * rule is checked again (a round's: a live lease grant); once it fails every later send is answered
@@ -1387,13 +1409,27 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       if (isWait(step)) {
         await sleep(step.wait);
         result = { kind: 'poll' };
-      } else if (aborted > 0 || simulating() || !target.mayWrite()) {
-        // checked immediately before every place, amend and cancel: simulation turned on stops queued work too
-        aborted++;
-        result = { kind: 'accountChanged' };
       } else {
-        result = await execute(target, (step as SendStep).send);
-        if (result.kind === 'accountChanged') aborted++;
+        const { send } = step as SendStep;
+        const setsStop = send.kind === 'placeStop' || send.kind === 'amend';
+        if (aborted === 0 && !env.settingsConfirmed() && target.mayWrite()) {
+          // a stop waits for the read; an orders read before it runs beside it
+          if (setsStop) await env.confirmSettings();
+          else void env.confirmSettings();
+        }
+        const unconfirmed = target.unanswered === 'wait' && setsStop && !env.settingsConfirmed();
+        if (aborted === 0 && setsStop && target.mayWrite()) {
+          if (unconfirmed) stopsHeld(name);
+          else stopsHeldWarned.delete(name);
+        }
+        if (aborted > 0 || simulating() || !target.mayWrite() || unconfirmed || (setsStop && !autoStopOn())) {
+          // checked immediately before every place, amend and cancel: simulation turned on stops queued work too
+          aborted++;
+          result = { kind: 'accountChanged' };
+        } else {
+          result = await execute(target, send);
+          if (result.kind === 'accountChanged') aborted++;
+        }
       }
       if (!core) return { finished: true, truncated: true };
       step = core.resolve({
@@ -1798,6 +1834,8 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
   };
 
   async function tightenThenAdmit<R>({ exchange, account, inputOf, apply }: CliAutoStopAdmitRequest<R>): Promise<R> {
+    // beside everything else the order waits for: only a stop it needs moved first waits for the answer
+    if (!env.settingsConfirmed()) void env.confirmSettings();
     const { order } = inputOf();
     const symbol = order.symbol;
     const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
@@ -1842,6 +1880,7 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       // the sending device tightens whatever its lease standing, never on out-of-date settings, nor while this process
       // is taking the account over and has not read the previous holder's freeze
       mayWrite: () => running && epochCurrent() && env.settingsCurrent() && !takingOver(),
+      unanswered: 'send',
       noteAction: (text) => {
         const entry = tracked.get(account);
         if (entry) entry.lastAction = { text, at: now() };

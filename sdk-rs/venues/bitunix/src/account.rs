@@ -7,10 +7,10 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, row_skipped};
 use safe_cex_engine::credential_selection::{CredentialRole, PrimaryReason};
-use safe_cex_engine::execution::{Arithmetic, Cursor, ExecutionRounding};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::num;
 use safe_cex_engine::request_context::plan::{CallAuth, CallTerms, RetryWindow, SerialCall, Slot};
 use safe_cex_engine::request_context::{
     Context, Operation, Plan, Policy, Preflight, RetryPolicy, Scope,
@@ -19,7 +19,7 @@ use safe_cex_engine::selected_read::{
     AdmittedRead, ReadPolicy, ReadRequest, ReadRole, SelectedRead,
 };
 use safe_cex_engine::store::MarketSetting;
-use safe_cex_engine::{Cx, Fill, Method, Response, TimerId, VenueError};
+use safe_cex_engine::{Cx, ErrorKind, Fill, Method, Response, TimerId, VenueError};
 use std::collections::{HashMap, HashSet};
 
 pub const ACCOUNT: &str = "/api/v1/futures/account";
@@ -48,6 +48,31 @@ fn decode_symbol_settings(response: &Response<'_>) -> Option<SymbolSettings> {
         .ok()
         .and_then(|body| serde_json::from_str::<SymbolSettings>(body).ok())
         .filter(|settings| settings.leverage.is_finite() && settings.leverage > 0.0)
+}
+fn answer_settings(cx: &mut Cx<'_, Pending>, symbol: &str, context: &Context) {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leverage {
+        buy_leverage: f64,
+        sell_leverage: f64,
+        margin_type: MarginType,
+    }
+    let answer = cx.store.setting(symbol).and_then(|s| {
+        let margin_type = s.margin_type?;
+        serde_json::to_string(&Leverage {
+            buy_leverage: s.leverage,
+            sell_leverage: s.leverage,
+            margin_type,
+        })
+        .ok()
+    });
+    let _ = match answer {
+        Some(answer) => cx.done_context(context, answer),
+        None => {
+            let text = "Bitunix leverage could not be read";
+            cx.fail_context(context, crate::error::not_sent(text, ErrorKind::Network))
+        }
+    };
 }
 pub struct PositionAdmission {
     id: String,
@@ -148,8 +173,8 @@ pub struct Read {
     pub order_newer: RowAdmission<String>,
     pub native: Vec<(String, NativeOrder)>,
     pub invalid: bool,
-    /// Filled quantity and its value, when the row gives an average.
-    pub baselines: Vec<(String, (f64, Option<f64>))>,
+    /// Filled quantity by order.
+    pub baselines: Vec<(String, f64)>,
     /// A Primary order snapshot after an uncertain write.
     pub reconcile: bool,
     /// `order_read_epoch` at dispatch: a release clears only marks it saw.
@@ -301,8 +326,12 @@ pub struct AccountState {
     pub paid: [Option<u64>; 2],
     /// Markets of rows those paid censuses rejected, which stay fenced.
     pub paid_unproven: Vec<String>,
-    /// Symbols whose leverage/margin mode were read on first candle interest.
+    /// Symbols whose leverage/margin mode were read on first candle interest or when asked for.
     pub symbol_settings: std::collections::HashSet<String>,
+    /// `FetchLeverage` commands waiting for that read.
+    settings_asks: Vec<(String, Context)>,
+    /// Symbols whose read has ended since, so their commands can be answered.
+    settings_ended: HashSet<String>,
     /// Serial of the last balance read that was answered (reply or failure).
     pub balance_answered: u64,
     /// When any issuer last dispatched a balance read.
@@ -342,7 +371,7 @@ pub struct AccountState {
     pub reduces: HashMap<String, bool>,
     /// The venue's clock and the engine's when this account started.
     started: (f64, f64),
-    pub filled: HashMap<String, (f64, Option<f64>)>,
+    pub filled: HashMap<String, f64>,
     pub pending_executions: HashMap<String, f64>,
     pub login_answered: bool,
     /// The private socket's login succeeded since it last opened.
@@ -460,7 +489,7 @@ impl BitunixFutures {
             cx.store.set_orders(vec![]);
             return;
         }
-        // Settings reset to defaults below; symbol reads must run again.
+        // Settings reset below, the mode to unknown; symbol reads must run again.
         self.account.symbol_settings.clear();
         let settings: Vec<_> = cx
             .store
@@ -472,7 +501,7 @@ impl BitunixFutures {
                     i as u32,
                     MarketSetting {
                         leverage: 10.0,
-                        margin_type: Some(MarginType::Cross),
+                        margin_type: None,
                         ..MarketSetting::default()
                     },
                 )
@@ -776,6 +805,9 @@ impl BitunixFutures {
         };
         let params = if axis == Axis::Balance {
             Params::default().str("marginCoin", "USDT")
+        } else if axis.order_slot().is_some() && after.is_some_and(|id| self.trading.keeps(id)) {
+            // Bitunix lists only 10 rows unless asked for more.
+            Params::default().str("limit", "100")
         } else {
             Params::default()
         };
@@ -854,6 +886,46 @@ impl BitunixFutures {
         }
     }
 
+    /// A symbol's own leverage and margin mode: read once, and shared by everyone who asks meanwhile.
+    pub(crate) fn fetch_leverage(&mut self, cx: &mut Cx<'_, Pending>, symbol: String) {
+        let Ok(context) = cx.admit_http_command(Self::read_policy()) else {
+            return;
+        };
+        let refusal = if !self.slots.has_primary() {
+            Some("Bitunix leverage requires credentials".to_owned())
+        } else if cx.store.market(&symbol).is_none() {
+            Some(format!("Market {symbol} not found"))
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            let error = crate::error::not_sent(message, ErrorKind::InvalidInput);
+            let _ = cx.fail_context(&context, error);
+            return;
+        }
+        self.read_symbol_settings(cx, &symbol);
+        let known = (cx.store.setting(&symbol)).is_some_and(|s| s.margin_type.is_some());
+        // No read under way: one that failed is waiting for its next try.
+        if known || !self.account.symbol_settings.contains(&symbol) {
+            answer_settings(cx, &symbol, &context);
+        } else {
+            self.account.settings_asks.push((symbol, context));
+        }
+    }
+    /// The engine lets no command finish inside another request's delivery, so this runs after it.
+    pub(crate) fn finish_settings_asks(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.settings_ended.is_empty() {
+            return;
+        }
+        let ended = std::mem::take(&mut self.account.settings_ended);
+        let (asked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.account.settings_asks)
+            .into_iter()
+            .partition(|(symbol, _)| ended.contains(symbol));
+        self.account.settings_asks = others;
+        for (symbol, context) in asked {
+            answer_settings(cx, &symbol, &context);
+        }
+    }
     /// Like TS listenOHLCV: read a symbol's leverage and margin mode once,
     /// so a flat symbol reports its real settings instead of defaults.
     pub(crate) fn read_symbol_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
@@ -925,6 +997,7 @@ impl BitunixFutures {
         });
         self.trading
             .settings_observed(&format!("symbol:{symbol}"), serial);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn fail_private(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
@@ -954,6 +1027,7 @@ impl BitunixFutures {
                 self.position_fills_answer(cx, &position_id, None)
             }
             Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
+            Pending::FillTrades(read) => self.settle_answer(cx, read, None),
             _ => cx.retried_failure("bitunix.account:2", error),
         }
     }
@@ -1107,6 +1181,9 @@ impl BitunixFutures {
             self.account.filled.retain(|id, _| {
                 self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
             });
+            self.settling.retain(|id| {
+                self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
+            });
             // Deferred metadata follows the same bounded lifetime as execution watermarks.
             self.account.pending_executions.retain(|id, _| {
                 self.account.terminal.contains_key(id) || cx.store.order(id).is_some()
@@ -1179,11 +1256,9 @@ impl BitunixFutures {
                 };
                 let setting = cx.store.setting(&p.symbol);
                 let margin = match p.margin_mode.to_ascii_uppercase().as_str() {
-                    "ISOLATION" | "ISOLATED" => MarginType::Isolated,
-                    "CROSS" => MarginType::Cross,
-                    _ => setting
-                        .and_then(|s| s.margin_type)
-                        .unwrap_or(MarginType::Cross),
+                    "ISOLATION" | "ISOLATED" => Some(MarginType::Isolated),
+                    "CROSS" => Some(MarginType::Cross),
+                    _ => setting.and_then(|s| s.margin_type),
                 };
                 let key = position_key(&p.symbol, side);
                 read.position_admitted.push(PositionAdmission {
@@ -1207,7 +1282,7 @@ impl BitunixFutures {
                         } else {
                             setting.map_or(10.0, |s| s.leverage)
                         },
-                        margin_type: Some(margin),
+                        margin_type: margin,
                         position_mode: Some(mode),
                         unrealized_pnl: p.unrealized_pnl.0,
                         // Reported net of fees AND funding. Never subtract either again.
@@ -1230,14 +1305,7 @@ impl BitunixFutures {
                     return;
                 }
                 if read.axis == Axis::Orders {
-                    read.baselines.push((
-                        o.order_id.to_string(),
-                        (
-                            o.trade_qty.0,
-                            // Never the order's limit price: fills may have beaten it.
-                            (o.average_price.0 > 0.0).then_some(o.trade_qty.0 * o.average_price.0),
-                        ),
-                    ));
+                    read.baselines.push((o.order_id.to_string(), o.trade_qty.0));
                 }
                 let (orders, native) = self.map_orders(cx, &o, read.axis == Axis::Tpsl, false);
                 read.orders.extend(orders);
@@ -1345,6 +1413,7 @@ impl BitunixFutures {
             .recovery
             .failed(cx, key, response.map_or(0.0, crate::recovery::pause));
         crate::recovery::notice(cx, response);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn account_auth(
         &self,
@@ -1717,11 +1786,7 @@ impl BitunixFutures {
                 continue;
             }
             let previous = self.account.filled.entry(id).or_insert(baseline);
-            let states_value =
-                baseline.0 == previous.0 && previous.1.is_none() && baseline.1.is_some();
-            if baseline.0 > previous.0 || states_value {
-                *previous = baseline;
-            }
+            *previous = previous.max(baseline);
         }
         if tpsl {
             // A live update may have named a whole-position order after this read was mapped (TEAL-939).
@@ -2209,6 +2274,8 @@ impl BitunixFutures {
             // A caller ID names exactly one order: the parent, not its virtual legs.
             if !tpsl {
                 row.client_order_id = None;
+            } else if let Some(mark) = self.separate_mark(&raw) {
+                row.client_order_id = Some(mark);
             }
             row.time_in_force = if tpsl {
                 None
@@ -2292,18 +2359,11 @@ impl BitunixFutures {
                         || self.account.created_in_session(cx, time_ms(&o.ctime));
                     if !known_start && let Some(filled) = o.deal_amount.filter(|n| n.0 >= 0.0) {
                         // What it had filled may be older than the session: the next fill starts here.
-                        let value =
-                            (o.average_price.0 > 0.0).then_some(filled.0 * o.average_price.0);
-                        self.account
-                            .filled
-                            .insert(raw.to_owned(), (filled.0, value));
+                        self.account.filled.insert(raw.to_owned(), filled.0);
                     } else if !tpsl && o.event == "CREATE" {
-                        self.account
-                            .filled
-                            .entry(raw.to_owned())
-                            .or_insert((0.0, None));
+                        self.account.filled.entry(raw.to_owned()).or_insert(0.0);
                     }
-                    let emitted = self.account.filled.get(raw).map_or(0.0, |v| v.0);
+                    let emitted = self.account.filled.get(raw).copied().unwrap_or(0.0);
                     let (filled, updated, closed) = cx
                         .store
                         .orders()
@@ -2532,23 +2592,9 @@ impl BitunixFutures {
                         }
                     }
                     if !tpsl {
-                        let previous = self.account.filled.get(raw).copied().unwrap_or((0.0, None));
-                        // An average without its own quantity cannot value the one known before.
-                        let stated = cumulative.is_some();
-                        let cumulative = cumulative.unwrap_or(previous.0);
-                        if stated
-                            && cumulative > 0.0
-                            && cumulative == previous.0
-                            && previous.1.is_none()
-                            && o.average_price.0 > 0.0
-                        {
-                            // Nothing new filled, but the value the order list left out is known now.
-                            self.account.filled.insert(
-                                raw.to_owned(),
-                                (cumulative, Some(cumulative * o.average_price.0)),
-                            );
-                        }
-                        if cumulative > previous.0 {
+                        let previous = self.account.filled.get(raw).copied().unwrap_or(0.0);
+                        let cumulative = cumulative.unwrap_or(previous);
+                        if cumulative > previous {
                             let side = if o.side.eq_ignore_ascii_case("BUY") {
                                 Some(OrderSide::Buy)
                             } else if o.side.eq_ignore_ascii_case("SELL") {
@@ -2558,49 +2604,28 @@ impl BitunixFutures {
                             } else {
                                 None
                             };
-                            // Without an average nothing prices it, least of all the order's own price.
-                            // A market order waits for the event that does.
+                            let average = o.average_price.0;
+                            // Without an average a market order waits for the event that states one.
                             let limit =
                                 o.price.0 > 0.0 || execution_parent.is_some_and(|(_, limit)| limit);
-                            let prepared = Cursor::seed(previous.0, previous.1)
-                                .and_then(|cursor| {
-                                    let average =
-                                        (o.average_price.0 > 0.0).then_some(o.average_price.0);
-                                    match average {
-                                        Some(_) => cursor.prepare_average(
-                                            cumulative,
-                                            average,
-                                            None,
-                                            Arithmetic::Binary,
-                                        ),
-                                        None if !limit => Ok(None),
-                                        None => cursor
-                                            .announce(cumulative, None, Arithmetic::Binary)
-                                            .map(Some),
-                                    }
-                                })
-                                .and_then(|prepared| {
-                                    prepared
-                                        .map(|prepared| {
-                                            prepared.scaled(1.0, ExecutionRounding::Significant15)
-                                        })
-                                        .transpose()
-                                })
-                                .ok()
-                                .flatten();
-                            if let Some((side, prepared)) = side.zip(prepared) {
-                                cx.fill(Fill {
-                                    id: None,
-                                    order_id: o.order_id.to_string(),
-                                    symbol: o.symbol.to_string(),
-                                    side,
-                                    price: prepared.price(),
-                                    amount: prepared.amount(),
-                                });
-                                let next = prepared.next();
-                                self.account
-                                    .filled
-                                    .insert(raw.to_owned(), (next.quantity(), next.value()));
+                            if let Some(side) = side.filter(|_| limit || average > 0.0) {
+                                // Bitunix cuts its average off at the price step, so it prices an
+                                // order's first fill only. Of a later one it can be far off.
+                                if previous == 0.0 && average > 0.0 {
+                                    cx.fill(Fill {
+                                        id: None,
+                                        order_id: o.order_id.to_string(),
+                                        symbol: o.symbol.to_string(),
+                                        side,
+                                        price: num::significant15(average),
+                                        amount: num::significant15(cumulative),
+                                    });
+                                } else {
+                                    let created = time_ms(&o.ctime);
+                                    let part = (previous, cumulative);
+                                    self.owe_fill(cx, raw, (&o.symbol, side), created, part);
+                                }
+                                self.account.filled.insert(raw.to_owned(), cumulative);
                                 if self
                                     .account
                                     .pending_executions

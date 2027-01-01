@@ -58,6 +58,8 @@ pub struct ChaserProgress {
     /// A placement or cancellation has not proved whether an order remains open, or how much
     /// of one filled: `remaining_size` must not be placed again.
     pub order_may_be_open: bool,
+    /// It stopped because the account's setup refuses every order.
+    pub account_refused: bool,
 }
 
 /// Read-only views of the engine store and the chaser runtime.
@@ -157,6 +159,16 @@ fn known_refusal(error: &SliceFailure) -> bool {
                     | safe_cex_engine::error::Outcome::Rejected
             )
         ) || error.elements.as_ref().is_some_and(|rows| !rows.is_empty()))
+}
+
+/// Nothing of this refused slice can have reached the exchange.
+fn surely_unsent(error: &SliceFailure) -> bool {
+    use safe_cex_engine::write_plan::ElementResult;
+    error.outcome == Some(safe_cex_engine::error::Outcome::NotSent)
+        && retained_order_ids(error).is_empty()
+        && (error.elements.as_ref()).is_none_or(|rows| {
+            (rows.iter()).all(|row| matches!(row.result, ElementResult::NotSent { .. }))
+        })
 }
 
 fn retained_order_ids(error: &SliceFailure) -> Vec<String> {

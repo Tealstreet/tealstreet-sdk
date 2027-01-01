@@ -153,6 +153,10 @@ struct Leg {
     /// When a fill was last heard whose size its price would have told, and that had none (TEAL-1448). What the leg
     /// holds counts as unread until a positions read asked for after it.
     unsized_at: Option<f64>,
+    /// Nothing sized one of them, so the exchange was asked at once.
+    asked_at_once: bool,
+    /// When the exchange's own answer about this leg was asked for: `observe` takes it in with the rows it brought.
+    answered: Option<f64>,
 }
 
 impl Leg {
@@ -307,6 +311,7 @@ impl Leg {
     /// proves an amount, not an order, and could stand beside the same lots read under another.
     fn read(&mut self, asked: f64) {
         self.unsized_at = self.unsized_at.filter(|at| *at > asked);
+        self.asked_at_once &= self.unsized_at.is_some();
         for seen in self.orders.values_mut() {
             let held = seen
                 .since
@@ -452,7 +457,7 @@ impl LandedFills {
             |symbol: &str| loaded.positions && !stale && store.positions_complete_for(symbol);
         #[cfg(not(target_arch = "wasm32"))]
         let requested_at = store.positions_requested_at;
-        // the wasm hosts' store carries no read time: a leg is proven there by its position alone
+        // the wasm hosts' projected store dates no read: there the host hands in the exchange's answer (`note_read`)
         #[cfg(target_arch = "wasm32")]
         let requested_at: Option<f64> = None;
         let asked = requested_at.filter(|at| self.asked != Some(*at));
@@ -493,7 +498,7 @@ impl LandedFills {
                 leg.restart();
             }
             leg.credit(key.leg());
-            if let Some(asked) = asked {
+            for asked in [asked, leg.answered.take()].into_iter().flatten() {
                 leg.read(asked);
                 leg.credit(key.leg());
             }
@@ -661,6 +666,10 @@ impl LandedFills {
                 LegKey::Long => &both[..1],
                 LegKey::Short => &both[1..],
             };
+            let listed = |side: &PositionSide| answer(symbol, *side) != SidePosition::Unlisted;
+            if leg.unsized_at.is_some_and(|at| at <= asked_at) && sides.iter().all(listed) {
+                leg.answered = Some(asked_at);
+            }
             if leg.gap && flat(symbol, sides) {
                 leg.gap = false;
                 leg.position = Some(0.0);
@@ -764,11 +773,6 @@ impl LandedFills {
                 });
             leg.listed = position.is_some();
             if position.is_some() && leg.position != *position {
-                // no read is dated there: the position alone proves it
-                #[cfg(target_arch = "wasm32")]
-                {
-                    leg.unsized_at = None;
-                }
                 leg.position = *position;
                 leg.changed_at = now;
             }
@@ -844,8 +848,8 @@ impl LandedFills {
             let guessed = !matches!(size, FillSize::Exact(_));
             if guessed && let Some(leg) = self.legs.get_mut(&(symbol.to_owned(), key)) {
                 leg.unsized_at = Some(now);
-                if size == FillSize::Unknown && self.ask.is_none_or(|(_, asked)| asked == 0) {
-                    // nothing counts for it, so the exchange is asked at once, but once for several
+                if size == FillSize::Unknown && !std::mem::replace(&mut leg.asked_at_once, true) {
+                    // nothing counts for it: asked at once whatever an earlier read waits for, but once for several
                     self.ask = Some((now, 0));
                 }
             }
@@ -932,6 +936,7 @@ impl LandedFills {
                         changed_at: old.changed_at,
                         gap: old.gap,
                         unsized_at: old.unsized_at,
+                        asked_at_once: old.asked_at_once,
                         ..Leg::default()
                     });
                 leg.lots

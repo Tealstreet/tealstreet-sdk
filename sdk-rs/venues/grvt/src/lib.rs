@@ -1759,6 +1759,7 @@ impl Venue for Grvt {
             | Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelOrdersWithoutStop { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. }
             | Command::CancelSymbolOrders { .. }
             | Command::SetLeverage { .. }

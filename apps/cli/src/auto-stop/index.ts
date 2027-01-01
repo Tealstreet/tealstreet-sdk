@@ -8,6 +8,8 @@ import type { CliAutoStopAdmitRequest, CliAutoStopHost } from '@tealstreet/cli-c
 import { getProxyTokenFromConfig } from '../auth';
 import {
   enforcedRiskSettingsBehindPush,
+  confirmEnforcedRiskSettings,
+  enforcedRiskSettingsConfirmed,
   enforcedRiskSettingsCurrent,
   enforcedRiskSettingsProblem,
   noteEnforcedRiskRevisionPushed,
@@ -109,6 +111,8 @@ const build = (opts: AutoStopSessionOptions): Session => {
     accounts: opts.accounts,
     readSettings: readEnforcedRiskSnapshot,
     settingsCurrent: () => enforcedRiskSettingsCurrent(),
+    settingsConfirmed: () => enforcedRiskSettingsConfirmed(),
+    confirmSettings: confirmEnforcedRiskSettings,
     settingsBehindPush: enforcedRiskSettingsBehindPush,
     settingsProblem: enforcedRiskSettingsProblem,
     settingsReadSeq: enforcedRiskSettingsReadSeq,

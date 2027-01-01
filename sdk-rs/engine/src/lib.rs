@@ -11,6 +11,9 @@ pub mod classify;
 pub mod client_order_id;
 pub mod command;
 mod control_frame;
+pub mod cover;
+#[cfg(feature = "command-cover-filled-part")]
+mod cover_due;
 pub mod coverage;
 pub mod credential_selection;
 pub mod credentials;

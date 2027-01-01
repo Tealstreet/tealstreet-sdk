@@ -13,6 +13,8 @@ const WALL: f64 = 1_700_000_000_000.0;
 thread_local! {
     /// Cancels fail as a lost transport while set: the browser is offline.
     static CANCELS_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Placements get no answer while set.
+    static PLACES_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The venue states this minimum, finer than the market's 0.001, while set.
     static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
@@ -32,8 +34,50 @@ struct TestVenue {
     rest_fills: RestFills,
 }
 
+impl TestVenue {
+    /// Rests `orders` and answers their command.
+    fn place(
+        &mut self,
+        cx: &mut Cx<'_, ()>,
+        id: CommandId,
+        orders: &[safe_cex_engine::model::PlaceOrderOpts],
+    ) {
+        let mut ids = Vec::new();
+        for placed in orders {
+            self.next_order += 1;
+            let order_id = format!("o{}", self.next_order);
+            cx.store.upsert_order(Order {
+                id: order_id.clone(),
+                parent_id: None,
+                status: OrderStatus::Open,
+                symbol: placed.symbol.clone(),
+                kind: OrderType::Limit,
+                side: placed.side,
+                price: placed.price.unwrap_or(100.0),
+                amount: placed.amount,
+                filled: 0.0,
+                remaining: placed.amount,
+                reduce_only: false,
+                close: None,
+                client_order_id: None,
+                time_in_force: None,
+                last_update: 0.0,
+                trigger_type: None,
+                take_profit: None,
+                stop_loss: None,
+                extra: None,
+            });
+            ids.push(order_id);
+        }
+        cx.done(id, serde_json::to_string(&ids).unwrap());
+    }
+}
+
 impl Venue for TestVenue {
     type Pending = ();
+    fn fence_uncertain_placements(&self) -> bool {
+        PLACES_HELD.get()
+    }
     fn start(&mut self, _: &mut Cx<'_, ()>) {}
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
@@ -43,6 +87,14 @@ impl Venue for TestVenue {
             order.id = id.into();
             let error = VenueError::post_only_refused("cancelled", "post_only");
             cx.exchange_cancelled(&order, CancelReason::PostOnly, &error);
+            return;
+        }
+        if text == "answer the held placement" {
+            let held = self.commands.borrow().last().cloned();
+            let Some(Command::PlaceOrders { command, orders }) = held else {
+                panic!("a placement is held");
+            };
+            self.place(cx, command, &orders);
             return;
         }
         #[cfg(feature = "paradex")]
@@ -89,8 +141,8 @@ impl Venue for TestVenue {
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
     fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
     #[cfg(feature = "ticker-interest")]
-    fn stale_tickers(&self, _: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        ticker_reads::stale(now)
+    fn ticker_stale(&self, _: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        ticker_reads::stale(now).iter().any(|stale| stale == symbol)
     }
     #[cfg(feature = "ticker-interest")]
     fn on_venue_action(
@@ -112,38 +164,12 @@ impl Venue for TestVenue {
     }
     fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
         match &command {
+            Command::PlaceOrders { .. } if PLACES_HELD.get() => {}
             Command::PlaceOrders {
                 command: id,
                 orders,
             } => {
-                let mut ids = Vec::new();
-                for placed in orders {
-                    self.next_order += 1;
-                    let order_id = format!("o{}", self.next_order);
-                    cx.store.upsert_order(Order {
-                        id: order_id.clone(),
-                        parent_id: None,
-                        status: OrderStatus::Open,
-                        symbol: placed.symbol.clone(),
-                        kind: OrderType::Limit,
-                        side: placed.side,
-                        price: placed.price.unwrap_or(100.0),
-                        amount: placed.amount,
-                        filled: 0.0,
-                        remaining: placed.amount,
-                        reduce_only: false,
-                        close: None,
-                        client_order_id: None,
-                        time_in_force: None,
-                        last_update: 0.0,
-                        trigger_type: None,
-                        take_profit: None,
-                        stop_loss: None,
-                        extra: None,
-                    });
-                    ids.push(order_id);
-                }
-                cx.done(*id, serde_json::to_string(&ids).unwrap());
+                self.place(cx, *id, orders);
             }
             Command::CancelOrders { command: id, ids } if CANCELS_DOWN.get() => {
                 let _ = ids;
@@ -587,6 +613,78 @@ fn the_twap_gate_reads_the_engines_venue_minimum() {
     VENUE_MINIMUM.with(|cell| cell.set(None));
     started.unwrap();
     assert_eq!(placements(&commands).len(), 1, "{:?}", emits(&mut engine));
+}
+
+/// The page asks its worker too: it alone sends a chase's or TWAP's orders.
+#[cfg(feature = "bybit")]
+#[test]
+fn a_chases_and_a_twaps_unanswered_order_is_named() {
+    let twap = saved_twap()["options"].to_string();
+    for (op, options) in [("chaser:start", BUY_ONE), ("twap:start", twap.as_str())] {
+        PLACES_HELD.set(true);
+        let (mut engine, commands) = engine();
+        engine.algo_start("acct", 0.0, WALL).unwrap();
+        assert_eq!(engine.inner.unconfirmed_orders().as_deref(), Some(""));
+        engine.algo_op(op, options, 0.0, WALL).unwrap();
+        assert_eq!(placements(&commands).len(), 1, "{op}");
+        assert_eq!(
+            engine.inner.unconfirmed_orders().as_deref(),
+            Some("+BTCUSDT"),
+            "{op}"
+        );
+        PLACES_HELD.set(false);
+    }
+}
+
+/// A leverage or margin change holds the opening orders of its coin for up to 5 s before they are sent. A
+/// chase and a TWAP only see a slow answer: they send nothing more, and go on once it comes.
+#[test]
+fn a_chase_and_a_twap_wait_for_a_placement_that_is_held_back() {
+    let twap = serde_json::json!({
+        "accountName": "acct", "activeMarket": { "symbol": "BTCUSDT" }, "size": 1, "duration": 1,
+        "ordersCount": 2, "side": "buy", "chaserDelay": 1000, "reduceOnly": false,
+        "randomnessPercentage": 0, "useLimitOrders": false, "useChaserOrders": false,
+    })
+    .to_string();
+    for (op, options, rows) in [
+        ("chaser:start", BUY_ONE, "activeChasers"),
+        ("twap:start", twap.as_str(), "activeTWAPs"),
+    ] {
+        PLACES_HELD.set(true);
+        let (mut engine, commands) = engine();
+        engine.algo_start("acct", 0.0, WALL).unwrap();
+        engine.algo_op(op, options, 0.0, WALL).unwrap();
+        // The price moves away meanwhile, as a chase would follow.
+        for step in 1..=10 {
+            let now = f64::from(step) * 500.0;
+            let bid = 100.0 + f64::from(step);
+            (engine.ws_message(1.0, &format!("ticker {bid}"), now)).unwrap();
+            engine.algo_advance(now, WALL + now);
+        }
+        assert_eq!(placements(&commands).len(), 1, "{op}");
+        let running = |engine: &mut WasmEngine| {
+            let events = emits(engine);
+            let ended = |event: &Value| event["op"].as_str().unwrap().ends_with(":complete");
+            assert!(!events.iter().any(ended), "{op}: {events:?}");
+            events.last().unwrap()["data"][rows]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(running(&mut engine), 1, "{op}");
+
+        PLACES_HELD.set(false);
+        (engine.ws_message(1.0, "answer the held placement", 5_000.0)).unwrap();
+        engine.algo_advance(5_000.0, WALL + 5_000.0);
+        assert_eq!(running(&mut engine), 1, "{op}");
+        assert!(engine.inner.store().unwrap().order("o1").is_some());
+        // Then as ever: a chase follows the price, a TWAP sends its next part.
+        engine.algo_advance(7_000.0, WALL + 7_000.0);
+        (engine.ws_message(1.0, "ticker 120", 7_100.0)).unwrap();
+        engine.algo_advance(7_200.0, WALL + 7_200.0);
+        engine.algo_advance(36_000.0, WALL + 36_000.0);
+        assert!(placements(&commands).len() >= 2, "{op}");
+    }
 }
 
 #[test]

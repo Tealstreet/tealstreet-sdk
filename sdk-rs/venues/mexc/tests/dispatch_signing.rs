@@ -199,6 +199,7 @@ fn private_started_configured(
         })
         .expect("real private startup connect");
     let mode = first_http(&actions, "/api/v1/private/position/position_mode");
+    support::read_settings(&mut engine, 100.);
     respond(
         &mut engine,
         &mode,

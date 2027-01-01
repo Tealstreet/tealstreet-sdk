@@ -58,6 +58,8 @@ interface UnprovenFills {
   from: number | null;
   moved: number;
   heardAt: number;
+  /** The same on the engine's clock, which dates its reads and may be ahead of this one or behind. */
+  heardOnEngine: number | undefined;
   /** False once one was sized by a stand-in price, or not at all: then no move proves them, only a read. */
   exact: boolean;
   /** One had no size at all. */
@@ -514,12 +516,72 @@ const judgeUnproven = (account: string, exchange: ExchangeLike) => {
 export const symbolsWithUnprovenFills = (account: string, exchange: ExchangeLike): string[] =>
   judgeUnproven(account, exchange).symbols;
 
+/**
+ * A positions read asked for after a fill of uncertain size holds it, whichever way the position went. The engine reads
+ * the positions on its own on every exchange and dates each read, also where none can be asked for (KuCoin, MEXC).
+ */
+const settleByDatedRead = (account: string, exchange: ExchangeLike): void => {
+  const uncertain = [...unproven].filter(([, held]) => held.account === account && !held.exact);
+  if (uncertain.length === 0) return;
+  const readAt = exchange.getHealth?.()?.positionsRequestedAt ?? undefined;
+  const read = uncertain.filter(
+    ([, held]) => readAt !== undefined && held.heardOnEngine !== undefined && held.heardOnEngine < readAt,
+  );
+  if (read.length === 0) return;
+  // the read may be ahead of what this store shows
+  exchange.syncAccountState?.();
+  let proven = false;
+  for (const [key, { symbol, leg, heardAt }] of read) {
+    const market = marketOf(exchange, symbol);
+    const size = market && provenLegs(exchange, symbol, market).legs[leg];
+    if (size === undefined || size === null) continue;
+    // the ledger keeps this process's clock: the read holds the side up to its last fill
+    const positions = { long: null, short: null, net: null, [leg]: size };
+    if (ledgers.has(account))
+      stepCliLedger(account, { op: 'currentList', account, symbol, asOf: heardAt, positions, held: [], read: true });
+    unproven.delete(key);
+    proven = true;
+  }
+  if (proven) countsProven?.(account);
+};
+
 /** The same after taking in the store, forgetting the fills it proves now: a later move must not bring them back. */
 export const unprovenCliFills = (account: string, exchange: ExchangeLike): string[] => {
   noteCliStore(account, exchange);
+  settleByDatedRead(account, exchange);
   const { symbols, proven } = judgeUnproven(account, exchange);
   for (const key of proven) unproven.delete(key);
   return symbols;
+};
+
+/** Whether a fill on the symbol has no certain size yet: `unsized` when nothing says how much one filled. */
+export const uncertainCliFill = (account: string, symbol: string): 'guessed' | 'unsized' | undefined => {
+  let found: 'guessed' | undefined;
+  for (const held of unproven.values()) {
+    if (held.account !== account || held.symbol !== symbol || held.exact) continue;
+    if (held.unsized) return 'unsized';
+    found = 'guessed';
+  }
+  return found;
+};
+
+const FILL_SIZE_POLL_MS = 25;
+
+/** Waits until every fill on the symbol has a certain size, no longer than `until`, with the read that proves it asked at once. */
+export const awaitCliFillSizes = async (
+  account: string,
+  exchange: ExchangeLike,
+  symbol: string,
+  until: number,
+): Promise<void> => {
+  if (!uncertainCliFill(account, symbol)) return;
+  trackCliExchange(account, exchange);
+  venueReads.soon(account, 1);
+  while (now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(FILL_SIZE_POLL_MS, until - now())));
+    unprovenCliFills(account, exchange);
+    if (!uncertainCliFill(account, symbol)) return;
+  }
 };
 
 /** A `move` of 0 is a fill nothing could size: answers whether it is the first of them. */
@@ -530,6 +592,7 @@ const noteUnproven = (
   move: number,
   from: number | null,
   heardAt: number,
+  heardOnEngine: number | undefined,
   exact: boolean,
 ): boolean => {
   const key = `${tradeKey(account, symbol)}\u0000${leg}`;
@@ -538,9 +601,13 @@ const noteUnproven = (
   if (held) {
     held.moved += move;
     held.heardAt = heardAt;
+    held.heardOnEngine = heardOnEngine;
     held.exact &&= exact;
     held.unsized ||= move === 0;
-  } else unproven.set(key, { account, symbol, leg, from, moved: move, heardAt, exact, unsized: move === 0 });
+  } else {
+    const unsized = move === 0;
+    unproven.set(key, { account, symbol, leg, from, moved: move, heardAt, heardOnEngine, exact, unsized });
+  }
   return first;
 };
 
@@ -575,14 +642,15 @@ export const noteCliFill = (account: string, exchange: ExchangeLike, fill: Order
   let leg: ReservationLeg = 'net';
   if (hedged) {
     // a hedge fill moves the leg its order targets: an opening buy the long, a closing buy the short
-    const reduce = exchange.store?.orders?.find((o) => o.id === fill.orderId)?.reduceOnly;
+    const reduce = order?.reduceOnly;
     if (reduce === undefined) leg = fill.side === OrderSide.Buy ? 'long' : 'short';
     else leg = fill.side === OrderSide.Buy ? (reduce ? 'short' : 'long') : reduce ? 'long' : 'short';
   }
   // a hedge short grows by sells
   const grows = (leg === 'short') === (fill.side === OrderSide.Sell);
   const move = grows ? nativeSize : -nativeSize;
-  const firstUnsized = noteUnproven(account, fill.symbol, leg, move, legs[leg], heardAt, exact);
+  const heardOnEngine = exchange.engineTime?.();
+  const firstUnsized = noteUnproven(account, fill.symbol, leg, move, legs[leg], heardAt, heardOnEngine, exact);
   stepCliLedger(account, {
     op: 'recordFill',
     event: {

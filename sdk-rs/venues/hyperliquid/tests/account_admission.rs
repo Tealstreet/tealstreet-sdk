@@ -163,6 +163,10 @@ fn background_reads_are_bounded_and_core_bootstrap_is_the_first_batch() {
     let referral = h.take("referral");
     assert!(h.requests.is_empty());
     h.reply(&referral, UNREFERRED);
+    // Then whose the signer is: the last one.
+    let owner = h.take("userRole");
+    assert!(h.requests.is_empty());
+    h.reply(&owner, r#"{"role":"missing"}"#);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -197,6 +201,10 @@ fn failure_releases_one_slot_and_a_late_answer_cannot_release_its_successor() {
     );
     let referral = h.take("referral");
     h.reply(&referral, UNREFERRED);
+    // Then whose the signer is: the last one.
+    let owner = h.take("userRole");
+    assert!(h.requests.is_empty());
+    h.reply(&owner, r#"{"role":"missing"}"#);
     h.pump();
     assert!(h.requests.is_empty());
 }
@@ -314,6 +322,7 @@ fn financial_scopes_keep_the_reserve_but_ancillary_reads_are_normal() {
                     "clearinghouseState" => support::STATE,
                     "frontendOpenOrders" => "[]",
                     "userAbstraction" => r#""disabled""#,
+                    "userRole" => r#"{"role":"missing"}"#,
                     "userFees" => r#"{"userCrossRate":"0.0002","userAddRate":"0.00005"}"#,
                     "maxBuilderFee" => "30",
                     "referral" => UNREFERRED,

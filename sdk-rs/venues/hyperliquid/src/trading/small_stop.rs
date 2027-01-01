@@ -265,15 +265,6 @@ fn as_sent(amount: f64, trigger: f64, step: f64) -> Option<(f64, f64)> {
     Some((num::adjust(amount, step), price))
 }
 
-/// Whether the stop for an entry's filled part is worth under $10 at its trigger, so it is told
-/// instead of placed. One just above may still be refused, but it beats none.
-pub(super) fn is_hopeless(amount: f64, trigger: f64, step: f64) -> bool {
-    as_sent(amount, trigger, step).is_some_and(|(size, price)| {
-        let worth = size * price;
-        worth > 0. && worth < MIN_ORDER_VALUE
-    })
-}
-
 fn keeps_cover(order: &PlaceOrderOpts, (old_price, old_size): (f64, f64)) -> bool {
     let is_no_looser = order.price.is_some_and(|price| {
         if order.side == OrderSide::Sell {

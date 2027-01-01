@@ -53,6 +53,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   changeStpMode: 'writer',
   scheduleCancel: 'writer',
   changeAccountTier: 'writer',
+  filledPartsDue: 'writer', // a read, answered by the engine that sends the covers
+  coverFilledPart: 'writer',
   // Engine and account reads.
   refreshMarkets: 'worker',
   updateSymbolMetadata: 'worker',
@@ -100,6 +102,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   snapshotOrderBook: 'mirror', // the mirror's own frame-applied books
   syncAccountState: 'mirror', // a no-op on a mirror: worker frames keep its store current
   getHealth: 'mirror',
+  engineTime: 'mirror',
   dispose: 'mirror',
   disablePublicWebsockets: 'mirror',
   observePublicFeed: 'mirror',
@@ -130,6 +133,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   getOptionInterest: 'mirror',
   setTickerInterest: 'mirror',
   getTickerInterest: 'mirror',
+  isTickerStale: 'mirror',
+  fetchTicker: 'mirror', // the stored row while it is live, else the worker's read
   setBuilderFeeBps: 'mirror',
   setTickerReceipts: 'mirror',
   getTickerReceipts: 'mirror',
@@ -161,6 +166,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   refreshAccountSettings: 'worker',
   refreshAccountOrders: 'worker',
   requestOrdersRead: 'worker',
+  fetchUnconfirmedOrders: 'worker',
   stopAcceptingNewOrders: 'worker', // the worker's engine sends the writes, so its admission closes
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',
@@ -179,6 +185,8 @@ const FORWARDED_WHOLE = new Set<string>([
   'fetchPositionMode',
   'fetchStpMode',
   'changeStpMode',
+  'filledPartsDue',
+  'coverFilledPart',
   'fetchOrderBook',
   'fetchClosedPnl',
   // Answer from rails when they can; this record makes them read the venue, through the worker.

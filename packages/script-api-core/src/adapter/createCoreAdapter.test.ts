@@ -276,6 +276,7 @@ describe('createCoreAdapter', () => {
         actualClientOrderIds: ['wire-1'],
         failedOrderIndex: 1,
         orderIdentities: [{ symbol: 'BTCUSDT', kind: 'clientOrderId', identity: 'wire-1' }],
+        sentSizes: [{ index: 0, symbol: 'BTCUSDT', unit: 'base', entered: 1.24, sent: 1.2 }],
       };
       const failure = Object.freeze(
         Object.assign(new Error('native message'), fields, { privateContext: 'not public' }),
@@ -692,8 +693,9 @@ describe('createCoreAdapter', () => {
       getStore: () => ({ orders: [order()], markets: [market()] }) as never,
     });
 
-    await createCoreAdapter(host).updateOrder('o1', { update: { price: 60_000.27 } } as never, 'main');
+    const result = await createCoreAdapter(host).updateOrder('o1', { update: { price: 60_000.27 } } as never, 'main');
 
+    expect(result).toEqual({});
     const sent = updateOrder.mock.calls[0][0] as { update: Record<string, unknown> };
     expect(sent.update).toEqual({ price: 60_000.5 });
     expect('amount' in sent.update).toBe(false);
@@ -710,8 +712,9 @@ describe('createCoreAdapter', () => {
       getExchange: fixedExchange({ name: 'binance', updateOrder } as never),
       getStore: () => ({ orders: [order({ reduceOnly: false, ...over })], markets: [market()] }) as never,
     });
-    await createCoreAdapter(host).updateOrder('o1', { update: { amount: 1.29 } } as never, 'main');
+    const result = await createCoreAdapter(host).updateOrder('o1', { update: { amount: 1.29 } } as never, 'main');
     expect(updateOrder.mock.calls[0]).toMatchObject([{ update: { amount: sent } }]);
+    expect(result).toEqual({ sentSize: sent });
   });
 
   it('hands a rounded amend to the host lifetime boundary without a raw write', async () => {

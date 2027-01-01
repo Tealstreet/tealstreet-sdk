@@ -18,11 +18,14 @@ pub(super) struct Unconfirmed {
 
 impl Job {
     /// The market whose leverage or margin mode this still has to change.
-    fn setting_symbol(&self) -> Option<&str> {
+    pub(super) fn setting_symbol(&self) -> Option<&str> {
         self.steps.iter().find_map(|step| match step {
             Step::Leverage { symbol, .. } => Some(symbol.as_str()),
             _ => None,
         })
+    }
+    pub(super) fn changes_setting(&self) -> bool {
+        self.setting_symbol().is_some()
     }
     /// Whether this could open or grow a position in `symbol`, an amend of such an order too.
     /// Only what Hyperliquid is told to reduce with cannot: a sized stop without that can open.

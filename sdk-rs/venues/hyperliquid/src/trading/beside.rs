@@ -259,6 +259,7 @@ impl Hyperliquid {
     }
     /// The next job for an empty active place.
     pub(super) fn next_trade(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Job> {
+        self.read_next_setting(cx);
         if self.trading.beside.is_empty() {
             // A grid's write stays queued until it can leave: what the trader asks for until
             // then goes first.
@@ -274,7 +275,11 @@ impl Hyperliquid {
     pub(super) fn held_jobs(&self) -> Vec<bool> {
         let queue = &self.trading.queue;
         (queue.iter().enumerate())
-            .map(|(index, job)| job.waiting() || self.setting_holds(job, queue.iter().take(index)))
+            .map(|(index, job)| {
+                job.waiting()
+                    || queue.iter().take(index).any(|older| job.follows(older))
+                    || self.setting_holds(job, queue.iter().take(index))
+            })
             .collect()
     }
     /// Whether this queued job may go out beside the jobs under way, past those queued before it.

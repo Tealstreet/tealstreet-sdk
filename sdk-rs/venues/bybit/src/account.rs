@@ -1161,12 +1161,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         unpriced_tpsl,
         price_typed,
         terminal,
-        fill_cursor: Cursor::seed_with_average(
-            filled,
-            finite(float_of(&o.cum_exec_value)),
-            finite(float_of(&o.avg_price)),
-        )
-        .ok(),
+        fill_cursor: Cursor::seed(filled, finite(float_of(&o.cum_exec_value))).ok(),
     })
 }
 
@@ -1537,18 +1532,24 @@ impl BybitLinear {
             quantity,
             price: CumulativePrice::Value {
                 cumulative: finite(float_of(&row.cum_exec_value)),
-                fallback: finite(float_of(&row.avg_price)).filter(|price| *price > 0.0),
+                fallback: None,
             },
         };
+        // Only a price taken from the average is held to the order's limit: one the values
+        // state is exact, also when the limit was changed since.
+        let limit = (present(&row.order_type) == Some("Limit")).then(|| or_zero(&row.price));
+        let (average, mut limit) = (
+            finite(float_of(&row.avg_price)),
+            limit.filter(|price| *price > 0.0),
+        );
         let prepared = match previous.prepare_unpriced(report, Arithmetic::DecimalRounded) {
-            Ok(Some(prepared)) => prepared,
+            Ok(Some(prepared)) => {
+                limit = limit.filter(|_| prepared.price() == 0.0);
+                previous.with_average(prepared, Some(quantity), average)
+            }
             Ok(None) => {
                 // Nothing new filled, but this report may state the value an earlier one left out.
-                let stated = Cursor::seed_with_average(
-                    quantity,
-                    finite(float_of(&row.cum_exec_value)),
-                    finite(float_of(&row.avg_price)),
-                );
+                let stated = Cursor::seed(quantity, finite(float_of(&row.cum_exec_value)));
                 let cursor = stated.ok().and_then(|stated| previous.enrich_quote(stated));
                 self.store_hyro_fill_cursor(cx, &row.order_id, cursor.unwrap_or(previous));
                 return true;
@@ -1566,14 +1567,15 @@ impl BybitLinear {
             return true;
         };
         // A cumulative order-row delta has no native execution identity.
-        cx.fill(Fill {
+        let fill = Fill {
             id: None,
             order_id: row.order_id.to_string(),
             symbol: row.symbol.to_string(),
             side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        cx.fill(cx.within_limit(fill, limit));
         self.store_hyro_fill_cursor(cx, &row.order_id, prepared.next());
         true
     }
@@ -3054,7 +3056,7 @@ impl BybitLinear {
     ) {
         let status = row.order_status.as_ref();
         note_unknown_order_trigger(cx, row);
-        self.note_unpriced_tpsl(&mapped);
+        self.note_unpriced_tpsl(cx.store, &mapped);
         if self.stale_terminal_snapshot(&mapped) {
             return;
         }
@@ -3117,13 +3119,15 @@ impl BybitLinear {
         }
     }
 
-    fn note_unpriced_tpsl(&mut self, mapped: &Mapped) {
+    fn note_unpriced_tpsl(&mut self, store: &Store, mapped: &Mapped) {
         // The spot TP/SL itself is the parent row; legs carry their own kind.
         let Some(order) = mapped.orders.first() else {
             return;
         };
         // An unstreamed ticker's price is up to a refresh old: retype on its first tick.
-        if mapped.unpriced_tpsl || (mapped.price_typed && self.ticker_unstreamed(&order.symbol)) {
+        if mapped.unpriced_tpsl
+            || (mapped.price_typed && self.ticker_unstreamed(store, &order.symbol))
+        {
             self.account.unpriced_tpsl.insert(order.id.clone());
         } else {
             self.account.unpriced_tpsl.remove(&order.id);
@@ -3558,7 +3562,7 @@ impl BybitLinear {
                     }
                 } else if let Some(mapped) = mapped {
                     note_unknown_order_trigger(cx, &row);
-                    self.note_unpriced_tpsl(&mapped);
+                    self.note_unpriced_tpsl(cx.store, &mapped);
                     rows.push(mapped);
                 }
             }
@@ -4083,11 +4087,11 @@ impl BybitLinear {
                 continue;
             }
             // Rows parsed before a seed or tick that has since landed are relabelled here.
-            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()) {
+            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed(cx.store)) {
                 let kind = priced_tpsl_kind(&mapped.orders[0], cx.store);
                 let order = &mut mapped.orders[0];
                 order.kind = kind.unwrap_or(order.kind);
-                if kind.is_some() && !self.ticker_unstreamed(&order.symbol) {
+                if kind.is_some() && !self.ticker_unstreamed(cx.store, &order.symbol) {
                     priced.push((order.id.clone(), order.symbol.clone()));
                 } else {
                     // Queued here, for its first tick: another read may have cleared it.

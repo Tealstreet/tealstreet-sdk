@@ -14,6 +14,7 @@ import type { AutoStopPrinter } from '../auto-stop/commands';
 import type { SpikeClauses } from './grammar';
 
 import { marketRefusal, resolveMarketSymbol } from '@tealstreet/cli-core/src/utils/resolveMarketSymbol';
+import { attachedStopStartsWhenWhole } from '@tealstreet/safe-cex/src/exchanges/base';
 import { exchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
@@ -22,7 +23,6 @@ import {
   exchangeProvesFills,
   publishesLastTrade,
 } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
-import { stopStartsOnlyWhenWhole } from '@tealstreet/script-api-core/src/order/spikeTriggers/filledPartStop';
 import {
   armSpikeRule,
   disarmSpikeRule,
@@ -100,7 +100,7 @@ const factsOf = (name: string, symbol: string, exchange: ExchangeLike | null | u
     market,
     supportsChase: exchangeMetadata[venue]?.supportsChaser === true,
     stopsRestingEntries: attachesStopOnResting(venue, false),
-    stopStartsWhenWhole: stopStartsOnlyWhenWhole(venue),
+    stopStartsWhenWhole: attachedStopStartsWhenWhole(exchange?.capabilities),
     publishesLastTrade: publishesLastTrade(venue),
     provesFills: exchangeProvesFills(exchange),
     autoStopOn: Boolean(

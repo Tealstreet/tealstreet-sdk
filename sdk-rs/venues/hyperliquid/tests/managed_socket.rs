@@ -93,6 +93,7 @@ fn private_connecting_before_mode_with_meta(
                             assert!(mode.replace(request).is_none());
                             continue;
                         }
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "clearinghouseState" => support::STATE,
                         "frontendOpenOrders" => "[]",

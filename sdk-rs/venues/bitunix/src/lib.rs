@@ -9,6 +9,7 @@ mod history;
 mod recovery;
 #[cfg(test)]
 mod secondary_tests;
+mod settle;
 mod sign;
 mod sockets;
 mod trading;
@@ -79,6 +80,8 @@ pub enum Pending {
         custody: Option<account::ReadCustody>,
     },
     GoneOrder(gone_order::Read),
+    /// The trades behind fills not announced yet.
+    FillTrades(settle::Read),
 }
 impl Pending {
     pub(crate) fn with_custody(self, custody: account::ReadCustody) -> Self {
@@ -106,6 +109,10 @@ impl Pending {
                 read.custody = Some(custody);
                 Self::GoneOrder(read)
             }
+            Self::FillTrades(mut read) => {
+                read.custody = Some(custody);
+                Self::FillTrades(read)
+            }
             other => other,
         }
     }
@@ -113,6 +120,7 @@ impl Pending {
         match self {
             Self::Private(read) => read.custody.as_ref(),
             Self::GoneOrder(read) => read.custody.as_ref(),
+            Self::FillTrades(read) => read.custody.as_ref(),
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => {
                 custody.as_ref()
             }
@@ -125,6 +133,7 @@ impl Pending {
         let custody = match self {
             Self::Private(read) => &mut read.custody,
             Self::GoneOrder(read) => &mut read.custody,
+            Self::FillTrades(read) => &mut read.custody,
             Self::SymbolSettings { custody, .. } | Self::PositionFills { custody, .. } => custody,
             _ => return,
         };
@@ -165,6 +174,7 @@ pub struct BitunixFutures {
     options: Options,
     slots: Slots<Identity>,
     account: account::AccountState,
+    settling: settle::Settling,
     trading: trading::TradingState,
     sockets: Vec<Socket>,
     books: HashMap<String, BookState>,
@@ -191,6 +201,7 @@ impl BitunixFutures {
                 )
             },
             account: account::AccountState::default(),
+            settling: settle::Settling::default(),
             trading: trading::TradingState::default(),
             options,
             sockets: Vec::new(),
@@ -659,6 +670,9 @@ impl Venue for BitunixFutures {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
+            // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
+            attached_stop_starts_when_whole: true,
+            leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -863,6 +877,7 @@ impl Venue for BitunixFutures {
             Pending::Private(mut read) => {
                 self.order_overlap(&mut read);
                 let after = read.after;
+                let rows = read.order_accepted.len();
                 let success = (200..300).contains(&response.status)
                     && recovery::success(&response)
                     && !read.invalid
@@ -880,6 +895,7 @@ impl Venue for BitunixFutures {
                 let custody = read.custody.take();
                 self.account_response(cx, read, response);
                 if let Some(command) = after {
+                    self.trading.keep_read(command, rows);
                     self.prepared(cx, command, success, custody);
                 }
                 return;
@@ -903,6 +919,10 @@ impl Venue for BitunixFutures {
             }
             Pending::GoneOrder(read) => {
                 self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
+            Pending::FillTrades(read) => {
+                self.settle_answer(cx, read, Some(&response));
                 return;
             }
             other => other,
@@ -1038,6 +1058,10 @@ impl Venue for BitunixFutures {
                 self.gone_order_settled(cx, read, Some(&response));
                 return;
             }
+            Pending::FillTrades(read) => {
+                self.settle_answer(cx, read, Some(&response));
+                return;
+            }
             pending => pending,
         };
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1092,6 +1116,10 @@ impl Venue for BitunixFutures {
             }
             Pending::GoneOrder(read) => {
                 self.gone_order_settled(cx, read, Some(&response));
+                return;
+            }
+            Pending::FillTrades(read) => {
+                self.settle_answer(cx, read, Some(&response));
                 return;
             }
             pending => pending,
@@ -1170,6 +1198,7 @@ impl Venue for BitunixFutures {
                 self.position_fills_answer(cx, &position_id, None)
             }
             Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
+            Pending::FillTrades(read) => self.settle_answer(cx, read, None),
             pending @ (Pending::Markets { .. } | Pending::Tickers { .. }) => {
                 let failure = classify::read(&codes::BITUNIX, Released::Transport, None, error);
                 self.public_read_failed(cx, pending, failure, 0.0);
@@ -1177,7 +1206,7 @@ impl Venue for BitunixFutures {
         }
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
-        if self.account_timer(cx, timer) {
+        if self.account_timer(cx, timer) || self.settle_timer(cx, timer) {
             return;
         }
         if let Some(read) = self.discovery.on_timer(timer) {
@@ -1186,6 +1215,10 @@ impl Venue for BitunixFutures {
                 DiscoveryRead::Tickers => self.tickers(cx),
             }
         }
+    }
+
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_settings_asks(cx);
     }
 
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -1224,6 +1257,7 @@ impl Venue for BitunixFutures {
                     self.sync_futures(cx);
                 }
             }
+            Command::FetchLeverage { symbol, .. } => self.fetch_leverage(cx, symbol),
             Command::UnsubscribeCandles {
                 symbol,
                 interval: i,

@@ -80,6 +80,10 @@ impl Custody {
     pub(super) fn owner(&self) -> safe_cex_engine::request_context::Owner {
         self.preflight.owner()
     }
+    /// The answered write not settled yet.
+    pub(super) fn answered(&self) -> Option<Context> {
+        self.context.clone()
+    }
     pub(super) fn parked(&self) -> bool {
         self.wait.is_some()
     }
@@ -110,11 +114,17 @@ impl Hyperliquid {
             );
             return;
         }
+        if let Some(error) = self.setup_refusal() {
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            self.recheck_owner(cx);
+            return;
+        }
         let selected = self.credentials.select(CredentialRole::Mutation);
         let authority = match selected {
             Ok((selection, identity)) if !self.options.public_data_only => {
                 if let Err(error) = identity.verified_signing_address() {
-                    cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+                    let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+                    cx.refuse_command(Operation::Mutation, job.amend_error(error));
                     return;
                 }
                 selection.authority(identity)
@@ -136,7 +146,8 @@ impl Hyperliquid {
                 algorithm: Algorithm::Secp256k1Digest,
             }],
         ) {
-            cx.refuse_command(Operation::Mutation, job.amend_error(error.venue_error()));
+            let error = self.signing_refusal(error.venue_error(), job.changes_setting());
+            cx.refuse_command(Operation::Mutation, job.amend_error(error));
             return;
         }
         let remaining = match cx.command_wait() {
@@ -163,6 +174,7 @@ impl Hyperliquid {
         let ready = self.trading.active.is_none()
             && self.trading.beside.is_empty()
             && self.trading.queue.is_empty()
+            && !job.waiting()
             && !self.setting_holds(&job, std::iter::empty())
             && !(job.grid && self.gap_left(cx.now) > 0.);
         let intent_timer = cx.set_timer(f64::from(remaining));
@@ -322,6 +334,7 @@ impl Hyperliquid {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         context: &Context,
+        bound: f64,
     ) -> Result<(), VenueError> {
         let custody = self
             .trading
@@ -332,8 +345,8 @@ impl Hyperliquid {
         let (Some(plan), Some(slot)) = (&custody.plan, &custody.slot) else {
             return Err(safe_cex_engine::request_context::Error::State.venue_error());
         };
-        // The amend's own bound ends first; the engine's only backs it up.
-        let bound = AMEND_READ_MS as u32 + 1_000;
+        // The caller's own bound ends first; the engine's only backs it up.
+        let bound = bound as u32 + 1_000;
         let wait = cx
             .serial_plan_settle_wait(plan, slot, context, bound)
             .map_err(|e| e.venue_error())?;
@@ -523,13 +536,18 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        // Queued before the account's owner was known.
+        if let Some(refusal) = self.setup_refusal() {
+            return Err(refusal);
+        }
+        let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials
             .select_with_nonce(
                 CredentialRole::Mutation,
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
-            .map_err(|e| e.sign_error().venue_error())?;
+            .map_err(|e| self.signing_refusal(e.sign_error().venue_error(), setting))?;
         let expires_after = action.expiry()?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
@@ -539,7 +557,7 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| e.venue_error())?
+        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?
         .expiring(expires_after);
         let url = recipe.url().to_owned();
         let authority = self
@@ -813,6 +831,10 @@ impl Hyperliquid {
             let mut job = self.trading.queue.remove(index).unwrap();
             job.custody.as_mut().unwrap().intent_timer = None;
             self.finish_trade_owner(cx, &job, Err(intent_expired()), UnknownReporter::Venue);
+            // Orders may have waited for this change, or the next one may be due.
+            if job.changes_setting() {
+                self.pump_beside(cx);
+            }
             return true;
         }
         let times = |job: &Job| {
@@ -1155,6 +1177,7 @@ impl Hyperliquid {
             return;
         }
         self.restore_cancel(cx, &request.effect);
+        error = self.signing_refusal(error, request.effect.changes_setting());
         if error.outcome.is_none()
             && matches!(error.kind, Some(ErrorKind::Network | ErrorKind::Timeout))
         {

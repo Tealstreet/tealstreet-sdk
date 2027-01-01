@@ -368,7 +368,6 @@ fn superseded_rest_baseline_cannot_consume_a_later_ws_fill() {
         "order",
         r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","price":"100","qty":"3","dealAmount":"2"}"#,
     );
-    assert_eq!(observed_fills(&mut e), vec![(1, 0.0, 1.0)]);
     let stale = regular("A", 100, true).replace("\"tradeQty\":\"1\"", "\"tradeQty\":\"999\"");
     finish(
         &mut e,
@@ -386,7 +385,11 @@ fn superseded_rest_baseline_cannot_consume_a_later_ws_fill() {
         "order",
         r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","price":"100","qty":"3","dealAmount":"3"}"#,
     );
-    assert_eq!(observed_fills(&mut e), vec![(1, 0.0, 1.0)]);
+    let trades = [("A", "1", "100"), ("A", "1", "101"), ("A", "1", "102")];
+    assert_eq!(
+        settled_fills(&mut e, 4600.0, &trades),
+        vec![(1, 101.0, 1.0), (1, 102.0, 1.0)]
+    );
 }
 #[test]
 fn unknown_sparse_execution_gets_rest_metadata_without_consuming_its_pending_fill() {
@@ -438,15 +441,19 @@ fn unknown_sparse_execution_gets_rest_metadata_without_consuming_its_pending_fil
         "order",
         r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}"#,
     );
-    assert_eq!(observed_fills(&mut e), vec![(1, 0.0, 2.0)]);
+    let trades = [("Z", "2", "121")];
+    assert_eq!(
+        settled_fills(&mut e, 4600.0, &trades),
+        vec![(1, 121.0, 2.0)]
+    );
     ws(
         &mut e,
         socket,
-        4700.0,
+        5200.0,
         "order",
         r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"Z","ctime":"2025-04-05T16:05:39Z","dealAmount":"2"}"#,
     );
-    assert!(observed_fills(&mut e).is_empty());
+    assert!(settled_fills(&mut e, 5200.0, &trades).is_empty());
 }
 
 fn initial_halves() -> (TestEngine, SocketId, Vec<HttpRequest>) {
@@ -964,8 +971,8 @@ fn exhaustion_between_initial_halves_never_publishes_native_or_store_snapshot_ro
             r#"{"event":"UPDATE","symbol":"BTCUSDT","orderId":"A","ctime":"2025-04-05T16:05:39Z","side":"SELL","price":"100","qty":"3","dealAmount":"2"}"#,
         );
         assert_eq!(
-            observed_fills(&mut e),
-            vec![(1, 0.0, 2.0)],
+            settled_fills(&mut e, 300.0, &[("A", "2", "101")]),
+            vec![(1, 101.0, 2.0)],
             "rejected snapshot must not consume the native cumulative baseline"
         );
     }
