@@ -63,7 +63,7 @@ function runClose(name, contractsNative, options = {}) {
   const getStores = () => {
     const current = win.__getStoreSnapshot();
     if (!current) return current;
-    return Object.fromEntries(
+    const stores = Object.fromEntries(
       Object.entries(current).map(([name, data]) => [
         name,
         {
@@ -73,11 +73,13 @@ function runClose(name, contractsNative, options = {}) {
         },
       ]),
     );
+    exch.store = stores[accountName];
+    return stores;
   };
   if (options.prepare) exch.setMaxSlippage = options.prepare;
-  const eac = { getExchanges: () => new Map([[accountName, exch]]), getStores };
+  const eac = { getExchanges: () => options.exchanges ?? new Map([[accountName, exch]]), getStores };
   const win = {
-    exchangeAccountController: eac,
+    exchangeAccountController: options.noController ? undefined : eac,
     __getStoreSnapshot:
       options.snapshot || (() => ({ [accountName]: { orders: [], positions: [position(contractsNative)] } })),
   };
@@ -174,6 +176,7 @@ for (const action of ['cancelAllOrdersViaController', 'closeAllPositionsViaContr
       { other: snapshot()['synthetic-account'] },
       { ...snapshot(), other: {} },
       snapshot({ orders: [{ status: 'creating', symbol: 'BTCUSDT' }] }),
+      snapshot({ orders: [{ status: 'unknown', symbol: 'OTHER' }] }),
       snapshot({ orders: null }),
       snapshot({ positions: undefined }),
       snapshot({ positions: [{ ...position(1), contracts: null }] }),
@@ -265,3 +268,29 @@ for (const action of ['flattenOrders', 'flattenPositions']) {
     assert.equal(result.orders.length, 0);
   });
 }
+
+test('maintenance logs a foreign close to the task log and uses the exact native size', async () => {
+  const result = runClose('closeAllPositionsViaController', 1, {
+    snapshot: () => snapshot({ orders: [], positions: [{ ...position(2), symbol: 'OTHER' }] }),
+    maintenance: 'true',
+  });
+  await result.done;
+  assert.equal(result.orders.length, 1);
+  assert.equal(result.orders[0].symbol, 'OTHER');
+  assert.equal(result.orders[0].amount, 2);
+  assert.ok(result.logs.some((message) => message.includes('[flatten:foreign]') && message.includes('OTHER')));
+});
+
+test('missing controllers and mismatched exchanges cannot mutate accounts', async () => {
+  for (const action of ['cancelAllOrdersViaController', 'closeAllPositionsViaController']) {
+    for (const options of [
+      { noController: true },
+      { exchanges: new Map() },
+      { exchanges: new Map([['synthetic-account', exchange(1)]]) },
+    ]) {
+      const result = runClose(action, 1, { snapshot, ...options });
+      await assert.rejects(result.done, /Cleanup controller unavailable|Refusing cleanup/);
+      assert.equal(result.orders.length, 0);
+    }
+  }
+});

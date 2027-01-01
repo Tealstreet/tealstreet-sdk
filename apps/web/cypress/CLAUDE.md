@@ -157,26 +157,25 @@ is still covered by the limit-order test, but WOO reduce-only orders can vanish
 between readback and amend when the underlying short-lived test position has
 already flattened.
 
-## Cleanup is destructive — the suite flattens EVERY position on the account
+## Cleanup is destructive — use a dedicated test account
 
 Controller close orders use the exact finite, positive `extra.contractsNative`
 value without deriving or rounding it. If unavailable, cleanup logs the reason
 and skips that close; the Paradex market-close step fails its precondition.
 Neither path falls back to base size or notional (mirrors NX #9405).
 
-`flattenPositions` → `closeAllPositionsViaController()` is **symbol-agnostic**: it
-closes every position on every registered account and asserts zero remain. It runs
-in `cleanup()` before each test, so **adding an exchange to the matrix is a
-destructive act on whatever that account happens to hold.**
+Before a cancellation or close, `cleanupSnapshot()` checks that the controller has
+one exchange with the configured account's store, that the data is fresh and that
+open orders and positions are in scope. Retries and final assertions recheck this.
+Manual maintenance can expand the position scope. The CI task log records the
+affected account and symbol under `[flatten:foreign]` before the close attempt.
 
 This is not hypothetical. Wiring up Kraken and running a single `load-balance`
 test closed two unrelated positions eleven seconds apart — `PF_HYPEUSD` sitting on
 **+$18** and `PF_XBTUSD` on +$2.61. They happened to close at a profit; nothing
 about the design guaranteed that.
 
-`assertNoForeignPositions()` now runs first and **throws** if any open position is
-in a symbol other than the configured `symbol`, naming each one. A dirty account
-fails the run loudly instead of getting liquidated quietly. Clear such positions
+If cleanup refuses an account, clear unrelated orders and positions
 deliberately — through a legitimate runtime (safe-cex / the CLI / the web app), never
 hand-rolled REST, which bypasses the proxy/tunnel routing that IP-whitelisted keys
 depend on.

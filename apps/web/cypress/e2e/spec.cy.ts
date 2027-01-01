@@ -797,7 +797,11 @@ const cleanupSnapshot = (win: any): Record<string, any> => {
     throw new Error('Refusing cleanup: expected only the configured test account');
   }
   const store = stores[account];
-  const loaded = store?.loaded;
+  const exchanges = win.exchangeAccountController.getExchanges?.();
+  if (exchanges?.size !== 1 || !store || exchanges.get(account)?.store !== store) {
+    throw new Error('Refusing cleanup: exchange does not match test account store');
+  }
+  const loaded = store.loaded;
   if (
     loaded?.orders !== true ||
     loaded.positions !== true ||
@@ -823,9 +827,8 @@ const cleanupSnapshot = (win: any): Record<string, any> => {
     if (!Number.isFinite(position?.contracts) || !position.symbol || !['long', 'short'].includes(position.side)) {
       throw new Error('Refusing cleanup: invalid position state');
     }
-    if (position.contracts !== 0 && position.symbol !== symbol) {
-      if (!allowForeignFlatten) throw new Error('Refusing cleanup: position outside the test symbol');
-      console.warn('[flatten:foreign] manual maintenance enabled for', position.symbol);
+    if (position.contracts !== 0 && position.symbol !== symbol && !allowForeignFlatten) {
+      throw new Error('Refusing cleanup: position outside the test symbol');
     }
   }
   return { [account]: data };
@@ -847,6 +850,11 @@ const closeAllPositionsViaController = () => {
       }
     }
     if (items.length === 0) return;
+    const foreign = items.filter((item) => item.symbol !== symbol);
+    if (foreign.length) {
+      const targets = foreign.map((item) => `${item.acct}:${item.symbol}`).join(', ');
+      cy.task('log', `[flatten:foreign] manual maintenance enabled for ${targets}`);
+    }
     cy.task('log', `[flatten] closing ${items.length} position(s) via controller`);
     const exchanges = eac.getExchanges();
     if (!exchanges) throw new Error('Cleanup exchanges unavailable');
