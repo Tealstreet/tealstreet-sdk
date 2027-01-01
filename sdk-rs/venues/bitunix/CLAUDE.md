@@ -21,6 +21,8 @@ not the same as none. An edit, or a cancel of one leg, first reads the entry fro
 from the first read, about 150 ms) and is refused if that fails or still shows no price for a leg the message named.
 Never use `get_order_detail` for this: it answers without the legs even when the order has them. Our own placements
 are remembered by client ID (`AccountState::legs`), so they need no read.
+A repeated create message keeps a known price only for a leg whose stop type it names; with one missing, the entry is
+`legs_unread` again. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
 
 While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
 decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are

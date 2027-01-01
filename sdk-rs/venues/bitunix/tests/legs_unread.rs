@@ -4,7 +4,7 @@
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
-use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Outcome, VenueError};
+use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Outcome, SocketId, VenueError};
 use support::*;
 
 const ENTRY: &str = "fresh";
@@ -32,10 +32,14 @@ fn listed(tp: Option<&str>, sl: Option<&str>) -> String {
 }
 
 fn with_entry(hints: &str) -> TestEngine {
+    with_entry_on(hints).0
+}
+
+fn with_entry_on(hints: &str) -> (TestEngine, SocketId) {
     let (mut e, socket) = startup();
     event(&mut e, socket, &created("elsewhere", hints));
     prepared_now(&mut e);
-    e
+    (e, socket)
 }
 
 fn edit(e: &mut TestEngine, id: &str, price: Option<f64>, amount: Option<f64>) {
@@ -224,4 +228,127 @@ fn an_order_of_our_own_keeps_its_stop_without_a_read() {
     let write = requests(&mut e).remove(0);
     assert!(write.url.ends_with("/modify_order"), "{}", write.url);
     assert_eq!(body(&write)["slPrice"], "80000");
+}
+
+const EDITED: &str = r#"{"code":0,"data":{"orderId":"fresh"}}"#;
+
+/// An entry whose legs are known, after an edit of its price that changed none of them.
+fn with_known_legs(tp: Option<&str>) -> (TestEngine, SocketId) {
+    let (mut e, socket) = with_entry_on(if tp.is_some() { BOTH } else { STOP_ONLY });
+    edit(&mut e, ENTRY, Some(91.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(tp, Some("80")));
+    let write = requests(&mut e).remove(0);
+    reply(&mut e, write.id, EDITED);
+    prepared_now(&mut e);
+    (e, socket)
+}
+
+/// Bitunix has the new stop as soon as it accepts the edit: the next edit must not send the earlier one.
+#[test]
+fn an_edit_after_an_accepted_one_sends_the_new_stop() {
+    let (mut e, _) = with_known_legs(Some("120"));
+    edit(&mut e, "fresh__sl", Some(82.0), None);
+    let write = requests(&mut e).remove(0);
+    assert_eq!(body(&write)["slPrice"], "82");
+    reply(&mut e, write.id, EDITED);
+    prepared_now(&mut e);
+    assert_eq!(e.store().order("fresh__sl").unwrap().price, 82.0);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let sent = body(&requests(&mut e).remove(0));
+    assert_eq!(sent["slPrice"], "82", "{sent}");
+    assert_eq!(sent["tpPrice"], "120", "{sent}");
+}
+
+/// The same for a take profit and stop loss of their own, which share one order.
+#[test]
+fn an_edit_of_the_take_profit_sends_the_stop_edited_before_it() {
+    let (mut e, socket) = startup();
+    event(&mut e, socket, TPSL_SIZED);
+    prepared_now(&mut e);
+    for (leg, price) in [("sl", 100_100.0), ("tp", 89_000.0)] {
+        edit(
+            &mut e,
+            &format!("protect__position-1__{leg}"),
+            Some(price),
+            None,
+        );
+        let actions = prepared_now(&mut e);
+        let write = (actions.iter())
+            .find_map(|a| match a {
+                Action::Http(request) => Some(request.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{leg}: {actions:?}"));
+        assert!(write.url.ends_with("/tpsl/modify_order"), "{}", write.url);
+        assert_eq!(body(&write)["slPrice"], "100100");
+        reply(
+            &mut e,
+            write.id,
+            r#"{"code":0,"data":{"orderId":"protect"}}"#,
+        );
+        prepared_now(&mut e);
+    }
+}
+
+#[test]
+fn a_refused_edit_leaves_the_stop_as_it_was() {
+    let (mut e, _) = with_known_legs(None);
+    edit(&mut e, "fresh__sl", Some(82.0), None);
+    let write = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        write.id,
+        r#"{"code":10002,"msg":"Parameter error"}"#,
+    );
+    prepared_now(&mut e);
+    assert_eq!(e.store().order("fresh__sl").unwrap().price, 80.0);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "80");
+}
+
+/// The new order's message can come again. It never has the stop's price, only its type while there is one.
+#[test]
+fn a_repeated_first_message_keeps_only_the_legs_it_names() {
+    let (mut e, socket) = with_known_legs(None);
+    event(&mut e, socket, &created("elsewhere", STOP_ONLY));
+    prepared_now(&mut e);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let write = requests(&mut e).remove(0);
+    assert!(write.url.ends_with("/modify_order"), "{}", write.url);
+    assert_eq!(body(&write)["slPrice"], "80");
+
+    for (id, price) in [(ENTRY, 92.0), ("fresh__tp", 121.0)] {
+        let (mut e, socket) = with_known_legs(Some("120"));
+        let take_profit_only =
+            r#","tpStopType":"Last","tpPrice":"120","tpOrderType":"Market","slOrderType":"Market""#;
+        event(&mut e, socket, &created("elsewhere", take_profit_only));
+        prepared_now(&mut e);
+        edit(&mut e, id, Some(price), None);
+        let read = read_of_entry(&mut e);
+        reply(&mut e, read.id, &listed(Some("120"), None));
+        let sent = body(&requests(&mut e).remove(0));
+        assert!(sent.get("slPrice").is_none(), "the stop is gone: {sent}");
+        assert!(sent["tpPrice"].is_string(), "{sent}");
+        assert!(e.store().order("fresh__sl").is_none());
+    }
+    // A cancel of the other leg reads once too, then goes ahead.
+    let (mut e, socket) = with_known_legs(Some("120"));
+    event(
+        &mut e,
+        socket,
+        &created("elsewhere", BOTH.split(r#","slStopType""#).next().unwrap()),
+    );
+    prepared_now(&mut e);
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["fresh__tp".into()],
+        }),
+    );
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(Some("120"), None));
+    let next = requests(&mut e).remove(0);
+    assert!(!next.url.contains("/get_pending_orders"), "{}", next.url);
 }

@@ -512,6 +512,16 @@ struct AmendAck<'a> {
     order_id: Str<'a>,
 }
 
+/// The leg prices in an edit's own body.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentLegs<'a> {
+    #[serde(borrow)]
+    tp_price: Option<&'a str>,
+    #[serde(borrow)]
+    sl_price: Option<&'a str>,
+}
+
 fn stop(t: Option<StopTriggerType>) -> &'static str {
     if t == Some(StopTriggerType::MarkPrice) {
         "MARK_PRICE"
@@ -1373,6 +1383,16 @@ impl BitunixFutures {
                 cx.store.upsert_order(row);
             }
         }
+        // A leg the answer does not have is gone.
+        let gone: Vec<_> = (self.account.native.iter())
+            .filter(|(id, n)| n.raw_id == entry && !native.iter().any(|(listed, _)| listed == *id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.account.native.remove(id);
+        }
+        cx.store
+            .remove_orders(&gone.iter().map(String::as_str).collect::<Vec<_>>());
         self.account.native.extend(native);
         match self.plan_change(cx, &change) {
             Ok(job) => {
@@ -4010,7 +4030,31 @@ impl BitunixFutures {
         if let (Ok(id), Some(live)) = (&accepted, self.trading.live.get_mut(&request.command)) {
             live.job.ids.push(id.clone());
         }
+        // A replacement is a new order; it remembers its own legs.
+        if accepted.is_ok() && request.step.path != PLACE {
+            self.hold_sent_legs(cx, parent, &request.step.body);
+        }
         Self::record(cx, request, accepted.map(|id| vec![id]))
+    }
+    /// Bitunix holds the legs an accepted edit carried: the next edit sends these, not the earlier ones.
+    fn hold_sent_legs(&mut self, cx: &mut Cx<'_, Pending>, parent: &str, body: &str) {
+        let Ok(sent) = serde_json::from_str::<SentLegs<'_>>(body) else {
+            return;
+        };
+        let price = |text: Option<&str>| text.map(num::parse).filter(|price| *price > 0.0);
+        let (tp, sl) = (price(sent.tp_price), price(sent.sl_price));
+        for (id, n) in &mut self.account.native {
+            if n.raw_id != parent {
+                continue;
+            }
+            n.tp = tp.or(n.tp);
+            n.sl = sl.or(n.sl);
+            cx.store.update_order(id, |row| match row.kind {
+                OrderType::TakeProfit => row.price = tp.unwrap_or(row.price),
+                OrderType::StopLoss => row.price = sl.unwrap_or(row.price),
+                _ => {}
+            });
+        }
     }
     fn reconcile_position_protection(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let command = request.command;

@@ -2171,10 +2171,14 @@ impl BitunixFutures {
             .map(|(size, _)| size);
         let message = ws && !tpsl;
         let read = (self.account.native.get(&raw)).filter(|n| message && n.legs_unread.is_none());
+        // A repeated one leaves the price out too, but names the type of every leg the order still has.
+        let (names_tp, names_sl) = (!o.tp_stop_type.is_empty(), !o.sl_stop_type.is_empty());
+        let dropped =
+            read.is_some_and(|n| n.tp.is_some() && !names_tp || n.sl.is_some() && !names_sl);
         let legs = read
             .map(|n| PlacedLegs {
-                tp: n.tp,
-                sl: n.sl,
+                tp: n.tp.filter(|_| names_tp),
+                sl: n.sl.filter(|_| names_sl),
                 tp_stop: n.tp_stop,
                 sl_stop: n.sl_stop,
             })
@@ -2182,10 +2186,10 @@ impl BitunixFutures {
                 let placed = self.account.legs.get(o.client_id.as_ref());
                 placed.filter(|_| message).cloned()
             });
-        let legs_unread = (message && legs.is_none())
+        let legs_unread = (message && (legs.is_none() || dropped))
             .then(|| LegHints {
-                tp: o.tp_price.is_none() && !o.tp_stop_type.is_empty(),
-                sl: o.sl_price.is_none() && !o.sl_stop_type.is_empty(),
+                tp: o.tp_price.is_none() && names_tp,
+                sl: o.sl_price.is_none() && names_sl,
             })
             .filter(|_| o.tp_price.is_none() || o.sl_price.is_none());
         let legs = legs.unwrap_or_default();
@@ -2526,6 +2530,13 @@ impl BitunixFutures {
                         }
                         self.remember_full_positions(&native);
                         self.account.native.extend(native);
+                        // A leg the message no longer names stays listed until the next list, but unproven.
+                        let unread = self.account.native.get(raw).and_then(|n| n.legs_unread);
+                        if !tpsl && unread.is_some() {
+                            for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                                n.legs_unread = unread;
+                            }
+                        }
                     } else if o.event != "CREATE"
                         || (!tpsl && execution_parent.is_some() && o.side.is_empty())
                     {
