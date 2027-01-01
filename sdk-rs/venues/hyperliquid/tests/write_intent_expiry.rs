@@ -562,3 +562,75 @@ fn amend_read_receipts_use_the_shorter_caller_bound_before_any_timer_delivery() 
         }
     }
 }
+
+/// One of a grid's own stops, in a position of 2 BTC.
+fn grid_stop(command: u32, client_id: &str) -> Command {
+    Command::PlaceOrders {
+        command,
+        orders: vec![
+            serde_json::from_value(json!({
+                "symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":1,
+                "reduceOnly":true,"attachedStopScope":"order","clientOrderId":client_id
+            }))
+            .unwrap(),
+        ],
+    }
+}
+
+/// It would arrive too late, which costs five requests, so it never leaves. A later try may.
+#[test]
+fn a_stop_never_leaves_once_its_own_expiry_is_near() {
+    use safe_cex_engine::client_order_id::{grid_id, set_expiry};
+    // Ten seconds, less the second that it may need to arrive.
+    for (n, waits, leaves) in [(1, 8_999., true), (2, 9_000., false)] {
+        let (mut e, socket) = ready("disabled");
+        // The exchange's clock is 30 s ahead of ours.
+        let account = json!({"channel":"clearinghouseState","data":{"user":"x","dex":"",
+            "clearinghouseState":{"assetPositions":[],"time":NOW + 30_000.,
+                "marginSummary":{"accountValue":"100000","totalMarginUsed":"0"}}}});
+        message(&mut e, socket, NOW, &account.to_string());
+        prepared_now(&mut e);
+        let id = grid_id(0, 70 + n);
+        set_expiry(&id, (NOW + 40_000.) as u64);
+        e.handle_command(NOW, grid_stop(2, &id), Some(60_000))
+            .unwrap();
+        let managed = |e: &mut Engine<Hyperliquid>| -> Vec<HttpAction> {
+            let managed = e.drain_actions().filter_map(|action| match action {
+                Action::ManagedHttp(action) => Some(*action),
+                _ => None,
+            });
+            managed.collect()
+        };
+        let prepares = managed(&mut e);
+        let preparation = prepares.iter().find_map(|action| match action {
+            HttpAction::Prepare {
+                preparation,
+                request,
+                ..
+            } if request.url.ends_with("/exchange") => Some(*preparation),
+            _ => None,
+        });
+        let preparation = preparation.expect("the stop is prepared");
+        let prepared = Prepared {
+            id: preparation.attempt().request.0,
+            expires_at: None,
+        };
+        e.http_prepared(NOW, preparation, prepared);
+        let (permit, body) = managed(&mut e)
+            .into_iter()
+            .find_map(|action| match action {
+                HttpAction::Bind {
+                    permit, request, ..
+                } => Some((permit, request.body.clone().unwrap())),
+                _ => None,
+            })
+            .expect("the stop is signed");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["expiresAfter"], NOW as u64 + 40_000);
+        let claim = e.claim_http(NOW + waits, permit);
+        assert_eq!(matches!(claim, Ok(Claim::Released(_))), leaves, "{waits}");
+        if !leaves {
+            timeout(&prepared_now(&mut e), 2);
+        }
+    }
+}

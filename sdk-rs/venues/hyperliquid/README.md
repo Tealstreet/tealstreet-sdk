@@ -254,7 +254,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
 - A command joins only if its whole job is of the founder's class (`batch_class`): plain
-  orders, or reduce-only stops of their own size, on the founder's DEX, each
+  orders, or reduce-only stops of their own size without an expiry, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
   edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
@@ -618,6 +618,33 @@ NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
 never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
+
+## A grid's stop: expiry and cancel by client ID
+
+- **Only a grid's own shared stop can carry `expiresAfter`.** The server sets it for a client ID
+  (`client_order_id::set_expiry`), so no client can ask for one. The check of the signed statement
+  admits it only on an action with one reduce-only `sl` order whose client ID has `GRID_MARKER`. Every
+  other action is signed and sent as before, byte for byte.
+- **The hash** ends in `0x00` and the expiry as eight big-endian bytes, after the vault part. The
+  vectors in `sign.rs` were computed with `harness/hyperliquid-protocol.mjs`.
+- **It always goes alone** (`batch_class`). The expiry is per action, so other stops would expire with
+  it. Stops queued behind it still share an action past it.
+- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent
+  (Timeout/NotSent), and the grid sends the next without an expiry.
+- **`Store::exchange_time`** is the newest `time` of the account's state, and only one within a minute
+  of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
+- **A device that signs for the server** checks the same statement. One with an older version refuses a
+  stop with an expiry.
+- **Measured on mainnet** (2026-12-31, one try each): a write 1 s before its expiry was accepted, one
+  0.5 s before it was refused with "Action already expired". That never becomes an order and costs five
+  requests. It is a Timeout/Rejected, so the grid sends the stop again. A stop that rests stays after
+  its expiry.
+- **"Order was never placed, already canceled, or filled"** is the same answer for a cancelled stop, an
+  ID never used and an expired placement. It counts only with the placement's answer, or once the
+  expiry and the margin have passed.
+- **`cancelByCloid`** goes only for an `own_orders` cancel of an ID with `GRID_MARKER` that no open
+  order has. Its result is read by the same client ID, and an unknown order counts as ended, not as
+  cancelled.
 
 ## Cancelling a partly filled entry (TEAL-1267)
 

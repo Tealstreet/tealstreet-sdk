@@ -34,6 +34,61 @@ impl OrderSide {
     }
 }
 
+/// What the exchange's own clock last said, as opposed to ours.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExchangeTime {
+    /// The latest time the exchange gave, in milliseconds; 0 before the first.
+    pub at: f64,
+    /// When that arrived, on the engine's clock.
+    pub seen_at: f64,
+    /// When the exchange last refused a write because the account has used up its requests.
+    pub requests_refused_at: Option<f64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ExchangeTime {
+    /// One further from our clock than this is taken for a wrong value, not for the time.
+    const MOST_APART_MS: f64 = 60_000.0;
+    /// Beyond this too much of an estimate would be our own clock.
+    const RECENT_MS: f64 = 30_000.0;
+
+    /// An older one can come from a server that lags, and says nothing new.
+    pub fn see(&mut self, at: f64, now: f64) {
+        if at > self.at && (at - now).abs() <= Self::MOST_APART_MS {
+            (self.at, self.seen_at) = (at, now);
+        }
+    }
+
+    /// The exchange's time now, if it gave one a moment ago. Only for choosing an expiry: that one
+    /// has passed is known from `at` alone.
+    pub fn estimate(&self, now: f64) -> Option<f64> {
+        let since = now - self.seen_at;
+        (self.at > 0.0 && (0.0..=Self::RECENT_MS).contains(&since)).then_some(self.at + since)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exchange_time_tests {
+    use super::ExchangeTime;
+
+    #[test]
+    fn only_a_newer_and_plausible_time_counts_and_only_for_a_while() {
+        let mut time = ExchangeTime::default();
+        assert_eq!(time.estimate(10.0), None);
+        time.see(1_002_000.0, 1_000_000.0);
+        assert_eq!(time.estimate(1_005_000.0), Some(1_007_000.0));
+        // From a server that lags, and one that can't be right.
+        time.see(1_001_000.0, 1_006_000.0);
+        time.see(9_000_000.0, 1_006_000.0);
+        time.see(f64::NAN, 1_006_000.0);
+        assert_eq!((time.at, time.seen_at), (1_002_000.0, 1_000_000.0));
+        assert_eq!(time.estimate(1_030_001.0), None);
+        // Our own clock went back.
+        assert_eq!(time.estimate(999_999.0), None);
+    }
+}
+
 /// One causal orders read the store's rows are at least as new as.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq)]
