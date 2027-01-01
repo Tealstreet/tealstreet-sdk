@@ -552,6 +552,7 @@ impl Venue for Cryptocom {
             // `plan_place` sends exec_inst REDUCE_ONLY; it "can only reduce an existing position, not
             // increase or open a new position" (exchange-developer.crypto.com trading.md, TEAL-486).
             enforces_reduce_only: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -614,6 +615,10 @@ impl Venue for Cryptocom {
         _order: &safe_cex_engine::model::Order,
         _amount: Option<f64>,
     ) -> bool {
+        true
+    }
+    /// Its request for an instrument leaves stops, which are cancelled by the ID in our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
         true
     }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh

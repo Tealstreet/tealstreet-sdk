@@ -811,6 +811,7 @@ impl Venue for BingxSpot {
             order_book_query: true,
             cancel_with_symbols: true,
             order_read_covers: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

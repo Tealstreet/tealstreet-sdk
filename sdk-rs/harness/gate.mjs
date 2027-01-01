@@ -354,6 +354,9 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
         .map((record) => requestKey(record.method, record.url, record.requestBody, callerIdsOf(tapeRecords), venue)),
     );
   const implementationPlans = { ts: selectedOnly('ts'), rust: selectedOnly('rust') };
+  // A request the tape also answers for both is never one side's own: both must still make it.
+  const shared = selectedOnly(undefined);
+  const own = (impl, key) => implementationPlans[impl].has(key) && !shared.has(key);
   // Tagged fixture writes are independently required by each transport's
   // consumption audit; compare shared requests and their shared write sequence.
   for (const field of ['requests', 'subscriptions']) {
@@ -369,8 +372,8 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
       (values.venue === 'kraken' && key.includes('"feed":"heartbeat"')) ||
       (values.venue === 'paradex' && key.includes('"channel":"trades.')) ||
       (values.venue.startsWith('binance') && key.includes('"!bookTicker"')));
-    const left = ts[field]?.filter((key) => !paced(key) && (field !== 'requests' || !implementationPlans.ts.has(key)));
-    const right = rust[field]?.filter((key) => !paced(key) && (field !== 'requests' || !implementationPlans.rust.has(key)));
+    const left = ts[field]?.filter((key) => !paced(key) && (field !== 'requests' || !own('ts', key)));
+    const right = rust[field]?.filter((key) => !paced(key) && (field !== 'requests' || !own('rust', key)));
     if (!Array.isArray(left) || !Array.isArray(right) || JSON.stringify(left) !== JSON.stringify(right))
       differences.push(`${field} run ${run + 1}: ts=${JSON.stringify(left)} rust=${JSON.stringify(right)}`);
   }

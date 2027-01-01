@@ -67,6 +67,8 @@ pub struct Orders {
     revision: u64,
     /// When its first page was asked for; None for the stream's own snapshot.
     asked_at: Option<f64>,
+    /// `Cx::order_read_epoch` then.
+    epoch: u64,
     /// It took the place of an older read a host could not wait for, so it is read to its end.
     in_place: bool,
     kind: ProductKind,
@@ -1199,6 +1201,17 @@ impl Coinbase {
             self.orders_read(cx, kind, false);
         }
     }
+    /// The engine asks for a list read after this call: one under way gives way to it.
+    pub(crate) fn private_read_orders_again(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(kind) = self.account.kind.filter(|_| !self.private_drb.enabled) else {
+            return;
+        };
+        if self.account.inflight[3] {
+            self.account.orders_wanted = true;
+        } else if cx.now >= self.account.backoff_until {
+            self.orders_read(cx, kind, false);
+        }
+    }
     fn orders_read(&mut self, cx: &mut Cx<'_, Pending>, kind: ProductKind, in_place: bool) {
         if !self.account.inflight[3] {
             self.account.inflight[3] = true;
@@ -1216,6 +1229,7 @@ impl Coinbase {
                     invalid: false,
                     revision: self.account.revision,
                     asked_at: Some(cx.now),
+                    epoch: cx.order_read_epoch(),
                     in_place,
                     kind,
                     status: 0,
@@ -2185,6 +2199,8 @@ impl Coinbase {
         }
         // a skipped row is listed: one the store holds stays, one that may be ours and is not held would look gone
         listed_by_venue &= !unmapped && s.skipped_own.iter().all(|id| s.rows.contains_key(id));
+        // An order in a shape this cannot map may be one a cancel of everything has to name.
+        let all_mapped = s.skipped.is_empty();
         s.rows
             .retain(|id, o| !self.account.terminal.contains(id) || o.status != OrderStatus::Open);
         self.account.foreign = s
@@ -2213,7 +2229,10 @@ impl Coinbase {
             cx.store.set_account_orders_listed_at(asked);
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = (s.asked_at, listed_by_venue);
+        let _ = s.asked_at;
+        if listed_by_venue && all_mapped {
+            cx.orders_reconciled_since(None, s.epoch);
+        }
         self.account.committed_orders_revision =
             self.account.committed_orders_revision.max(s.revision);
     }
@@ -2509,6 +2528,7 @@ impl Coinbase {
                 invalid: false,
                 revision,
                 asked_at: None,
+                epoch: 0,
                 in_place: false,
                 kind: self.account.kind.unwrap_or(ProductKind::Spot),
                 status: 0,

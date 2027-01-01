@@ -754,6 +754,7 @@ impl Venue for Kraken {
             // position will be rejected" (futures send-order) and "it cannot increase or open new
             // positions" (futures websocket open_orders), docs.kraken.com (TEAL-486).
             enforces_reduce_only: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

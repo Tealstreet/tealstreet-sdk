@@ -152,6 +152,9 @@ const gate = (venue, isPrivate = false, defect, correctnessOnly = false, workflo
   if (['orderly-missing-result', 'coinbase-missing-result'].includes(defect))
     records.push({ type: 'command', op: 'fetchFills' });
   if (['command-timeout', 'runner-crash'].includes(defect)) records.push({ type: 'command', op: 'getAccount' });
+  if (defect?.startsWith('impl-plans-shared'))
+    for (const impl of [undefined, 'rust'])
+      records.push({ type: 'http', method: 'GET', url: 'https://api.bybit.com/v5/order/realtime?category=spot', status: 200, body: '{}', ...(impl && { impl }) });
   if (defect?.startsWith('impl-plans')) {
     for (const [impl, filters] of [
       ['ts', [undefined]],
@@ -358,7 +361,8 @@ const gate = (venue, isPrivate = false, defect, correctnessOnly = false, workflo
           output.writes.pop();
           output.unusedWrites = 1;
         }
-        output.requests = [...output.writes].sort();
+        const reads = defect.startsWith('impl-plans-shared') && !(rust && defect.endsWith('-unread'));
+        output.requests = [...output.writes, ...(reads ? ['GET https://api.bybit.com/v5/order/realtime?category=spot'] : [])].sort();
         output.writeCount = output.writes.length;
       }
       if (rust && defect === 'transport') {
@@ -680,6 +684,14 @@ test('gate CLI requires each tagged Spot write plan and rejects unrelated writes
   const missing = gate('bybitspot', true, 'impl-plans-missing');
   assert.equal(missing.status, 1, missing.stderr);
   assert.match(missing.stdout, /1 taped mutation\(s\) never sent/);
+});
+
+test('gate CLI still compares a read that the tape answers for both and once more for Rust', () => {
+  const both = gate('bybitspot', true, 'impl-plans-shared');
+  assert.equal(both.status, 0, both.stderr + both.stdout);
+  const unread = gate('bybitspot', true, 'impl-plans-shared-unread');
+  assert.equal(unread.status, 1, unread.stderr);
+  assert.match(unread.stdout, /requests run 1:/);
 });
 
 test('gate CLI validates retained deltas against absolute memory samples', () => {

@@ -791,6 +791,10 @@ impl Venue for Bitrue {
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_trading(cx, symbols);
     }
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     // Each market's `openOrders` read commits that market's cover.
     fn refreshes_orders(&self) -> bool {
         true

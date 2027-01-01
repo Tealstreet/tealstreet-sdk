@@ -1239,6 +1239,7 @@ impl Venue for Lighter {
             // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
             // runs on Lighter's matching engine, so it relies on those same docs.
             enforces_reduce_only: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1248,6 +1249,10 @@ impl Venue for Lighter {
         _pending: Vec<Pending>,
     ) {
         self.account.fresh_positions.retired(owner);
+    }
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
     }
     /// A cancel of everything ends a placement whose next orders wait for the last one's proof.
     fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {

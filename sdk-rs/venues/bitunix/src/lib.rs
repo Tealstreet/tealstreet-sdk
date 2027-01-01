@@ -590,6 +590,10 @@ impl Venue for BitunixFutures {
     }
     /// An uncertain seal: restore sealed jobs' rows, then Primary order
     /// snapshots report through `orders_reconciled`.
+    /// Its request for a symbol leaves stops, which are cancelled by the ID in our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_trading(cx);
     }
@@ -673,6 +677,7 @@ impl Venue for BitunixFutures {
             // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
             attached_stop_starts_when_whole: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

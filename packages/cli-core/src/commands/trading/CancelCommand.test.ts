@@ -133,7 +133,7 @@ describe('CancelCommand', () => {
 
       expect(result.success).toBe(true);
       expect(exchange.cancelSymbolOrders).toHaveBeenCalledWith('BTCUSDT');
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling all BTCUSDT orders');
+      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling BTCUSDT orders');
     });
 
     it('cancels all orders for specified symbol', async () => {
@@ -143,7 +143,7 @@ describe('CancelCommand', () => {
 
       expect(result.success).toBe(true);
       expect(exchange.cancelSymbolOrders).toHaveBeenCalledWith('ETHUSDT');
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling all ETHUSDT orders');
+      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling ETHUSDT orders');
     });
 
     it('falls back to cancelOrders when cancelSymbolOrders not available', async () => {
@@ -191,7 +191,7 @@ describe('CancelCommand', () => {
       expect(result.success).toBe(true);
       expect(exchange.cancelSymbolOrders).toHaveBeenCalledExactlyOnceWith('BTC-PERP');
       expect(exchange.cancelOrders).not.toHaveBeenCalled();
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling all BTC-PERP orders');
+      expect(ctx.adapter.printSuccess).toHaveBeenCalledWith('Cancelling BTC-PERP orders');
     });
 
     it('keeps the cancelOrders fallback scoped to the aliased market', async () => {

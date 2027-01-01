@@ -1289,14 +1289,27 @@ impl PhemexPerpetuals {
     /// https://github.com/phemex/phemex-api-docs/blob/master/Public-Hedged-Perpetual-API.md#cancelall
     fn account_cancel_steps() -> VecDeque<Step> {
         ["true", "false"]
-            .map(|untriggered| Step {
-                method: Method::Delete,
-                path: "/g-orders/all",
-                query: query(vec![("untriggered", untriggered.into())]),
-                call: Call::CancelAccount,
-                replacement: None,
-            })
+            .map(|untriggered| Self::sweep_step(vec![("untriggered", untriggered.into())]))
             .into()
+    }
+
+    /// Every resting order on `symbol` (the exchange's name), whatever our own list shows. Stops are
+    /// left to the engine, which cancels those of its first list: one placed since may protect a fill.
+    fn resting_step(symbol: &str) -> Step {
+        Self::sweep_step(vec![
+            ("symbol", symbol.to_owned()),
+            ("untriggered", "false".into()),
+        ])
+    }
+
+    fn sweep_step(params: Vec<(&'static str, String)>) -> Step {
+        Step {
+            method: Method::Delete,
+            path: "/g-orders/all",
+            query: query(params),
+            call: Call::CancelAccount,
+            replacement: None,
+        }
     }
 
     fn amend_plan(
@@ -2065,11 +2078,13 @@ impl PhemexPerpetuals {
                 (
                     command,
                     if cx.store.market(&symbol).is_some() {
-                        if !self.account.orders_ready() {
-                            Err("Phemex order snapshot is not loaded; cannot cancel every symbol order".into())
-                        } else {
-                            self.cancel_plan(cx, ids)
-                        }
+                        // The orders known here go by ID first, which says how each of them ended.
+                        self.cancel_plan(cx, ids).map(|mut steps| {
+                            if cx.cancel_all_looks_beyond() {
+                                steps.push_back(Self::resting_step(self.native_symbol(&symbol)));
+                            }
+                            steps
+                        })
                     } else {
                         Err("Phemex market not found".into())
                     },

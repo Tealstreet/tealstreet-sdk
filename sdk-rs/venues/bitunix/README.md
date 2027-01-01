@@ -199,7 +199,9 @@ and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/g
 return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
 order, so nothing shows that it held still between two pages, and one symbol can hold more than
 100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
-until a reload. Both lists default to 10 rows, and the account polls send no `limit`; only `CoverFilledPart` asks for 100.
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`; `CoverFilledPart` and a
+read after an unclear write or a cancel of everything ask for 100. A full page of 100 may be cut short, so a
+cancel of everything then ends as not confirmed (`orders_reconciled_cut`, TEAL-1215).
 
 ## A stop for the filled part (TEAL-1292)
 

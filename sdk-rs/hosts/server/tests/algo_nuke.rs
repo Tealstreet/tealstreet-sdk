@@ -281,9 +281,11 @@ async fn nuke_cancels_each_order_symbol_closes_each_position_and_answers_once() 
                 done,
                 json!({"requestId":"r-nuke","success":true,"result":{"stoppedChasers":[],"stoppedTwaps":[]}})
             );
-            assert_eq!(commands.len(), 2, "{commands:?}");
+            assert_eq!(commands.len(), 3, "{commands:?}");
             assert_eq!(commands[0], "cancel BTCUSDT");
             assert!(commands[1].starts_with("place "), "{commands:?}");
+            // The close waits for one cancel only; the one that looks for other orders comes last.
+            assert_eq!(commands[2], "cancel BTCUSDT");
             assert!(commands[1].contains("\"side\":\"sell\""), "{commands:?}");
             assert!(commands[1].contains("\"reduceOnly\":true"), "{commands:?}");
             // The whole long, in its native amount, never more.

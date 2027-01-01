@@ -1239,6 +1239,10 @@ impl Venue for Okx {
         }
     }
 
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// It also cancels the accepted orders it has no row of.
     fn symbol_cancel_names_accepted(&self) -> bool {
         true
@@ -1253,6 +1257,7 @@ impl Venue for Okx {
                 order_read_covers: true,
                 linked_sell_exits: true,
                 links_resting_exits: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::BASE
             };
         }
@@ -1268,6 +1273,7 @@ impl Venue for Okx {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            nuke_account_cancel: true,
             // Hedge-mode closes name their side, one-way ones carry `reduceOnly`, which OKX promises for
             // futures and multi-currency accounts only (API v5, Place order): unread and portfolio are out.
             closing_orders_only_close: matches!(self.account.account_level, 2 | 3),

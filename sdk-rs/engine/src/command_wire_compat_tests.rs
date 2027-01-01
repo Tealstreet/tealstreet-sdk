@@ -127,6 +127,8 @@ mod legacy {
         CancelSymbolOrders {
             command: u32,
             symbol: String,
+            #[serde(default)]
+            known: bool,
         },
         #[serde(rename_all = "camelCase")]
         SetLeverage {
@@ -212,6 +214,10 @@ mod legacy {
         },
         CancelAccountOrders {
             command: u32,
+            #[serde(default, rename = "keepNewStops")]
+            keep_new_stops: bool,
+            #[serde(default)]
+            known: bool,
         },
         FetchClosedPositions {
             command: u32,
@@ -498,9 +504,17 @@ mod legacy {
                     command,
                     action: crate::VenueAction::ReadTicker { symbol },
                 },
-                CommandIn::CancelAccountOrders { command } => Self::Venue {
+                CommandIn::CancelAccountOrders {
                     command,
-                    action: crate::VenueAction::CancelAccountOrders,
+                    keep_new_stops,
+                    known,
+                } => Self::Venue {
+                    command,
+                    action: match (keep_new_stops, known) {
+                        (true, _) => crate::VenueAction::CancelLeftOrders,
+                        (false, true) => crate::VenueAction::CancelAccountAtOnce,
+                        (false, false) => crate::VenueAction::CancelAccountOrders,
+                    },
                 },
                 CommandIn::FetchClosedPositions {
                     command,
@@ -593,9 +607,17 @@ mod legacy {
                     command,
                     query: Query::PublicTrades { symbol, limit },
                 },
-                CommandIn::CancelSymbolOrders { command, symbol } => {
-                    Self::CancelSymbolOrders { command, symbol }
-                }
+                CommandIn::CancelSymbolOrders {
+                    command,
+                    symbol,
+                    known,
+                } => match known {
+                    true => Self::Venue {
+                        command,
+                        action: crate::VenueAction::CancelKnownOrders { symbol },
+                    },
+                    false => Self::CancelSymbolOrders { command, symbol },
+                },
                 CommandIn::SetLeverage {
                     command,
                     symbol,
@@ -737,6 +759,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ],
         vec![("op", r#""readPositions""#), ("command", "12")],
         vec![("op", r#""cancelAccountOrders""#), ("command", "12")],
+        vec![
+            ("op", r#""cancelAccountOrders""#),
+            ("command", "12"),
+            ("keepNewStops", "true"),
+        ],
         vec![
             ("op", r#""fetchClosedPositions""#),
             ("command", "13"),

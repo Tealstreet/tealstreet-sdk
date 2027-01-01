@@ -343,6 +343,8 @@ pub struct AccountState {
     pub paid: [Option<u64>; 2],
     /// Markets of rows those paid censuses rejected, which stay fenced.
     pub paid_unproven: Vec<String>,
+    /// One of them filled its page, so Bitunix may hold more orders than it listed.
+    pub paid_cut: bool,
     /// Symbols whose leverage/margin mode were read on first candle interest or when asked for.
     pub symbol_settings: std::collections::HashSet<String>,
     /// `FetchLeverage` commands waiting for that read.
@@ -828,7 +830,9 @@ impl BitunixFutures {
         };
         let params = if axis == Axis::Balance {
             Params::default().str("marginCoin", "USDT")
-        } else if axis.order_slot().is_some() && after.is_some_and(|id| self.trading.keeps(id)) {
+        } else if let Some(slot) = axis.order_slot()
+            && (self.account.owed[slot].is_some() || after.is_some_and(|id| self.trading.keeps(id)))
+        {
             // Bitunix lists only 10 rows unless asked for more.
             Params::default().str("limit", "100")
         } else {
@@ -1713,6 +1717,7 @@ impl BitunixFutures {
             read.serial,
             read.epoch,
         );
+        let cut = read.order_accepted.len() >= 100;
         let part = match read.axis {
             _ if read.partial_orders() => "",
             Axis::Tpsl => "tpsl",
@@ -1738,10 +1743,16 @@ impl BitunixFutures {
             self.account.owed[slot] = None;
             self.account.paid[slot] = Some(epoch);
             self.account.paid_unproven.extend(unproven);
+            self.account.paid_cut |= cut;
             if let [Some(regular), Some(tpsl)] = self.account.paid {
                 self.account.paid = [None, None];
                 let unproven = std::mem::take(&mut self.account.paid_unproven);
-                cx.orders_reconciled_except(&unproven, regular.min(tpsl));
+                let epoch = regular.min(tpsl);
+                if std::mem::take(&mut self.account.paid_cut) {
+                    cx.orders_reconciled_cut(&unproven, epoch);
+                } else {
+                    cx.orders_reconciled_except(&unproven, epoch);
+                }
             }
         }
     }

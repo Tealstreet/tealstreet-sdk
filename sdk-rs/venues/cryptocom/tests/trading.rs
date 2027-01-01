@@ -766,3 +766,61 @@ fn unknown_middle_native_error_or_malformed_ack_stops_after_accepted_prefix() {
         );
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.load();
+    cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
+        Some(match r.url.rsplit('/').next()? {
+            "cancel-all-orders" => r#"{"code":0}"#.to_owned(),
+            "user-balance" => BALANCE.to_owned(),
+            "get-positions" => EMPTY.to_owned(),
+            _ => return None,
+        })
+    })
+    .asks_the_exchange("advanced/get-open-orders");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.load();
+    cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
+        Some(match r.url.rsplit('/').next()? {
+            "cancel-all-orders" => r#"{"code":0}"#.to_owned(),
+            "user-balance" => BALANCE.to_owned(),
+            "get-positions" | "get-open-orders" => EMPTY.to_owned(),
+            _ => return None,
+        })
+    })
+    .is_done_within(20.);
+}
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let mut h = Harness::new();
+    h.load();
+    cancel_all_beside_an_unlisted_order(
+        &mut h.engine,
+        h.now,
+        Vec::new(),
+        "BTCUSD-PERP",
+        "9001000001",
+        |r| {
+            Some(match r.url.rsplit('/').next()? {
+                "cancel-all-orders" => r#"{"code":0}"#.to_owned(),
+                "user-balance" => BALANCE.to_owned(),
+                "get-positions" | "get-open-orders" => EMPTY.to_owned(),
+                _ => return None,
+            })
+        },
+    )
+    .never_calls_done("9001000001");
+}

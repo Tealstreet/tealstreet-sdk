@@ -3972,7 +3972,7 @@
     },
     {
       "venue": "blofin",
-      "tapeSha256": "2116fece7d9e5835786f8bab10ade3f940893d0a18578c26ce11d67dcbddb127",
+      "tapeSha256": "01e86dc926ad4c228c94b6a87bf9e977e1a36b13eaf077c99f0ff355f5d1728e",
       "tape": "sdk-rs/harness/tapes/blofin-private.jsonl",
       "diagnostics": [
         {
@@ -4022,25 +4022,9 @@
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
-            "account orders[0].clientOrderId",
-            "account orders[1].clientOrderId",
-            "account orders[2].clientOrderId",
-            "account orders[3].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[1].clientOrderId",
-            "checkpoint 10 account.orders[0].clientOrderId",
-            "checkpoint 10 account.orders[1].clientOrderId",
-            "checkpoint 10 account.orders[2].clientOrderId",
-            "checkpoint 10 account.orders[3].clientOrderId",
-            "checkpoint 11 account.orders[0].clientOrderId",
-            "checkpoint 11 account.orders[1].clientOrderId",
-            "checkpoint 11 account.orders[2].clientOrderId",
-            "checkpoint 11 account.orders[3].clientOrderId",
-            "checkpoint 12 account.orders[0].clientOrderId",
-            "checkpoint 12 account.orders[1].clientOrderId",
-            "checkpoint 12 account.orders[2].clientOrderId",
-            "checkpoint 12 account.orders[3].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
@@ -4062,23 +4046,13 @@
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
             "checkpoint 8 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[3].clientOrderId",
-            "checkpoint 9 account.orders[0].clientOrderId",
-            "checkpoint 9 account.orders[1].clientOrderId",
-            "checkpoint 9 account.orders[2].clientOrderId",
-            "checkpoint 9 account.orders[3].clientOrderId"
+            "checkpoint 8 account.orders[3].clientOrderId"
           ]
         },
         {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 3 account.orders[2].status",
-            "checkpoint 9 account.orders[0].status",
-            "checkpoint 9 account.orders[3].status",
-            "checkpoint 9 account.orders[4].status",
-            "checkpoint 9 account.orders[5].status",
-            "checkpoint 9 account.orders[6].status",
-            "checkpoint 9 account.orders[7].status"
+            "checkpoint 3 account.orders[2].status"
           ]
         }
       ]
@@ -16771,7 +16745,7 @@
     },
     {
       "venue": "cryptocom",
-      "tapeSha256": "e6d1369234f882d1a9cd34a1660251a409e9ecae16c2d1695a6b825addb2a827",
+      "tapeSha256": "d1c39aa803f5f28efe8a69eea7c5545e3a36f754561d2b3ddd40ff9b50db93bd",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
       "diagnostics": [
         {
@@ -16813,8 +16787,6 @@
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
             "account orders[0].clientOrderId",
-            "account orders[1].clientOrderId",
-            "account orders[2].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
@@ -16831,11 +16803,7 @@
             "checkpoint 6 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
-            "checkpoint 7 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[0].clientOrderId",
-            "checkpoint 8 account.orders[1].clientOrderId",
-            "checkpoint 8 account.orders[2].clientOrderId"
+            "checkpoint 8 account.orders[0].clientOrderId"
           ]
         }
       ]
@@ -48330,7 +48298,7 @@
     },
     {
       "venue": "bitunix",
-      "tapeSha256": "28c59f28285ccfb361b24190e257021c9bffeaec72bf688aa0ce02e2a166099f",
+      "tapeSha256": "2979c58c0c3c4e44f3286f9f1da4bbff19ce4ef6681d1fbc22f47bf655c1c8d6",
       "tape": "sdk-rs/harness/tapes/bitunix-private.jsonl",
       "diagnostics": [
         {

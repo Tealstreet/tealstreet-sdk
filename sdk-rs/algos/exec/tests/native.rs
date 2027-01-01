@@ -1,7 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display pins move; outcome and no-resend assertions stay.
 #![cfg(not(target_arch = "wasm32"))]
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
-use safe_cex_engine::engine::{Command, CommandId};
+use safe_cex_engine::engine::{Command, CommandId, VenueAction};
 use safe_cex_engine::error::{Outcome, Partial, VenueError};
 use safe_cex_exec::native::{ExecFactory, serialize_error, translate};
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ async fn actual_shared_runtime_delivers_typed_engine_commands_and_wire_reply() {
   let port=Rc::new(Port::default());let cx=AlgoCx::new(port.clone(),Scope::new());
   ExecFactory::default().handle("exec",r#"{"symbol":"BTCUSDT","command":"cancel; lev 3","reqId":"r"}"#,&cx).unwrap();
   tokio::task::yield_now().await;
-  assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} if symbol=="BTCUSDT"));
+  assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"));
   assert_eq!(port.commands.borrow().len(),1);
   port.replies.borrow_mut().remove(0).send(Ok("[]".into())).unwrap();
   tokio::task::yield_now().await;tokio::task::yield_now().await;
@@ -834,9 +834,9 @@ async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_nam
         factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"nuke"}"#,&cx).unwrap();settle_exec().await;
         factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"duplicate"}"#,&cx).unwrap();settle_exec().await;assert_eq!(port.commands.borrow().len(),1);
         assert!(port.events.borrow().iter().any(|(op,e)|op=="exec-result"&&e["reqId"]=="duplicate"&&e["errorDetails"]["outcome"]=="notSent"));
-        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} if symbol=="BTCUSDT"));
+        assert!(matches!(&port.commands.borrow()[0],Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
-        assert!(matches!(&port.commands.borrow()[1],Command::CancelSymbolOrders{symbol,..} if symbol=="ETHUSDT"));
+        assert!(matches!(&port.commands.borrow()[1],Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="ETHUSDT"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         assert!(matches!(&port.commands.borrow()[2],Command::PlaceOrders{orders,..} if orders[0].symbol=="BTCUSDT"&&orders[0].reduce_only==Some(true)&&orders[0].amount==0.02));
         port.replies.borrow_mut().remove(0).send(Err(VenueError::new("lost close").outcome(Outcome::Unknown))).unwrap();settle_exec().await;
@@ -850,13 +850,73 @@ async fn nuke_cancels_account_symbols_then_retries_only_the_failed_close_and_nam
         }
         port.store.borrow_mut().positions.retain(|p|p.symbol=="BTCUSDT");
         tokio::time::sleep(std::time::Duration::from_millis(101)).await;settle_exec().await;
+        // Only now, with every close answered, the cancels that look at the exchange's list.
+        for (at,coin) in [(7,"BTCUSDT"),(8,"ETHUSDT")] {
+            assert!(matches!(&port.commands.borrow()[at],Command::CancelSymbolOrders{symbol,..} if symbol==coin));
+            port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
+        }
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="nuke").unwrap().1;
         assert_eq!(result["success"],false);assert_eq!(result["errorDetails"]["outcome"],"unknown");assert_eq!(result["errorDetails"]["failedOperationCount"],1);assert_eq!(result["errorDetails"]["partialOrderIds"],json!(["real-eth-close"]));
         assert_eq!(result["errorDetails"]["failedLegs"][0]["symbol"],"BTCUSDT");
         assert!(result["error"].as_str().unwrap().contains("BTCUSDT close: lost close"));
-        assert!(result["error"].as_str().unwrap().contains("3 operation(s), 1 failed"));assert_eq!(port.commands.borrow().len(),7);cx.scope.dispose();
+        assert!(result["error"].as_str().unwrap().contains("3 operation(s), 1 failed"));assert_eq!(port.commands.borrow().len(),9);cx.scope.dispose();
     }).await;
 }
+/// An order nobody knew may fill before the nuke's last look ends it: what it opened is closed and named,
+/// twice at most.
+#[tokio::test(start_paused = true)]
+async fn nuke_closes_what_filled_while_it_ran() {
+    LocalSet::new()
+        .run_until(async {
+            for flat_after in [1, 9] {
+                let port = Rc::new(Port::default());
+                wait_market(&port);
+                port.store.borrow_mut().orders = vec![native_order("BTCUSDT")];
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                ExecFactory::default()
+                    .handle("exec", r#"{"symbol":"BTCUSDT","command":"nuke","reqId":"r"}"#, &cx)
+                    .unwrap();
+                let answer = |with: &str| {
+                    let reply = port.replies.borrow_mut().remove(0);
+                    reply.send(Ok(with.into())).unwrap();
+                };
+                settle_exec().await;
+                answer("null");
+                let mut closes = 0;
+                for _ in 0..40 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    settle_exec().await;
+                    if port.replies.borrow().is_empty() {
+                        continue;
+                    }
+                    if matches!(port.commands.borrow().last(), Some(Command::PlaceOrders { .. })) {
+                        closes += 1;
+                        if closes == flat_after {
+                            port.store.borrow_mut().positions.clear();
+                        }
+                        answer(r#"["late-close"]"#);
+                    } else {
+                        assert!(matches!(
+                            port.commands.borrow().last(),
+                            Some(Command::CancelSymbolOrders { .. })
+                        ));
+                        port.store.borrow_mut().positions = vec![native_position("BTCUSDT")];
+                        answer("null");
+                    }
+                }
+                let told = port.events.borrow();
+                let told = told.iter().map(|(op, event)| format!("{op} {event}"));
+                let result = told.collect::<Vec<_>>().join("\n");
+                let said = "An order filled while the nuke ran, so these positions were closed too: BTCUSDT.";
+                assert!(result.contains(said), "{result}");
+                assert_eq!(closes, flat_after.min(2));
+                assert_eq!(result.contains("may still be open: BTCUSDT"), flat_after > 2, "{result}");
+                cx.scope.dispose();
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn nuke_abort_returns_its_account_guard_without_resend_and_modes_do_not_widen() {
     LocalSet::new()
@@ -897,6 +957,10 @@ async fn nuke_abort_returns_its_account_guard_without_resend_and_modes_do_not_wi
             assert!(matches!(
                 &port.commands.borrow()[1],
                 Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelKnownOrders { .. },
+                        ..
+                    }
             ));
             port.replies
                 .borrow_mut()
@@ -1051,10 +1115,10 @@ async fn nuke_cancel_attempts_every_symbol_after_an_unknown_second_cancel() {
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         port.replies.borrow_mut().remove(0).send(Err(VenueError::new("lost cancel").outcome(Outcome::Unknown))).unwrap();settle_exec().await;
         assert_eq!(port.commands.borrow().len(),3,"third symbol must be attempted after second Unknown");
-        assert!(matches!(&port.commands.borrow()[2],Command::CancelSymbolOrders{symbol,..} if symbol=="CCC"));
+        assert!(matches!(&port.commands.borrow()[2],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="CCC"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         // The closing cancel-all sweep reaches the symbol whose cancel was lost.
-        assert!(matches!(&port.commands.borrow()[3],Command::CancelSymbolOrders{symbol,..} if symbol=="BBB"));
+        assert!(matches!(&port.commands.borrow()[3],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BBB"));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         let events=port.events.borrow();let result=&events.iter().find(|(op,e)|op=="exec-result"&&e["reqId"]=="r").unwrap().1;
         assert_eq!(result["errorDetails"]["outcome"],"unknown");assert_eq!(result["errorDetails"]["cancelledSymbolCount"],2);assert_eq!(result["errorDetails"]["failedLegs"][0]["symbol"],"BBB");assert!(result["error"].as_str().unwrap().contains("BBB cancel: lost cancel"));cx.scope.dispose();
@@ -1065,7 +1129,7 @@ async fn nuke_cancels_first_and_reads_positions_again_to_close_fills_during_canc
     LocalSet::new().run_until(async {
         let port=Rc::new(Port::default());wait_market(&port);port.store.borrow_mut().orders=vec![native_order("BTCUSDT")];port.store.borrow_mut().positions=vec![native_position("BTCUSDT")];
         let cx=AlgoCx::new(port.clone(),Scope::new());let factory=ExecFactory::default();factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke all","reqId":"r"}"#,&cx).unwrap();settle_exec().await;
-        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} if symbol=="BTCUSDT"),"cancel resting exposure before any market close");
+        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"),"cancel resting exposure before any market close");
         port.store.borrow_mut().positions[0].contracts=0.03;port.store.borrow_mut().positions[0].notional=1500.;
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
         assert!(matches!(&port.commands.borrow()[1],Command::PlaceOrders{orders,..} if orders[0].amount==0.03 && orders[0].reduce_only==Some(true)),"fresh position includes the fill during cancel");
@@ -1080,7 +1144,7 @@ async fn nuke_cancels_known_ids_before_closing_when_a_symbol_cancel_is_refused_u
     LocalSet::new().run_until(async {
         let port=Rc::new(Port::default());wait_market(&port);port.store.borrow_mut().orders=vec![native_order("BTCUSDT")];port.store.borrow_mut().positions=vec![native_position("BTCUSDT")];
         let cx=AlgoCx::new(port.clone(),Scope::new());let factory=ExecFactory::default();factory.handle("exec",r#"{"symbol":"BTCUSDT","command":"nuke all","reqId":"r"}"#,&cx).unwrap();settle_exec().await;
-        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} if symbol=="BTCUSDT"));
+        assert!(matches!(&port.commands.borrow()[0],Command::CancelSymbolOrders{symbol,..} | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol=="BTCUSDT"));
         port.replies.borrow_mut().remove(0).send(Err(VenueError::new("The order list is refreshing. Other orders may still be open.").outcome(Outcome::NotSent))).unwrap();settle_exec().await;
         assert!(matches!(&port.commands.borrow()[1],Command::CancelOrders{ids,..} if ids==&["BTCUSDT-order".to_owned()]),"the known order is cancelled before the close: {:?}",port.commands.borrow().get(1));
         port.replies.borrow_mut().remove(0).send(Ok("null".into())).unwrap();settle_exec().await;
@@ -1565,7 +1629,11 @@ async fn a_nuke_cancels_every_traded_symbol_before_any_close_with_no_order_in_th
             let cancelled: Vec<&str> = commands[..close]
                 .iter()
                 .filter_map(|c| match c {
-                    Command::CancelSymbolOrders { symbol, .. } => Some(symbol.as_str()),
+                    Command::CancelSymbolOrders { symbol, .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelKnownOrders { symbol },
+                        ..
+                    } => Some(symbol.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -1594,9 +1662,11 @@ async fn a_failed_cancel_is_reported_without_blocking_the_close() {
                     if let Some(reply) = next {
                         let last = answers.commands.borrow().last().cloned().unwrap();
                         let body = match last {
-                            Command::CancelSymbolOrders { .. } => {
-                                Err(VenueError::new("cancel down"))
-                            }
+                            Command::CancelSymbolOrders { .. }
+                            | Command::Venue {
+                                action: VenueAction::CancelKnownOrders { .. },
+                                ..
+                            } => Err(VenueError::new("cancel down")),
                             _ => Ok(r#"["close"]"#.to_owned()),
                         };
                         if body.is_ok() {
@@ -1674,7 +1744,7 @@ async fn nuke_answered(port: &Rc<Port>, mode: &str) -> Result<Value, Value> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_nuke_sends_the_account_wide_cancel_before_any_close_where_the_venue_has_one() {
+async fn a_nuke_sends_the_account_wide_cancel_around_its_closes() {
     LocalSet::new()
         .run_until(async {
             for mode in ["all", "orders"] {
@@ -1688,7 +1758,14 @@ async fn a_nuke_sends_the_account_wide_cancel_before_any_close_where_the_venue_h
                     .iter()
                     .position(|c| matches!(c, Command::PlaceOrders { .. }))
                 {
-                    assert!(account < close, "{mode}: {commands:?}");
+                    // At once only where the exchange has a request for it; the one that may read its
+                    // list waits for the close.
+                    let at_once = |c: &Command| {
+                        let action = VenueAction::CancelAccountAtOnce;
+                        matches!(c, Command::Venue { action: own, .. } if *own == action)
+                    };
+                    let at_once = commands.iter().position(at_once).expect(mode);
+                    assert!(at_once < close && close < account, "{mode}: {commands:?}");
                 }
                 assert!(result.get("warning").is_none(), "{mode}: {result}");
                 assert!(
@@ -1908,7 +1985,7 @@ async fn a_nuke_stops_every_chaser_and_twap_first_and_reports_their_ids() {
             );
             // It ends with the cancel-all sweep, reaching the attempted-placement symbol.
             assert!(
-                commands[before..].iter().any(|c| matches!(c, Command::CancelSymbolOrders { symbol, .. } if symbol == "ETHUSDT")),
+                commands[before..].iter().any(|c| matches!(c, Command::CancelSymbolOrders { symbol, .. } | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol == "ETHUSDT")),
                 "{:?}",
                 &commands[before..]
             );
@@ -1931,11 +2008,11 @@ async fn a_nuke_ends_with_the_venue_cancel_all_on_a_native_venue() {
             let result = answering(&port, factory.nuke("all", &cx).unwrap()).await.unwrap();
             let commands = port.commands.borrow();
             assert!(
-                matches!(&commands[0], Command::CancelSymbolOrders { symbol, .. } if symbol.is_empty()),
+                matches!(&commands[0], Command::CancelSymbolOrders { symbol, .. } | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol.is_empty()),
                 "the first cancel is venue-wide: {commands:?}"
             );
             assert!(
-                matches!(commands.last().unwrap(), Command::CancelSymbolOrders { symbol, .. } if symbol.is_empty()),
+                matches!(commands.last().unwrap(), Command::CancelSymbolOrders { symbol, .. } | Command::Venue { action: VenueAction::CancelKnownOrders { symbol }, .. } if symbol.is_empty()),
                 "the last command is the venue-wide cancel-all: {commands:?}"
             );
             assert_eq!(result["stoppedChasers"], json!([]));

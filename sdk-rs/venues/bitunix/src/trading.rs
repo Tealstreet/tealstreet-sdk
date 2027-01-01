@@ -2382,6 +2382,7 @@ impl BitunixFutures {
         if !reask {
             self.account.paid = [None, None];
             self.account.paid_unproven.clear();
+            self.account.paid_cut = false;
         }
         for (slot, axis) in [(0, Axis::Orders), (1, Axis::Tpsl)] {
             if !reask || self.account.owed[slot].is_some() {

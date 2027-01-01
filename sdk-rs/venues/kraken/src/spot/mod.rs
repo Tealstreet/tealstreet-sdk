@@ -532,8 +532,15 @@ impl Venue for KrakenSpot {
         }
     }
 
+    /// Kraken has a cancel of the whole account, but none of one pair: this names the orders of our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// It also cancels the accepted orders it has no row of.
     fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
+    fn cancels_whole_account(&self) -> bool {
         true
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {

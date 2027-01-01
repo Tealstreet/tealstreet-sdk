@@ -5630,6 +5630,33 @@ pub mod testing {
     /// `account_on`, connected to `venue_account` (`shared_venue_account`).
     pub fn account_sharing<V: safe_cex_engine::Venue + 'static>(
         venue: V,
+        names: (&str, &str, &str),
+        link: Option<Arc<SignerLink>>,
+        fingerprint: String,
+        running: Arc<crate::algos::Running>,
+        venue_account: String,
+    ) -> (
+        Arc<Account>,
+        mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+    ) {
+        account_over(
+            NoIo,
+            venue,
+            names,
+            link,
+            fingerprint,
+            running,
+            venue_account,
+        )
+    }
+
+    /// `account_sharing` whose requests go through `transport`.
+    pub fn account_over<
+        V: safe_cex_engine::Venue + 'static,
+        T: safe_cex_native::Transport + 'static,
+    >(
+        transport: T,
+        venue: V,
         (user, name, venue_name): (&str, &str, &str),
         link: Option<Arc<SignerLink>>,
         fingerprint: String,
@@ -5641,7 +5668,7 @@ pub mod testing {
     ) {
         let engine = safe_cex_engine::test_support::seeded_engine(venue);
         let (handle, _task) = safe_cex_native::spawn_account(
-            safe_cex_native::Host::new(engine, NoIo),
+            safe_cex_native::Host::new(engine, transport),
             ServerConfig::default(),
         )
         .unwrap();

@@ -2403,3 +2403,46 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
     assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(refused.message, "This wasn’t sent because time ran out.");
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _, _) = ready(false);
+    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |_| None)
+        .asks_the_exchange("/OpenOrders");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _, _) = ready(false);
+    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |r| {
+        r.url
+            .contains("/OpenOrders")
+            .then(|| r#"{"error":[],"result":{"open":{}}}"#.to_owned())
+    })
+    .is_done_within(20.);
+}
+
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "OAAAAA-00001";
+    let (mut e, _, _) = ready(false);
+    let order = serde_json::to_string(&serde_json::json!(
+        {"symbol":"XBT/USD","type":"limit","side":"buy","amount":1,"price":99}
+    ))
+    .unwrap();
+    cancel_all_after_placing(&mut e, NOW, Vec::new(), &order, ID, |r| {
+        if r.url.ends_with("/AddOrder") {
+            return Some(format!(r#"{{"error":[],"result":{{"txid":["{ID}"]}}}}"#));
+        }
+        let list = r.url.contains("/OpenOrders");
+        list.then(|| r#"{"error":[],"result":{"open":{}}}"#.to_owned())
+    })
+    .cancels_by_id_first(ID);
+}

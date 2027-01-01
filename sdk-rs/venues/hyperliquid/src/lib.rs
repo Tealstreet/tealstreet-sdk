@@ -1466,6 +1466,10 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     fn splits_cancels() -> bool {
         true
     }
@@ -1603,6 +1607,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::Capabilities {
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::NO_HISTORY
             }
         } else {
@@ -1624,6 +1629,7 @@ impl Venue for Hyperliquid {
                 // entry's stop and it did not fire; cancelling that entry cancelled it.
                 attached_stop_starts_when_whole: true,
                 referrer: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }

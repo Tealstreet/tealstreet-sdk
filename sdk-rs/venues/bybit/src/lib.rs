@@ -3745,6 +3745,10 @@ impl Venue for BybitLinear {
     ) -> bool {
         self.partial_stop(order)
     }
+    /// Hyro names the orders of our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        self.variant.is_hyro()
+    }
     /// Bybit has a cancel of a whole symbol; Hyro names each order.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         !self.variant.is_hyro()
@@ -3836,6 +3840,7 @@ impl Venue for BybitLinear {
             } else {
                 safe_cex_engine::LeverageQuery::OnReadAndMetadata
             },
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

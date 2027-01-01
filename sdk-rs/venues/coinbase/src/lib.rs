@@ -273,8 +273,13 @@ impl Venue for Coinbase {
             _ => Err(safe_cex_engine::request_context::Error::Invalid),
         }
     }
+    /// Advanced Trade names the orders of our own list; the derivatives gateway has its own request.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        !self.private_drb.enabled
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.drb_reconcile(cx);
+        self.private_read_orders_again(cx);
     }
     fn discard_unproven_http_command(&mut self, owner: safe_cex_engine::request_context::Owner) {
         self.drb_discard(owner);
@@ -365,6 +370,12 @@ impl Venue for Coinbase {
     ) -> Option<Result<(), String>> {
         Some(self.public_repair(cx, topic))
     }
+    fn cancels_whole_account(&self) -> bool {
+        self.private_drb.enabled
+    }
+    fn lists_whole_account(&self) -> bool {
+        !self.private_drb.enabled
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
@@ -375,7 +386,7 @@ impl Venue for Coinbase {
             income_history: false,
             account: safe_cex_engine::AccountLookup::AfterLoad,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
-            nuke_account_cancel: self.drb_authenticated(),
+            nuke_account_cancel: true,
             fresh_positions: !self.options.spot_only,
             ..safe_cex_engine::Capabilities::BASE
         }

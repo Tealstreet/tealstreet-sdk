@@ -47,6 +47,7 @@ fn begin(
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        needs_list: false,
     };
     match splits.begin(command, store, shape, |_, _| None, group, family) {
         Begun::Part(first) => Some(first),
@@ -843,6 +844,7 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             names_accepted: false,
             passes_cancelled,
             needs_row: false,
+            needs_list: false,
         };
         let first = splits.begin_all(&all, &store, &locks, true, &shape, misses);
         assert!(matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2"]));
@@ -899,6 +901,7 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
             names_accepted: false,
             passes_cancelled: false,
             needs_row: false,
+            needs_list: false,
         };
         let first = splits.begin_all(&all, &store, &locks, true, &shape, false);
         assert!(
@@ -955,6 +958,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        needs_list: false,
     };
     let edit = |id: &str, _: &str| {
         (id == "a").then_some(Busy {
@@ -1003,6 +1007,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        needs_list: false,
     };
     let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
     assert!(matches!(begun, Begun::Whole));

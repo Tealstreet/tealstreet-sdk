@@ -649,7 +649,7 @@ fn an_unknown_placement_fences_retries_until_a_fresh_reconcile() {
     let reads = |actions: &[Action]| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders"))
+            .filter(|r| r.url.contains("get_pending_orders"))
             .collect()
     };
     // A stale reconcile: a private order event's census, still in flight.
@@ -767,7 +767,7 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     let sealed = prepared(&mut e, 1300.0);
     let fresh: Vec<HttpRequest> = http(&sealed)
         .into_iter()
-        .filter(|r| r.url.ends_with("get_pending_orders"))
+        .filter(|r| r.url.contains("get_pending_orders"))
         .collect();
     assert_eq!(fresh.len(), 2);
     for request in &fresh {
@@ -819,7 +819,7 @@ fn a_second_seal_joins_the_owed_census_and_a_later_one_pays_it() {
     let reads = |actions: &[Action]| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders"))
+            .filter(|r| r.url.contains("get_pending_orders"))
             .collect()
     };
     // Every action, so due timers fire as a host would fire them.
@@ -968,7 +968,7 @@ fn a_joined_pre_mark_census_never_counts_toward_a_later_release() {
     let reads = |actions: &[Action], tpsl: bool| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
+            .filter(|r| r.url.contains("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
             .collect()
     };
     let lose = |e: &mut TestEngine,
@@ -1103,7 +1103,7 @@ fn a_joined_pre_mark_regular_census_never_counts_toward_a_later_release() {
     let reads = |actions: &[Action], tpsl: bool| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
+            .filter(|r| r.url.contains("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
             .collect()
     };
     let lose = |e: &mut TestEngine,
@@ -1219,7 +1219,7 @@ fn engine_re_asks_join_a_slow_owed_census_that_still_releases() {
     let reads = |actions: &[Action]| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders"))
+            .filter(|r| r.url.contains("get_pending_orders"))
             .collect()
     };
     e.handle(1000.0, Event::Command(place(501)));
@@ -1307,7 +1307,7 @@ fn an_engine_expired_placement_is_a_new_request_not_a_re_ask() {
     let reads = |actions: &[Action], tpsl: bool| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
+            .filter(|r| r.url.contains("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
             .collect()
     };
     let eth_refused = |e: &mut TestEngine, command: u32, at: f64| {
@@ -1404,7 +1404,7 @@ fn a_definitive_write_between_asks_keeps_paid_slots_and_the_pre_write_census_can
     let reads = |actions: &[Action], tpsl: bool| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
+            .filter(|r| r.url.contains("get_pending_orders") && r.url.contains("/tpsl/") == tpsl)
             .collect()
     };
     let respond = |e: &mut TestEngine, log: &mut Vec<Action>, request: &HttpRequest, at: f64| {
@@ -1454,7 +1454,7 @@ fn a_definitive_write_between_asks_keeps_paid_slots_and_the_pre_write_census_can
             sent.extend(
                 http(&out)
                     .into_iter()
-                    .filter(|r| r.url.ends_with("get_pending_orders")),
+                    .filter(|r| r.url.contains("get_pending_orders")),
             );
             log.extend(out);
         }
@@ -1557,7 +1557,7 @@ fn a_reask_with_nothing_owed_starts_a_fresh_census_after_a_held_placement_settle
     let census = |actions: &[Action]| -> Vec<HttpRequest> {
         http(actions)
             .into_iter()
-            .filter(|r| r.url.ends_with("get_pending_orders"))
+            .filter(|r| r.url.contains("get_pending_orders"))
             .collect()
     };
     let respond = |e: &mut TestEngine, log: &mut Vec<Action>, request: &HttpRequest, at: f64| {

@@ -15,6 +15,9 @@ use tokio::sync::mpsc;
 #[path = "session_delegated_activation_tests.rs"]
 mod activation;
 
+#[path = "session_cancel_all_tests.rs"]
+mod cancel_all;
+
 #[path = "automation_dispatch_tests.rs"]
 mod automation_dispatch;
 
