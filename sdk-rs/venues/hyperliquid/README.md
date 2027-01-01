@@ -41,7 +41,7 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
-**Every engine checks once that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
+**Every engine checks that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
 question (`userRole` of the signer) goes out last among the startup's small reads, takes
 nothing from the read budget orders use, and no write waits for it. Only
 proof that it does not refuses every write, queued ones and cancels included, with `WRONG_MAIN_WALLET`:
@@ -51,8 +51,16 @@ proof that it does not refuses every write, queued ones and cancels included, wi
 
 `vault`, `subAccount`, `missing`, an unknown role, an unreadable answer, and no answer after four tries hold nothing. An
 account with a vault or sub-account address, or whose main wallet signs for itself, is not asked about. A page's own
-engine asks for itself, because it sends writes of its own; only the engine that reads the account tells the trader
-while it loads.
+engine asks for itself, because it sends writes of its own. Every engine tells the trader as soon as it knows, a page's
+own included: the host shows one text once.
+
+An order that went out before the answer is named with its coin and side (`order.sent_unchecked`), each once and at most
+20. Its bracket legs go with it.
+
+**A refused write has it asked again, at most every ten seconds**, because the trader can put it right on the exchange
+itself. The refused write is over and is never sent by itself; once the answer no longer proves a mismatch, the next one
+goes out without a reload. A failed read leaves the last answer standing. These reads count in the budget, unlike the
+first ones. Another signer or main wallet always comes with another engine, which asks for itself.
 
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits

@@ -86,7 +86,7 @@ with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer b
 README "A plain cancel never reports". In tests answer it with `support::answer_final`.
 
 **Hold an account's writes only on proof that its signer is not the main wallet's (TEAL-1487).** No answer, or one that
-is not certain, holds nothing. README "Every engine checks once". A test's stand-in exchange must answer
+is not certain, holds nothing, and a refused write asks again. README "Every engine checks that". A test's stand-in exchange must answer
 `userRole` (`{"role":"missing"}` is neutral): one that panics on it in a spawned task leaves the test waiting forever.
 
 **Never fill in the other half of a leverage or margin change from the store (TEAL-1470).** HL's action carries

@@ -1,9 +1,25 @@
-//! Checks once, in the background, that the signer belongs to the saved main wallet. Only a certain
-//! no holds the account's writes.
+//! Checks in the background that the signer belongs to the saved main wallet. Only a certain no holds
+//! the account's writes, and a write it refuses has it asked again.
 use super::*;
 use crate::account::{Account, Request, backoff_ms};
+use safe_cex_engine::{Level, log::code};
 
 const TRIES: u32 = 4;
+/// A refused write asks again at most this often.
+const ASK_AGAIN_MS: f64 = 10_000.;
+/// Orders sent before the answer that are named one by one, each coin and side once.
+const MOST_NAMED: usize = 20;
+
+fn sent_before_check(symbol: &str, side: OrderSide) -> String {
+    let side = if side == OrderSide::Buy {
+        "buy"
+    } else {
+        "sell"
+    };
+    format!(
+        "Your {symbol} {side} order was sent before the check of your API wallet finished. It may still be open or filled on the account that wallet belongs to. Check your orders and positions there."
+    )
+}
 
 #[derive(Default)]
 pub(crate) enum Owner {
@@ -13,10 +29,8 @@ pub(crate) enum Owner {
     Retry(TimerId),
     /// They are the same, or no answer proves that they differ.
     Settled,
-    /// This signer does not belong to the main wallet.
-    Other {
-        signer: String,
-    },
+    /// The signer does not belong to the main wallet.
+    Other,
 }
 
 fn is_address(text: &str) -> bool {
@@ -38,6 +52,8 @@ fn owner_of(raw: &str, signer: &str) -> Option<String> {
 impl Account {
     fn owner_settled(&mut self) {
         self.owner = Owner::Settled;
+        self.owner_again = false;
+        self.sent_unchecked = Vec::new();
     }
 }
 
@@ -52,9 +68,11 @@ impl Hyperliquid {
         Some((self.sealed_agent()?, wallet)).filter(|(_, wallet)| is_address(wallet))
     }
     pub(crate) fn check_owner(&mut self, cx: &mut Cx<'_, Pending>) {
-        if !matches!(self.account.owner, Owner::Unchecked) {
-            return;
+        if matches!(self.account.owner, Owner::Unchecked) {
+            self.ask_owner(cx);
         }
+    }
+    fn ask_owner(&mut self, cx: &mut Cx<'_, Pending>) {
         let Some((signer, wallet)) = self.signer_and_wallet() else {
             return;
         };
@@ -62,9 +80,23 @@ impl Hyperliquid {
             self.account.owner_settled();
             return;
         }
+        if !self.account.owner_again {
+            self.account.owner = Owner::Asking;
+        }
         self.account.owner_tries += 1;
-        self.account.owner = Owner::Asking;
+        self.account.owner_asked_at = cx.now;
         self.read_owner(cx, "userRole", &signer, Request::Owner);
+    }
+    /// The signer's owner can change on the exchange, so a write that is refused for it has it asked
+    /// again. That write is over; the next one goes by the new answer.
+    pub(crate) fn recheck_owner(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.signer_is_foreign()
+            && !self.account.owner_again
+            && cx.now >= self.account.owner_asked_at + ASK_AGAIN_MS
+        {
+            self.account.owner_again = true;
+            self.ask_owner(cx);
+        }
     }
     fn read_owner(&mut self, cx: &mut Cx<'_, Pending>, kind: &str, user: &str, request: Request) {
         #[derive(Serialize)]
@@ -88,16 +120,50 @@ impl Hyperliquid {
         }
     }
     pub(crate) fn shared_wallet_answered(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
-        let (Some((signer, _)), "null") = (self.signer_and_wallet(), raw.trim()) else {
+        if raw.trim() != "null" {
             return self.account.owner_settled();
-        };
-        self.account.owner = Owner::Other { signer };
-        self.report_setup_problem(cx);
+        }
+        self.account.owner = Owner::Other;
+        // The refusal that asked again has said it.
+        if std::mem::take(&mut self.account.owner_again) {
+            return;
+        }
+        // A page beside the engine that reads the account says it too: its host shows one text once.
+        self.account.setup_problem_told = true;
+        cx.notice(Level::Error, code::CONFIG_INVALID, WRONG_MAIN_WALLET);
+        for (symbol, side) in std::mem::take(&mut self.account.sent_unchecked) {
+            cx.notice(
+                Level::Error,
+                code::ORDER_SENT_UNCHECKED,
+                sent_before_check(&symbol, side),
+            );
+        }
+    }
+    /// Remembers an order that leaves before the answer, so that it can be named afterwards.
+    pub(crate) fn note_unchecked_order(&mut self, order: &Order) {
+        let open = matches!(
+            self.account.owner,
+            Owner::Unchecked | Owner::Asking | Owner::Retry(_)
+        );
+        // A leg goes with its entry, which is named.
+        if !open || order.parent_id.is_some() || self.signer_and_wallet().is_none() {
+            return;
+        }
+        let sent = (order.symbol.clone(), order.side);
+        let noted = &mut self.account.sent_unchecked;
+        if noted.len() < MOST_NAMED && !noted.contains(&sent) {
+            noted.push(sent);
+        }
     }
     pub(crate) fn owner_failed(&mut self, cx: &mut Cx<'_, Pending>) {
+        // Without an answer the last one stands, and the next refused write asks again.
+        if std::mem::take(&mut self.account.owner_again) {
+            return;
+        }
         self.account.owner = if self.account.owner_tries < TRIES {
             Owner::Retry(cx.set_timer(backoff_ms(self.account.owner_tries)))
         } else {
+            self.account.sent_unchecked = Vec::new();
             Owner::Settled
         };
     }
@@ -107,9 +173,8 @@ impl Hyperliquid {
             self.check_owner(cx);
         }
     }
-    /// A signer that was replaced since is not the one that was asked about.
+    /// Another signer or main wallet comes with another engine, so the answer stays this one's.
     pub(crate) fn signer_is_foreign(&self) -> bool {
-        matches!(&self.account.owner, Owner::Other { signer }
-            if self.signer_and_wallet().is_some_and(|(own, _)| own == *signer))
+        matches!(self.account.owner, Owner::Other)
     }
 }

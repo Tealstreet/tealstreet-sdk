@@ -385,7 +385,12 @@ pub struct Account {
     role_retry: Option<TimerId>,
     /// Whether the signer belongs to the main wallet (`account_owner.rs`).
     pub(crate) owner: crate::account_owner::Owner,
+    pub(crate) owner_asked_at: f64,
+    /// A refused write had it asked about again.
+    pub(crate) owner_again: bool,
     pub(crate) owner_tries: u32,
+    /// Orders sent before that was known, by coin and side.
+    pub(crate) sent_unchecked: Vec<(String, OrderSide)>,
     role_attempts: u32,
     mode_retry: Option<TimerId>,
     mode_attempts: u32,
@@ -639,9 +644,11 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
-            // Once an account: these fit in the 200 of Hyperliquid's 1,200 a minute that this budget
-            // never hands out, so they take nothing from the reads an order waits on.
-            Request::Owner | Request::OwnerShared => 0,
+            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // hands out, so they take nothing from the reads an order waits on.
+            Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
+            Request::Owner => 60,
+            Request::OwnerShared => 20,
             Request::Role
             | Request::AmendRole { .. }
             | Request::ChangeRole { .. }

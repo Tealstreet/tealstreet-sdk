@@ -113,6 +113,7 @@ impl Hyperliquid {
         }
         if let Some(error) = self.setup_refusal() {
             cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            self.recheck_owner(cx);
             return;
         }
         let selected = self.credentials.select(CredentialRole::Mutation);

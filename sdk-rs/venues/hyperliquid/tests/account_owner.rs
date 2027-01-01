@@ -1,8 +1,8 @@
 //! The signer's owner is compared once with the saved main wallet. Every answer
 //! here has the shape Hyperliquid gave for a real account of that kind (2026-12-31).
 mod support;
-use safe_cex_engine::log::code::CONFIG_INVALID;
-use safe_cex_engine::{Action, Engine, Event, Notice, Outcome, TimerId};
+use safe_cex_engine::log::code::{CONFIG_INVALID, ORDER_SENT_UNCHECKED};
+use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Outcome, TimerId};
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options, WRONG_MAIN_WALLET};
 use support::{META, STATE, TEST_SECRET, kind, prepared_now, reply};
 
@@ -38,6 +38,7 @@ struct Rig {
     /// The account reads, as `type user`.
     asked: Vec<String>,
     writes: usize,
+    sent: Option<HttpRequest>,
     problems: Vec<String>,
     failures: Vec<(String, Option<Outcome>)>,
     timers: Vec<(TimerId, f64)>,
@@ -69,6 +70,7 @@ impl Rig {
             shared: (shared.0, shared.1.to_owned()),
             asked: vec![],
             writes: 0,
+            sent: None,
             problems: vec![],
             failures: vec![],
             timers: vec![],
@@ -81,13 +83,18 @@ impl Rig {
         for _ in 0..40 {
             for action in prepared_now(&mut self.engine) {
                 match action {
-                    Action::Notice(Notice::Event(event)) if event.code == CONFIG_INVALID => {
+                    Action::Notice(Notice::Event(event))
+                        if [CONFIG_INVALID, ORDER_SENT_UNCHECKED].contains(&event.code) =>
+                    {
                         self.problems.push(event.message.to_string());
                     }
                     Action::Notice(Notice::CommandFailed { error, .. }) => {
                         (self.failures).push((error.message.clone(), error.outcome));
                     }
-                    Action::Http(request) if request.url.ends_with("/exchange") => self.writes += 1,
+                    Action::Http(request) if request.url.ends_with("/exchange") => {
+                        self.writes += 1;
+                        self.sent = Some(request);
+                    }
                     Action::Http(request) => {
                         let read = kind(&request);
                         let user = serde_json::from_str::<serde_json::Value>(
@@ -177,9 +184,8 @@ fn a_signer_of_another_main_wallet_sends_nothing() {
                 format!("userToMultiSigSigners {MAIN}")
             ]
         );
-        // The engine that reads the account tells it while loading; a page's own engine does not.
-        let told: &[&str] = if page { &[] } else { &[WRONG_MAIN_WALLET] };
-        assert_eq!(rig.problems, told, "page {page}");
+        // A page's own engine tells it too: the one beside it may not.
+        assert_eq!(rig.problems, [WRONG_MAIN_WALLET], "page {page}");
         for write in WRITES {
             // This page was given no orders, so it has none to change or cancel.
             if page && write.contains(r#""11""#) {
@@ -304,7 +310,7 @@ fn no_answer_holds_nothing_and_is_asked_for_again() {
         rig.role = ok(agent_of(OTHER));
         rig.shared = ok(NOT_SHARED);
         rig.until(30_000.);
-        assert_eq!(rig.problems, [WRONG_MAIN_WALLET]);
+        assert_eq!(rig.problems[0], WRONG_MAIN_WALLET);
         assert!(!rig.sends(), "an answer that came later counts");
     }
     // It gives up quietly after a few tries.
@@ -317,4 +323,83 @@ fn no_answer_holds_nothing_and_is_asked_for_again() {
     rig.until(600_000.);
     assert_eq!(rig.asked.len(), 4);
     assert!(rig.sends() && rig.problems.is_empty());
+}
+
+fn sent_before(symbol: &str, side: &str) -> String {
+    format!(
+        "Your {symbol} {side} order was sent before the check of your API wallet finished. It may still be open or filled on the account that wallet belongs to. Check your orders and positions there."
+    )
+}
+
+/// An engine whose first question failed, so that it trades until the answer comes with the next.
+fn unanswered(page: bool) -> Rig {
+    let role = (500, String::new());
+    let mut rig = Rig::new(options(MAIN, None), role, (200, NOT_SHARED), page);
+    rig.role = ok(agent_of(OTHER));
+    rig
+}
+
+#[test]
+fn an_order_sent_before_the_answer_is_named() {
+    for page in [false, true] {
+        let mut rig = unanswered(page);
+        assert!(rig.sends());
+        rig.until(30_000.);
+        let told = [WRONG_MAIN_WALLET.to_owned(), sent_before("BTC-PERP", "buy")];
+        assert_eq!(rig.problems, told, "page {page}");
+    }
+    // Nothing is said where the signer is the main wallet's, or no order went out.
+    let mut own = unanswered(false);
+    own.role = ok(agent_of(MAIN));
+    assert!(own.sends());
+    own.until(30_000.);
+    assert!(own.problems.is_empty());
+    let mut idle = unanswered(false);
+    idle.until(30_000.);
+    assert_eq!(idle.problems, [WRONG_MAIN_WALLET]);
+}
+
+#[test]
+fn a_write_queued_before_the_answer_is_refused_by_it() {
+    let mut rig = unanswered(false);
+    rig.command(WRITES[0]);
+    // The first is on its way, so this one waits for its turn.
+    rig.command(WRITES[3]);
+    assert_eq!((rig.writes, rig.failures.len()), (1, 0));
+    rig.until(5_000.);
+    assert_eq!(rig.problems.len(), 2, "answered: {:?}", rig.problems);
+    assert!(rig.failures.is_empty(), "{:?}", rig.failures);
+    let sent = rig.sent.take().unwrap();
+    let resting = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":77}}]}}}"#;
+    reply(&mut rig.engine, &sent, 200, resting);
+    rig.run();
+    let refused = (WRONG_MAIN_WALLET.to_owned(), Some(Outcome::NotSent));
+    assert_eq!(rig.failures, [refused]);
+    assert_eq!(rig.writes, 1);
+}
+
+/// What the trader changes on the exchange counts without a reload.
+#[test]
+fn a_refused_write_asks_again_and_trading_resumes() {
+    for page in [false, true] {
+        let role = ok(agent_of(OTHER));
+        let mut rig = Rig::new(options(MAIN, None), role, (200, NOT_SHARED), page);
+        assert!(!rig.sends());
+        assert_eq!(rig.asked.len(), 2, "not again within ten seconds");
+        rig.until(12_000.);
+        assert!(!rig.sends() && !rig.sends());
+        assert_eq!(rig.asked.len(), 4, "one question for both writes");
+        // No answer changes nothing.
+        rig.role = (500, String::new());
+        rig.until(30_000.);
+        assert!(!rig.sends() && !rig.sends());
+        assert_eq!(rig.asked.len(), 5);
+        rig.role = ok(agent_of(MAIN));
+        rig.until(50_000.);
+        assert!(!rig.sends(), "refused, and asks");
+        assert_eq!(rig.writes, 0, "nothing is sent again by itself");
+        assert!(rig.sends());
+        assert_eq!(rig.problems, [WRONG_MAIN_WALLET], "told once");
+        assert_eq!(rig.asked.len(), 6);
+    }
 }
