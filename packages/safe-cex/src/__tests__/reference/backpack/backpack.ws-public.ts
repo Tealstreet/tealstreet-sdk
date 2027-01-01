@@ -6,7 +6,7 @@ import { jsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { FrameStore } from '../../../store/frameStore';
 import { Candle, LogSeverity, OHLCVOptions, OrderBook, Ticker } from '../../../types';
-import { calcOrderBookTotal } from '../../../utils/orderbook';
+import { calcOrderBookTotal, sortOrderBook } from '../../../utils/orderbook';
 import { updateOrderBook } from '../../../utils/updateOrderBook';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { BackpackExchange } from './backpack.exchange';
@@ -537,6 +537,9 @@ export class BackpackPublicWebSocket extends BaseWebSocket<BackpackExchange> {
           amount: parseFloat(amount),
           total: 0,
         }));
+
+        // Backpack answers both sides in ascending price (TEAL-1566).
+        sortOrderBook(orderBook);
 
         // Get lastUpdateId from snapshot (if available)
         const lastUpdateId = Number(data.lastUpdateId) || 0;
