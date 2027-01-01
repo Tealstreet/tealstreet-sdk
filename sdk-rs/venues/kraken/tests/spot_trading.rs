@@ -2409,5 +2409,6 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
     let (mut e, _, _) = ready(false);
-    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |_| None).is_not_done_unasked();
+    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |_| None)
+        .asks_the_exchange("/OpenOrders");
 }

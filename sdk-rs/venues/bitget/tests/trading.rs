@@ -2975,12 +2975,14 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
 #[test]
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
-    for (mut h, name) in [(Harness::classic(), "classic"), (uta(), "unified")] {
+    for (mut h, needle) in [
+        (Harness::classic(), "orders-plan-pending"),
+        (uta(), "unfilled-strategy-orders"),
+    ] {
         let run = cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSDT", |r| {
             let sweep = r.url.ends_with("/cancel-symbol-order");
-            sweep.then_some(r#"{"code":"00000","data":{"list":[]}}"#)
+            sweep.then(|| r#"{"code":"00000","data":{"list":[]}}"#.to_owned())
         });
-        println!("{name}");
-        run.is_not_done_unasked();
+        run.asks_the_exchange(needle);
     }
 }

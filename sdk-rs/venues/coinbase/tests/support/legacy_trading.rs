@@ -3675,5 +3675,6 @@ fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
     let mut s = Session::new("DEFAULT", true).ready();
-    cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |_| None).is_not_done_unasked();
+    cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |_| None)
+        .asks_the_exchange("orders/historical/batch");
 }

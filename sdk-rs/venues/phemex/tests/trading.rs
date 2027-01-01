@@ -6044,6 +6044,8 @@ fn a_stop_resized_to_a_tiny_or_negative_size_is_refused_before_its_cancel() {
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
     let (mut e, socket) = authenticated("OneWay");
-    ws_orders(&mut e, socket, vec![]);
-    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |_| None).is_not_done_unasked();
+    let text = r#"{"type":"snapshot","orders_p":[]}"#;
+    e.handle(1000., Event::WsMessage { socket, text });
+    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |_| None)
+        .asks_the_exchange("/g-orders/all");
 }

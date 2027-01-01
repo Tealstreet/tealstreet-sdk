@@ -838,5 +838,6 @@ fn a_cancel_all_cancels_what_an_ended_order_id_does_not_cover() {
 fn a_cancel_all_asks_the_exchange_what_is_open() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
     let (mut e, _) = ready("disabled");
-    cancel_all_with_an_empty_list(&mut e, 2000., "BTC-PERP", |_| None).is_not_done_unasked();
+    cancel_all_with_an_empty_list(&mut e, 2000., "BTC-PERP", |_| None)
+        .asks_the_exchange("rontendOpenOrders");
 }

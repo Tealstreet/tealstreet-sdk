@@ -5418,7 +5418,7 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     let mut h = private();
     cancel_all_with_an_empty_list(&mut h.e, h.now, "BTC-USD-PERP", |r| {
         let sweep = r.method == Method::Delete;
-        sweep.then_some(r#"{"message":"cancel requests queued"}"#)
+        sweep.then(|| r#"{"message":"cancel requests queued"}"#.to_owned())
     })
-    .is_not_done_unasked();
+    .asks_the_exchange("Get https://api.prod.paradex.trade/v1/orders");
 }
