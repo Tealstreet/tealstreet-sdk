@@ -520,6 +520,14 @@ its own (TEAL-1517, `safe_cex_native::stream_addresses`).
 - **`GET /health`, `hyperliquidStreams`:** `accounts` streaming now, `perProxy` in the order of the setting, `free`
   (null without proxies) and `refusals` since the start. Ten accounts on one address log a warning.
 
+To switch it on, one box at a time:
+
+1. Roll the proxies' port and allow only the boxes to reach it.
+2. Check both hosts through the port, perps and spot, on every proxy in the box's list. Run this on that box:
+   `python3 check-hyperliquid-stream-proxies.py <the setting's value>` (`scripts/`). It needs no account, changes
+   nothing, and ends with an error if any proxy fails.
+3. Set `TEALSTREET_HYPERLIQUID_STREAM_PROXIES` on that box and restart it. `/health` must show one entry per proxy.
+
 ### Open addresses of partner sessions
 
 A reply to a heartbeat naming one user may also carry `openAddresses`: 1 to 8 lowercase

@@ -3538,9 +3538,7 @@ impl Registry {
             && matches!(venue.as_str(), "hyperliquid" | "hyperliquidspot")
             && init.testnet != Some(true))
         .then(|| {
-            let named = [init.vault.as_deref(), init.application_id.as_deref()];
-            let account = (named.into_iter().flatten()).find(|address| !address.is_empty());
-            let account = identity::prefixed(account.unwrap_or(&init.key));
+            let account = identity::hyperliquid_stream_account(init);
             (self.hyperliquid_streams.clone(), account)
         });
         let placed = self.threads.place(move |placement| {
