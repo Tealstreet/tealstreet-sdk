@@ -202,6 +202,25 @@ fn a_cancel_of_one_side_says_so_and_sends_nothing() {
     }
 }
 
+/// "Cancel anyway" ends every pair, so each other side is named, and that nothing was cancelled.
+#[test]
+fn a_cancel_of_one_side_of_two_orders_names_both_others() {
+    let (mut e, private) = pair();
+    let second = stop_order(50000., 70000., 1, 0).replace(r#""id":9"#, r#""id":8"#);
+    push(&mut e, private, "stop.order", &second);
+    cancel(&mut e, 1, &[TP, "8__take_profit"]);
+    assert_eq!(
+        refused(&mut e).message,
+        "None of these 2 orders was cancelled. MEXC keeps some of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, your BTCUSDT stop loss at 50000, and cancelling one cancels both. Select those too, or use Cancel all"
+    );
+    cancel(&mut e, 2, &[TP, "8__take_profit", "8__stop_loss"]);
+    assert_eq!(
+        refused(&mut e).message,
+        "None of these 3 orders was cancelled. MEXC keeps one of them in one order with another that you did not select: your BTCUSDT stop loss at 55000, and cancelling one cancels both. Select those too, or use Cancel all"
+    );
+    shows_both(&e);
+}
+
 #[test]
 fn a_cancel_of_both_is_one_request_for_the_one_order() {
     let (mut e, _) = pair();

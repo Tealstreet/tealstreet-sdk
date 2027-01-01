@@ -144,21 +144,45 @@ impl MexcFutures {
         rows
     }
 
-    /// Why a cancel that names one side of an order but not the other is not sent.
+    /// Why a cancel that names one side of an order but not the other is not sent. It names every
+    /// side left out: "cancel anyway" then ends all of them.
     pub(crate) fn other_side_kept(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Option<String> {
-        ids.iter().filter(|id| is_side(id)).find_map(|id| {
-            let other = (rows_of(id).iter().filter(|row| !ids.contains(row)))
-                .filter_map(|row| cx.store.order(row))
-                .find(|row| is_side(&row.id) && row.status == OrderStatus::Open)?;
-            let name = if other.kind == OrderType::TakeProfit {
+        let others: Vec<&Order> = (ids.iter().filter(|id| is_side(id)))
+            .filter_map(|id| {
+                (rows_of(id).iter().filter(|row| !ids.contains(row)))
+                    .filter_map(|row| cx.store.order(row))
+                    .find(|row| is_side(&row.id) && row.status == OrderStatus::Open)
+            })
+            .collect();
+        let name = |order: &Order| {
+            let leg = if order.kind == OrderType::TakeProfit {
                 "take profit"
             } else {
                 "stop loss"
             };
-            Some(format!(
-                "This order was not cancelled. MEXC keeps it in one order with your {name} at {}, {CANCEL_LINKED} both. To cancel both, cancel them together or use Cancel all",
-                num::format(other.price)
-            ))
+            format!("{leg} at {}", num::format(order.price))
+        };
+        Some(match others.as_slice() {
+            [] => return None,
+            [other] if ids.len() == 1 => format!(
+                "This order was not cancelled. MEXC keeps it in one order with your {}, {CANCEL_LINKED} both. To cancel both, cancel them together or use Cancel all",
+                name(other)
+            ),
+            others => {
+                let names: Vec<_> = (others.iter())
+                    .map(|other| format!("your {} {}", other.symbol, name(other)))
+                    .collect();
+                format!(
+                    "None of these {} orders was cancelled. MEXC keeps {} in one order with another that you did not select: {}, {CANCEL_LINKED} both. Select those too, or use Cancel all",
+                    ids.len(),
+                    if others.len() == 1 {
+                        "one of them"
+                    } else {
+                        "some of them"
+                    },
+                    names.join(", ")
+                )
+            }
         })
     }
 }
