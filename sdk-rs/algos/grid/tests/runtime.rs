@@ -4,7 +4,7 @@
 
 mod support;
 
-use safe_cex_algo_grid::factory::ended::{EndedGrid, EndedStop};
+use safe_cex_algo_grid::factory::ended::{ENDED_WAITING_MAX, EndedGrid, EndedStop};
 use safe_cex_algo_grid::{
     GridParams, GridSide, ORDERS_PER_LEVEL, SHARED_STOPS, StopReason, UNPACKED_MAX, pack, unpack,
 };
@@ -6763,6 +6763,46 @@ async fn a_grid_that_a_device_says_was_stopped_is_reported() {
             .unwrap();
         assert_eq!(completed(&grid), before + 2);
         assert!(grid.factory.ended_reports().is_empty());
+    })
+    .await;
+}
+
+/// What the router hasn't taken waits when the user gets another owner, as they may come back, but
+/// never more than the router itself would keep, and a grid with an open stop goes last.
+#[tokio::test(start_paused = true)]
+async fn undelivered_ends_wait_for_the_account_to_come_back_within_a_limit() {
+    run(async {
+        let (grid, _) = with_a_nameless_stop().await;
+        grid.factory.use_ended_list();
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(20_000).await;
+        let kept = json!(grid.factory.active_grids());
+        let symbol = kept[0]["symbol"].clone();
+        let grid = moved_with_list(grid);
+        grid.factory.ended_list(vec![], 0.0);
+        let stopped = |rows: serde_json::Value| {
+            grid.factory
+                .handle("grid:state", &rows.to_string(), &grid.cx)
+                .unwrap()
+        };
+        stopped(kept);
+        let ids = || -> Vec<String> {
+            let reports = grid.factory.ended_reports();
+            reports.into_iter().map(|grid| grid.id).collect()
+        };
+        for n in 0..ENDED_WAITING_MAX + 5 {
+            stopped(json!([{"id": format!("x{n}"), "symbol": symbol, "status": "stopped", "saved": null}]));
+        }
+        let waiting = ids();
+        assert_eq!(waiting.len(), ENDED_WAITING_MAX);
+        assert_eq!(waiting[..2], ["g", "x6"], "the oldest without a stop went");
+        assert_eq!(waiting.last().unwrap(), "x1004");
+        // The next owner follows up what the router has. The rest is known only here.
+        let taken = grid.factory.ended_reports()[..2].to_vec();
+        grid.factory.ended_stored(&taken);
+        grid.factory.let_go_of_ended();
+        assert_eq!(ids(), waiting[2..]);
     })
     .await;
 }

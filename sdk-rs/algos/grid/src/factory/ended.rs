@@ -18,6 +18,9 @@ use crate::pack::pack;
 const CLOCKS_APART_MS: f64 = 4.0 * 60_000.0;
 /// The most copies that wait for the list. A client sends one for each grid.
 const HELD_MAX: usize = 100;
+/// The most ended grids kept for the router, which keeps as many for a user. Otherwise they would
+/// pile up if the router never took them.
+pub const ENDED_WAITING_MAX: usize = 1_000;
 pub(super) const STILL_CHECKING: &str =
     "We’re still checking which of your grids have ended. Try again in a moment.";
 
@@ -125,9 +128,11 @@ impl GridFactory {
         }
     }
 
-    /// Another server has the account, so these reports can never be taken.
-    pub fn drop_ended_reports(&self) {
-        self.0.records.borrow_mut().clear();
+    /// The router says that this server no longer has the account. What it already stored is the
+    /// next owner's to follow up. The rest waits here, in case the account comes back: no other
+    /// server knows of it. The router never opens a settled stop again, so a late report is safe.
+    pub fn let_go_of_ended(&self) {
+        self.0.records.borrow_mut().retain(|record| !record.stored);
     }
 
     /// Another server may have had the account since the list was read, so it is asked for again.
@@ -218,7 +223,7 @@ impl Inner {
         let now = self.cx.now_ms();
         for grid in ended {
             let state = states.iter().find(|state| state["id"] == grid.id.as_str());
-            self.records.borrow_mut().push(Record {
+            self.keep(Record {
                 grid: EndedGrid {
                     id: grid.id.clone(),
                     ended_at: grid.ended_at(now),
@@ -236,14 +241,14 @@ impl Inner {
     /// Another device says that the trader stopped this grid, which no router knows yet. Its copy
     /// has the stops that were missing.
     pub(super) fn record_stopped(&self, row: &Restore) {
-        let mut records = self.records.borrow_mut();
-        if !valid_id(&row.id) || records.iter().any(|record| record.grid.id == row.id) {
+        let here = |record: &Record| record.grid.id == row.id;
+        if !valid_id(&row.id) || self.records.borrow().iter().any(here) {
             return;
         }
         let now = self.cx.now_ms();
         let saved = row.saved.as_ref();
         let at = saved.map_or(now, |saved| self.copy_time(saved).max(now));
-        records.push(Record {
+        self.keep(Record {
             grid: EndedGrid {
                 id: row.id.clone(),
                 ended_at: at.ceil() as u64,
@@ -253,6 +258,19 @@ impl Inner {
             state: Some(json!({"id": row.id, "symbol": row.symbol, "status": "stopped", "reason": StopReason::User, "saved": saved.map(|saved| pack(&json!(saved)))})),
         });
         self.reports.notify_one();
+    }
+
+    /// Keeps one more for the router. Over the limit the oldest without an open stop goes, as in the
+    /// router's own list, and only then the oldest of all.
+    fn keep(&self, record: Record) {
+        let mut records = self.records.borrow_mut();
+        if records.len() >= ENDED_WAITING_MAX {
+            let open = |record: &Record| record.grid.stops.iter().any(EndedStop::is_open);
+            let oldest = (0..records.len())
+                .min_by_key(|&at| (open(&records[at]), records[at].grid.ended_at));
+            records.remove(oldest.expect("it is full"));
+        }
+        records.push(record);
     }
 
     /// The states of ended grids that the router hasn't stored yet.

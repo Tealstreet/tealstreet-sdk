@@ -323,7 +323,7 @@ impl Keeper {
                 Ok(()) => wait = FIRST_WAIT,
                 Err(failed @ Failed::Superseded) => {
                     over.failed(epoch, &failed);
-                    self.factory.drop_ended_reports();
+                    self.factory.let_go_of_ended();
                 }
                 Err(Failed::Again) => {
                     if wait == MAX_WAIT {
