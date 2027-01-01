@@ -2412,3 +2412,16 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |_| None)
         .asks_the_exchange("/OpenOrders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _, _) = ready(false);
+    cancel_all_with_an_empty_list(&mut e, NOW, "XBT/USD", |r| {
+        r.url
+            .contains("/OpenOrders")
+            .then(|| r#"{"error":[],"result":{"open":{}}}"#.to_owned())
+    })
+    .is_done_within(20.);
+}

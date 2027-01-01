@@ -6049,3 +6049,18 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |_| None)
         .asks_the_exchange("/g-orders/all");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, socket) = authenticated("OneWay");
+    let text = r#"{"type":"snapshot","orders_p":[]}"#;
+    e.handle(1000., Event::WsMessage { socket, text });
+    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |r| {
+        r.url
+            .contains("/g-orders/all")
+            .then(|| r#"{"code":0,"msg":"","data":0}"#.to_owned())
+    })
+    .is_done_within(20.);
+}

@@ -14222,8 +14222,8 @@ mod streaming_tests {
         lists(&mut engine, early[0], &[]);
         assert!(asked(&mut engine).1.is_empty());
         engine.handle(timer.1, Event::TimerFired { timer: timer.0 });
-        let text = crate::error::UNLISTED_AFTER_CANCEL_ALL.to_owned();
-        assert_eq!(asked(&mut engine).1, [(5, text)]);
+        let text = "1 A order was cancelled, but the exchange didn’t confirm that none is left, so others may still be open. Check your open orders.";
+        assert_eq!(asked(&mut engine).1, [(5, text.to_owned())]);
         assert_eq!(engine.unconfirmed_orders().unwrap(), [("A".into(), None)]);
     }
 
@@ -14258,7 +14258,8 @@ mod streaming_tests {
             answer(&mut engine, 5, "ok");
         }
         let (reads, ends) = asked(&mut engine);
-        assert!(reads.is_empty() && ends[0].1 == crate::error::UNLISTED_AFTER_CANCEL_ALL);
+        let text = crate::error::unlisted_after_cancel_all("A", 3);
+        assert!(reads.is_empty() && ends == [(5, text)]);
     }
 
     /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left

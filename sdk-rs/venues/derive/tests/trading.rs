@@ -1496,3 +1496,23 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     })
     .asks_the_exchange("get_trigger_orders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    cancel_all_with_an_empty_list(&mut h.e, NOW, "ETHUSDC", |r| {
+        let body = if r.url.ends_with("/private/cancel_by_instrument") {
+            r#"{"result":0}"#
+        } else if r.url.ends_with("/private/get_trigger_orders") {
+            r#"{"result":{"subaccount_id":9,"orders":[]}}"#
+        } else if r.url.ends_with("/private/get_subaccount") {
+            r#"{"result":{"subaccount_id":9,"subaccount_value":"10000","initial_margin":"8000","positions":[],"open_orders":[]}}"#
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .is_done_within(20.);
+}

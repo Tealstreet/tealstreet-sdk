@@ -1551,3 +1551,21 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     })
     .asks_the_exchange("rontendOpenOrders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut e = engine();
+    e.store_mut().set_orders(vec![]);
+    let symbol = e.store().markets()[0].symbol.clone();
+    cancel_all_with_an_empty_list(&mut e, NOW, &symbol, |r| {
+        let body: Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        match body["type"].as_str()? {
+            "approvedAgents" => Some(signer::approval(&body)),
+            "frontendOpenOrders" => Some(r#"{"success":true,"code":0,"data":[]}"#.to_owned()),
+            _ => None,
+        }
+    })
+    .is_done_within(20.);
+}

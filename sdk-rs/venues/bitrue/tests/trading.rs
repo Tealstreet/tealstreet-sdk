@@ -1740,3 +1740,16 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut h.e, h.now, "E-BTC-USDT", |_| None)
         .asks_the_exchange("openOrders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "E-BTC-USDT", |r| {
+        r.url
+            .contains("openOrders")
+            .then(|| r#"{"code":"0","data":[]}"#.to_owned())
+    })
+    .is_done_within(20.);
+}

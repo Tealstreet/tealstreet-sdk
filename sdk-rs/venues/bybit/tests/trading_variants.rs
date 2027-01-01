@@ -8922,3 +8922,21 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSDT", |_| None)
         .asks_the_exchange("/v5/order/realtime");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = ready(Variant::Hyrotrader);
+    cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSDT", |r| {
+        let body = if r.url.contains("/v5/account/wallet-balance") {
+            WALLET
+        } else if r.url.contains("/v5/order/realtime") || r.url.contains("/v5/position/list") {
+            EMPTY
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .is_done_within(20.);
+}

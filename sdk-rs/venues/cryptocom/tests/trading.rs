@@ -779,3 +779,17 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     })
     .asks_the_exchange("advanced/get-open-orders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.load();
+    cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
+        r.url
+            .contains("orders")
+            .then(|| r#"{"code":0,"result":{"data":[]}}"#.to_owned())
+    })
+    .is_done_within(20.);
+}

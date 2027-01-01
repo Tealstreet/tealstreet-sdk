@@ -325,6 +325,8 @@ struct Sweep {
     asked: Vec<String>,
     /// Those an answer to it, or to a cancel beside it, proved cancelled. None is asked for again.
     settled: Vec<String>,
+    /// Those of them that had filled before, so this did not cancel them.
+    filled: Vec<String>,
     /// Those such an answer left open: not asked for again either, but only a row ends them.
     doubted: Vec<String>,
     /// The IDs some of those had before an edit.
@@ -1207,7 +1209,7 @@ impl Splits {
             // Every order it knew is cancelled, but "done" would say nothing is left open.
             Ok(_) if unsure => Err(unconfirmed()),
             Ok(_) if own.look == Look::Missed => {
-                let text = crate::error::UNLISTED_AFTER_CANCEL_ALL;
+                let text = crate::error::unlisted_after_cancel_all(&own.symbol, own.cancelled());
                 let mut error = VenueError::new(text).outcome(Outcome::Unknown);
                 error.presents = true;
                 Err(error)
@@ -1410,6 +1412,7 @@ impl Sweep {
             reached: Vec::new(),
             asked: Vec::new(),
             settled: Vec::new(),
+            filled: Vec::new(),
             doubted: Vec::new(),
             were: Vec::new(),
             kept: Vec::new(),
@@ -1466,7 +1469,10 @@ impl Sweep {
                     self.begun = true;
                 }
                 // It filled before its cancel, so nothing of it is left.
-                Err(error) if filled_first(&error) => self.settled.push(id.clone()),
+                Err(error) if filled_first(&error) => {
+                    self.settled.push(id.clone());
+                    self.filled.push(id.clone());
+                }
                 // It says which orders it cancelled before it stopped, so the rest had no turn.
                 Err(_) if partway => {}
                 Err(error) if matches!(error.outcome, Some(Outcome::Unknown) | None) => {
@@ -1476,6 +1482,14 @@ impl Sweep {
                 Err(_) => {}
             }
         }
+    }
+
+    /// How many orders it cancelled. The stop and target shown for one order are part of it.
+    fn cancelled(&self) -> usize {
+        use crate::order_locks::native;
+        let ids = self.settled.iter().filter(|id| !self.filled.contains(id));
+        let ids: std::collections::HashSet<&str> = ids.map(|id| native(id)).collect();
+        ids.len()
     }
 
     /// The orders a symbol-wide request that went well has ended.

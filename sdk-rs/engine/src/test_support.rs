@@ -1277,9 +1277,30 @@ pub fn balances_are_read_again_after_a_reconnect<V: Venue>(
 pub struct CancelAllRun {
     pub asked: Vec<HttpRequest>,
     pub ended: Option<Result<String, crate::VenueError>>,
+    /// How long it took, the exchange answering each request after `ANSWER_MS`.
+    pub took_ms: f64,
 }
 
+/// How long an exchange takes to answer in these runs, unless none is measured.
+const ANSWER_MS: f64 = 100.;
+
 impl CancelAllRun {
+    /// It ended well after the exchange's list, and within `answers` answers one after another.
+    pub fn is_done_within(&self, answers: f64) {
+        let asked: Vec<_> = self.asked.iter().map(|r| r.url.as_str()).collect();
+        println!("cancel-all took {} ms: {asked:?}", self.took_ms);
+        assert!(
+            matches!(self.ended, Some(Ok(_))),
+            "{:?} after {asked:?}",
+            self.ended
+        );
+        assert!(
+            self.took_ms <= answers * ANSWER_MS,
+            "{} ms: {asked:?}",
+            self.took_ms
+        );
+    }
+
     /// It must ask the exchange: one of its requests names `asks` in its method and address or its body, either the
     /// list of open orders or a cancel of them all. Until one is answered it may not end well.
     pub fn asks_the_exchange(&self, asks: &str) {
@@ -1305,12 +1326,8 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
     const COMMAND: crate::CommandId = 90_001;
-    let known: Vec<String> = engine
-        .store()
-        .orders()
-        .iter()
-        .map(|o| o.id.clone())
-        .collect();
+    let known = engine.store().orders().iter().map(|o| o.id.clone());
+    let known: Vec<String> = known.collect();
     engine.store_mut().set_orders(Vec::new());
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     engine.store_mut().forget_lost_orders(&known);
@@ -1325,22 +1342,17 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     let mut run = CancelAllRun {
         asked: Vec::new(),
         ended: None,
+        took_ms: 0.,
     };
-    let (mut at, mut timers) = (now, Vec::new());
-    for _ in 0..200 {
-        let actions = prepared_actions(engine, at);
-        let idle = actions.is_empty();
-        for action in actions {
+    let mut at = now;
+    let mut timers = Vec::new();
+    let mut answers: Vec<(crate::RequestId, f64, String)> = Vec::new();
+    for _ in 0..400 {
+        for action in prepared_actions(engine, at) {
             match action {
                 Action::Http(request) => {
                     if let Some(body) = answer(&request) {
-                        let response = crate::Response {
-                            status: 200,
-                            headers: "",
-                            body: &body,
-                        };
-                        let request = request.id;
-                        engine.handle(at, Event::HttpResponse { request, response });
+                        answers.push((request.id, at + ANSWER_MS, body));
                     }
                     run.asked.push(request);
                 }
@@ -1359,16 +1371,29 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
                 _ => {}
             }
         }
+        run.took_ms = at - now;
         if run.ended.is_some() {
             break;
         }
-        if idle {
-            timers.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let Some((timer, due)) = timers.pop_if(|(_, due)| *due <= now + 3_000.) else {
-                break;
+        // The next thing to happen, an answer before a timer of the same time.
+        timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let timer = timers.last().map(|(_, due)| *due);
+        if let Some((_, due, _)) = answers.first()
+            && timer.is_none_or(|timer| *due <= timer)
+        {
+            let (request, due, body) = answers.remove(0);
+            at = at.max(due);
+            let response = crate::Response {
+                status: 200,
+                headers: "",
+                body: &body,
             };
+            engine.handle(at, Event::HttpResponse { request, response });
+        } else if let Some((timer, due)) = timers.pop_if(|(_, due)| *due <= now + 6_000.) {
             at = at.max(due);
             engine.handle(at, Event::TimerFired { timer });
+        } else {
+            break;
         }
     }
     run

@@ -935,7 +935,7 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   (`reconcile_uncertain`), cancels what that adds, stops included, and looks again. Only a list that adds
   nothing ends it as done. A closing order that only a later list shows may be new, so it stays
   (`KEPT_AFTER_CANCEL_ALL`). Without a whole list within 5 s, or when three lists in a row each showed another
-  order, it ends `unknown` (`UNLISTED_AFTER_CANCEL_ALL`).
+  order, it ends `unknown` (`unlisted_after_cancel_all`), naming the symbol and how many orders it did cancel.
 - **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
   could not prove (`unproven`, refused symbols) counts for it as well, and a venue whose list may have been
   cut short reports `orders_reconciled_cut`. A page engine has its source read and takes only a read

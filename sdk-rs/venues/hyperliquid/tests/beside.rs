@@ -841,3 +841,15 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut e, 2000., "BTC-PERP", |_| None)
         .asks_the_exchange("rontendOpenOrders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = ready("disabled");
+    cancel_all_with_an_empty_list(&mut e, 2000., "BTC-PERP", |r| {
+        let body = r.body.as_deref()?;
+        body.contains("rontendOpenOrders").then(|| "[]".to_owned())
+    })
+    .is_done_within(20.);
+}

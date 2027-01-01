@@ -5422,3 +5422,18 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     })
     .asks_the_exchange("Get https://api.prod.paradex.trade/v1/orders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = private();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "BTC-USD-PERP", |r| {
+        Some(match r.method {
+            Method::Delete => r#"{"message":"cancel requests queued"}"#.to_owned(),
+            _ if r.url.contains("/v1/orders") => r#"{"results":[]}"#.to_owned(),
+            _ => return None,
+        })
+    })
+    .is_done_within(20.);
+}

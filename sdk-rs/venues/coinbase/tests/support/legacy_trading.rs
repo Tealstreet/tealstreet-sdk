@@ -3678,3 +3678,16 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |_| None)
         .asks_the_exchange("orders/historical/batch");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut s = Session::new("DEFAULT", true).ready();
+    cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |r| {
+        r.url
+            .contains("orders/historical/batch")
+            .then(|| r#"{"orders":[],"has_next":false,"cursor":""}"#.to_owned())
+    })
+    .is_done_within(20.);
+}

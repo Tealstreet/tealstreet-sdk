@@ -2986,3 +2986,21 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
         run.asks_the_exchange(needle);
     }
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    for (mut h, list) in [
+        (Harness::classic(), r#"{"entrustedList":null,"endId":null}"#),
+        (uta(), r#"{"list":[],"cursor":null}"#),
+    ] {
+        let run = cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSDT", |r| {
+            let ours = r.url.contains("-pending")
+                || r.url.contains("unfilled-")
+                || r.url.ends_with("/cancel-symbol-order");
+            ours.then(|| format!(r#"{{"code":"00000","data":{list}}}"#))
+        });
+        run.is_done_within(20.);
+    }
+}

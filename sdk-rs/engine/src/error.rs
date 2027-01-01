@@ -29,9 +29,26 @@ pub const CANCEL_HELD: &str = "cancelling now would leave the filled part withou
 pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
 
-/// How a cancel-all ends that cancelled every order it knew while the exchange's own list, which may
-/// show others, could not be read whole.
-pub const UNLISTED_AFTER_CANCEL_ALL: &str = "The orders shown here were cancelled, but the exchange’s full order list couldn’t be read, so others may still be open. Check your open orders.";
+/// How a cancel-all on `symbol` (empty: every symbol) ends that `cancelled` all orders it knew of while
+/// the exchange's own list, which may show others, could not be read whole. It names both.
+pub fn unlisted_after_cancel_all(symbol: &str, cancelled: usize) -> String {
+    let on = match symbol {
+        "" => String::new(),
+        symbol => format!("{symbol} "),
+    };
+    let orders = match cancelled {
+        0 => {
+            return format!(
+                "The exchange didn’t confirm that no {on}order is left, so some may still be open. Check your open orders."
+            );
+        }
+        1 => "order was",
+        _ => "orders were",
+    };
+    format!(
+        "{cancelled} {on}{orders} cancelled, but the exchange didn’t confirm that none is left, so others may still be open. Check your open orders."
+    )
+}
 
 /// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
 /// one protects a position, so it stays.

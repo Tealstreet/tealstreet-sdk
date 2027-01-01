@@ -3448,3 +3448,23 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     })
     .asks_the_exchange("tpsl/get_pending_orders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = startup();
+    cancel_all_with_an_empty_list(&mut e, 1., "BTCUSDT", |r| {
+        let body = if r.url.ends_with("/cancel_all_orders") {
+            r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#
+        } else if r.url.contains("/tpsl/get_pending_orders") {
+            r#"{"code":0,"data":[]}"#
+        } else if r.url.contains("/get_pending_orders") {
+            r#"{"code":0,"data":{"orderList":[],"total":"0"}}"#
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .is_done_within(20.);
+}

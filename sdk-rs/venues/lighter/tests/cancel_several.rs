@@ -815,3 +815,16 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     cancel_all_with_an_empty_list(&mut e, NOW, "ETH", |_| None)
         .asks_the_exchange("accountActiveOrders");
 }
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = ready();
+    cancel_all_with_an_empty_list(&mut e, NOW, "ETH", |r| {
+        r.url
+            .contains("accountActiveOrders")
+            .then(|| r#"{"code":200,"orders":[]}"#.to_owned())
+    })
+    .is_done_within(20.);
+}
