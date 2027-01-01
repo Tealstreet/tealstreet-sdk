@@ -873,8 +873,12 @@ same command ID. The caller still hears one terminal, with every order's result 
   host that takes it back between two parts leaves the rest `notSent`.
 
 Only a venue that refuses with `notSent` before anything went out may turn it on: a part refused
-that way is tried again order by order. Binance, BingX, Bitget, BloFin, Bybit, Derive, Hyperliquid
-and OKX have it.
+that way is tried again order by order. Backpack, Binance, BingX, Bitget, Bitunix, BloFin, Bybit, Crypto.com,
+Derive, Hyperliquid, Kraken Spot, KuCoin Spot, MEXC, OKX, Orderly, Phemex, TxFlow and WOO have it.
+
+A venue that names several orders in one request keeps `cancel_split::CancelRows`: it notes what each answer says
+of each order and gives the failure a row for every one. TxFlow has one answer for a whole request, which
+on a refusal cancelled none, so there the refusal counts as unsent and the engine halves the request.
 
 ## A cancel beside other commands on the same orders (TEAL-1426)
 
@@ -932,7 +936,8 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
 - A cancel that waits asks for its host's send authority again when its turn comes.
 - Two changes to one order still exclude each other.
 
-Orderly, GRVT and Polymarket have neither feature: their cancel-all goes straight out. No venue builds
+GRVT and Polymarket have neither feature: their cancel-all goes straight out. Orderly runs its own
+(`Venue::runs_own_cancel_all`). No venue builds
 with `order-locks` alone; there a cancel-all still waits for placements, and reports nothing beside.
 
 ## Opening orders are never larger than entered (TEAL-1400)
