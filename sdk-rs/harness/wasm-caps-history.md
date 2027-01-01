@@ -7,16 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
-## 2027-01-01 — #5110 raises combined for linked Binance Spot orders
+## 2027-01-01 — combined is raised once for the fixes of one evening
 
-Every engine now knows which Spot orders Binance linked, and an edit or cancel of one of them says so (TEAL-1561). Master
-`c18bef1b` measures [25435181 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53154749560/job/164605229757), 12243 B under
-its cap; #5110 adds 25301 B. CI measured `9174e448` at the size below, 13058 B over. The cap is rule 17 on that: plus the
-131072 B reserve, rounded up to a KiB. Binance's own cap holds and stays.
+Several engine fixes merge today, and each adds a little to this module. Master `c18bef1b` left about 10 KB under the cap, so #5079,
+#5100 and #5110 are over it in CI for the same reason. This raises it once for all of them, ahead of their merges. CI measured
+#5079 (`79efdf0a`), the largest head so far, at the size below, 61720 B over: a cancel of a whole symbol now also reads the
+exchange's own order list (TEAL-1215). The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. #5089
+builds on #5079 and adds about 37 KB more, which the reserve holds. The family caps stay.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | [25460482](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53157120021/job/164610177385) | 25447424 | 25591808 |
+| combined | [25509144](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53157681121/job/164611301860) | 25447424 | 25640960 |
 
 ## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
 

@@ -88,7 +88,7 @@ fn parse(text: &str) -> InitPayload {
 }
 
 /// Venues whose private startup signs before any market data loads.
-const SIGNS_FIRST: [&str; 2] = ["hyperliquid", "paradex"];
+const SIGNS_FIRST: [&str; 3] = ["hyperliquid", "hyperliquidspot", "paradex"];
 
 /// Builds the account; for `SIGNS_FIRST` venues, also awaits the first sign-req.
 async fn build_private(init: &InitPayload) -> Result<(), String> {

@@ -14,6 +14,14 @@ old prices, for an edit and for a leg cancel alike. A leg cancel is refused befo
 listed entry has filled in part. A rest under `minTradeVolume` (above the size step on most markets) is not placed.
 A rest Bitunix refuses, or never confirms, ends with a message saying that symbol's order was cancelled.
 
+**A new order's first private message leaves out its stop loss price (live 2027-01-01, TEAL-1559).** It names the
+stop's type (`slStopType`) without `slPrice`; an order without a stop has neither. An edit that does not name a leg
+takes it off at Bitunix. So an entry only such a message listed has `legs_unread`: its legs are not known, which is
+not the same as none. An edit, or a cancel of one leg, first reads the entry from `get_pending_orders?orderId=` (right
+from the first read, about 150 ms) and is refused if that fails or still shows no price for a leg the message named.
+Never use `get_order_detail` for this: it answers without the legs even when the order has them. Our own placements
+are remembered by client ID (`AccountState::legs`), so they need no read.
+
 While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
 decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are
 known by order ID in memory only, and their mark is put on the listed row as its `client_order_id`. A cancel needs
@@ -40,6 +48,11 @@ sizes a leg it does not hold (a positive `tpQty` with a null `tpPrice`, or the S
 TEAL-960). Bitunix nulls that size on every sized TP/SL, even one sent with it or left by clearing a leg.
 A row with both legs priced at one size is either kind (an edit can give a sized TP/SL a second leg), so it is
 listed whole until something proves it sized; see [`README.md`](README.md#two-leg-tpsl-after-a-reload-teal-972).
+
+The REST pending TP/SL list names no side either; a push does, and it is the closing one. `closing_side` takes it
+from the position its `positionId` names, else from the push, and never guesses (TEAL-1509). A row whose position is
+not known yet keeps the list unproven and asks for the positions; one that a later, fully readable positions list
+leaves out too is left out with a warning, so it cannot hold the account's orders back.
 
 Never cancel a TP/SL order to drop one leg: edit it to name only the leg that stays, and prove it from the
 pending list; see [`README.md`](README.md#cancelling-one-leg-of-a-tpsl-teal-1104).
