@@ -85,7 +85,8 @@ enum Why {
     Changed,
     /// Found gone: what its own status proves, in the words of `gone_order` (TEAL-1262).
     Gone(String),
-    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), in the venue's words.
+    /// Kept by its venue so its filled part keeps a stop (`CANCEL_HELD`), or because a linked
+    /// order would end too (`CANCEL_LINKED`), in the venue's words.
     Held(String),
     /// Not in the open orders list, which is complete or still loading.
     Missing {
@@ -704,6 +705,7 @@ impl Splits {
 
     /// Takes a cancel by ID over where it goes out in parts, or where another command has one
     /// of its orders.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         &mut self,
         command: &Command,
@@ -712,11 +714,13 @@ impl Splits {
         busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
+        has_entry: impl Fn(&Order) -> bool,
     ) -> Begun {
-        self.take(command, store, shape, busy, group, family)
+        self.take(command, store, shape, busy, group, family, has_entry)
             .unwrap_or(Begun::Whole)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn take(
         &mut self,
         command: &Command,
@@ -725,6 +729,7 @@ impl Splits {
         busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
+        has_entry: impl Fn(&Order) -> bool,
     ) -> Option<Begun> {
         let id = command.completion_id()?;
         if self.active.iter().any(|split| split.command == id) {
@@ -771,7 +776,7 @@ impl Splits {
             })
             .collect();
         for at in 0..targets.len() {
-            let behind = may_be_entry_of(&targets, at, store, &family);
+            let behind = may_be_entry_of(&targets, at, store, &family, &has_entry);
             targets[at].behind = behind;
         }
         // An order named twice gets one cancel, and both places its result.
@@ -1789,13 +1794,14 @@ fn may_be_entry_of(
     at: usize,
     store: &Store,
     family: &impl Fn(&str, Option<&Order>) -> Option<String>,
+    has_entry: &impl Fn(&Order) -> bool,
 ) -> Vec<usize> {
     let stop = &targets[at];
     let row = store.last_known_order(&stop.id);
     let Some(row) = row.filter(|row| protective(row)) else {
         return Vec::new();
     };
-    let linked = family(&stop.id, Some(row)).is_some();
+    let linked = family(&stop.id, Some(row)).is_some() && has_entry(row);
     let may_be = |own: &Target| {
         !own.known
             && (own.family == stop.family
@@ -1885,7 +1891,8 @@ fn filled_first(error: &VenueError) -> bool {
 }
 
 fn held(error: &VenueError) -> bool {
-    error.presents && error.message.ends_with(crate::error::CANCEL_HELD)
+    use crate::error::{CANCEL_HELD, CANCEL_LINKED};
+    error.message.contains(CANCEL_LINKED) || error.presents && error.message.ends_with(CANCEL_HELD)
 }
 
 /// A cancelled row says it is another order's than the one `id` has at its index.
@@ -1970,7 +1977,7 @@ impl Split {
                         self.done.get_or_insert(data);
                         self.targets[at].ending = Some(Ending::Cancelled);
                     }
-                    // The other cancel kept it for its stop; this one does not ask for that.
+                    // The other cancel kept it for its stop or its partner; this one does not ask for that.
                     Err(error) if self.without_stop && held(&error) => {
                         self.queue.push_back(vec![at]);
                     }

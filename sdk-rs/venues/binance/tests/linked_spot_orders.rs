@@ -179,8 +179,10 @@ fn page_with(info: &str, orders: &str, older: bool) -> Harness {
     fed.now = source.now;
     let mut frame = source.engine.snapshot_frame(source.now).to_vec();
     if older {
-        for client in ["target", "stop", "alone", "unsaid"] {
-            unsay(&mut frame, client);
+        for client in ["target", "stop", "alone", "unsaid", "entry"] {
+            if orders.contains(&format!(r#""clientOrderId":"{client}""#)) {
+                unsay(&mut frame, client);
+            }
         }
     }
     fed.engine.apply_frame(fed.now, &frame, true).unwrap();
@@ -219,10 +221,15 @@ fn ack(native: u64, client: &str, list: i64) -> String {
 }
 
 fn both_ended() -> String {
+    ended_as("CANCELED")
+}
+
+/// The list's answer to a cancel of the target, with this status for the stop.
+fn ended_as(partner: &str) -> String {
     format!(
         r#"{{"orderListId":5,"symbol":"BTCUSDT","listStatusType":"ALL_DONE","listOrderStatus":"ALL_DONE","orders":[{{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"target"}},{{"symbol":"BTCUSDT","orderId":13,"clientOrderId":"stop"}}],"orderReports":[{},{}]}}"#,
         ack(12, "target", 5),
-        ack(13, "stop", 5)
+        ack(13, "stop", 5).replace("CANCELED", partner)
     )
 }
 
@@ -491,20 +498,22 @@ fn a_cancel_that_ends_an_unknown_partner_names_it() {
     assert!(h.result(91).unwrap().is_ok());
     assert_eq!(warnings(&h), [GONE_TOO]);
 
-    // Binance answers with the list: nothing more is read.
-    let mut h = page(&orders(), true);
-    cancel(&mut h, 91, &["target"]);
-    let sent = h.take(ORDER);
-    h.reply(sent.id, 200, "", &both_ended());
-    assert!(h.requests.is_empty(), "{:?}", h.paths());
-    assert!(h.result(91).unwrap().is_ok());
-    assert_eq!(warnings(&h), [GONE_TOO]);
-    for id in ["target", "stop"] {
-        let status = h.engine.store().order(id).map(|order| order.status);
-        assert!(
-            status.is_none_or(|status| status == OrderStatus::Canceled),
-            "{id}"
-        );
+    // Binance answers with the list: nothing more is read. A partner it calls expired ended too.
+    for partner in ["CANCELED", "EXPIRED"] {
+        let mut h = page(&orders(), true);
+        cancel(&mut h, 91, &["target"]);
+        let sent = h.take(ORDER);
+        h.reply(sent.id, 200, "", &ended_as(partner));
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        assert!(h.result(91).unwrap().is_ok());
+        assert_eq!(warnings(&h), [GONE_TOO]);
+        for id in ["target", "stop"] {
+            let status = h.engine.store().order(id).map(|order| order.status);
+            assert!(
+                status.is_none_or(|status| status == OrderStatus::Canceled),
+                "{id}"
+            );
+        }
     }
 }
 
@@ -520,7 +529,7 @@ fn a_list_that_cannot_be_read_leaves_the_cancel_done_and_still_warns() {
     assert_eq!(
         warnings(&h),
         [
-            "The order you cancelled was linked to another order on Binance, and Binance cancelled that one too. Check your open orders"
+            "The order you cancelled was linked to another order on Binance, and that one may have been cancelled too. Check your open orders"
         ]
     );
 }
@@ -546,5 +555,195 @@ fn cancel_all_still_ends_linked_orders() {
             symbol: "BTCUSDT".into(),
         }));
         assert_eq!(h.take("/api/v3/openOrders").method, Method::Delete);
+    }
+}
+
+/// Two stops of one list and an ID nobody knows: a list has no entry its stops wait for.
+#[test]
+fn a_cancel_of_both_stops_goes_out_beside_an_unknown_order() {
+    let pair = format!(
+        "[{},{}]",
+        row(
+            12,
+            "target",
+            "TAKE_PROFIT_LIMIT",
+            "11000",
+            "10900",
+            r#","orderListId":5"#
+        ),
+        row(
+            13,
+            "stop",
+            "STOP_LOSS_LIMIT",
+            "8900",
+            "9000",
+            r#","orderListId":5"#
+        ),
+    );
+    const GONE: &str = r#"{"code":-2011,"msg":"Unknown order sent."}"#;
+    for mut h in [spot(&pair), page(&pair, false)] {
+        cancel(&mut h, 91, &["target", "stop", "nobody"]);
+        let mut cancelled = Vec::new();
+        for _ in 0..12 {
+            if h.requests.is_empty() {
+                break;
+            }
+            let sent = h.requests.remove(0);
+            let named = ["target", "stop", "nobody"]
+                .into_iter()
+                .find(|id| sent.url.contains(&format!("origClientOrderId={id}")));
+            match (sent.method, named) {
+                (Method::Delete, Some("target")) => {
+                    cancelled.push("target");
+                    h.reply(sent.id, 200, "", &ack(12, "target", 5));
+                }
+                (Method::Delete, Some("stop")) => {
+                    cancelled.push("stop");
+                    h.reply(sent.id, 200, "", &ack(13, "stop", 5));
+                }
+                _ => h.reply(sent.id, 400, "", GONE),
+            }
+        }
+        cancelled.sort_unstable();
+        assert_eq!(cancelled, ["stop", "target"]);
+        for id in ["target", "stop"] {
+            let status = h.engine.store().order(id).map(|order| order.status);
+            assert!(
+                status.is_none_or(|status| status == OrderStatus::Canceled),
+                "{id} {status:?}"
+            );
+        }
+    }
+}
+
+/// A buy in list 7 that has partly filled, and the stop loss that waits for all of it.
+fn waiting(filled: &str) -> String {
+    let entry = row(20, "entry", "LIMIT", "9500", "0", r#","orderListId":7"#)
+        .replace(r#""side":"SELL""#, r#""side":"BUY""#)
+        .replace(
+            r#""executedQty":"0""#,
+            &format!(r#""executedQty":"{filled}""#),
+        );
+    let stop = row(21, "stop", "STOP_LOSS", "0", "9000", r#","orderListId":7"#);
+    format!("[{entry},{stop}]")
+}
+
+#[test]
+fn a_part_that_had_filled_without_its_stop_is_said_before_and_after() {
+    for (filled, before, after) in [
+        (
+            "3",
+            " 3 BTC has filled and would have no stop loss.",
+            ". 3 BTC had filled and has no stop loss now",
+        ),
+        ("0", "", ""),
+    ] {
+        for mut h in [spot(&waiting(filled)), page(&waiting(filled), false)] {
+            cancel(&mut h, 91, &["entry"]);
+            assert!(h.requests.is_empty(), "{:?}", h.paths());
+            assert_eq!(
+                h.result(91).unwrap().clone().unwrap_err(),
+                format!(
+                    "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both.{before} To cancel both, cancel them together or use Cancel all"
+                )
+            );
+        }
+        for whole in [false, true] {
+            let mut h = page(&waiting(filled), true);
+            cancel(&mut h, 91, &["entry"]);
+            let sent = h.take(ORDER);
+            let report = |native, client| {
+                ack(native, client, 7)
+                    .replace(r#""side":"SELL""#, r#""side":"BUY""#)
+                    .replace(
+                        r#""executedQty":"0""#,
+                        &format!(r#""executedQty":"{filled}""#),
+                    )
+            };
+            let list = format!(
+                r#"{{"orderListId":7,"symbol":"BTCUSDT","listStatusType":"ALL_DONE","listOrderStatus":"ALL_DONE","orders":[{{"symbol":"BTCUSDT","orderId":20,"clientOrderId":"entry"}},{{"symbol":"BTCUSDT","orderId":21,"clientOrderId":"stop"}}],"orderReports":[{},{}]}}"#,
+                report(20, "entry"),
+                ack(21, "stop", 7)
+            );
+            if whole {
+                h.reply(sent.id, 200, "", &list);
+            } else {
+                h.reply(sent.id, 200, "", &report(20, "entry"));
+                let read = h.take(LIST);
+                h.reply(read.id, 200, "", &list);
+            }
+            assert_eq!(warnings(&h), [format!("{GONE_TOO}{after}")]);
+        }
+    }
+}
+
+#[test]
+fn every_linked_order_of_two_lists_is_named() {
+    let list = |native, name: &str, kind: &str, price: &str, stop: &str, list: u8| {
+        row(
+            native,
+            name,
+            kind,
+            price,
+            stop,
+            &format!(r#","orderListId":{list}"#),
+        )
+    };
+    let two = format!(
+        "[{},{},{},{}]",
+        list(12, "target", "LIMIT_MAKER", "11000", "0", 5),
+        list(13, "stop", "STOP_LOSS", "0", "9000", 5),
+        list(22, "target2", "LIMIT_MAKER", "12000", "0", 6),
+        list(23, "stop2", "STOP_LOSS", "0", "8000", 6),
+    );
+    for mut h in [spot(&two), page(&two, false)] {
+        cancel(&mut h, 91, &["target", "target2"]);
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        let error = h.result(91).unwrap().clone().unwrap_err();
+        for stop in ["stop loss at 9000", "stop loss at 8000"] {
+            assert!(error.contains(stop), "{error}");
+        }
+    }
+}
+
+/// "Cancel anyway" on an order that filled meanwhile: its own status is read, as for any cancel.
+#[test]
+fn a_cancel_anyway_of_an_order_that_had_filled_is_not_a_success() {
+    for (status, filled, cancelled) in [("FILLED", "7", false), ("CANCELED", "0", true)] {
+        for mut h in [spot(&orders()), page(&orders(), false)] {
+            h.event(Event::Command(Command::CancelOrdersWithoutStop {
+                command: 92,
+                ids: vec!["target".into()],
+            }));
+            let sent = h.take(ORDER);
+            assert_eq!(sent.method, Method::Delete);
+            h.reply(
+                sent.id,
+                400,
+                "",
+                r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+            );
+            assert!(h.result(92).is_none(), "{:?}", h.result(92));
+            let read = h.take(ORDER);
+            assert_eq!(read.method, Method::Get);
+            let now = row(
+                12,
+                "target",
+                "LIMIT_MAKER",
+                "11000",
+                "0",
+                r#","orderListId":5"#,
+            )
+            .replace("NEW", status)
+            .replace(
+                r#""executedQty":"0""#,
+                &format!(r#""executedQty":"{filled}""#),
+            );
+            h.reply(read.id, 200, "", &now);
+            match h.result(92).unwrap() {
+                Ok(_) => assert!(cancelled),
+                Err(error) => assert!(!cancelled && error.contains("already filled"), "{error}"),
+            }
+        }
     }
 }
