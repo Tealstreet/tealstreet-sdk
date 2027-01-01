@@ -100,6 +100,23 @@ test('every CI workspace test task accepts the shared Vitest reporter and always
   assert.equal(manifest.scripts.test, 'node .github/scripts/test-ci.mjs turbo run test-ci test-unit');
 });
 
+test('root yarn test runs every suite once, and a filtered run keeps the tasks it was given', async () => {
+  const { runEachSuiteOnce, workspaceScripts } = await import('../scripts/test-tasks.mjs');
+  const workspaces = workspaceScripts(root);
+  const args = ['turbo', 'run', 'test-ci', 'test-unit', '--continue=always'];
+  const tasks = runEachSuiteOnce(args, workspaces);
+  const unit = tasks.filter((arg) => arg.endsWith('#test-unit')).map((arg) => arg.slice(0, -'#test-unit'.length));
+  assert.ok(tasks.includes('test-ci') && !tasks.includes('test-unit') && tasks.includes('--continue=always'));
+  // Every workspace with a suite still runs it: through test-ci, or through its own test-unit.
+  for (const { name, scripts } of workspaces) {
+    assert.equal(unit.includes(name), Boolean(scripts['test-unit'] && !scripts['test-ci']), name);
+  }
+  assert.ok(unit.includes('@tealstreet/math') && !unit.includes('@tealstreet/safe-cex'));
+  for (const filter of ['--filter=@tealstreet/math', '--affected']) {
+    assert.deepEqual(runEachSuiteOnce([...args, filter], workspaces), [...args, filter]);
+  }
+});
+
 const nodeReporter = import('../scripts/node-test-duration-reporter.mjs');
 const event = (name, durationMs, { nesting = 0, type = 'test', file = '/x.test.mjs' } = {}) =>
   ({ type: 'test:pass', data: { name, nesting, file, details: { type, duration_ms: durationMs } } });

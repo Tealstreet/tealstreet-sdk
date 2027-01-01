@@ -43,6 +43,8 @@ export async function checkHyperliquidLocalSigning(WasmEngine, spot) {
         case 'spotMetaAndAssetCtxs': return spotMeta;
         case 'perpDexs': return [null];
         case 'userAbstraction': return 'disabled';
+        // Whose the signer is; neutral, so nothing is held.
+        case 'userRole': return { role: 'missing' };
         case 'userFees': return { userCrossRate: '0.00045', userAddRate: '0.00015' };
         case 'maxBuilderFee': return '30';
         // Already referred, so the engine sends no setReferrer and the write table stays orders only.

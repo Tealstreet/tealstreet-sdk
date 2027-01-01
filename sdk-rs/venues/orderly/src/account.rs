@@ -466,6 +466,11 @@ pub struct Account {
     pub credentials: Option<sign::Credentials>,
     pub socket: Connection,
     pub defaults: HashMap<String, MarginType>,
+    /// Whether the account's margin modes were read. Orderly lists every symbol, so a symbol
+    /// missing from a complete list is on Cross, its documented default.
+    modes_read: bool,
+    /// Symbols whose row in that list was unusable.
+    modes_missing: HashSet<String>,
     pub leverage: HashMap<(String, bool), f64>,
     pub fallback_leverage: f64,
     pub algo_snapshots: u64,
@@ -514,6 +519,8 @@ impl Default for Account {
             credentials: None,
             socket: Connection::new(Some(10_000.0)),
             defaults: HashMap::new(),
+            modes_read: false,
+            modes_missing: HashSet::new(),
             leverage: HashMap::new(),
             fallback_leverage: 1.0,
             algo_snapshots: 0,
@@ -704,6 +711,9 @@ impl Orderly {
         }
         cx.store.retain_position_ids();
         cx.store.set_hedged(false);
+        self.read_modes(cx);
+    }
+    pub(crate) fn read_modes(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account_read(
             cx,
             Request::Modes {
@@ -758,6 +768,12 @@ impl Orderly {
             s.margin_type = Some(mode);
             s.leverage = leverage;
         });
+    }
+    /// The symbol's margin mode is not known, so `selected_mode` would be a guess.
+    pub(crate) fn mode_unread(&self, symbol: &str) -> bool {
+        self.native.contains_key(symbol)
+            && !self.account.defaults.contains_key(symbol)
+            && (!self.account.modes_read || self.account.modes_missing.contains(symbol))
     }
     pub(crate) fn selected_mode(&self, cx: &Cx<'_, Pending>, symbol: &str) -> MarginType {
         if let Some(m) = self.account.defaults.get(symbol) {
@@ -1459,7 +1475,17 @@ impl Orderly {
                 invalid,
                 revision,
             } => {
+                if revision != self.account.settings_revision && self.modes_awaited() {
+                    // A setting changed meanwhile, and an order waits for the answer.
+                    self.read_modes(cx);
+                    return;
+                }
                 if !invalid && revision == self.account.settings_revision {
+                    self.account.modes_read = true;
+                    self.account.modes_missing = (self.native.keys())
+                        .filter(|symbol| !rows.allows_absence(symbol))
+                        .cloned()
+                        .collect();
                     let current = std::mem::take(&mut self.account.defaults);
                     self.account.defaults = rows
                         .commit(current, |row| row.0.clone())
@@ -1467,6 +1493,7 @@ impl Orderly {
                         .collect();
                 }
                 self.account_ready(cx);
+                self.modes_answered(cx);
             }
             Request::Positions {
                 mut rows,
@@ -1745,7 +1772,10 @@ impl Orderly {
                     self.account.startup_retry = Some(cx.set_timer(5000.0));
                 }
             }
-            Request::Modes { .. } => self.account_ready(cx),
+            Request::Modes { .. } => {
+                self.account_ready(cx);
+                self.modes_answered(cx);
+            }
             Request::Positions { .. } => self.account.inflight[1] = false,
             Request::Orders { algo, .. } => self.account.inflight[2 + algo as usize] = false,
         }

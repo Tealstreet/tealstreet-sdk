@@ -118,6 +118,11 @@ export class MarginModeCommand extends TradingBaseCommand {
     if (!marginType && exchange.fetchLeverageForSymbol) {
       try {
         marginType = (await exchange.fetchLeverageForSymbol(symbol))?.marginType;
+        // Leverage can be known before the mode is; selecting the coin reads the account's own.
+        if (!marginType && exchange.updateSymbolMetadata) {
+          await exchange.updateSymbolMetadata(symbol);
+          marginType = this.knownMarginType(exchange, symbol);
+        }
       } catch (e) {
         return this.error(`Failed to read ${symbol} margin mode: ${(e as Error).message}`);
       }

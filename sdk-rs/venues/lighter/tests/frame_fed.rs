@@ -1329,6 +1329,33 @@ fn fed_then_leverage_ten() -> (Engine<Lighter>, Timers) {
     (e, timers)
 }
 
+/// A page that loads before its data source has read the account waits for that read.
+#[test]
+fn a_change_made_before_the_first_source_frame_goes_out_with_the_accounts_own_mode() {
+    let (mut e, mut timers) = page_engine();
+    e.handle(
+        NOW,
+        Event::Command(Command::SetLeverage {
+            command: 30,
+            symbol: "ETH".into(),
+            leverage: 10.0,
+            side: None,
+        }),
+    );
+    let waiting = run(&mut e, &mut timers, NOW);
+    assert!(http(&waiting).is_empty() && terminal(&waiting, 30).is_none());
+    let mut source = safe_cex_engine::Store::default();
+    source.update_setting("ETH", |s| {
+        s.leverage = 5.0;
+        s.margin_type = Some(MarginType::Isolated);
+    });
+    e.apply_frame(NOW, &snapshot_frame(&source), true).unwrap();
+    let sent = http(&seed_nonce(&mut e, &mut timers));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(tx_info(&sent[0])["MarginMode"], 1);
+    assert_eq!(tx_info(&sent[0])["InitialMarginFraction"], 1000);
+}
+
 #[test]
 fn a_confirmed_leverage_outlasts_a_stale_source_frame() {
     let (mut e, mut timers) = fed_then_leverage_ten();

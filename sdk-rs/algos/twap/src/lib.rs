@@ -58,6 +58,8 @@ pub struct ChaserProgress {
     /// A placement or cancellation has not proved whether an order remains open, or how much
     /// of one filled: `remaining_size` must not be placed again.
     pub order_may_be_open: bool,
+    /// It stopped because the account's setup refuses every order.
+    pub account_refused: bool,
 }
 
 /// Read-only views of the engine store and the chaser runtime.

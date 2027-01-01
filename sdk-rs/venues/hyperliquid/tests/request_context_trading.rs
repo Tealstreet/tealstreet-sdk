@@ -249,6 +249,7 @@ fn boot_with_builder(approval_ready: bool) -> (Engine<Probe>, SocketId) {
                         "perpDexs" => "[null]",
                         "userAbstraction" => "\"disabled\"",
                         "maxBuilderFee" => "30",
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "clearinghouseState" => support::STATE,
                         "frontendOpenOrders" => "[]",

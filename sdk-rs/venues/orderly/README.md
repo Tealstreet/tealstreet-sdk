@@ -18,6 +18,12 @@ example `PERP_XLM_USDC_mythos` becomes `XLMUSDC_mythos`. Private positions
 retain distinct cross/isolated IDs. A selected margin mode controls settings
 and leverage writes without discarding positions in the other mode.
 
+Every order names its margin mode, and it is never a guess (TEAL-1489). `GET /v1/client/margin_modes` lists
+every symbol, so a symbol missing from a complete list is on Cross, Orderly's documented default. When that
+read failed, or a symbol's row was unusable, the first order, leverage change or leverage read on it reads the
+list again. It waits at most 5 s, then is refused unsent. Closing a side's only position uses that position's
+mode and does not wait.
+
 Funding topics use separate sockets with at most 90 subscriptions each. The
 main socket reserves three aggregate topics and supports 97 distinct book or
 candle subscriptions in total. Exceeding that capacity logs an explicit error;
