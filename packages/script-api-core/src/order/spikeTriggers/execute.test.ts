@@ -2,6 +2,7 @@ import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { SpikeAction, SpikeActionResult } from './engine';
 import type { SpikeExecutorDeps, SpikeOrders } from './execute';
 
+import { CANCEL_HELD } from '@tealstreet/safe-cex/src/cancelHeld';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createSpikeExecutor } from './execute';
@@ -39,31 +40,25 @@ const fill = (orderId: string, qty: number) => ({
 const unknown = () => Object.assign(new Error('timed out'), { outcome: 'unknown' });
 const refused = () => Object.assign(new Error('Insufficient margin'), { outcome: 'rejected' });
 
-/** Hyperliquid drops an entry's attached stop when the entry is cancelled partly filled. */
-const hyperliquid = (over: Overrides = {}, store: object = {}) => {
-  const fills = { now: 0.2 };
+/** A limit that has filled 0.2 of 1 when its rule's time is up. */
+const waiting = (over: Overrides = {}) => {
   const log: string[] = [];
   const row = { id: 'o1', symbol: 'BTCUSDT', side: 'buy', type: 'limit', status: 'open' };
   const h = setup(
     {
       limit: vi.fn(async () => ({ ids: ['o1'], sent: 1, stopLoss: 90 })),
-      stop: vi.fn(async (_s, _side, _p, amount) => {
-        log.push(`stop ${amount}`);
-        return [`s${log.length}`];
-      }),
       cancel: vi.fn(async (orders) => void log.push(`cancel ${orders.map((o: { id: string }) => o.id)}`)),
-      readOrderFills: vi.fn(async () => (fills.now ? [fill('o1', fills.now)] : [])),
+      readOrderFills: vi.fn(async () => [fill('o1', 0.2)]),
       ...over,
     },
-    { orders: [row], ...store },
+    { orders: [row] },
   );
-  h.exchange.name = 'hyperliquid';
   const expire = async () => {
     void h.send(open({ execution: limit }));
     await pass(1_000);
     void h.cancel({ kind: 'placement', action: 1, clientOrderIds: [], orderIds: ['o1'] });
   };
-  return { ...h, fills, log, row, expire };
+  return { ...h, log, expire };
 };
 
 type Overrides = Partial<Record<keyof SpikeExecutorDeps | keyof SpikeOrders, unknown>>;
@@ -151,25 +146,6 @@ it('releases the watch of a chase’s start once, when the chase is unknown, ove
     executor.dispose();
     expect(releaseChase).toHaveBeenCalledExactlyOnceWith(job);
   }
-});
-
-it('holds a filled part’s stop and its confirmation as one write', async () => {
-  let writing = 0;
-  const seen: number[] = [];
-  const trackWrites = async (run: () => Promise<unknown>) => {
-    writing += 1;
-    try {
-      return await run();
-    } finally {
-      writing -= 1;
-    }
-  };
-  const { expire, answers } = hyperliquid({ trackWrites, stop: vi.fn(async () => (seen.push(writing), ['s1'])) });
-  await expire();
-  await pass(20_000);
-  expect(seen[0]).toBeGreaterThan(0);
-  expect(writing).toBe(0);
-  expect(answers.at(-1)).toMatchObject({ kind: 'ended', filled: 0.2 });
 });
 
 describe('a market order', () => {
@@ -774,131 +750,30 @@ it('answers nothing once disposed', async () => {
   expect(answers).toEqual([]);
 });
 
-describe('a partly filled opening limit on Hyperliquid', () => {
-  it('gets a reduce-only stop at its own stop price for what filled, then is cancelled', async () => {
-    const { expire, deps, log, answers } = hyperliquid();
+describe('a partly filled opening limit whose own stop has not started', () => {
+  it('is cancelled like any other: the engine gives the filled part its stop first', async () => {
+    const { expire, deps, log, answers } = waiting();
     await expire();
-    await pass(3_000);
-    expect(deps.stop).toHaveBeenCalledWith('BTCUSDT', 'sell', 90, 0.2);
-    expect(log).toEqual(['stop 0.2', 'cancel o1']);
-    expect(answers[1]).toEqual({ kind: 'ended', filled: 0.2 });
-  });
-
-  it('stays open when the stop is refused, and says so', async () => {
-    const { expire, answers, deps } = hyperliquid({
-      stop: vi.fn(async () => Promise.reject(refused())),
-    });
-    await expire();
-    await pass(3_000);
-    expect(deps.cancel).not.toHaveBeenCalled();
-    expect(answers[1]).toEqual({ kind: 'kept', filled: 0.2, reason: 'Insufficient margin' });
-  });
-
-  it('stays open when the stop is never confirmed, or the position never shows', async () => {
-    const cases: [Overrides, object][] = [
-      [{ stop: vi.fn(async () => []) }, {}],
-      [{}, { positions: [] }],
-    ];
-    for (const [over, store] of cases) {
-      const { expire, answers, deps } = hyperliquid(over, store);
-      await expire();
-      await pass(8_000);
-      expect(deps.cancel).not.toHaveBeenCalled();
-      expect(answers[1]).toMatchObject({ kind: 'kept', filled: 0.2 });
-    }
-  });
-
-  it('takes a stop answered without an id once its order shows', async () => {
-    const { expire, exchange, log, answers, row } = hyperliquid({ stop: vi.fn(async () => []) });
-    await expire();
-    await pass(100);
-    exchange.store.orders = [
-      row,
-      { id: 's9', symbol: 'BTCUSDT', side: 'sell', type: 'stop_market', status: 'open', price: 90, amount: 0.2 },
-    ];
     await pass(4_000);
     expect(log).toEqual(['cancel o1']);
+    expect(deps.stop).not.toHaveBeenCalled();
     expect(answers[1]).toEqual({ kind: 'ended', filled: 0.2 });
   });
 
-  it('covers what filled while the stop was being placed before it cancels', async () => {
-    const h = hyperliquid({
-      stop: vi.fn(async (_s, _side, _p, amount) => {
-        h.log.push(`stop ${amount.toFixed(1)}`);
-        h.fills.now = 0.5;
-        return [`s${h.log.length}`];
-      }),
-    });
-    await h.expire();
-    await pass(3_000);
-    expect(h.log).toEqual(['stop 0.2', 'stop 0.3', 'cancel o1']);
-    expect(h.answers[1]).toEqual({ kind: 'ended', filled: 0.5 });
-  });
-
-  it.each([
-    ['covers', undefined],
-    ['reports', refused()],
-  ])('%s what filled while the cancel was on its way', async (_, refusal) => {
-    const h = hyperliquid({
-      stop: vi.fn(async (_s, _side, _p, amount) => {
-        h.log.push(`stop ${amount.toFixed(1)}`);
-        if (h.log.length > 2 && refusal) throw refusal;
-        return ['s1'];
-      }),
-      cancel: vi.fn(async () => {
-        h.log.push('cancel');
-        h.fills.now = 0.6;
-      }),
-    });
-    await h.expire();
-    await pass(4_000);
-    expect(h.log).toEqual(['stop 0.2', 'cancel', 'stop 0.4']);
-    expect(h.answers[1]).toMatchObject({ kind: 'ended', filled: 0.6 });
-    const { unprotected } = h.answers[1] as { unprotected?: number };
-    if (refusal) expect(unprotected).toBeCloseTo(0.4);
-    else expect(unprotected).toBeUndefined();
-  });
-
-  it('is cancelled at once when nothing filled or it carried no stop', async () => {
-    const empty = hyperliquid();
-    empty.fills.now = 0;
-    await empty.expire();
-    await pass(3_000);
-    const bare = hyperliquid({ limit: vi.fn(async () => ({ ids: ['o1'], sent: 1 })) });
-    await bare.expire();
-    await pass(3_000);
-    for (const { log } of [empty, bare]) expect(log).toEqual(['cancel o1']);
-  });
-
-  it('is not cancelled while what filled cannot be read', async () => {
-    const { expire, log, answers } = hyperliquid({ readOrderFills: vi.fn(async () => undefined) });
-    await expire();
-    await pass(3_000);
-    expect(log).toEqual([]);
-    expect(answers[1]).toMatchObject({ kind: 'unknown' });
-  });
-
-  it('drops the separate stop once it filled whole and its own stop shows', async () => {
-    const own = {
-      id: 'own',
-      symbol: 'BTCUSDT',
-      side: 'sell',
-      type: 'stop_market',
-      status: 'open',
-      price: 90,
-      amount: 1,
-    };
-    const h = hyperliquid({
-      cancel: vi.fn(async (orders) => {
-        h.log.push(`cancel ${orders.map((o: { id: string }) => o.id)}`);
-        if (h.fills.now === 1) return;
-        h.fills.now = 1;
-        h.exchange.store.orders = [own, { ...own, id: 's1', amount: 0.2 }];
-      }),
-    });
-    await h.expire();
-    await pass(5_000);
-    expect(h.log).toEqual(['stop 0.2', 'cancel o1', 'cancel s1']);
-    expect(h.answers[1]).toEqual({ kind: 'ended', filled: 1 });
+  it('stays open when the engine keeps it, and says why', async () => {
+    const reason = `Your BTCUSDT buy at 100 was not cancelled: ${CANCEL_HELD}`;
+    const held = Object.assign(new Error(reason), { outcome: 'rejected' });
+    for (const [fills, answer] of [
+      [[fill('o1', 0.2)], { kind: 'kept', filled: 0.2, reason }],
+      [undefined, { kind: 'unknown', reason }],
+    ] as const) {
+      const { expire, answers } = waiting({
+        cancel: vi.fn(async () => Promise.reject(held)),
+        readOrderFills: vi.fn(async () => fills),
+      });
+      await expire();
+      await pass(4_000);
+      expect(answers[1]).toEqual(answer);
+    }
   });
 });
