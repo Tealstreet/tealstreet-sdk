@@ -4826,12 +4826,12 @@ fn woo_cancels_a_part_the_position_no_longer_needs() {
     assert!(world.amends().is_empty());
 }
 
-/// Three parts on WOO or Bitrue, the newest nearer the market, while no stop may be loosened.
-fn parts_with_the_newest_nearer(venue: &str, contracts: f64) -> World {
+/// Three parts on WOO or Bitrue, the newest nearer the market: near enough to stay for good, or held from loosening.
+fn parts_with_the_newest_nearer(venue: &str, contracts: f64, nearer: f64) -> World {
     let mut world = woo_parts(contracts, &[("101", 0.002), ("102", 0.002)]);
     world.exchange = venue.into();
-    world.orders.push(Rc::new(sized("103", 0.002, 58_500.0)));
-    world.count_may_be_low = true;
+    world.orders.push(Rc::new(sized("103", 0.002, nearer)));
+    world.maintainer.hold_loosening(K, world.now);
     world
 }
 
@@ -4839,21 +4839,25 @@ fn parts_with_the_newest_nearer(venue: &str, contracts: f64) -> World {
 #[test]
 fn a_nearer_part_is_never_cancelled_for_farther_ones() {
     for venue in ["woo", "bitrue"] {
-        let mut world = parts_with_the_newest_nearer(venue, 0.004);
-        settle(&mut world);
-        assert_eq!(world.cancelled(), vec!["102".to_owned()], "{venue}");
-        assert!(world.amends().is_empty(), "{venue}");
+        for nearer in [58_020.0, 58_500.0] {
+            let mut world = parts_with_the_newest_nearer(venue, 0.004, nearer);
+            settle(&mut world);
+            assert_eq!(world.cancelled(), vec!["102".to_owned()], "{venue}");
+            assert!(world.amends().is_empty(), "{venue}");
+        }
     }
 }
 
 #[test]
 fn woo_shrinks_the_farthest_part_before_a_nearer_one() {
-    let mut world = parts_with_the_newest_nearer("woo", 0.005);
-    settle(&mut world);
-    assert_eq!(placed_ids(&world), vec!["102".to_owned()]);
-    let amounts = world.amends().into_iter().filter_map(|(_, _, size)| size);
-    assert_amounts(amounts.collect(), &[0.001]);
-    assert!(world.cancelled().is_empty());
+    for nearer in [58_020.0, 58_500.0] {
+        let mut world = parts_with_the_newest_nearer("woo", 0.005, nearer);
+        settle(&mut world);
+        assert_eq!(placed_ids(&world), vec!["102".to_owned()]);
+        let amounts = world.amends().into_iter().filter_map(|(_, _, size)| size);
+        assert_amounts(amounts.collect(), &[0.001]);
+        assert!(world.cancelled().is_empty());
+    }
 }
 
 // TS: "backs off a refused growth part instead of sending it every pass"
