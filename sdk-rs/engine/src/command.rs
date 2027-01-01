@@ -203,6 +203,7 @@ enum CommandIn {
     },
     CancelAccountOrders {
         command: u32,
+        keep_new_stops: bool,
     },
     FetchClosedPositions {
         command: u32,
@@ -673,9 +674,13 @@ struct ReadTickerIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelAccountOrders with 1 element")]
+#[serde(expecting = "struct variant CommandIn::CancelAccountOrders with 2 elements")]
+#[serde(rename_all = "camelCase")]
 struct CancelAccountOrdersIn {
     command: u32,
+    /// A plain cancel-all: `VenueAction::CancelLeftOrders`.
+    #[serde(default)]
+    keep_new_stops: bool,
 }
 
 #[derive(Deserialize)]
@@ -1083,8 +1088,14 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             CommandIn::ReadTicker { command, symbol }
         }
         Op::CancelAccountOrders => {
-            let CancelAccountOrdersIn { command } = payload(json)?;
-            CommandIn::CancelAccountOrders { command }
+            let CancelAccountOrdersIn {
+                command,
+                keep_new_stops,
+            } = payload(json)?;
+            CommandIn::CancelAccountOrders {
+                command,
+                keep_new_stops,
+            }
         }
         Op::FetchClosedPositions => {
             let FetchClosedPositionsIn {
@@ -1417,9 +1428,15 @@ impl From<CommandIn> for Command {
                 command,
                 action: crate::VenueAction::ReadTicker { symbol },
             },
-            CommandIn::CancelAccountOrders { command } => Self::Venue {
+            CommandIn::CancelAccountOrders {
                 command,
-                action: crate::VenueAction::CancelAccountOrders,
+                keep_new_stops,
+            } => Self::Venue {
+                command,
+                action: match keep_new_stops {
+                    true => crate::VenueAction::CancelLeftOrders,
+                    false => crate::VenueAction::CancelAccountOrders,
+                },
             },
             CommandIn::FetchClosedPositions {
                 command,

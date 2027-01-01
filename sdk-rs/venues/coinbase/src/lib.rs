@@ -373,6 +373,9 @@ impl Venue for Coinbase {
     fn cancels_whole_account(&self) -> bool {
         self.private_drb.enabled
     }
+    fn lists_whole_account(&self) -> bool {
+        !self.private_drb.enabled
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,

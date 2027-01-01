@@ -809,18 +809,18 @@ describe('Rust native current-account reads', () => {
     expect(((await nuking) as Error).message).toContain('including triggers and TP/SL. Check your open orders.');
   });
 
-  it('sends no account-wide cancel from a plain cancel-all, nor on a venue without one', async () => {
+  it('asks a plain cancel-all’s account-wide cancel to keep new stops, and sends none on a venue without one', async () => {
     const bitget = fixture('bitget');
     await bitget.start();
     await bitget.exchange.cancelAllOrders();
-    expect(bitget.commands.map((c) => c.op)).not.toContain('cancelAccountOrders');
-    const bybit = fixture('bybit');
-    await bybit.start();
-    bybit.update({ positions: [position()] });
-    const nuking = bybit.exchange.nuke();
+    expect(bitget.commands).toContainEqual(expect.objectContaining({ op: 'cancelAccountOrders', keepNewStops: true }));
+    const woo = fixture('woo');
+    await woo.start();
+    woo.update({ positions: [position()] });
+    const nuking = woo.exchange.nuke();
     await vi.advanceTimersByTimeAsync(600);
     expect((await nuking).warning).toBeUndefined();
-    expect(bybit.commands.map((c) => c.op)).not.toContain('cancelAccountOrders');
+    expect(woo.commands.map((c) => c.op)).not.toContain('cancelAccountOrders');
   });
 
   it.each(['nuke', 'nukeOrders'] as const)(

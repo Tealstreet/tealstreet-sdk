@@ -2774,6 +2774,9 @@ impl PhemexPerpetuals {
             }
         }
         if !self.trading.placing(&symbol) {
+            if list_len >= RESTING_LIST_MAX_ROWS {
+                cx.orders_list_lacks_only(std::slice::from_ref(&symbol));
+            }
             cx.orders_reconciled(Some(&symbol));
             if let Some(entry) = self.account.reconcile.get_mut(&symbol)
                 && entry.generation == read.generation

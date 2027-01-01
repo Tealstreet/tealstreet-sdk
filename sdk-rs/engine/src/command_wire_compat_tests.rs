@@ -212,6 +212,8 @@ mod legacy {
         },
         CancelAccountOrders {
             command: u32,
+            #[serde(default, rename = "keepNewStops")]
+            keep_new_stops: bool,
         },
         FetchClosedPositions {
             command: u32,
@@ -498,9 +500,15 @@ mod legacy {
                     command,
                     action: crate::VenueAction::ReadTicker { symbol },
                 },
-                CommandIn::CancelAccountOrders { command } => Self::Venue {
+                CommandIn::CancelAccountOrders {
                     command,
-                    action: crate::VenueAction::CancelAccountOrders,
+                    keep_new_stops,
+                } => Self::Venue {
+                    command,
+                    action: match keep_new_stops {
+                        true => crate::VenueAction::CancelLeftOrders,
+                        false => crate::VenueAction::CancelAccountOrders,
+                    },
                 },
                 CommandIn::FetchClosedPositions {
                     command,
@@ -737,6 +745,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ],
         vec![("op", r#""readPositions""#), ("command", "12")],
         vec![("op", r#""cancelAccountOrders""#), ("command", "12")],
+        vec![
+            ("op", r#""cancelAccountOrders""#),
+            ("command", "12"),
+            ("keepNewStops", "true"),
+        ],
         vec![
             ("op", r#""fetchClosedPositions""#),
             ("command", "13"),

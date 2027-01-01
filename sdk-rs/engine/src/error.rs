@@ -58,24 +58,18 @@ pub fn looking_after_cancel_all(symbol: &str) -> String {
     }
 }
 
-/// What a cancel-all on `symbol` (empty: every symbol) says where nobody can read the exchange's own
-/// list: what it cancelled, and nothing about any other order.
-pub fn counted_after_cancel_all(symbol: &str, cancelled: usize) -> String {
-    let on = match symbol {
-        "" => String::new(),
-        symbol => format!("{symbol} "),
-    };
-    match cancelled {
-        0 => format!("No {on}orders were cancelled."),
-        1 => format!("1 {on}order was cancelled."),
-        _ => format!("{cancelled} {on}orders were cancelled."),
-    }
-}
-
 /// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
 /// one protects a position, so it stays.
-pub const KEPT_AFTER_CANCEL_ALL: &str =
-    "Your other orders were cancelled. A stop or closing order placed meanwhile is still open.";
+pub const KEPT_AFTER_CANCEL_ALL: &str = "Your other orders were cancelled. A stop or closing order that appeared meanwhile is still open.";
+/// The same for `count` of them.
+pub fn kept_after_cancel_all(count: usize) -> String {
+    if count < 2 {
+        return KEPT_AFTER_CANCEL_ALL.into();
+    }
+    format!(
+        "Your other orders were cancelled. {count} stops or closing orders that appeared meanwhile are still open."
+    )
+}
 
 /// What an order with no confirmed outcome tells the user, bracket-cancel notes included. NX
 /// keeps this exact text on screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".

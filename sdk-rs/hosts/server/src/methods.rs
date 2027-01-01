@@ -611,8 +611,10 @@ pub fn translate(
                 symbols.sort();
                 symbols.dedup();
                 // Last, for what no symbol known here reaches: the engine lets the others end first.
-                let account = (capabilities.nuke_account_cancel)
-                    .then(|| command("cancelAccountOrders", Map::new(), true));
+                let account = (capabilities.nuke_account_cancel).then(|| {
+                    let keeps = fields([("keepNewStops", true.into())]);
+                    command("cancelAccountOrders", keeps, true)
+                });
                 if symbols.is_empty() && account.is_none() {
                     return one(Plan::Reply(Value::Null));
                 }
@@ -1190,7 +1192,7 @@ mod tests {
             let plans = translate("cancelAllOrders", &[], &account, symbols, false).unwrap();
             assert_eq!(plans.len(), count);
             assert!(matches!(plans.last(), Some(Plan::Command { command, .. })
-                if *command == json!({"op":"cancelAccountOrders"})));
+                if *command == json!({"op":"cancelAccountOrders","keepNewStops":true})));
         }
     }
 

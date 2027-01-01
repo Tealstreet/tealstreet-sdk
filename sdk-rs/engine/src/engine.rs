@@ -730,9 +730,13 @@ pub enum VenueAction {
     /// committed to the store; `Capabilities::fresh_positions` advertises it.
     ReadPositions,
     /// Cancels every open order left on the account, known here or not: the exchange's own request,
-    /// else the engine's (`Venue::cancels_whole_account`). A host sends it after the cancels of each
+    /// else the engine's (`Venue::cancels_whole_account`). A nuke sends it after the cancels of each
     /// symbol. `Capabilities::nuke_account_cancel` advertises it.
     CancelAccountOrders,
+    /// The same for a plain cancel-all, always from the exchange's list: a stop that appeared
+    /// meanwhile stays, which no exchange's own request allows. Without a list of the whole account
+    /// (`Venue::lists_whole_account`) nothing is sent.
+    CancelLeftOrders,
     /// Lighter: the cached account tier as a JSON string, or `null`.
     FetchAccountTier,
     /// Lighter: switch the account tier (`standard`, `premium` or `plus`).
@@ -1132,7 +1136,7 @@ impl Command {
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
             | Self::Venue {
-                action: VenueAction::CancelAccountOrders,
+                action: VenueAction::CancelAccountOrders | VenueAction::CancelLeftOrders,
                 ..
             } => Intent::Cancel,
             Self::AmendOrder { .. }
@@ -4819,20 +4823,11 @@ impl crate::engine::CoreCx<'_> {
     /// The terminal of a cancel that kept its wait and send authority until now.
     #[cfg(feature = "cancel-split")]
     fn publish_kept_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
-        self.tell_cancelled();
         self.io.finish_command_wait(command);
         #[cfg(not(target_arch = "wasm32"))]
         self.io.core.request_contexts.clear_authority(command);
         self.io.core.active_commands.remove(&command);
         self.publish_cancel(command, result);
-    }
-
-    /// Says how many orders a cancel-all cancelled where that is all anyone knows.
-    #[cfg(feature = "cancel-split")]
-    fn tell_cancelled(&mut self) {
-        for text in self.io.core.cancel_splits.take_counted() {
-            self.notice(Level::Info, log_code::ORDERS_CANCELLED, text);
-        }
     }
 
     /// Ends the cancels that waited only for `command`, which had `named` orders.
@@ -5088,7 +5083,6 @@ impl crate::engine::CoreCx<'_> {
             &self.io.core.order_locks,
         );
         self.date_cancel_doubts();
-        self.tell_cancelled();
         match terminal {
             crate::cancel_split::Terminal::Ends(result) => Some(result),
             crate::cancel_split::Terminal::Held => {
@@ -6196,6 +6190,10 @@ pub trait Venue {
     /// after it, cancels what that adds and looks again; `orders_reconciled` must follow each whole read.
     fn symbol_cancel_needs_list(&self) -> bool {
         false
+    }
+    /// The engine can have the open orders of the whole account read at once.
+    fn lists_whole_account(&self) -> bool {
+        true
     }
     /// The exchange has a request that cancels every order of the account (`CancelAccountOrders`).
     /// Elsewhere the engine answers that from the whole order list, where `nuke_account_cancel` says it
@@ -7860,7 +7858,8 @@ impl<V: Venue> Engine<V> {
                 Event::Command(
                     Command::CancelSymbolOrders { .. }
                         | Command::Venue {
-                            action: VenueAction::CancelAccountOrders,
+                            action: VenueAction::CancelAccountOrders
+                                | VenueAction::CancelLeftOrders,
                             ..
                         }
                 )
@@ -7937,7 +7936,7 @@ impl<V: Venue> Engine<V> {
                 &command,
                 Command::CancelSymbolOrders { .. }
                     | Command::Venue {
-                        action: VenueAction::CancelAccountOrders,
+                        action: VenueAction::CancelAccountOrders | VenueAction::CancelLeftOrders,
                         ..
                     }
             )
@@ -8427,7 +8426,7 @@ impl<V: Venue> Engine<V> {
         let symbol = match command {
             Command::CancelSymbolOrders { symbol, .. } => symbol.as_str(),
             Command::Venue {
-                action: VenueAction::CancelAccountOrders,
+                action: VenueAction::CancelAccountOrders | VenueAction::CancelLeftOrders,
                 ..
             } => "",
             _ => return None,
@@ -8464,10 +8463,8 @@ impl<V: Venue> Engine<V> {
         let look = if !core.frame_fed || self.source_read_covers {
             let until = now + crate::cancel_split::LIST_WAIT_MS;
             Look::Asked(core.order_locks.advance(), until)
-        } else if self.venue.capabilities().order_read_covers {
-            Look::Missed
         } else {
-            Look::Blind
+            Look::Missed
         };
         (core.cancel_splits).asked_list(&symbol, look, now, &core.order_locks);
         if !matches!(look, Look::Asked(..)) {
@@ -9056,12 +9053,21 @@ impl<V: Venue> Engine<V> {
                 let due = cx.io.core.cover_due.answer(cx.store, now);
                 cx.done(command, due);
             }
+            Event::Command(Command::Venue {
+                command,
+                action: VenueAction::CancelLeftOrders,
+            }) if !self.venue.capabilities().nuke_account_cancel
+                || !self.venue.lists_whole_account() =>
+            {
+                cx.done(command, "[]".into());
+            }
             #[cfg(feature = "cancel-split")]
             Event::Command(Command::Venue {
                 command,
-                action: VenueAction::CancelAccountOrders,
-            }) if self.venue.capabilities().nuke_account_cancel
-                && !self.venue.cancels_whole_account() =>
+                action: action @ (VenueAction::CancelAccountOrders | VenueAction::CancelLeftOrders),
+            }) if action == VenueAction::CancelLeftOrders
+                || self.venue.capabilities().nuke_account_cancel
+                    && !self.venue.cancels_whole_account() =>
             {
                 #[cfg(not(target_arch = "wasm32"))]
                 let fenced = (cx.io.core.request_contexts)
@@ -9073,7 +9079,8 @@ impl<V: Venue> Engine<V> {
                 let misses = self.venue.capabilities().symbol_cancel_misses_unseen;
                 let core = &mut cx.io.core;
                 let locks = &core.order_locks;
-                (core.cancel_splits).begin_account(command, cx.store, locks, &shape, misses);
+                let plain = action == VenueAction::CancelLeftOrders;
+                (core.cancel_splits).begin_account(command, cx.store, locks, &shape, misses, plain);
             }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
@@ -12414,8 +12421,6 @@ mod streaming_tests {
         passes_cancelled: bool,
         names_accepted: bool,
         needs_list: bool,
-        /// Its reads say when they were asked for.
-        read_covers: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12597,7 +12602,6 @@ mod streaming_tests {
                 symbol_cancel_misses_unseen: true,
                 nuke_account_cancel: self.needs_list,
                 enforces_reduce_only: self.enforces_reduce_only,
-                order_read_covers: self.read_covers,
                 ..Capabilities::BASE
             }
         }
@@ -14356,42 +14360,55 @@ mod streaming_tests {
         assert_eq!(engine.unconfirmed_orders().unwrap(), [("A".into(), None)]);
     }
 
-    /// A page whose source can't say when it read the list says how many it cancelled, and nothing of
-    /// others; a source that should have said so leaves it unconfirmed, as does a cancel that failed.
+    /// An entry that fills before its cancel arrives leaves a position whose stop only the first list
+    /// shows: that stop stays. Without a fill, a stop only the list shows is an old one and goes.
     #[cfg(feature = "cancel-split")]
     #[test]
-    fn a_cancel_all_that_cannot_see_the_list_says_what_it_cancelled() {
-        for (covers, reply) in [(false, "ok"), (true, "ok"), (false, "unknown")] {
-            let mut engine = with_orders(&["1", "2"]);
-            engine.set_frame_fed().unwrap();
-            engine.venue.needs_list = true;
-            engine.venue.read_covers = covers;
-            engine.look_beyond_own_orders(true);
-            cancel_all(&mut engine, 5);
-            answer(&mut engine, 5, reply);
-            let _ = engine.has_actions();
-            let (mut told, mut ended) = (Vec::new(), None);
-            for action in engine.drain_actions() {
-                match action {
-                    Action::Notice(Notice::Event(e)) if e.code == log_code::ORDERS_CANCELLED => {
-                        told.push(e.message)
-                    }
-                    Action::Notice(Notice::CommandDone { .. }) => ended = Some(Ok(())),
-                    Action::Notice(Notice::CommandFailed { error, .. }) => {
-                        ended = Some(Err(error.message))
-                    }
-                    _ => {}
-                }
+    fn a_cancel_all_keeps_the_stop_of_an_entry_that_filled_meanwhile() {
+        for (fills, moves) in [(true, false), (false, true), (false, false)] {
+            let mut engine = listing(&["1"]);
+            if fills {
+                engine.store.update_order("1", |row| {
+                    row.filled = 1.;
+                    row.remaining = 0.;
+                    row.status = crate::model::OrderStatus::Closed;
+                });
             }
-            match (covers, reply) {
-                (false, "ok") => {
-                    assert_eq!(ended, Some(Ok(())));
-                    assert_eq!(told, ["2 A orders were cancelled."]);
-                }
-                _ => {
-                    assert!(matches!(ended, Some(Err(_))), "{covers} {reply}: {ended:?}");
-                    assert!(told.is_empty(), "{told:?}");
-                }
+            if moves {
+                engine.store.set_positions(vec![crate::model::Position {
+                    id: "A:long".into(),
+                    symbol: "A".into(),
+                    side: crate::model::PositionSide::Long,
+                    entry_price: 10.,
+                    notional: 20.,
+                    leverage: 2.,
+                    margin_type: None,
+                    position_mode: None,
+                    unrealized_pnl: 0.,
+                    realized_pnl: None,
+                    contracts: 2.,
+                    liquidation_price: 0.,
+                    margin_size: None,
+                    last_update: None,
+                }]);
+            }
+            answer(&mut engine, 5, "ok");
+            let (reads, _) = asked(&mut engine);
+            lists(&mut engine, reads[0], &[("8", "stop_market")]);
+            let ends = asked(&mut engine).1;
+            if fills || moves {
+                assert_eq!(ends, [(5, crate::error::KEPT_AFTER_CANCEL_ALL.to_owned())]);
+                assert!(sent(&mut engine).is_empty());
+                // Pressed again, nothing filled since, so the stop goes too.
+                cancel_all(&mut engine, 6);
+                assert_eq!(sent(&mut engine), ["s6:A"]);
+                answer(&mut engine, 6, "ok");
+                let (reads, _) = asked(&mut engine);
+                lists(&mut engine, reads[0], &[]);
+                assert_eq!(asked(&mut engine).1, [(6, "done".into())]);
+            } else {
+                assert!(ends.is_empty(), "{ends:?}");
+                assert_eq!(sent(&mut engine), ["c5:8"]);
             }
         }
     }
@@ -14447,6 +14464,39 @@ mod streaming_tests {
         assert_eq!(asked(&mut engine).1, [(6, "done".into())]);
     }
 
+    /// A plain cancel-all keeps the stop of an entry that filled meanwhile, and a nuke takes it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn only_a_nuke_of_the_account_takes_the_stop_of_an_entry_that_filled() {
+        for action in [
+            VenueAction::CancelLeftOrders,
+            VenueAction::CancelAccountOrders,
+        ] {
+            let plain = action == VenueAction::CancelLeftOrders;
+            let mut engine = with_orders(&["1"]);
+            engine.venue.needs_list = true;
+            cancel(&mut engine, 5, &["1"]);
+            let command = 6;
+            engine.handle(0., Event::Command(Command::Venue { command, action }));
+            engine.store.update_order("1", |row| {
+                row.filled = 1.;
+                row.status = crate::model::OrderStatus::Closed;
+            });
+            answer(&mut engine, 5, "ok");
+            sent(&mut engine);
+            let (reads, _) = asked(&mut engine);
+            lists(&mut engine, reads[0], &[("8", "stop_market")]);
+            let ends = asked(&mut engine).1;
+            if plain {
+                assert_eq!(ends, [(6, crate::error::KEPT_AFTER_CANCEL_ALL.to_owned())]);
+                assert!(sent(&mut engine).is_empty());
+            } else {
+                assert!(ends.is_empty(), "{ends:?}");
+                assert_eq!(sent(&mut engine), ["c6:8"]);
+            }
+        }
+    }
+
     /// A list of one coin says nothing of the account, so without the whole one it is not confirmed.
     #[cfg(feature = "cancel-split")]
     #[test]
@@ -14471,6 +14521,30 @@ mod streaming_tests {
         engine.handle(at, Event::TimerFired { timer });
         let text = crate::error::unlisted_after_cancel_all("", 0);
         assert_eq!(asked(&mut engine).1, [(6, text)]);
+    }
+
+    /// Two kept ones are counted, and the next press takes what the first one left.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_counts_the_stops_it_keeps_and_the_next_one_takes_them() {
+        let mut engine = listing(&["1"]);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[("7", "limit")]);
+        asked(&mut engine);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        let stops = [("8", "stop_market"), ("9", "stop_market")];
+        lists(&mut engine, reads[0], &stops);
+        let text = "Your other orders were cancelled. 2 stops or closing orders that appeared meanwhile are still open.";
+        assert_eq!(asked(&mut engine).1, [(5, text.to_owned())]);
+        assert_eq!(sent(&mut engine), ["c5:7"]);
+        cancel_all(&mut engine, 6);
+        assert_eq!(sent(&mut engine), ["s6:A"]);
+        answer(&mut engine, 6, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[]);
+        assert_eq!(asked(&mut engine).1, [(6, "done".into())]);
     }
 
     /// Orders that keep appearing end it as not confirmed.
@@ -15984,7 +16058,6 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
-            read_covers: false,
             full: false,
             commands: Vec::new(),
         });
@@ -16029,7 +16102,6 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
-            read_covers: false,
             full: false,
             commands: Vec::new(),
         })

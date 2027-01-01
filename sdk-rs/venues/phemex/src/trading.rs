@@ -1287,24 +1287,29 @@ impl PhemexPerpetuals {
 
     /// Untriggered first, so no conditional can trigger into an active order after that cancel.
     /// https://github.com/phemex/phemex-api-docs/blob/master/Public-Hedged-Perpetual-API.md#cancelall
-    /// Every order on `symbol` (the exchange's name; `None`: the account), whatever our own list
-    /// shows. Phemex takes untriggered stops and the other orders in a request each.
-    fn sweep_steps(symbol: Option<&str>) -> VecDeque<Step> {
+    fn account_cancel_steps() -> VecDeque<Step> {
         ["true", "false"]
-            .map(|untriggered| Step {
-                method: Method::Delete,
-                path: "/g-orders/all",
-                query: query(
-                    (symbol
-                        .map(|symbol| ("symbol", symbol.to_owned()))
-                        .into_iter())
-                    .chain([("untriggered", untriggered.into())])
-                    .collect(),
-                ),
-                call: Call::CancelAccount,
-                replacement: None,
-            })
+            .map(|untriggered| Self::sweep_step(vec![("untriggered", untriggered.into())]))
             .into()
+    }
+
+    /// Every resting order on `symbol` (the exchange's name), whatever our own list shows. Stops are
+    /// left to the engine, which cancels those of its first list: one placed since may protect a fill.
+    fn resting_step(symbol: &str) -> Step {
+        Self::sweep_step(vec![
+            ("symbol", symbol.to_owned()),
+            ("untriggered", "false".into()),
+        ])
+    }
+
+    fn sweep_step(params: Vec<(&'static str, String)>) -> Step {
+        Step {
+            method: Method::Delete,
+            path: "/g-orders/all",
+            query: query(params),
+            call: Call::CancelAccount,
+            replacement: None,
+        }
     }
 
     fn amend_plan(
@@ -2048,7 +2053,7 @@ impl PhemexPerpetuals {
             Command::Venue {
                 command,
                 action: safe_cex_engine::VenueAction::CancelAccountOrders,
-            } => (command, Ok(Self::sweep_steps(None))),
+            } => (command, Ok(Self::account_cancel_steps())),
             Command::CancelSymbolOrders { command, symbol } => {
                 let ids = cx
                     .store
@@ -2076,7 +2081,7 @@ impl PhemexPerpetuals {
                         // The orders known here go by ID first, which says how each of them ended.
                         self.cancel_plan(cx, ids).map(|mut steps| {
                             if cx.cancel_all_looks_beyond() {
-                                steps.extend(Self::sweep_steps(Some(self.native_symbol(&symbol))));
+                                steps.push_back(Self::resting_step(self.native_symbol(&symbol)));
                             }
                             steps
                         })

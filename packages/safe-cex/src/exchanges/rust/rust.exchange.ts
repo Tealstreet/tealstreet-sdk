@@ -4989,9 +4989,9 @@ export class RustEngineExchange extends BaseExchange {
       ]),
     ).catch((error) => failures.push(error));
     assertCurrent();
-    // Last, for what no coin known here reaches (TEAL-1215).
+    // Last, for what no coin known here reaches (TEAL-1215). Only a nuke takes new stops too.
     if (capabilities.nukeAccountCancel)
-      await this.command({ op: 'cancelAccountOrders' }).catch((error) =>
+      await this.command({ op: 'cancelAccountOrders', ...(mayRemain ? {} : { keepNewStops: true }) }).catch((error) =>
         failures.push(mayRemain ? withWarning(error, mayRemain) : error),
       );
     if (failures.length === 1) throw failures[0];

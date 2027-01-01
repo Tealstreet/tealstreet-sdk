@@ -64,7 +64,7 @@ export interface EngineCapabilities {
   scheduleCancel: boolean;
   orderHistoryNeedsSymbol: boolean;
   freshPositions: boolean;
-  /** The `cancelAccountOrders` op, which only a nuke sends. */
+  /** The `cancelAccountOrders` op: a nuke's, or with `keepNewStops` a plain cancel-all's. */
   nukeAccountCancel: boolean;
   /** A symbol cancel can miss an order the store has not seen yet. */
   symbolCancelMissesUnseen: boolean;

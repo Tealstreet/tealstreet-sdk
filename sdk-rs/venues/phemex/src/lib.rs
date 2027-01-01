@@ -575,6 +575,10 @@ impl Venue for PhemexPerpetuals {
     fn guard_pending_placements(&self) -> bool {
         true
     }
+    /// Its cancel of a symbol is used for resting orders only; the stops come from the list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// Phemex answers for each order, and one it no longer has is read again.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
@@ -602,6 +606,10 @@ impl Venue for PhemexPerpetuals {
     }
     fn cancels_whole_account(&self) -> bool {
         true
+    }
+    /// It lists one symbol at a time.
+    fn lists_whole_account(&self) -> bool {
+        false
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
