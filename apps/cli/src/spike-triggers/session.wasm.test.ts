@@ -18,7 +18,12 @@ import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRi
 import { priceGapMs } from '@tealstreet/script-api-core/src/order/spikeTriggers/priceAge';
 import { armSpikeRule, saveSpikeDraft } from '@tealstreet/script-api-core/src/order/spikeTriggers/rules';
 import { autoStopLeaseKey } from '../auto-stop/lease';
-import { __resetEnforcedRiskSettingsForTest, refreshEnforcedRiskSettings } from '../enforced-risk-settings';
+import {
+  __resetEnforcedRiskSettingsForTest,
+  confirmEnforcedRiskSettings,
+  enforcedRiskSettingsConfirmed,
+  refreshEnforcedRiskSettings,
+} from '../enforced-risk-settings';
 import { getStoragePath, selectStorageOwner } from '../storage-context';
 import { setSpikeEngineHostClass } from './core';
 import { spikeStandings, startSpikeTriggers } from './index';
@@ -229,6 +234,24 @@ describe('a spike rule in the CLI on the real engine', () => {
       reduceOnly: true,
     });
     expect(printed.join('\n')).toContain('[main]');
+  });
+
+  it('still fires after Auto SL’s own check went unanswered (TEAL-1054)', async () => {
+    const { venue, claims } = await run();
+    await vi.advanceTimersByTimeAsync(3_000);
+    const served = global.fetch;
+    global.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (!url.endsWith('/claim') && !url.endsWith('/firings')) throw new Error('offline');
+      return served(url, init);
+    }) as unknown as typeof fetch;
+    await confirmEnforcedRiskSettings();
+    expect(enforcedRiskSettingsConfirmed()).toBe(false);
+    for (let second = 0; second < 6; second++) {
+      venue.price(98);
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(claims).toHaveLength(1);
+    expect(venue.placeOrder).toHaveBeenCalledTimes(1);
   });
 
   it.each([

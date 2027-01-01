@@ -57,8 +57,10 @@ git branch -d feat/my-change
 
 ## Testing budgets
 
-Root `yarn test` runs every workspace's `test-ci` and `test-unit` through a
-shared Vitest duration reporter. Any individual default-run Vitest test over
+Root `yarn test` runs every workspace's suite once, through `test-ci` or else
+`test-unit`, with a shared Vitest duration reporter. Four workspaces have both tasks
+for the same suite; running both put `safe-cex`'s 848 test files on the runner
+twice at the same time. Any individual default-run Vitest test over
 **120 s** fails the run, including synchronous tests that cannot be interrupted by a
 Vitest timeout. CI uploads each test's name and duration in the `test-durations`
 artifact (`.cache/test-durations/` locally). This is a completed-test duration
