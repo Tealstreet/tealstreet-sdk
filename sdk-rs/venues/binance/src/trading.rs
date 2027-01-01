@@ -171,10 +171,10 @@ enum Call {
     BookQuote(QuoteCheck),
     /// A Spot order's own row before an edit: whether Binance linked it (TEAL-1561).
     ListCheck(CancelTarget),
-    /// The list of a cancelled Spot order: which open orders, by ID and name, ended with it.
+    /// The list of a cancelled Spot order: which open orders ended with it.
     ListMembers {
         symbol: String,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<linked::Partner>,
     },
     /// A cancelled linked entry's own row: its fill and creation time (TEAL-19).
     CascadeEntry(usize),
