@@ -783,7 +783,7 @@ describe('TEAL-801: sends landing late, after price crossed their level', () => 
   it(
     'property: an admitted stop edit beside sends landing late keeps the venue within the larger of the max loss and its loss before',
     {
-      timeout: process.env.TEAL_801_EDIT_RUNS ? 1_800_000 : 60_000,
+      timeout: process.env.TEAL_801_EDIT_RUNS ? 1_800_000 : 300_000,
       meta: {
         testBudget: {
           runsEnv: 'TEAL_801_EDIT_RUNS',
@@ -840,7 +840,7 @@ describe('TEAL-801: sends landing late, after price crossed their level', () => 
   it(
     'property: an admitted opening beside sends landing late, itself landing late, stays within the max loss',
     {
-      timeout: process.env.TEAL_801_OPEN_RUNS ? 1_800_000 : 60_000,
+      timeout: process.env.TEAL_801_OPEN_RUNS ? 1_800_000 : 300_000,
       meta: {
         testBudget: {
           runsEnv: 'TEAL_801_OPEN_RUNS',

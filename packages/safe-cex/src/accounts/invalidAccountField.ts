@@ -14,9 +14,12 @@ const accepts = (check: () => unknown): boolean => {
   }
 };
 
-const signerOf = (key: string): string | undefined => {
+/** The address a private key signs for, as the engine reads the key. */
+export const signerOf = (key: string): string | undefined => {
+  const digits = /^(?:0x)?([0-9a-f]{64})$/i.exec(key)?.[1];
+  if (!digits) return undefined;
   try {
-    return computeAddress(key);
+    return computeAddress(`0x${digits}`);
   } catch {
     return undefined;
   }
@@ -38,8 +41,7 @@ export const invalidAccountField = (account: {
   const vault = account.vault?.trim();
   if (vault && !accepts(() => getAddress(vault))) return 'vault';
   const secret = account.apiSecret;
-  const digits = secret && /^(?:0x)?([0-9a-f]{64})$/i.exec(secret)?.[1];
-  const signer = digits ? signerOf(`0x${digits}`) : undefined;
+  const signer = secret ? signerOf(secret) : undefined;
   if (secret && !signer) return 'apiSecret';
   const apiWallet = account.apiKey?.trim();
   if (!apiWallet || accepts(() => getAddress(apiWallet))) return undefined;

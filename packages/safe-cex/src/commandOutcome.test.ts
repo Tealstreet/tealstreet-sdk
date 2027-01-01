@@ -321,6 +321,7 @@ describe('closed history diagnostic tags', () => {
     'STALE_NONCE',
     'ORDER_FENCED',
     'PROXY_AUTHORIZATION',
+    'ACCOUNT_SETUP',
     'PROTECTIVE_AMEND_REFUSED',
     'REDUCE_ONLY_NO_POSITION',
     'POST_ONLY_WOULD_TAKE',

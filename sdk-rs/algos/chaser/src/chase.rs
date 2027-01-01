@@ -155,6 +155,7 @@ struct State {
     attempts: u32,
     stopped: bool,
     stop_reason: String,
+    account_refused: bool,
     current: Vec<String>,
     orders_released: bool,
     /// The orders it let go: a hosted nuke names them, and never cancels them again.
@@ -372,6 +373,15 @@ impl Chase {
             state.stop_reason = reason.into();
         }
         self.wake.notify_one();
+    }
+
+    /// The account's setup refused its order, as it would refuse any other.
+    pub fn set_account_refused(&self) {
+        self.state.borrow_mut().account_refused = true;
+    }
+
+    pub fn account_refused(&self) -> bool {
+        self.state.borrow().account_refused
     }
 
     fn recalculate(state: &mut State, size: f64) {

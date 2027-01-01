@@ -10,7 +10,7 @@ use crate::{
     ChaserRequest, OrderKind, SliceFailure, TwapEffect, TwapEnd, TwapEnv, TwapMarketView,
     TwapOrderRequest,
 };
-use safe_cex_engine::error::{Outcome, VenueError};
+use safe_cex_engine::error::{ErrorCause, Outcome, VenueError};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
 use serde_json::Map;
 
@@ -249,6 +249,9 @@ impl TwapInstance {
                         error.message
                     ),
                 });
+                if error.cause_code == Some(ErrorCause::AccountSetup) {
+                    self.pause_refused(&error.message, effects);
+                }
                 self.record(
                     index,
                     ElementResult::NotSent {
@@ -393,6 +396,18 @@ impl TwapInstance {
                 ),
             });
         }
+    }
+
+    /// A setup that refuses this slice refuses every other one, so the first is enough.
+    fn pause_refused(&mut self, reason: &str, effects: &mut Vec<TwapEffect>) {
+        if self.state.status != TwapStatus::Running {
+            return;
+        }
+        self.consecutive_refusals = 0;
+        self.pause();
+        effects.push(TwapEffect::Log {
+            message: format!("TWAP {} paused: {reason}", self.options.symbol()),
+        });
     }
 
     fn set_status(&mut self, status: TwapStatus) {
@@ -834,7 +849,11 @@ impl TwapInstance {
         self.finish_slice(executed, next_at, wait_ms, now);
         self.report_shortfall(effects);
         if let Some(failure) = refusal {
-            self.note_refusal(&failure.message, effects);
+            if failure.cause_code == Some(ErrorCause::AccountSetup) {
+                self.pause_refused(&failure.message, effects);
+            } else {
+                self.note_refusal(&failure.message, effects);
+            }
         }
     }
 
@@ -1034,6 +1053,14 @@ impl TwapInstance {
                 effects,
             );
             return;
+        }
+        // The chase has named the cause. It is over, so a resume must not find it again.
+        if let Some(at) = (self.tracked_chaser_ids.iter())
+            .position(|id| view.chaser(id).is_some_and(|chaser| chaser.account_refused))
+        {
+            self.tracked_chaser_ids.remove(at);
+            self.chaser_elements.remove(at);
+            self.pause_refused("this account can't send orders", effects);
         }
         let now = env.now_ms();
         if self.chaser_watch_at.is_some_and(|due| due <= now) {
