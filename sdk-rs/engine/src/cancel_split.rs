@@ -381,13 +381,15 @@ struct Sweep {
     last_of_all: bool,
     /// How often it asked for the exchange's list.
     looks: u8,
+    /// When the user is told that it still looks, once.
+    say_at: Option<f64>,
     stage: Stage,
 }
 
 /// What a cancel-all whose request names our own rows still has to learn from the exchange's own
 /// list (`Venue::symbol_cancel_needs_list`).
 #[derive(Clone, Copy, PartialEq)]
-enum Look {
+pub(crate) enum Look {
     /// The exchange's own request reaches every order.
     Never,
     Owed,
@@ -397,10 +399,14 @@ enum Look {
     Seen,
     /// No complete list came in time, or each one showed another order.
     Missed,
+    /// Nobody here can tell when this exchange's list was read: only what was cancelled is known.
+    Blind,
 }
 
 /// How long one list may take.
 pub(crate) const LIST_WAIT_MS: f64 = 5_000.;
+/// After this long the user is told that the cancel still looks.
+pub(crate) const SAY_AFTER_MS: f64 = 1_000.;
 /// Each look follows cancels that the one before called for; the last finds nothing new.
 const LOOKS: u8 = 3;
 
@@ -467,6 +473,8 @@ pub(crate) struct Splits {
     doubts: Vec<(String, u64)>,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
+    /// How many orders each cancel-all that ended `Blind` cancelled, for the user.
+    counted: Vec<String>,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
@@ -974,21 +982,18 @@ impl Splits {
         Some(own.symbol.clone())
     }
 
-    /// The list on `symbol` was asked for in epoch `since`; `None`: nobody here can read it.
-    pub(crate) fn asked_list(
-        &mut self,
-        symbol: &str,
-        since: Option<u64>,
-        now: f64,
-        locks: &OrderLocks,
-    ) {
+    /// The list on `symbol` was asked for, or why it was not.
+    pub(crate) fn asked_list(&mut self, symbol: &str, look: Look, now: f64, locks: &OrderLocks) {
         let owed = |own: &&Sweep| own.symbol == symbol && self.may_look(own, locks);
         let owed: Vec<CommandId> = (self.sweeps.iter().filter(owed))
             .map(|own| own.command)
             .collect();
         for own in (self.sweeps.iter_mut()).filter(|own| owed.contains(&own.command)) {
             own.looks += 1;
-            own.look = since.map_or(Look::Missed, |since| Look::Asked(since, now + LIST_WAIT_MS));
+            own.look = look;
+            if own.looks == 1 {
+                own.say_at = Some(now + SAY_AFTER_MS);
+            }
         }
     }
 
@@ -1008,6 +1013,27 @@ impl Splits {
                 own.look = Look::Seen;
             }
         }
+    }
+
+    /// When the next list is given up or the user is told that one is waited for.
+    pub(crate) fn lists_due(&self) -> Option<f64> {
+        (self.sweeps.iter())
+            .filter_map(|own| match own.look {
+                Look::Asked(_, until) => Some(own.say_at.map_or(until, |at| at.min(until))),
+                _ => None,
+            })
+            .min_by(f64::total_cmp)
+    }
+
+    /// The symbols (empty: the account) whose cancel-all has looked for a while, each once.
+    pub(crate) fn slow_lists(&mut self, now: f64) -> Vec<String> {
+        (self.sweeps.iter_mut())
+            .filter(|own| matches!(own.look, Look::Asked(..)))
+            .filter_map(|own| {
+                own.say_at.take_if(|at| *at <= now)?;
+                Some(own.symbol.clone())
+            })
+            .collect()
     }
 
     /// Gives up the lists that did not come in time.
@@ -1278,8 +1304,21 @@ impl Splits {
             }
             result => result,
         };
+        // After the cancels of each coin, which said it themselves, only more of them is news.
+        let news = !own.last_of_all || own.cancelled() > 0;
+        if own.look == Look::Blind && result.is_ok() && news {
+            (self.counted).push(crate::error::counted_after_cancel_all(
+                &own.symbol,
+                own.cancelled(),
+            ));
+        }
         self.doubt(own.symbol, &result, locks);
         Terminal::Ends(result)
+    }
+
+    /// What the cancel-alls that ended since have to tell the user.
+    pub(crate) fn take_counted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.counted)
     }
 
     fn split_terminal(
@@ -1488,6 +1527,7 @@ impl Sweep {
             look: Look::Never,
             last_of_all: false,
             looks: 0,
+            say_at: None,
             stage: Stage::Whole,
         }
     }

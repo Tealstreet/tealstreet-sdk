@@ -4819,11 +4819,20 @@ impl crate::engine::CoreCx<'_> {
     /// The terminal of a cancel that kept its wait and send authority until now.
     #[cfg(feature = "cancel-split")]
     fn publish_kept_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
+        self.tell_cancelled();
         self.io.finish_command_wait(command);
         #[cfg(not(target_arch = "wasm32"))]
         self.io.core.request_contexts.clear_authority(command);
         self.io.core.active_commands.remove(&command);
         self.publish_cancel(command, result);
+    }
+
+    /// Says how many orders a cancel-all cancelled where that is all anyone knows.
+    #[cfg(feature = "cancel-split")]
+    fn tell_cancelled(&mut self) {
+        for text in self.io.core.cancel_splits.take_counted() {
+            self.notice(Level::Info, log_code::ORDERS_CANCELLED, text);
+        }
     }
 
     /// Ends the cancels that waited only for `command`, which had `named` orders.
@@ -5079,6 +5088,7 @@ impl crate::engine::CoreCx<'_> {
             &self.io.core.order_locks,
         );
         self.date_cancel_doubts();
+        self.tell_cancelled();
         match terminal {
             crate::cancel_split::Terminal::Ends(result) => Some(result),
             crate::cancel_split::Terminal::Held => {
@@ -8445,15 +8455,22 @@ impl<V: Venue> Engine<V> {
     /// Asks for the exchange's own order list that a cancel-all waits for. False when none does.
     #[cfg(feature = "cancel-split")]
     fn ask_cancel_all_list(&mut self, now: f64) -> bool {
+        use crate::cancel_split::Look;
         let core = &mut self.io.core;
         let Some(symbol) = core.cancel_splits.owes_list(&core.order_locks) else {
             return false;
         };
         // A page reads through its source, and only one with read covers says when it read.
-        let readable = !core.frame_fed || self.source_read_covers;
-        let since = readable.then(|| core.order_locks.advance());
-        (core.cancel_splits).asked_list(&symbol, since, now, &core.order_locks);
-        if since.is_none() {
+        let look = if !core.frame_fed || self.source_read_covers {
+            let until = now + crate::cancel_split::LIST_WAIT_MS;
+            Look::Asked(core.order_locks.advance(), until)
+        } else if self.venue.capabilities().order_read_covers {
+            Look::Missed
+        } else {
+            Look::Blind
+        };
+        (core.cancel_splits).asked_list(&symbol, look, now, &core.order_locks);
+        if !matches!(look, Look::Asked(..)) {
             return true;
         }
         let scope = (!symbol.is_empty()).then(|| vec![symbol]);
@@ -8485,16 +8502,29 @@ impl<V: Venue> Engine<V> {
         }
     }
 
-    /// When the next of those lists is given up.
+    /// When the next of those lists is given up, or the user is told that it is waited for.
     #[cfg(feature = "order-locks")]
     fn cancel_all_list_deadline(&mut self, now: f64) -> Option<f64> {
         #[cfg(feature = "cancel-split")]
         {
             let splits = &mut self.io.core.cancel_splits;
             splits.expire_lists(now);
-            (splits.lists_asked())
-                .map(|(.., until)| until)
-                .min_by(f64::total_cmp)
+            let slow = splits.slow_lists(now);
+            let due = splits.lists_due();
+            for symbol in slow {
+                Cx {
+                    now,
+                    store: &mut self.store,
+                    io: &mut self.io,
+                }
+                .core()
+                .notice(
+                    Level::Info,
+                    log_code::ORDERS_CHECKING,
+                    crate::error::looking_after_cancel_all(&symbol),
+                );
+            }
+            due
         }
         #[cfg(not(feature = "cancel-split"))]
         {
@@ -12384,6 +12414,8 @@ mod streaming_tests {
         passes_cancelled: bool,
         names_accepted: bool,
         needs_list: bool,
+        /// Its reads say when they were asked for.
+        read_covers: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12565,6 +12597,7 @@ mod streaming_tests {
                 symbol_cancel_misses_unseen: true,
                 nuke_account_cancel: self.needs_list,
                 enforces_reduce_only: self.enforces_reduce_only,
+                order_read_covers: self.read_covers,
                 ..Capabilities::BASE
             }
         }
@@ -14291,15 +14324,29 @@ mod streaming_tests {
         let (socket, text) = (SocketId(1), "read-orders:A");
         engine.handle(0., Event::WsMessage { socket, text });
         let (early, _) = asked(&mut engine);
+        // The last timer set, and what the user is told.
+        let heard = |engine: &mut Engine<StreamVenue>| {
+            let _ = engine.has_actions();
+            let (mut timer, mut told) = (None, Vec::new());
+            for action in engine.drain_actions() {
+                match action {
+                    Action::SetTimer { timer: id, at_ms } => timer = Some((id, at_ms)),
+                    Action::Notice(Notice::Event(e)) if e.code == log_code::ORDERS_CHECKING => {
+                        told.push(e.message)
+                    }
+                    _ => {}
+                }
+            }
+            (timer.expect("a timer for the list"), told)
+        };
         cancel_all(&mut engine, 5);
         answer(&mut engine, 5, "ok");
-        let _ = engine.has_actions();
-        let actions: Vec<_> = engine.drain_actions().collect();
-        let mut timers = actions.iter().filter_map(|action| match action {
-            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
-            _ => None,
-        });
-        let timer = timers.next_back().expect("a deadline for the list");
+        let (timer, told) = heard(&mut engine);
+        assert_eq!(timer.1, 1. + crate::cancel_split::SAY_AFTER_MS);
+        assert!(told.is_empty(), "{told:?}");
+        engine.handle(timer.1, Event::TimerFired { timer: timer.0 });
+        let (timer, told) = heard(&mut engine);
+        assert_eq!(told, ["Still checking whether other A orders are open."]);
         assert_eq!(timer.1, 1. + crate::cancel_split::LIST_WAIT_MS);
         lists(&mut engine, early[0], &[]);
         assert!(asked(&mut engine).1.is_empty());
@@ -14307,6 +14354,46 @@ mod streaming_tests {
         let text = "1 A order was cancelled, but the exchange didn’t confirm that none is left, so others may still be open. Check your open orders.";
         assert_eq!(asked(&mut engine).1, [(5, text.to_owned())]);
         assert_eq!(engine.unconfirmed_orders().unwrap(), [("A".into(), None)]);
+    }
+
+    /// A page whose source can't say when it read the list says how many it cancelled, and nothing of
+    /// others; a source that should have said so leaves it unconfirmed, as does a cancel that failed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_that_cannot_see_the_list_says_what_it_cancelled() {
+        for (covers, reply) in [(false, "ok"), (true, "ok"), (false, "unknown")] {
+            let mut engine = with_orders(&["1", "2"]);
+            engine.set_frame_fed().unwrap();
+            engine.venue.needs_list = true;
+            engine.venue.read_covers = covers;
+            engine.look_beyond_own_orders(true);
+            cancel_all(&mut engine, 5);
+            answer(&mut engine, 5, reply);
+            let _ = engine.has_actions();
+            let (mut told, mut ended) = (Vec::new(), None);
+            for action in engine.drain_actions() {
+                match action {
+                    Action::Notice(Notice::Event(e)) if e.code == log_code::ORDERS_CANCELLED => {
+                        told.push(e.message)
+                    }
+                    Action::Notice(Notice::CommandDone { .. }) => ended = Some(Ok(())),
+                    Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        ended = Some(Err(error.message))
+                    }
+                    _ => {}
+                }
+            }
+            match (covers, reply) {
+                (false, "ok") => {
+                    assert_eq!(ended, Some(Ok(())));
+                    assert_eq!(told, ["2 A orders were cancelled."]);
+                }
+                _ => {
+                    assert!(matches!(ended, Some(Err(_))), "{covers} {reply}: {ended:?}");
+                    assert!(told.is_empty(), "{told:?}");
+                }
+            }
+        }
     }
 
     /// The second list may show a stop placed since: it protects a position, so it stays.
@@ -15895,6 +15982,7 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
+            read_covers: false,
             full: false,
             commands: Vec::new(),
         });
@@ -15939,6 +16027,7 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
+            read_covers: false,
             full: false,
             commands: Vec::new(),
         })

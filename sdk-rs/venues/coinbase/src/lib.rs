@@ -371,7 +371,7 @@ impl Venue for Coinbase {
         Some(self.public_repair(cx, topic))
     }
     fn cancels_whole_account(&self) -> bool {
-        self.drb_authenticated()
+        self.private_drb.enabled
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {

@@ -935,11 +935,14 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   (`reconcile_uncertain`), cancels what that adds, stops included, and looks again. Only a list that adds
   nothing ends it as done. A closing order that only a later list shows may be new, so it stays
   (`KEPT_AFTER_CANCEL_ALL`). Without a whole list within 5 s, or when three lists in a row each showed another
-  order, it ends `unknown` (`unlisted_after_cancel_all`), naming the symbol and how many orders it did cancel.
+  order, it ends `unknown` (`unlisted_after_cancel_all`). After 1 s of looking the `orders.checking` notice says
+  so once. The end names the symbol and how many orders it did cancel.
 - **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
   could not prove (`unproven`, refused symbols) counts for it as well, and a venue whose list may have been
   cut short reports `orders_reconciled_cut`. A page engine has its source read and takes only a read
-  cover sent after the question; a source without covers leaves it `unknown` at once.
+  cover sent after the question. Without covers it ends `unknown` at once, except on an exchange that never
+  has them (`order_read_covers` is `false`: HyroTrader): there it ends as done and the `orders.cancelled`
+  notice says how many orders were cancelled, and nothing about others.
 - A cancel that waits asks for its host's send authority again when its turn comes.
 - Two changes to one order still exclude each other.
 
