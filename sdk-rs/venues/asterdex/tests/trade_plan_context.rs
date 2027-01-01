@@ -952,7 +952,8 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
 /// V1 is not proven, and an order that could open waits on both.
 #[test]
 fn only_a_plain_v3_close_passes_an_unknown_placement() {
-    let secret = "01".repeat(32);
+    // its own signer: V3 nonces release in order per signer across this binary
+    let secret = "06".repeat(32);
     let wallet = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
     let v3 = || {
         let mut e = support::engine(Options {
