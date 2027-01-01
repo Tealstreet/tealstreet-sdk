@@ -34,6 +34,9 @@ const CANCEL_RETRY_MAX_MS: u64 = 10_000;
 pub const ANSWER_BOUND_MS: u64 = 16_000;
 /// A chase with no ticker change this long says so: it cannot re-quote without one.
 const NO_MARKET_DATA_MS: u64 = 30_000;
+/// How long an account's live updates may be missing before a chase that opens waits (TEAL-1517).
+#[cfg(not(target_arch = "wasm32"))]
+const NO_ACCOUNT_UPDATES_S: u32 = 30;
 /// A fills read that failed for a passing reason waits this long, then twice as long.
 const FILLS_RETRY_MIN_MS: u64 = 1_000;
 /// Ended chases remembered for `progress`, more than can wait on a slice timeout at once.
@@ -1152,6 +1155,8 @@ impl ChaserBook {
         mut changes: tokio::sync::mpsc::UnboundedReceiver<Change>,
     ) {
         self.spawn_market_data_watch(chase);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn_account_updates_watch(chase);
         let book = self.clone();
         let chase = chase.clone();
         let fill_tracked = self.fill_tracked();
@@ -1224,6 +1229,50 @@ impl ChaserBook {
                     return;
                 }
                 chase.mark_dirty(Dirty { orders: change.orders, positions: change.positions, tickers: change.tickers });
+            }
+        });
+    }
+
+    /// Nobody would hear of a fill while the account's live updates are missing, so a chase that
+    /// opens stops moving its order until they are back.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_account_updates_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
+        if chase.options.reduce_only() {
+            return;
+        }
+        let book = self.clone();
+        let watched = chase.clone();
+        chase.watch_scope.clone().spawn(async move {
+            let symbol = &watched.options.symbol;
+            let sells = watched.options.side == OrderSide::Sell;
+            let mut missing = 0;
+            loop {
+                book.cx.sleep_ms(1_000).await;
+                if watched.is_stopped() {
+                    return;
+                }
+                if book.store().opens_without_updates(symbol, sells) {
+                    missing += 1;
+                    if missing == NO_ACCOUNT_UPDATES_S {
+                        watched.waits_for_updates.set(true);
+                        book.warn(&format!(
+                            "Chase on {symbol} is paused: no live updates from the exchange for {NO_ACCOUNT_UPDATES_S} seconds. Its order may still be open and can fill. The chase goes on by itself once they are back."
+                        ));
+                    }
+                    continue;
+                }
+                missing = 0;
+                if watched.waits_for_updates.replace(false) {
+                    book.warn(&format!(
+                        "Chase on {symbol} goes on: live updates are back."
+                    ));
+                    watched.verify_fills.set(true);
+                    watched.mark_dirty(Dirty {
+                        orders: true,
+                        positions: true,
+                        tickers: false,
+                    });
+                }
             }
         });
     }
@@ -1410,6 +1459,10 @@ impl ChaserBook {
         // An amended constraint can pin the replacement at the resting price;
         // cancelling it would only spend an attempt on the same quote.
         if order_price.is_some() && self.best_price(chase).ok() == order_price {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if chase.waits_for_updates.get() {
             return Ok(());
         }
         chase.increment_attempts();
