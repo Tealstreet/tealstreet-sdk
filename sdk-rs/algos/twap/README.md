@@ -73,7 +73,10 @@ refusals in a row pause the TWAP with a `Log` naming the last reason
 (`TWAP <symbol> paused after 5 refused slices: <reason>`, AGT-286); a
 placed slice resets the count, as does a known partial failure that kept accepted
 orders. A refusal that carries `ACCOUNT_SETUP` pauses it at once, since the account's setup refuses
-every other slice too; a chase it stopped counts (TEAL-1487). A refused slice chaser pauses with the chaser runtime's own reason. Resume
+every other slice too; a chase it stopped counts (TEAL-1487). What was not sent goes back as the next
+slice, so a resumed plan still reaches its size: the whole slice, or what a chase or its market
+remainder had left. Where part of it may have been sent it stays out, and a `Log` says so. A TWAP that
+already handed off its last slice to a chase has ended and doesn't pause. A refused slice chaser pauses with the chaser runtime's own reason. Resume
 continues the remaining plan. This includes a fully known native partial:
 a placed prefix plus definitive refusal with no Unknown element. Its native
 journal, IDs and refusal text are retained, even without an aggregate outcome.

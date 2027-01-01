@@ -67,14 +67,17 @@ impl Hyperliquid {
         {
             return error;
         }
+        let problem = self.setup_problem();
+        let message = problem.unwrap_or(if setting {
+            CHANGE_NOT_SENT
+        } else {
+            ORDER_NOT_SENT
+        });
         VenueError {
-            message: (self.setup_problem())
-                .unwrap_or(if setting {
-                    CHANGE_NOT_SENT
-                } else {
-                    ORDER_NOT_SENT
-                })
-                .into(),
+            message: message.into(),
+            cause_code: problem
+                .map(|_| ErrorCause::AccountSetup)
+                .or(error.cause_code),
             ..error
         }
     }
@@ -92,7 +95,16 @@ mod tests {
             let told = venue.signing_refusal(invalid.clone(), setting);
             assert_eq!(told.message, message);
             assert_eq!((told.kind, told.outcome), (invalid.kind, invalid.outcome));
+            assert_eq!(told.cause_code, None);
         }
+        // A setting does explain this one, and it stops an algo like any other such refusal.
+        let vault = Hyperliquid::new(Options {
+            vault: Some("0x12".into()),
+            ..Options::default()
+        });
+        let told = vault.signing_refusal(invalid.clone(), false);
+        assert_eq!(told.message, INVALID_VAULT);
+        assert_eq!(told.cause_code, Some(ErrorCause::AccountSetup));
         // "Wasn't sent" is never said of a write that may have been.
         for outcome in [None, Some(Outcome::Unknown), Some(Outcome::Rejected)] {
             let error = VenueError {
