@@ -1238,8 +1238,7 @@ impl<P> Cx<'_, P> {
     /// A cancel command's reduce-only stop, placed for the filled part before
     /// the order whose own stop would go with it is cancelled. Its refusals read
     /// as a placement's. `orders` is what the leg places: anything but a
-    /// reduce-only stop or take profit is refused before the leg is issued.
-    /// Take profits since TEAL-1550: on Bybit one ends with the stop it was set with.
+    /// reduce-only stop is refused before the leg is issued.
     pub fn plan_cancel_cover_leg_context<'a>(
         &mut self,
         plan: &Plan,
@@ -1248,10 +1247,8 @@ impl<P> Cx<'_, P> {
     ) -> Result<Context, Error> {
         let mut orders = orders.into_iter().peekable();
         if orders.peek().is_none()
-            || !orders.all(|order| {
-                use crate::model::OrderType::{StopLoss, TakeProfit};
-                order.reduce_only && matches!(order.kind, StopLoss | TakeProfit)
-            })
+            || !orders
+                .all(|order| order.reduce_only && order.kind == crate::model::OrderType::StopLoss)
         {
             return Err(Error::Invalid);
         }
@@ -1259,6 +1256,28 @@ impl<P> Cx<'_, P> {
             plan,
             slot,
             Some(crate::classify::Intent::Place),
+            Declared::CancelCover,
+            false,
+        )
+    }
+
+    /// The same for a venue that holds the kept order as a position setting, whose answer names
+    /// no order (Bybit, TEAL-1550): a reduce-only stop or take profit, set again before the
+    /// cancel that would end it.
+    pub fn plan_cancel_cover_setting_leg_context(
+        &mut self,
+        plan: &Plan,
+        slot: &Slot,
+        order: &crate::model::Order,
+    ) -> Result<Context, Error> {
+        use crate::model::OrderType::{StopLoss, TakeProfit};
+        if !order.reduce_only || !matches!(order.kind, StopLoss | TakeProfit) {
+            return Err(Error::Invalid);
+        }
+        self.core().make_plan_leg_context(
+            plan,
+            slot,
+            Some(crate::classify::Intent::Setting),
             Declared::CancelCover,
             false,
         )

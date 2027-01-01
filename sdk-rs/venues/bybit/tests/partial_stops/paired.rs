@@ -66,6 +66,17 @@ fn the_half_that_stays_is_added_again_before_the_other_is_cancelled() {
         assert!(body(&sent).contains(&format!(r#""orderId":"{gone}""#)));
         assert_eq!(body(&sent).matches("orderId").count(), 1);
         assert!(!h.has_request(STOP_ADDED));
+        // Bybit names the old order it ended too. That is a full success, with nothing to warn of.
+        let other = if gone == "tp" { "sl" } else { "tp" };
+        h.reply(
+            sent.id,
+            200,
+            &format!(
+                r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"orderId":"{gone}"}},{{"orderId":"{other}"}}]}},"retExtInfo":{{"list":[{{"code":0,"msg":"OK"}},{{"code":0,"msg":"OK"}}]}}}}"#
+            ),
+        );
+        assert!(h.result(91).unwrap().is_ok(), "{gone}: {:?}", h.result(91));
+        assert!(!format!("{:?}", h.logs).contains("Bybit removed"), "{gone}");
     }
 }
 

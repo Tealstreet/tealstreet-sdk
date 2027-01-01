@@ -1116,13 +1116,12 @@ impl BybitLinear {
                 cx.plan_leg_context_with_intent(&run.plan, &slot, Intent::Setting)
             }
             LegIntent::ProtectionCancel => cx.plan_protection_cancel_leg_context(&run.plan, &slot),
-            LegIntent::KeepPaired => {
-                let kept = match &leg.planned.call {
-                    Call::KeepPaired { order } => Some(&**order),
-                    _ => None,
-                };
-                cx.plan_cancel_cover_leg_context(&run.plan, &slot, kept)
-            }
+            LegIntent::KeepPaired => match &leg.planned.call {
+                Call::KeepPaired { order } => {
+                    cx.plan_cancel_cover_setting_leg_context(&run.plan, &slot, order)
+                }
+                _ => cx.plan_leg_context(&run.plan, &slot),
+            },
             LegIntent::Command => cx.plan_leg_context(&run.plan, &slot),
         };
         let Ok(context) = context else {
