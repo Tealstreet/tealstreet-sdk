@@ -639,6 +639,12 @@ impl TwapInstance {
             self.state.started_at = Some(now);
             self.state_changed = true;
         }
+        // The first part too, which no timer wakes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.waits_for_updates(now, view, effects) {
+            self.slice_due_at = Some(now + UPDATES_POLL_MS);
+            return;
+        }
         // Read before the slice leaves the schedule: until then it is plainly unsent, for a
         // pause, a stop or a restore alike.
         #[cfg(feature = "ticker-interest")]
