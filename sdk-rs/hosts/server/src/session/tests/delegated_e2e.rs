@@ -444,6 +444,43 @@ async fn delegated_e2e_bybit_declaration_off_refuses_valid_handover_without_io()
     session.close();
 }
 
+/// TEAL-1553: the separate spot exchange reads the account like perps, not public data alone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hyperliquid_spot_account_is_read() {
+    let run = async {
+        let material = format!("0x{:064x}", 7);
+        let wallet =
+            safe_cex_crypto::ethereum::private_key_address(&format!("0x{:064x}", 8)).unwrap();
+        let signer = safe_cex_crypto::ethereum::private_key_address(&material).unwrap();
+        let venue = MockVenue::for_hyperliquid(wallet.clone(), material.clone());
+        let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
+        let (mut session, mut sent) = connection(registry.clone());
+        let mut results = session.take_verified();
+        let bytes = serde_json::to_vec(&json!({"key":signer,"secret":material})).unwrap();
+        let name = "hyperliquidspot";
+        let vector = json!({"input":{"key":signer}});
+        let mut init =
+            sealed_init_for_offer(&mut session, &mut sent, &vector, &bytes, name, name).await;
+        init["d"]["hyperliquidSignerAddress"] = signer.into();
+        init["d"]["applicationId"] = wallet.clone().into();
+        wire(&mut session, init).await;
+        let result = completed(&mut results).await;
+        session.verification_completed(result).await.unwrap();
+        let account = registry.held(USER, ACCOUNT, session.socket).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while account.handle.read(|s| s.loaded().orders).await != Some(true) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the account loads");
+        assert!(venue.observed.lock().unwrap().orders_of.contains(&wallet));
+        session.close();
+    };
+    tokio::task::LocalSet::new().run_until(run).await;
+}
+
 #[cfg(target_os = "linux")]
 async fn hyperliquid_protected_placement(typed: bool, explicit_id: bool) {
     hyperliquid_placement(typed, explicit_id, None).await;

@@ -609,6 +609,25 @@ impl Venue for Blofin {
     fn guard_order_mutations(&self) -> bool {
         true
     }
+    /// One `amend-tpsl` moves a standalone stop. Its mapped `reduce_only` is always set, so the proof
+    /// that it only closes is the side it names, or in one-way mode BloFin's own flag.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        use safe_cex_engine::model::OrderSide;
+        self.account.sources.get(&order.id).is_some_and(|source| {
+            !source.tpsl_id.is_empty()
+                && match source.position_side.as_str() {
+                    "long" => order.side == OrderSide::Sell,
+                    "short" => order.side == OrderSide::Buy,
+                    "net" => source.reduce_only,
+                    _ => false,
+                }
+        })
+    }
     fn capture_http_reconciliation(
         &self,
         pending: &Pending,

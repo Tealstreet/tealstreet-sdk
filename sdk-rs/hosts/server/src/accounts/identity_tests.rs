@@ -2012,3 +2012,34 @@ fn venue_account_is_the_same_for_every_login_and_distinct_per_venue_account() {
         .is_err()
     );
 }
+
+/// TEAL-1517: `key` names the streamed account, so nothing but an address may get that far.
+#[test]
+fn a_hyperliquid_account_is_counted_by_an_address_never_by_a_secret() {
+    let at = |digit: &str| format!("0x{}", digit.repeat(40));
+    for venue in ["hyperliquid", "hyperliquidspot"] {
+        let init = |key: &str, vault: Option<&str>, main: Option<&str>| InitPayload {
+            exchange_name: venue.into(),
+            key: key.into(),
+            hyperliquid_signer_address: Some(at("b")),
+            vault: vault.map(Into::into),
+            application_id: main.map(Into::into),
+            ..init()
+        };
+        let (key, vault, main) = (at("a"), at("c"), at("d"));
+        let counted = |init: &InitPayload| {
+            identity::registry_name("u", init).expect("admitted");
+            identity::hyperliquid_stream_account(init)
+        };
+        assert_eq!(counted(&init(&key, None, None)), key);
+        assert_eq!(counted(&init(&key[2..], Some(""), Some(""))), key);
+        assert_eq!(counted(&init(&key, None, Some(&main))), main);
+        assert_eq!(counted(&init(&key, Some(&vault), None)), vault);
+        assert_eq!(counted(&init(&key, Some(&vault), Some(&main))), vault);
+
+        let private_key = format!("0x{}", "1".repeat(64));
+        for refused in [private_key.as_str(), &private_key[2..], "synthetic-key", ""] {
+            assert!(identity::registry_name("u", &init(refused, None, None)).is_err());
+        }
+    }
+}

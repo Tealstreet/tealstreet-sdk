@@ -24,6 +24,8 @@ pub struct AlgoStore {
     pub positions: Vec<Position>,
     /// The engine's `Store::unified_account`: a known Bitget UTA account.
     pub unified_account: bool,
+    /// The engine's `Store::second_positions`.
+    pub second_positions: Vec<safe_cex_engine::model::SecondPosition>,
     /// The engine's `Store::positions_requested_at`.
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,
@@ -107,6 +109,16 @@ impl AlgoStore {
     pub fn orders_stale_everywhere(&self) -> bool {
         self.loaded.is_some_and(|loaded| loaded.orders_stale)
             && self.orders_stale_symbols.is_empty()
+    }
+
+    /// The account's orders or positions may miss changes, and an order on `symbol` could open
+    /// something: a Spot sell only closes, and a reduce-only order is its caller's to let through.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn opens_without_updates(&self, symbol: &str, sells: bool) -> bool {
+        let stale = self.orders_stale_everywhere()
+            || self.loaded.is_some_and(|loaded| loaded.positions_stale);
+        let spot = |market: &Market| market.is_spot == Some(true);
+        stale && !(sells && self.markets.get(symbol).is_some_and(spot))
     }
 
     /// Whether the order list may miss an order on `symbol`.

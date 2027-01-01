@@ -99,6 +99,10 @@ pub struct Capabilities {
     /// order becomes one side of the pair (TEAL-1285). A venue that must cancel it first puts it back
     /// if the pair is refused, and sends nothing more once an answer is unknown.
     pub links_resting_exits: bool,
+    /// A plain market, limit, stop-loss or take-profit order marked reduce-only can only close, in
+    /// every position mode this account can use (TEAL-1409). Narrower than `enforces_reduce_only`:
+    /// trailing stops and attached legs stay out. Cite the code and the venue's docs beside a `true`.
+    pub closing_orders_only_close: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -366,6 +370,7 @@ impl Capabilities {
         attached_stop_starts_when_whole: false,
         linked_sell_exits: false,
         links_resting_exits: false,
+        closing_orders_only_close: false,
         referrer: false,
     };
 
@@ -390,15 +395,25 @@ impl Capabilities {
     /// `enforces_reduce_only`' bit, the flag word's last.
     pub const ENFORCES_REDUCE_ONLY_BIT: u32 = 31;
 
-    /// The venue itself enforces `order`'s reduce-only flag: the record says so
-    /// and the order is on a known non-spot market. The uncertain-placement fence
+    /// The venue itself keeps reduce-only `order` from opening: the record says so for its
+    /// shape and the order is on a known non-spot market. The uncertain-placement fence
     /// lets an order pass only on this answer, so it never differs from what hosts
     /// read (TEAL-488). An unknown market, like an unknown venue, reads `false`.
     pub fn reduce_only_enforced(&self, store: &crate::Store, order: &PlaceOrderOpts) -> bool {
-        self.enforces_reduce_only
-            && order.reduce_only == Some(true)
+        let plain = matches!(
+            order.kind,
+            OrderType::Market | OrderType::Limit | OrderType::StopLoss | OrderType::TakeProfit
+        ) && !order.reduce_only_with_attached_legs();
+        order.reduce_only == Some(true)
+            && (self.enforces_reduce_only || plain)
+            && self.plain_closes_enforced(store, &order.symbol)
+    }
+
+    /// A plain close, stop-loss or take-profit marked reduce-only can only close on `symbol`.
+    pub fn plain_closes_enforced(&self, store: &crate::Store, symbol: &str) -> bool {
+        (self.enforces_reduce_only || self.closing_orders_only_close)
             && store
-                .market(&order.symbol)
+                .market(symbol)
                 .is_some_and(|market| market.is_spot != Some(true))
     }
 
@@ -458,7 +473,8 @@ impl Capabilities {
             | u32::from(self.refuses_resting_entry_legs) << 1
             | u32::from(self.attached_stop_starts_when_whole) << 2
             | u32::from(self.linked_sell_exits) << 3
-            | u32::from(self.links_resting_exits) << 4;
+            | u32::from(self.links_resting_exits) << 4
+            | u32::from(self.closing_orders_only_close) << 5;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -761,6 +777,23 @@ mod tests {
             assert_eq!(json["linksRestingExits"], resting);
         }
         assert_eq!(Capabilities::default(), Capabilities::BASE);
+    }
+
+    #[test]
+    fn closing_orders_only_close_defaults_false_and_takes_extension_bit_five() {
+        assert!(!Capabilities::default().closing_orders_only_close);
+        let record = Capabilities {
+            closing_orders_only_close: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 32);
+        let json = serde_json::to_value(record).unwrap();
+        assert_eq!(json["closingOrdersOnlyClose"], true);
+        assert_eq!(json["enforcesReduceOnly"], false);
     }
 
     #[test]

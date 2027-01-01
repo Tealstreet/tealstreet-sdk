@@ -108,8 +108,8 @@ impl ApexOmni {
             return false;
         };
         let id = due.order;
-        // An edit gives the part a stop of its own.
-        if self.trading.is_editing(&id) {
+        // An edit or a stop for the filled part gives it one of its own.
+        if self.trading.is_editing(&id) || self.trading.is_covering(&id) {
             let due = Due {
                 order: id,
                 first: cx.now,
