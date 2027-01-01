@@ -2909,39 +2909,86 @@ fn protective_restore_is_withheld_if_old_trigger_crossed_or_reference_expired() 
 }
 #[test]
 fn protective_partial_refusal_is_unprotected_without_guessing_restore() {
-    {
-        let (mut e, private, _) = guarded_fixture();
-        let row = exact_stop_row().replace("\"volType\":2", "\"volType\":1");
+    let (mut e, private, _) = guarded_fixture();
+    let row = exact_stop_row().replace("\"volType\":2", "\"volType\":1");
+    ws(
+        &mut e,
+        private,
+        &format!(r#"{{"channel":"push.personal.stop.order","data":{row}}}"#),
+    );
+    e.drain_actions().for_each(drop);
+    let inspect = protective_amend(&mut e, Some(70.), 300.);
+    inspect_reply(&mut e, &inspect, 310., &row);
+    let cancel = requests(&mut e).remove(0);
+    assert!(cancel.url.ends_with("/stoporder/cancel"));
+    reply(&mut e, &cancel, 320., r#"{"success":true,"code":0}"#);
+    let terminal = requests(&mut e).remove(0);
+    assert!(terminal.url.contains("state=2"));
+    inspect_reply(
+        &mut e,
+        &terminal,
+        330.,
+        &row.replace("\"state\":1", "\"state\":2"),
+    );
+    let place = requests(&mut e).remove(0);
+    reply(
+        &mut e,
+        &place,
+        340.,
+        r#"{"success":false,"code":2006,"message":"refused"}"#,
+    );
+    let actions = drained(&mut e);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection==Some(safe_cex_engine::error::Protection::Unprotected) && error.message.contains("re-placed"))));
+}
+/// A new size ends the order first, so a stop loss and take profit in one order would both be
+/// gone if MEXC then refused the new one. Nothing is sent for either.
+#[test]
+fn protective_paired_resize_is_refused_before_anything_ends() {
+    let paired = exact_stop_row()
+        .replace("\"volType\":2", "\"volType\":1")
+        .replace("\"triggerSide\":2", "\"triggerSide\":0")
+        .replace("\"takeProfitPrice\":0", "\"takeProfitPrice\":65000");
+    let push = |e: &mut TestEngine, private, row: &str| {
         ws(
-            &mut e,
+            e,
             private,
             &format!(r#"{{"channel":"push.personal.stop.order","data":{row}}}"#),
         );
         e.drain_actions().for_each(drop);
-        let inspect = protective_amend(&mut e, Some(70.), 300.);
-        inspect_reply(&mut e, &inspect, 310., &row);
-        let cancel = requests(&mut e).remove(0);
-        assert!(cancel.url.ends_with("/stoporder/cancel"));
-        reply(&mut e, &cancel, 320., r#"{"success":true,"code":0}"#);
-        let terminal = requests(&mut e).remove(0);
-        assert!(terminal.url.contains("state=2"));
-        inspect_reply(
-            &mut e,
-            &terminal,
-            330.,
-            &row.replace("\"state\":1", "\"state\":2"),
-        );
-        let place = requests(&mut e).remove(0);
-        reply(
-            &mut e,
-            &place,
-            340.,
-            r#"{"success":false,"code":2006,"message":"refused"}"#,
-        );
-        let actions = drained(&mut e);
+    };
+    let unsent = |e: &mut TestEngine, said: &str| {
+        let actions = drained(e);
         assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandFailed{error,..}) if error.protection==Some(safe_cex_engine::error::Protection::Unprotected) && error.message.contains("re-placed"))));
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(safe_cex_engine::Outcome::NotSent) && error.message.contains(said))));
+    };
+    for id in ["guarded__stop_loss", "guarded__take_profit"] {
+        let (mut e, private, _) = guarded_fixture();
+        push(&mut e, private, &paired);
+        e.handle(
+            300.,
+            Event::Command(Command::AmendOrder {
+                command: 91,
+                id: id.into(),
+                price: Some(54000.),
+                amount: Some(70.),
+            }),
+        );
+        unsent(&mut e, "in one order");
+        for side in ["guarded__stop_loss", "guarded__take_profit"] {
+            assert_eq!(e.store().order(side).unwrap().status, OrderStatus::Open);
+        }
     }
+    // The store still has the stop alone: MEXC's own list shows the take profit beside it.
+    let (mut e, private, _) = guarded_fixture();
+    push(
+        &mut e,
+        private,
+        &exact_stop_row().replace("\"volType\":2", "\"volType\":1"),
+    );
+    let inspect = protective_amend(&mut e, Some(70.), 300.);
+    inspect_reply(&mut e, &inspect, 310., &paired);
+    unsent(&mut e, "stop not changed");
 }
 #[test]
 fn protective_terminal_inspection_is_bounded_without_resending_cancel() {

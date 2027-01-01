@@ -75,7 +75,8 @@ impl BinanceFutures {
 
     pub(crate) fn list_family(&self, order: &Order) -> Option<String> {
         match self.order_list(&order.id).filter(|_| self.is_spot())? {
-            OrderList::In(list) => Some(format!("list:{list}")),
+            // No client ID can hold a space, so no order's own ID reads as a list.
+            OrderList::In(list) => Some(format!("list {list}")),
             _ => None,
         }
     }
@@ -146,7 +147,7 @@ impl BinanceFutures {
             .map(|filled| format!(" {filled} has filled and would have no stop loss."))
             .collect();
         Some(format!(
-            "{these} to your {}, {CANCEL_LINKED} {all}.{filled} To cancel {them}, cancel them together or use Cancel all",
+            "{these} to your {}, {CANCEL_LINKED} {all}.{filled} To cancel {them}, cancel them together or use Cancel all, which cancels every order on this coin",
             partners.join(" and your ")
         ))
     }

@@ -24,6 +24,41 @@ pub(crate) fn is_side(id: &str) -> bool {
     alias(id).1.is_some()
 }
 
+/// `raw` with the price and size of a side it does not name, as the store has them. MEXC sends 0
+/// for a side an order does not have: one left out says nothing, and was never removed.
+fn sides_kept<'a>(cx: &Cx<'_, Pending>, raw: &OrderRow<'a>) -> OrderRow<'a> {
+    let mut raw = raw.clone();
+    let id = if raw.id.is_empty() {
+        &raw.order_id
+    } else {
+        &raw.id
+    };
+    let rows = rows_of(id);
+    let known = |kind: OrderType| {
+        (rows.iter().filter_map(|row| cx.store.order(row)))
+            .find(|order| order.kind == kind && order.status == OrderStatus::Open)
+    };
+    let size = |order: &Order| {
+        order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native)
+    };
+    if raw.stop_loss_price.is_none()
+        && let Some(stop) = known(OrderType::StopLoss)
+    {
+        raw.stop_loss_price = Some(stop.price);
+        raw.stop_loss_vol = raw.stop_loss_vol.or(size(stop));
+    }
+    if raw.take_profit_price.is_none()
+        && let Some(take) = known(OrderType::TakeProfit)
+    {
+        raw.take_profit_price = Some(take.price);
+        raw.take_profit_vol = raw.take_profit_vol.or(size(take));
+    }
+    raw
+}
+
 impl MexcFutures {
     /// `map_order`, with a stop order that holds two prices as its two sides.
     pub(crate) fn map_rows(
@@ -32,6 +67,8 @@ impl MexcFutures {
         raw: &OrderRow<'_>,
         scope: Scope,
     ) -> Option<Vec<Order>> {
+        let completed = (scope == Scope::Stop).then(|| sides_kept(cx, raw));
+        let raw = completed.as_ref().unwrap_or(raw);
         let order = self.map_order(cx, raw, scope)?;
         let held = |price: Option<f64>| price.filter(|price| *price > 0.0);
         let (Scope::Stop, Some(stop_loss), Some(take_profit)) = (
@@ -165,7 +202,7 @@ impl MexcFutures {
         Some(match others.as_slice() {
             [] => return None,
             [other] if ids.len() == 1 => format!(
-                "This order was not cancelled. MEXC keeps it in one order with your {}, {CANCEL_LINKED} both. To cancel both, cancel them together or use Cancel all",
+                "This order was not cancelled. MEXC keeps it in one order with your {}, {CANCEL_LINKED} both. To cancel both, cancel them together or use Cancel all, which cancels every order on this coin",
                 name(other)
             ),
             others => {
@@ -173,7 +210,7 @@ impl MexcFutures {
                     .map(|other| format!("your {} {}", other.symbol, name(other)))
                     .collect();
                 format!(
-                    "None of these {} orders was cancelled. MEXC keeps {} in one order with another that you did not select: {}, {CANCEL_LINKED} both. Select those too, or use Cancel all",
+                    "None of these {} orders was cancelled. MEXC keeps {} in one order with another that you did not select: {}, {CANCEL_LINKED} both. Select those too, or use Cancel all, which cancels every order on a coin",
                     ids.len(),
                     if others.len() == 1 {
                         "one of them"

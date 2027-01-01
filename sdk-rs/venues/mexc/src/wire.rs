@@ -385,7 +385,7 @@ pub struct PositionRow<'a> {
     pub update_time: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrderRow<'a> {
     #[serde(default, deserialize_with = "optional_number")]
