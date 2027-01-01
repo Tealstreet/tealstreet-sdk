@@ -45,9 +45,15 @@ impl BitgetFutures {
     pub(crate) fn presets_untold(&mut self, store: &Store, named: &Named) {
         let known_none = (store.order(&named.id))
             .is_some_and(|order| order.stop_loss.is_none() && order.take_profit.is_none());
-        if !named.told && !known_none {
+        if !named.told && !known_none && !self.account.plain_entries.contains_key(&named.id) {
             self.account.presets_unread.insert(named.id.clone());
         }
+    }
+
+    /// An entry of ours that carries neither, whichever of its answer and its row comes first.
+    pub(crate) fn presets_none(&mut self, now: f64, id: &str) {
+        self.account.presets_unread.remove(id);
+        self.account.plain_entries.insert(id.to_owned(), now);
     }
 
     /// After it: only what the store now holds counts as known.

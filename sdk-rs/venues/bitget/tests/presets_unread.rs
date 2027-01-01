@@ -232,3 +232,40 @@ fn a_page_learns_from_its_source_which_entries_to_read() {
         }
     }
 }
+
+#[test]
+fn our_own_entry_with_neither_is_known_whichever_comes_first() {
+    for row_first in [false, true] {
+        let mut h = Harness::classic();
+        h.requests.clear();
+        let order: PlaceOrderOpts = serde_json::from_str(
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":90,"clientOrderId":"mine"}"#,
+        )
+        .unwrap();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order],
+        });
+        let sent = h.take("/batch-place-order");
+        if row_first {
+            stream(&mut h, json!({"clientOid":"mine"}));
+        }
+        h.reply(
+            sent.id,
+            200,
+            r#"{"code":"00000","data":{"successList":[{"orderId":"7","clientOid":"mine"}],"failureList":[]}}"#,
+        );
+        if !row_first {
+            stream(&mut h, json!({"clientOid":"mine"}));
+        }
+        amend(&mut h, 2, "7");
+        let modify = h.take("/modify-order");
+        // So is the order its edit leaves.
+        h.reply(modify.id, 200, r#"{"code":"00000","data":{"orderId":"8"}}"#);
+        h.private_message(
+            r#"{"arg":{"channel":"orders"},"data":[{"orderId":"8","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"95","side":"buy","orderType":"limit","status":"live"}]}"#,
+        );
+        amend(&mut h, 3, "8");
+        h.take("/modify-order");
+    }
+}

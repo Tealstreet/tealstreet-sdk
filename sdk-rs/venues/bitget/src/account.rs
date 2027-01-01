@@ -238,6 +238,8 @@ pub struct Account {
     pub closing: HashSet<String>,
     /// Classic entries whose rows have not said which stop loss and take profit they carry.
     pub presets_unread: HashSet<String>,
+    /// Classic entries this engine placed or moved itself with neither, and when.
+    pub plain_entries: HashMap<String, f64>,
     ws_order_clock: u64,
     ws_order_revisions: HashMap<String, u64>,
     executed: HashSet<String>,
@@ -3361,6 +3363,9 @@ impl BitgetFutures {
             self.account
                 .presets_unread
                 .retain(|id| cx.store.order(id).is_some());
+            self.account
+                .plain_entries
+                .retain(|id, at| cx.now - *at < 60_000.0 || cx.store.order(id).is_some());
             self.account.ws_order_revisions.retain(|id, _| {
                 cx.store.order(id).is_some() || self.account.terminal.contains_key(id)
             });

@@ -4811,6 +4811,22 @@ impl BitgetFutures {
                     if closes.len() == 1 && ids.len() == 1 {
                         self.bind_close_identity(&closes[0].client, &ids[0]);
                     }
+                    if let (Some(data), Some(sent)) = (data, &request.call.payload.order_list) {
+                        for item in &data.success_list {
+                            let Some(ReplyClientId::Known(client)) = &item.client_oid else {
+                                continue;
+                            };
+                            let client = client.text();
+                            let plain = |order: &&Payload| {
+                                order.client_oid.as_deref() == Some(client.as_ref())
+                                    && order.preset_stop_loss_price.is_none()
+                                    && order.preset_stop_surplus_price.is_none()
+                            };
+                            if sent.iter().any(|order| plain(&order)) {
+                                self.presets_none(cx.now, item.order_id.text().as_ref());
+                            }
+                        }
+                    }
                     self.acknowledge(cx, &request, data, &ids);
                     self.note_write(cx);
                     write_noted = true;
@@ -6179,6 +6195,15 @@ impl BitgetFutures {
                 }))
         {
             return;
+        }
+        // An entry that had neither has neither after its edit.
+        if original.as_ref().is_some_and(|order| {
+            order.kind == OrderType::Limit
+                && order.stop_loss.is_none()
+                && order.take_profit.is_none()
+        }) && !self.presets_unread(old)
+        {
+            self.presets_none(cx.now, next);
         }
         if let Some(mut order) = original {
             if old != next && cx.store.order(next).is_some() {
