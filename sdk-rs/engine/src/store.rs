@@ -168,6 +168,18 @@ impl PositionsGap {
     }
 }
 
+/// An open position `positions` does not list, because the listed one on its market and side has the same
+/// ID: OKX holds cross and isolated apart (TEAL-1317). Nothing here manages or protects it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondPosition {
+    pub symbol: String,
+    pub side: PositionSide,
+    pub margin_type: MarginType,
+    /// In the coin, like `Position::contracts`.
+    pub contracts: f64,
+}
+
 #[derive(Default)]
 pub struct Store {
     markets: Vec<Market>,
@@ -259,6 +271,7 @@ pub struct Store {
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
     unified_account: bool,
+    second_positions: Vec<SecondPosition>,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -2466,6 +2479,15 @@ impl Store {
 
     pub fn set_unified_account(&mut self, unified: bool) {
         self.unified_account = unified;
+    }
+
+    /// Open positions the venue holds beside a listed one on the same market and side.
+    pub fn second_positions(&self) -> &[SecondPosition] {
+        &self.second_positions
+    }
+
+    pub fn set_second_positions(&mut self, positions: Vec<SecondPosition>) {
+        self.second_positions = positions;
     }
 
     /// Change market rows in place (indexes and symbols must not change).

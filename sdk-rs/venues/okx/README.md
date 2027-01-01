@@ -262,8 +262,12 @@ Both share our position id, so a size-0 row closes the held position only when i
 without the position still ends it.
 The TypeScript reference closes on any size-0 row; no parity case covers that.
 
-Known limit (TEAL-1317): the store keeps one row per symbol and side, so where OKX holds a cross and an isolated
-position on the same side, only the last one reported is shown and closed.
+OKX can hold a cross and an isolated position on the same side; the store lists one, and the other is a
+`SecondPosition` (`Store::second_positions`, TEAL-1317). Every stop and close acts on the listed one. Listed is the
+one a resting order of ours (our `tag`) closes, else cross, decided when the second position appears and at the first
+order list, so a reload agrees. While both are open they never trade places. When the listed one closes, the other is
+listed at once under the same id, so a proof that the first is gone must compare `marginType`. Hosts read it from
+VENUE_STATE: JSON rows behind `[1, acctLv]`.
 
 ## Stop-limits (TEAL-1178)
 

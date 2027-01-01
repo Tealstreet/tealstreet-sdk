@@ -2205,7 +2205,13 @@ impl Okx {
             return "cross";
         };
         let isolated = position.margin_type == Some(MarginType::Isolated);
+        // With both positions known the listed one's mode is right, and the other names the other position.
         let other = searches
+            && !cx
+                .store
+                .second_positions()
+                .iter()
+                .any(|second| second.symbol == position.symbol && second.side == position.side)
             && self
                 .trading
                 .unmatched_stops
