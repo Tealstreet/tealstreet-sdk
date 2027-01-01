@@ -108,8 +108,9 @@ reports "Your … order was cancelled and its replacement was declined", with no
 
 ## Moving a stop (TEAL-1158)
 
-ApeX has no edit call. Two reduce-only `STOP_MARKET` orders rest side by side on one position (live on mainnet), so a stop
-that stands by itself moves with the new one first and the position always has one (`src/trading/stop_first.rs`):
+ApeX has no edit call. Full-size reduce-only stops rest side by side on one position, `STOP_LIMIT` (what our stops are) and
+`STOP_MARKET` (what ApeX makes of a filled entry's stop), also two at one price (live 2027-01-01). So a stop that stands by
+itself moves with the new one first and the position always has one (`src/trading/stop_first.rs`):
 
 1. **Place** the new stop. Before it leaves, the old one must be unchanged, the position open and the new trigger not past
    the price. A refusal changes nothing: the old stop is named as still in place.
@@ -118,9 +119,9 @@ that stands by itself moves with the new one first and the position always has o
 3. **Cancel** the old one and read it until it has ended. A refused cancel is read too: the stop may just have fired.
 4. **If the old stop filled meanwhile**, the part it covered is closed, so the new one is cancelled and the trader is told.
 
-Every other edit still cancels first and puts the original back when its replacement is refused: a `STOP_LIMIT`, a take
-profit, a stop attached to an order, one that is not reduce-only (two of those could both open), one that has partly
-filled, and one too large for a single ApeX order. None of these was proven to rest beside another.
+Every other edit still cancels first and puts the original back when its replacement is refused: a take profit, a stop
+attached to an order, one that is not reduce-only (two of those could both open), one that has partly filled, and one too
+large for a single ApeX order.
 
 ## Editing a partly filled order (TEAL-1431)
 

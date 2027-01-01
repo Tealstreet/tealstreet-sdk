@@ -1,5 +1,5 @@
-//! A stop that stands by itself moves by placing the new one first: two reduce-only `STOP_MARKET` orders rest side by
-//! side on ApeX, so the position is never left without one (TEAL-1158). README "Moving a stop".
+//! A stop that stands by itself moves by placing the new one first: reduce-only stops rest side by side on ApeX, so the
+//! position is never left without one (TEAL-1158). README "Moving a stop".
 use super::*;
 use safe_cex_engine::cover::End;
 use safe_cex_engine::stop_move::SHOWN_WAIT_MS;
@@ -117,18 +117,12 @@ fn told(text: String) -> VenueError {
     }
 }
 
-/// Only what was proven to rest beside another: a reduce-only `STOP_MARKET` that stands by itself and is untouched,
-/// sent as one order.
-pub(super) fn moves_first(
-    stop: &StopGuard,
-    filled: f64,
-    market_trigger: bool,
-    orders: usize,
-) -> bool {
+/// Only what was proven to rest beside another: a reduce-only stop that stands by itself and is untouched, sent as one
+/// order.
+pub(super) fn moves_first(stop: &StopGuard, filled: f64, orders: usize) -> bool {
     stop.order.kind == OrderType::StopLoss
         && stop.parent.is_none()
         && stop.closes.is_some()
-        && market_trigger
         && filled == 0.0
         && orders == 1
 }

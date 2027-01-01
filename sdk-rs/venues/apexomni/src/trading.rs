@@ -1198,7 +1198,7 @@ impl ApexOmni {
                     let mut stop = stop_protect(cx, &id, &order)?;
                     let first = stop.take_if(|stop| {
                         let orders = replacement.len();
-                        stop_first::moves_first(&stop.guard, parent.filled, market_trigger, orders)
+                        stop_first::moves_first(&stop.guard, parent.filled, orders)
                     });
                     if let Some(stop) = first {
                         job.amending = false;

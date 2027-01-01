@@ -4,16 +4,19 @@ use safe_cex_engine::Outcome;
 
 const NEW: &str = "904952998325649712";
 
-/// Moves the resting `STOP_MARKET` from 55000 to 56000: its placement goes out, and no cancel.
+/// Moves the resting stop from 55000 to 56000: its placement goes out, and no cancel.
 fn moving(e: &mut TestEngine, socket: SocketId) -> HttpRequest {
-    resting_stop_of(e, socket, 0.0, "STOP_MARKET");
+    moving_a(e, socket, "STOP_LIMIT")
+}
+fn moving_a(e: &mut TestEngine, socket: SocketId, kind: &str) -> HttpRequest {
+    resting_stop_of(e, socket, 0.0, kind, true);
     amend_command(e, "stop", 56000.0);
     let sent = without_reconcile_read(requests(e));
     assert_eq!(sent.len(), 1, "one call, and no cancel");
     let place = sent.into_iter().next().unwrap();
     assert!(place.url.ends_with("/v3/order"), "{}", place.url);
     for (key, value) in [
-        ("type", "STOP_MARKET"),
+        ("type", kind),
         ("triggerPrice", "56000"),
         ("triggerPriceType", "INDEX"),
         ("side", "SELL"),
@@ -74,24 +77,26 @@ fn ended(e: &mut TestEngine, outcome: Outcome, texts: &[&str]) {
 
 #[test]
 fn the_old_stop_goes_only_once_the_new_one_rests() {
-    let (mut e, socket) = ready_with_socket();
-    let place = moving(&mut e, socket);
-    response(&mut e, &place, NOW + 20.0, REAL_PLACE);
-    // PENDING does not prove that it rests.
-    read(&mut e, NEW, "PENDING", "0");
-    read(&mut e, NEW, "UNTRIGGERED", "0");
-    let cancel = cancel_of(&mut e, "stop");
-    let at = e.now;
-    response(&mut e, &cancel, at, REAL_CANCEL);
-    read(&mut e, "stop", "UNTRIGGERED", "0");
-    read(&mut e, "stop", "CANCELED", "0");
-    let out = actions(&mut e);
-    let done = out.iter().any(|action| {
-        matches!(action, Action::Notice(Notice::CommandDone { command: 99, result })
+    for kind in ["STOP_LIMIT", "STOP_MARKET"] {
+        let (mut e, socket) = ready_with_socket();
+        let place = moving_a(&mut e, socket, kind);
+        response(&mut e, &place, NOW + 20.0, REAL_PLACE);
+        // PENDING does not prove that it rests.
+        read(&mut e, NEW, "PENDING", "0");
+        read(&mut e, NEW, "UNTRIGGERED", "0");
+        let cancel = cancel_of(&mut e, "stop");
+        let at = e.now;
+        response(&mut e, &cancel, at, REAL_CANCEL);
+        read(&mut e, "stop", "UNTRIGGERED", "0");
+        read(&mut e, "stop", "CANCELED", "0");
+        let out = actions(&mut e);
+        let done = out.iter().any(|action| {
+            matches!(action, Action::Notice(Notice::CommandDone { command: 99, result })
             if result.contains(NEW) && !result.contains("stop"))
-    });
-    assert!(done, "{out:?}");
-    assert!(placements(&http(out)).is_empty());
+        });
+        assert!(done, "{out:?}");
+        assert!(placements(&http(out)).is_empty());
+    }
 }
 
 #[test]
@@ -130,7 +135,7 @@ fn a_move_that_cannot_work_sends_nothing() {
         ("flat", "no position for it to protect"),
     ] {
         let (mut e, socket) = ready_with_socket();
-        resting_stop_of(&mut e, socket, 0.0, "STOP_MARKET");
+        resting_stop_of(&mut e, socket, 0.0, "STOP_LIMIT", true);
         amend_command(&mut e, "stop", 56000.0);
         match case {
             "stale" => e.now = NOW + 10.0 + 6_000.0,
