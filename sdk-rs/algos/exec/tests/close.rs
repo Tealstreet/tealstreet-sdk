@@ -460,7 +460,7 @@ async fn a_cut_is_always_shown() {
         said(&sent),
         format!(
             "{}\nPartial close placed",
-            cut.replace("from 100 to 50", "from 70 to 20")
+            cut.replace("from 100 to 50", "from 70 to 50")
         )
     );
     let (sent, result) = run(venue(true), "close").await;

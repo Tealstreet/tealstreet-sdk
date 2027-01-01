@@ -165,7 +165,6 @@ export const downSizeReduceOrder = (
     );
   }
 
-  let reducedSize = Math.min(orderAmountBase, free);
   const ordersAhead = orders.filter(
     (o) =>
       !ignoresResting &&
@@ -175,9 +174,12 @@ export const downSizeReduceOrder = (
       (positionMode !== PositionMode.Hedged || o.reduceOnly) &&
       ((order.side === OrderSide.Buy && o.price >= price) || (order.side === OrderSide.Sell && o.price <= price)),
   );
+  // What those leave, not the requested size, is what they take from: a close that fits keeps its size (TEAL-1534).
+  let available = free;
   for (const o of ordersAhead) {
-    reducedSize -= o.amount;
+    available -= o.amount;
   }
+  const reducedSize = Math.min(orderAmountBase, available);
 
   if (reducedSize <= 0) {
     return order;

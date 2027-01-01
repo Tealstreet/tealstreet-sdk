@@ -401,7 +401,6 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
     let requested = n(order, "amount") * conversion;
     let total = n(position, "contracts");
     let lot = positive(n(&market["precision"], "amount"), 1e-8);
-    let mut reduced = requested.min(total);
     // Half a step absorbs float noise between the position and its rounded native size.
     // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174, TEAL-1520).
     let ignores_resting = order["type"] == "market"
@@ -428,7 +427,8 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
         reserved += n(o, "amount");
         ahead += 1;
     }
-    reduced -= reserved;
+    // A close that fits what they leave keeps its size (TEAL-1534).
+    let reduced = requested.min(total - reserved);
     if reduced <= 0. {
         return None;
     }
