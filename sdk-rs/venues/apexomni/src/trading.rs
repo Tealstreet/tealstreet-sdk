@@ -1,4 +1,5 @@
 //! Sequenced trading jobs; preflight and signatures complete before any placement.
+mod attached;
 mod filled_part;
 mod separate;
 use crate::{ApexOmni, Pending, sign};
@@ -145,6 +146,8 @@ struct Job {
     edit: Box<Edit>,
     /// What looks after the filled parts of the orders it names.
     part: Option<Box<FilledPart>>,
+    /// Orders that end though only a leg of theirs was named, and what the trader is told then.
+    also_ends: Vec<(String, String)>,
     /// The amended order filled whole: nothing replaces it.
     filled_whole: bool,
     /// Why the replacement can't be built, told once the filled part is covered.
@@ -964,6 +967,14 @@ impl ApexOmni {
             Command::CoverFilledPart { command, id } => (command, vec![Step::Keep(id)], true),
             Command::CancelOrders { command, mut ids }
             | Command::CancelOrdersWithoutStop { command, mut ids } => {
+                if let Some(kept) = (!without_stop)
+                    .then(|| attached::order_kept(cx.store, &ids))
+                    .flatten()
+                {
+                    let refusal = not_sent(kept).kind(ErrorKind::Unsupported);
+                    let _ = cx.fail_preflight(&preflight, refusal);
+                    return Ok(());
+                }
                 // A screen still showing a put-back's original cancels what stands for it.
                 for (old, new) in &self.trading.restored {
                     if ids.iter().any(|id| parent_id(id) == old) {
@@ -1112,6 +1123,7 @@ impl ApexOmni {
                 restoring: false,
                 edit: Box::default(),
                 part: None,
+                also_ends: vec![],
                 filled_whole: false,
                 unbuilt: None,
                 telemetry: None,
@@ -1130,6 +1142,7 @@ impl ApexOmni {
                 restoring: false,
                 edit: Box::default(),
                 part: None,
+                also_ends: vec![],
                 filled_whole: false,
                 unbuilt: None,
                 telemetry: None,
@@ -1236,6 +1249,7 @@ impl ApexOmni {
                     });
                 }
                 Step::Cancels(ids, without_stop) => {
+                    job.also_ends = attached::ended_texts(cx.store, &ids);
                     let (steps, part) = self.plan_cancels(cx, &ids, without_stop);
                     prepared.extend(steps);
                     job.part = part;
@@ -2376,6 +2390,14 @@ impl ApexOmni {
             }
             Accepted::Drop(client) => return self.drop_accepted(cx, &delivery, &client),
             Accepted::Cancel(ids) => {
+                let job = self.trading.active.as_mut().unwrap();
+                for (_, text) in job
+                    .also_ends
+                    .extract_if(.., |(entry, _)| ids.contains(entry))
+                {
+                    // The code every host shows as a warning when more ended than was asked.
+                    cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+                }
                 if let Some(part) = (self.trading.active.as_mut()).and_then(|j| j.part.as_mut()) {
                     (ids.iter().filter_map(|id| cx.store.order(id)))
                         .for_each(|order| part.note_cancelled(order));
