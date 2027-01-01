@@ -171,6 +171,16 @@ pub enum Step {
     },
 }
 impl Step {
+    /// The cancel of an order the caller named, not of a leg that goes with it.
+    fn cancels_named_order(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: None | Some(cascade::Link::Entry(_)),
+                ..
+            }
+        )
+    }
     fn places(&self) -> bool {
         matches!(self, Self::Place { .. })
     }
@@ -2166,13 +2176,7 @@ impl Backpack {
                             .is_some_and(|job| job.protect.is_some() && job.ids.is_empty());
                     // A coded refusal of one order's own cancel leaves that order as it is.
                     let cancel_refusal = !unproven
-                        && matches!(
-                            request.step,
-                            Step::Cancel {
-                                link: None | Some(cascade::Link::Entry(_)),
-                                ..
-                            }
-                        )
+                        && request.step.cancels_named_order()
                         && definite_refusal(response.status, response.body)
                         && (self.trading.jobs.get(&request.command))
                             .is_some_and(|job| job.watch_links);
