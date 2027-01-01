@@ -41,12 +41,13 @@ ws(PUBLIC, { code: 0, result: { channel: 'ticker', instrument_name: 'ETHUSD-PERP
 ws(PRIVATE, message('user.positions', [{ instrument_name: 'BTCUSD-PERP', quantity: '0.01', cost: '950', leverage: '20', open_position_pnl: '12.5', liquidation_price: '80000', update_timestamp_ms: 1610000001000 }]));
 const stop = order('2001', 'ETHUSD-PERP', 'SELL', '1', '0', { order_type: 'STOP_LOSS', ref_price: '2900', exec_inst: ['REDUCE_ONLY'] });
 ws(PRIVATE, message('user.advance.order', [stop]));
+// 0.0021 lies between two 0.001 steps, so an opening order goes out as 0.002 (TEAL-1400).
 command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSD-PERP', type: 'limit', side: 'buy', amount: 0.0021, price: 90500.04, clientOrderId: 'caller-123' }] });
-post('private/create-order', { instrument_name: 'BTCUSD-PERP', side: 'BUY', type: 'LIMIT', quantity: '0.0021', price: '90500.04', client_oid: 'caller-123' }, { order_id: '1003' });
-const placed = order('1003', 'BTCUSD-PERP', 'BUY', '0.0021', '90500.04', { client_oid: 'caller-123', update_time: 1610000004000 });
+post('private/create-order', { instrument_name: 'BTCUSD-PERP', side: 'BUY', type: 'LIMIT', quantity: '0.002', price: '90500.04', client_oid: 'caller-123' }, { order_id: '1003' });
+const placed = order('1003', 'BTCUSD-PERP', 'BUY', '0.002', '90500.04', { client_oid: 'caller-123', update_time: 1610000004000 });
 ws(PRIVATE, message('user.order', [placed]));
 command({ op: 'amendOrder', id: '1003', price: 90510 });
-post('private/amend-order', { order_id: '1003', instrument_name: 'BTCUSD-PERP', new_quantity: '0.0021', new_price: '90510' }, { order_id: '1003' });
+post('private/amend-order', { order_id: '1003', instrument_name: 'BTCUSD-PERP', new_quantity: '0.002', new_price: '90510' }, { order_id: '1003' });
 ws(PRIVATE, message('user.order', [{ ...placed, limit_price: '90510', update_time: 1610000005000 }]));
 // The ack moves no row: Rust reads the order lists 250 ms and 2 s after it (TEAL-226).
 // A census replaces the list, so it answers with the open set after the amend, and both

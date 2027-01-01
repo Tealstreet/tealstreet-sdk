@@ -46,6 +46,8 @@ const betaVenues = Object.freeze({
   mexc: { family: 'mexc' },
   mode: { family: 'orderly' },
   okx: { family: 'okx' },
+  okxspot: { family: 'okx' },
+  okxdemospot: { family: 'okx' },
   okxdemo: { family: 'okx' },
   okxeu: { family: 'okx' },
   okxeudemo: { family: 'okx' },

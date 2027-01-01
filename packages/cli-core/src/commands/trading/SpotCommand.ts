@@ -3,7 +3,7 @@ import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
 import { GREEN, YELLOW, CYAN, RESET, DIM } from './colors';
-import type { AccountExchange } from './MonitorCommand';
+import { type AccountExchange, DEMO_NOT_INCLUDED, demoOutsideTotal } from './MonitorCommand';
 
 // Padding helper
 function pad(str: string, width: number): string {
@@ -86,6 +86,7 @@ export function formatMultiAccountSpotTable(accounts: AccountExchange[]): string
   table += '│ Account      │ Asset    │ Amount       │ Value (USD)    │\n';
   table += '├──────────────┼──────────┼──────────────┼────────────────┤\n';
 
+  const outside = demoOutsideTotal(accounts);
   let grandTotal = 0;
   let currentAccount = '';
   let accountTotal = 0;
@@ -102,7 +103,7 @@ export function formatMultiAccountSpotTable(accounts: AccountExchange[]): string
     }
     currentAccount = accountName;
     accountTotal += coin.notional;
-    grandTotal += coin.notional;
+    if (!outside.has(accountName)) grandTotal += coin.notional;
 
     const asset = pad(coin.base, 8);
     const amount = pad(formatPrice(coin.amount, 4), 12);
@@ -118,6 +119,7 @@ export function formatMultiAccountSpotTable(accounts: AccountExchange[]): string
   table += '├──────────────┴──────────┴──────────────┼────────────────┤\n';
   table += `│ ${CYAN}${pad('TOTAL', 37)}${RESET} │ ${YELLOW}${pad(formatPrice(grandTotal), 14)}${RESET} │\n`;
   table += '└──────────────────────────────────────────┴────────────────┘\n';
+  if (outside.size > 0) table += `${DIM}${DEMO_NOT_INCLUDED}${RESET}\n`;
 
   return table;
 }

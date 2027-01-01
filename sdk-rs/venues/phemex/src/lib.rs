@@ -1,6 +1,7 @@
 //! Phemex stablecoin perpetuals, as a typed sans-I/O state machine.
 mod account;
 mod account_wire;
+mod gone_order;
 mod history;
 mod identity;
 mod income;
@@ -59,6 +60,7 @@ pub enum Pending {
     },
     Account(read_owners::Background<account::Request>),
     Orders(read_owners::Background<account::OrdersRead>),
+    GoneOrder(read_owners::Background<gone_order::Request>),
     Repair(trading::RepairRequest),
     PlannedTrade(trading::PlannedRequest),
     SymbolMode(Box<trading::SymbolModeRead>),
@@ -113,6 +115,8 @@ pub struct PhemexPerpetuals {
     /// The last product read skipped a malformed row, so an unknown symbol may be listed.
     catalogue_partial: bool,
     paused_until: f64,
+    /// Requests left this minute in Phemex's contract group, when the host can see the header.
+    contract_remaining: Option<u32>,
     account: account::State,
     trading: trading::State,
     history: history::State,
@@ -120,6 +124,9 @@ pub struct PhemexPerpetuals {
 }
 impl PhemexPerpetuals {
     fn observe_rate_limit(&mut self, now: f64, r: &Response<'_>) {
+        if let Some(left) = r.header("x-ratelimit-remaining-contract") {
+            self.contract_remaining = left.trim().parse().ok();
+        }
         if r.status == 429 {
             let pause = r
                 .header("x-ratelimit-retry-after-contract")
@@ -176,6 +183,7 @@ impl PhemexPerpetuals {
             discovery: Default::default(),
             catalogue_partial: false,
             paused_until: 0.,
+            contract_remaining: None,
             account: account::State::new(),
             trading: trading::State::default(),
             history: history::State::default(),
@@ -422,6 +430,7 @@ impl PhemexPerpetuals {
             Pending::Identity(command) => self.identity_failed(cx, command, error),
             Pending::Account(r) => self.account_read_failed(cx, r, error),
             Pending::Orders(r) => self.orders_background_failed(cx, r, error),
+            Pending::GoneOrder(r) => self.gone_order_settled(cx, r, None),
             Pending::Repair(r) => {
                 self.repair_failed(cx, r, safe_cex_engine::VenueError::new(error))
             }
@@ -466,6 +475,19 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    /// 500 contract requests a minute per user, reads and writes together, measured live: Phemex
+    /// has no batch place call, and browsers cannot see what is left of the minute (TEAL-1219).
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::per(500, 60_000))
+    }
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
+    /// Every working order a snapshot or frame row cannot read is told (TEAL-935).
+    fn reports_unreadable_orders() -> bool {
+        true
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Phemex")
     }
@@ -480,10 +502,15 @@ impl Venue for PhemexPerpetuals {
         &mut self,
         now: f64,
         _: f64,
-        _: &Pending,
+        pending: &Pending,
         response: Response<'_>,
     ) {
         self.observe_rate_limit(now, &response);
+        if response.status == 429
+            && let Pending::PlannedTrade(request) = pending
+        {
+            self.trade_rate_limited(request);
+        }
     }
 
     fn managed_sockets() -> bool {
@@ -502,11 +529,38 @@ impl Venue for PhemexPerpetuals {
         true
     }
 
+    /// An attached stop is position-scoped (TEAL-478).
+    fn entry_stop_covers_position(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::PlaceOrderOpts,
+    ) -> bool {
+        true
+    }
+
+    /// `/g-orders/replace` moves a trigger alone; a resize or a stop with legs cancels first.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        amount: Option<f64>,
+    ) -> bool {
+        amount.is_none() && order.take_profit.is_none() && order.stop_loss.is_none()
+    }
+
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
         self.reconcile_uncertain_orders(cx);
         if let Some(symbols) = symbols {
             self.owe_order_reads(cx, symbols);
         }
+    }
+
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
     }
 
     // Each owed read commits its symbol's cover (`commit_orders_read`).
@@ -521,14 +575,13 @@ impl Venue for PhemexPerpetuals {
     fn guard_pending_placements(&self) -> bool {
         true
     }
-
-    fn guard_order_mutations(&self) -> bool {
+    /// Phemex answers for each order, and one it no longer has is read again.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
 
-    // A panic close must always go out; late landings are canceled after the read.
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        false
+    fn guard_order_mutations(&self) -> bool {
+        true
     }
 
     type Pending = Pending;
@@ -543,6 +596,10 @@ impl Venue for PhemexPerpetuals {
         }
     }
 
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -881,6 +938,9 @@ impl Venue for PhemexPerpetuals {
             Pending::Identity(read) => read.validate_delivery(cx),
             Pending::Account(read) => self.currency_read_delivery(cx, read),
             Pending::Orders(read) => self.orders_read_delivery(cx, read),
+            Pending::GoneOrder(read) => {
+                cx.validate_background_read_http_delivery(read.read.context())
+            }
             _ => Ok(()),
         };
         if let Err(error) = delivery {
@@ -923,6 +983,13 @@ impl Venue for PhemexPerpetuals {
             self.planned_trade_response(cx, read, r);
             return;
         }
+        let p = match p {
+            Pending::Account(read) if account::no_wallet(&r) => {
+                self.account_read_no_wallet(cx, read);
+                return;
+            }
+            p => p,
+        };
         if matches!(p, Pending::Account(_)) {
             self.account.read_error = account::read_refusal(&r);
         }
@@ -961,6 +1028,7 @@ impl Venue for PhemexPerpetuals {
         }
         match p {
             Pending::Identity(command) => self.identity_response(cx, command, r),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, Some(r.body)),
             bad @ (Pending::Markets(_, true, _)
             | Pending::Tickers(_, true, _)
             | Pending::Candles { invalid: true, .. }
@@ -1068,7 +1136,6 @@ impl Venue for PhemexPerpetuals {
             }
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, request: safe_cex_engine::RequestId, pending: &mut Pending) {
         if let Pending::PlannedTrade(read) = pending {
             self.trade_release_withdrawn(request, &mut read.native);
@@ -1134,6 +1201,13 @@ impl Venue for PhemexPerpetuals {
         response: Response<'_>,
     ) {
         self.settle_retired_trading(cx);
+        let pending = match pending {
+            Pending::Account(read) if account::no_wallet(&response) => {
+                self.account_read_no_wallet(cx, read);
+                return;
+            }
+            pending => pending,
+        };
         if matches!(pending, Pending::Account(_)) {
             self.account.read_error = account::read_refusal(&response);
         }
@@ -1210,6 +1284,9 @@ impl Venue for PhemexPerpetuals {
     ) {
         if matches!(pending, Pending::PlannedTrade(_) | Pending::Repair(_)) {
             trading::unproven_diagnostics(response, evidence);
+        }
+        if let Pending::PlannedTrade(request) = pending {
+            self.trade_unproven_evidence(request, evidence);
         }
     }
     fn capture_http_reconciliation(
@@ -1328,3 +1405,8 @@ impl Venue for PhemexPerpetuals {
         Box::new(self.books.iter().map(|(s, b)| (s.as_str(), &b.book)))
     }
 }
+#[cfg(test)]
+extern crate self as safe_cex_venue_phemex;
+#[cfg(test)]
+#[path = "../tests/managed_private_socket.rs"]
+mod managed_private_socket_tests;

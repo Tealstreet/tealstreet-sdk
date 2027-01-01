@@ -86,13 +86,11 @@ endpoints. The adapter now routes UTA for **livenet `bitget` USDT-futures** and
   Real read failures and omissions for known settings/open positions remain errors.
 - Standalone TP/SL placement, open-order fetch, and cancel use v3 strategy
   endpoints (`type: "tpsl"`; `tpslMode: "full"` without `qty`, or
-  `tpslMode: "partial"` with base-coin `qty`). Bitget's docs describe both
-  shapes, but only `partial + qty` is exercised by CCXT and other Bitget
-  adapters in the wild. `formatUtaStrategyOrder` therefore resolves the live
-  position size when the UI sends `amount: 0` (infinity-stops marker) so the
-  request goes out as `partial + qty` whenever a position exists. Only the
-  pre-position case (user sets TP/SL before opening) falls back to the
-  documented `tpslMode: "full"` shape.
+  `tpslMode: "partial"` with base-coin `qty`). The Rust adapter sends an
+  `amount: 0` stop as `full`, which follows the position, only when its caller ID starts
+  `tsfullpos` (TEAL-1189; contract in `sdk-rs/venues/bitget/README.md`). The retained TS
+  reference still resolves the live position size and sends `partial + qty`, as the Rust
+  adapter does without that mark.
 - Private WS uses `wss://ws.bitget.com/v3/ws/private` and subscribes with
   `{ instType: "UTA", topic: "account" | "position" | "order" }`.
   Its proxied route is the v3 equivalent of Classic's: the relay upstream
@@ -543,7 +541,9 @@ is the async wrapper that resolves which positions to hand it.
 - If `amount === 0`, the order is position-level (`pos_loss`/`pos_profit`)
 - If `amount !== 0` and **any** open position exists on the protected side, the order is a sized stop (`loss_plan`/`profit_plan`) with the size **clamped** to `min(requested, floorToLot(contracts))`
 - If `amount !== 0` and the protected side is flat (or the position is smaller than one lot), the order falls back to position-level (`pos_loss`/`pos_profit`)
+  in the old TypeScript code only. The Rust engine sends the typed size, because an entry sent just before can fill first (TEAL-1165; `sdk-rs/venues/bitget/README.md`)
 - Trailing stops always use `track_plan`
+- Sent together with other orders, the clamp is the position plus the batch's entries on that side, less the ones that close it at once; closing orders that rest are sent after the stop (TEAL-1297). See `sdk-rs/venues/bitget/README.md`, "Stops sent together with other orders"
 
 **Clamp, don't downgrade.** The match used to require `contracts >= amount`, so a
 sized stop that overshot the position by even one lot silently became a

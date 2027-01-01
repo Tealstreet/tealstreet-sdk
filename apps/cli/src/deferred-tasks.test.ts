@@ -53,7 +53,7 @@ it.each(['same', 'B', 'away and back'])(
           action,
           symbol: 'BTCUSDT',
           account: 'Main',
-          condition: { describe: 'fixture', check: () => true },
+          condition: { describe: 'fixture', check: () => true, resolveMarkets: () => {} },
           resolveExchange: () => ({ name: 'fixture', emitter: { on() {}, off() {}, emit() {} } }),
           run,
           onSettled: settled,

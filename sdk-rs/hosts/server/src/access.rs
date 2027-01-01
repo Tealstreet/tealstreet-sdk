@@ -202,6 +202,10 @@ impl Limiter {
     pub fn router_heartbeats() -> Self {
         Self(Default::default(), 1024., 512.)
     }
+    /// Idle asks, one for each idle user now and then, apart from the proofs a connect waits for.
+    pub fn idle_asks() -> Self {
+        Self(Default::default(), 128., 50.)
+    }
     pub fn allow(&self, peer: IpAddr) -> bool {
         self.take(peer.to_canonical(), 1024)
     }

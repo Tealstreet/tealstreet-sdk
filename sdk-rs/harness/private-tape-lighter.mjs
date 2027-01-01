@@ -41,7 +41,10 @@ ws(0,{type:'update/market_stats',channel:'market_stats:all',market_stats:Object.
 ws(1,{type:'subscribed/account_all',channel:'account_all:42'});
 ws(1,{type:'subscribed/account_all_orders',channel:'account_all_orders:42'});
 ws(1,{type:'update/account_all_orders',channel:'account_all_orders:42',orders:{1:[row(7001)]}});
-command({op:'cancelOrders',ids:['7001']}); cancel(7001,7);open([],1);
+command({op:'cancelOrders',ids:['7001']}); cancel(7001,7);
+// Rust reports a cancel only once Lighter's rows show how the order ended (TEAL-1303).
+http('GET','/api/v1/accountOrders?account_index=42&client_order_indexes=7001',{code:200,orders:[row(7001,{status:'canceled'})]},undefined,{afterCommand:1,impl:'rust'});
+open([],1);
 command({op:'placeOrders',orders:[{symbol:'ETH',type:'limit',side:'buy',price:90,amount:0.25,timeInForce:'PostOnly'}]});write(14,orderInfo(9000,250,0,2),8);proven(2,1);
 command({op:'setLeverage',symbol:'ETH',leverage:5});setting(2000,0,9);http('GET','/api/v1/account?by=index&value=42',account(5,0),undefined,{afterCommand:3});
 command({op:'setMarginType',symbol:'ETH',isolated:true});setting(2000,1,10);http('GET','/api/v1/account?by=index&value=42',account(5,1),undefined,{afterCommand:4});
@@ -62,7 +65,7 @@ command({op:'amendOrder',id:'7002',price:95,amount:0.5});
 cancel(7002,12);only('ts');write(14,orderInfo(9500,500),13);only('ts');open(legs.slice(1).map((r)=>({...r,client_order_index:Number(r.order_index)})),7);only('ts');
 write(17,{AccountIndex:42,ApiKeyIndex:3,MarketIndex:1,Index:7002,BaseAmount:500,Price:9500,TriggerPrice:0,ExpiredAt:1,Sig:'placeholder'},12);only('rust');
 // Rust completes the modify only once its tx has executed (AGT-77; status 2).
-http('GET','/api/v1/tx?by=hash&value=offline-tx-12',{code:200,hash:'offline-tx-12',status:2},undefined,{afterCommand:7,impl:'rust'});
+http('GET','/api/v1/tx?by=hash&value=offline-tx-12',{code:200,hash:'offline-tx-12',status:2,event_info:JSON.stringify({ae:''})},undefined,{afterCommand:7,impl:'rust'});
 open([{...legs[0],price:'95',initial_base_amount:'0.5',remaining_base_amount:'0.5'},...legs.slice(1)].map((r)=>({...r,client_order_index:Number(r.order_index)})),7);only('rust');
 command({op:'placeOrders',orders:[{symbol:'ETH',type:'limit',side:'buy',price:96,amount:0.25},{symbol:'ETH',type:'limit',side:'buy',price:97,amount:0.5}]});
 // The modify spends one nonce where TS spent two, so Rust's batch starts one lower.

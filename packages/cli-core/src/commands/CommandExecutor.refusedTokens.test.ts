@@ -13,6 +13,7 @@ function exchange() {
       markets: [
         {
           reduceOnlyMarket: false,
+          id: 'BTCUSDT',
           symbol: 'BTCUSDT',
           base: 'BTC',
           quote: 'USDT',
@@ -22,6 +23,7 @@ function exchange() {
         },
         {
           reduceOnlyMarket: false,
+          id: 'ETHUSDT',
           symbol: 'ETHUSDT',
           base: 'ETH',
           quote: 'USDT',

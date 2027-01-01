@@ -15,6 +15,7 @@
 
 import { isDashToken, tokenize } from '../commands/parseArgs';
 import { splitChain } from '../preprocess/tokenize';
+import { parseOrderNumber } from './orderNumber';
 import {
   BUY_SELL_MODIFIERS,
   CLOSE_SELECTOR_WORDS,
@@ -318,7 +319,7 @@ function priceOf(arg: Arg | undefined, keyword: string): PriceSpec {
     }
     const offset = arg.anchor.offset;
     if (offset === undefined) return { kind: 'relative', anchor };
-    const value = parseFloat(offset);
+    const value = parseOrderNumber(offset.replace('%', ''));
     return relative(
       anchor,
       offset.endsWith('%') ? { kind: 'percent', percent: value } : { kind: 'amount', amount: value },

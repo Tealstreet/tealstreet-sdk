@@ -30,9 +30,11 @@
  * the bulletproof bit — a leaked region breaks the user's shell.
  */
 const ESC = '\x1b';
-const RESET_REGION = `${ESC}[r`;
 const SAVE_CURSOR = `${ESC}7`;
 const RESTORE_CURSOR = `${ESC}8`;
+// DECSTBM homes the cursor, on a reset too. A bare reset before a watch view made the terminal
+// save row 1 as the place to return to, and the prompt then overwrote the screen (TEAL-1241).
+const RESET_REGION = `${SAVE_CURSOR}${ESC}[r${RESTORE_CURSOR}`;
 const setRegionSeq = (top: number, bottom: number): string => `${ESC}[${top};${bottom}r`;
 
 let footerReserved = 0;
@@ -106,6 +108,15 @@ function makeRoom(newBottom: number): void {
   if (shrink > 0) process.stdout.write(`${ESC}D`.repeat(shrink) + `${ESC}[${shrink}A`);
 }
 
+/** Drop the applied region and erase the pinned rows below it, leaving the cursor where it was. */
+function releaseRegion(): void {
+  if (!applied) return;
+  const firstPinnedRow = (appliedBottom ?? rows()) + 1;
+  process.stdout.write(`${SAVE_CURSOR}${ESC}[r${ESC}[${firstPinnedRow};1H${ESC}[J${RESTORE_CURSOR}`);
+  applied = false;
+  appliedBottom = null;
+}
+
 function applyRegion(): void {
   if (!isTty() || suspended || !pinnedSurfacesEnabled()) return;
   const region = computeRegion(rows(), footerReserved + alertReserved);
@@ -141,11 +152,7 @@ function onResize(): void {
 }
 
 function onExit(): void {
-  if (applied) {
-    process.stdout.write(RESET_REGION);
-    applied = false;
-    appliedBottom = null;
-  }
+  releaseRegion();
 }
 
 function ensureHandlers(): void {
@@ -191,11 +198,7 @@ export function addResizeListener(cb: () => void): () => void {
 export function suspendRegion(): void {
   if (suspended) return;
   suspended = true;
-  if (applied) {
-    process.stdout.write(RESET_REGION);
-    applied = false;
-    appliedBottom = null;
-  }
+  releaseRegion();
 }
 
 /** Re-apply the region after returning from an alt-screen takeover. */
@@ -209,11 +212,7 @@ export function resumeRegion(): void {
 export function resetRegion(): void {
   footerReserved = 0;
   alertReserved = 0;
-  if (applied) {
-    process.stdout.write(RESET_REGION);
-    applied = false;
-    appliedBottom = null;
-  }
+  releaseRegion();
 }
 
 /** Test-only: reset module state without touching the real terminal. */

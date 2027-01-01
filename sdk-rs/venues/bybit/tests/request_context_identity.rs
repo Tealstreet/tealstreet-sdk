@@ -73,6 +73,25 @@ fn identity_re_reads_once_on_a_native_timestamp_refusal() {
     );
 }
 
+/// A refusal that outlasts the re-read is told in our own sentence.
+#[test]
+fn a_repeated_signature_refusal_reads_as_our_own_sentence() {
+    let mut h = keyed(false);
+    h.command(Command::FetchAccount { command: 46 });
+    for _ in 0..2 {
+        let request = h.take("/v5/user/query-api");
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":10004,"retMsg":"error sign! origin_string[made-up]","result":{}}"#,
+        );
+    }
+    assert_eq!(
+        failure(&h, 46).message,
+        "Bybit request signature rejected (retCode 10004)"
+    );
+}
+
 /// The re-read completes the command with the identity it reads.
 #[test]
 fn a_re_read_identity_completes_the_command() {

@@ -546,12 +546,12 @@ it('queries the signer account and a full REST book without starting a book subs
   expect(await exchange.getAccount()).toEqual({ userId: SIGNER, affiliateId: null });
   expect(await exchange.fetchOrderBook(SYMBOL)).toEqual({
     bids: [
-      { price: 0.5, amount: 3, total: 3 },
-      { price: 0.4, amount: 2, total: 5 },
+      { price: 0.5, amount: 3, total: 3, amountBase: 3, amountQuote: 3 * 0.5 },
+      { price: 0.4, amount: 2, total: 5, amountBase: 2, amountQuote: 2 * 0.4 },
     ],
     asks: [
-      { price: 0.6, amount: 4, total: 4 },
-      { price: 0.8, amount: 5, total: 9 },
+      { price: 0.6, amount: 4, total: 4, amountBase: 4, amountQuote: 4 * 0.6 },
+      { price: 0.8, amount: 5, total: 9, amountBase: 5, amountQuote: 5 * 0.8 },
     ],
   });
   expect(sockets.some((socket) => socket.url.endsWith('/market'))).toBe(false);
@@ -565,8 +565,8 @@ it('keeps more than one hundred levels in a default REST book query', async () =
   });
   const book = await exchange.fetchOrderBook(SYMBOL);
   expect(book.bids).toHaveLength(150);
-  expect(book.bids[0]).toEqual({ price: 0.15, amount: 1, total: 1 });
-  expect(book.bids[149]).toEqual({ price: 0.001, amount: 1, total: 150 });
+  expect(book.bids[0]).toEqual({ price: 0.15, amount: 1, total: 1, amountBase: 1, amountQuote: 0.15 });
+  expect(book.bids[149]).toEqual({ price: 0.001, amount: 1, total: 150, amountBase: 1, amountQuote: 0.001 });
   expect((await exchange.fetchOrderBook(SYMBOL, 10)).bids).toHaveLength(10);
 });
 

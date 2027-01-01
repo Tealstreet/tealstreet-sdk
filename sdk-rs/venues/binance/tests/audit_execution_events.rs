@@ -353,6 +353,7 @@ fn pm_superseded_native_cannot_rebind_when_old_terminal_event_was_delayed() {
         let path = private_path(v);
         h.respond("/papi/v1/um/openOrders", 200, "[]");
         h.respond("/papi/v1/um/algo/openAlgoOrders", 200, "[]");
+        h.answer_open_reads();
         h.message(path, &event(v, "NEW", "NEW", "0", 0));
         if snapshot_binding {
             h.advance(10_000.0);

@@ -11,7 +11,11 @@ import { describe, expect, it } from 'vitest';
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture } from '../__tests__/cutover/nativeFixture';
 import { formatOrderBaseSize } from '../../../cli-core/src/utils/formatBaseSize';
-import { readEnforcedRiskBudget } from '../../../script-api-core/src/order/enforcedRisk';
+import {
+  decideStopEdit,
+  isWorkingOpeningOrder,
+  readEnforcedRiskBudget,
+} from '../../../script-api-core/src/order/enforcedRisk';
 import {
   enforcedRiskBook,
   limitEntry,
@@ -20,9 +24,11 @@ import {
   stopOrder,
 } from '../../../script-api-core/src/order/enforcedRisk.fixtures';
 import { OrderRejectReason } from '../generated/OrderRejectReason';
+import { OrderSide } from '../generated/OrderSide';
 import { OrderStatus } from '../generated/OrderStatus';
 import { OrderStopScope } from '../generated/OrderStopScope';
 import { OrderStopTriggerType } from '../generated/OrderStopTriggerType';
+import { PositionMode } from '../generated/PositionMode';
 import { PositionSide } from '../generated/PositionSide';
 import { FrameStore } from './frameStore';
 import { readOrderFrame } from './orderFrames';
@@ -159,6 +165,57 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
       if (row.stopLoss === undefined) expect(Object.hasOwn(row, 'stopLoss')).toBe(false);
     }
   });
+
+  it('publishes the hedge leg a row names, and nothing for a one-way row (TEAL-487)', () => {
+    const store = new FrameStore();
+    const rows = decodedOrders(frame(frames[9]), store);
+    expect(rows.map((row) => [row.id, row.side, row.reduceOnly, row.positionSide])).toEqual([
+      ['longTp', OrderSide.Sell, false, PositionSide.Long],
+      ['shortTp', OrderSide.Buy, false, PositionSide.Short],
+      ['oneway', OrderSide.Sell, false, undefined],
+    ]);
+    expect(Object.hasOwn(rows[2], 'positionSide')).toBe(false);
+    store.apply(nativeFixture({ orders: rows }, ['BTCUSDT']));
+    expect(store.orders.map((row) => row.positionSide)).toEqual([PositionSide.Long, PositionSide.Short, undefined]);
+  });
+
+  it.each([PositionSide.Long, PositionSide.Short])(
+    "a %s leg's take profit from the engine does not block tightening the other leg's stop (TEAL-487)",
+    (leg) => {
+      const isLong = leg === PositionSide.Long;
+      const other = isLong ? PositionSide.Short : PositionSide.Long;
+      const at = (price: number) => (isLong ? price : 120_000 - price);
+      const legOf = (order: Order) => order.positionSide;
+      const rows = decodedOrders(frame(frames[9]), new FrameStore());
+      const closer = required(
+        rows.find((row) => row.id === (isLong ? 'longTp' : 'shortTp')),
+        'hedge closer',
+      );
+      expect(isWorkingOpeningOrder(closer, closer.side, legOf)).toBe(false);
+      const hedged = { positionMode: PositionMode.Hedged };
+      const book = {
+        ...enforcedRiskBook({
+          positions: [
+            openPosition(leg, 0.05, 60_000, LINEAR_BTCUSDT, hedged),
+            openPosition(other, 0.05, 60_000, LINEAR_BTCUSDT, hedged),
+          ],
+          orders: [
+            stopOrder(leg, at(59_500), 0, { id: 'legStop' }),
+            stopOrder(other, at(60_800), 0, { id: 'otherStop' }),
+            closer,
+          ],
+          plannedStops: isLong ? { short: 60_300 } : { long: 59_700 },
+        }),
+        legOf,
+      };
+      const edit = { orderId: 'otherStop', fromPrice: at(60_800), toPrice: at(60_300) };
+      expect(decideStopEdit(book, other, edit, 'refuse')).toEqual({ kind: 'allow' });
+      // the same row without its leg is still read as an entry, as an older server's is
+      const { positionSide: _leg, ...unnamed } = closer;
+      const older = { ...book, orders: [...book.orders.slice(0, 2), unnamed] };
+      expect(decideStopEdit(older, other, edit, 'refuse')).toMatchObject({ kind: 'refuse' });
+    },
+  );
 
   it('keeps native Partial quantity separate from its position lifetime in the risk walk', () => {
     const partial = decodedOrders(frame(frames[0]), new FrameStore())[1];

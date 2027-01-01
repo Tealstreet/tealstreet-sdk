@@ -68,6 +68,9 @@ export function buildHostedInitPayload(
     payload.publicOnly = true;
   }
 
+  // A shared public account places nothing, and the server refuses one that names a rate.
+  if (payload.publicOnly === true) delete payload.builderFeeBps;
+
   // Part of the server's account fingerprint, so only private OKX accounts carry it (SDK #3915).
   const okxBrokerId = hostedOkxBrokerId(exchName, options);
   if (okxBrokerId && payload.publicOnly !== true) payload.okxBrokerId = okxBrokerId;

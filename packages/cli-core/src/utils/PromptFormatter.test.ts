@@ -436,7 +436,7 @@ describe('PromptFormatter', () => {
           store: {
             positions: [{ symbol: 'DOGEUSDT', side: PositionSide.Long, contracts: 240, entryPrice: 0.1 }],
             markets: [
-              { symbol: 'DOGEUSDT', base: 'DOGE', precision: { price: 0.00001, amount: 0.01 }, contractSize: 1000 },
+              { id: 'DOGEUSDT', symbol: 'DOGEUSDT', base: 'DOGE', precision: { price: 0.00001, amount: 0.01 }, contractSize: 1000 },
             ],
           },
         } as unknown as ExchangeLike;

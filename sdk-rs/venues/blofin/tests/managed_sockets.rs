@@ -109,7 +109,7 @@ fn private_subscriptions_need_the_real_ack_and_duplicate_ack_is_inert() {
             .iter()
             .filter(|s| s.contains("subscribe"))
             .count(),
-        4
+        5
     );
     h.actions.clear();
     h.handle(
@@ -1044,7 +1044,7 @@ fn suppressed_public_still_opens_authenticates_and_serves_the_real_private_peer(
             .iter()
             .filter(|s| s.contains("subscribe"))
             .count(),
-        4
+        5
     );
     e.handle(
         1.,
@@ -1126,7 +1126,7 @@ fn a_retired_real_parked_login_cannot_release_into_its_replacement_epoch() {
         },
     );
     let ready = safe_cex_engine::test_support::prepared_actions(&mut e, at);
-    assert_eq!(topics(&ready, current).len(), 4);
+    assert_eq!(topics(&ready, current).len(), 5);
 }
 
 fn callback_changes(mode: u8) -> (Engine<ProposalPressure>, SocketId, SocketId) {

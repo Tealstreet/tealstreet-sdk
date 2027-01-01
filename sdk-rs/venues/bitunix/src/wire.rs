@@ -130,6 +130,9 @@ pub struct Pair<'a> {
     /// MARKET orders answer to this maximum, not `maxLimitOrderVolume`.
     #[serde(default)]
     pub max_market_order_volume: Option<Num>,
+    /// The smallest order, larger than the size step on most markets.
+    #[serde(default)]
+    pub min_trade_volume: Option<Num>,
     #[serde(borrow, default)]
     pub is_api_supported: Option<Supported<'a>>,
 }
@@ -399,6 +402,9 @@ pub struct OrderRow<'a> {
     pub symbol: Str<'a>,
     #[serde(borrow, default, deserialize_with = "text", alias = "id")]
     pub order_id: Str<'a>,
+    /// Of a trade's row only.
+    #[serde(borrow, default, deserialize_with = "text")]
+    pub trade_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "text")]
     pub position_id: Str<'a>,
     #[serde(borrow, default, deserialize_with = "text")]

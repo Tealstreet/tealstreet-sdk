@@ -224,7 +224,7 @@ fn pm_ready() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 

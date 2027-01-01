@@ -67,6 +67,10 @@ Toolchain: `export PATH="$HOME/.rustup/toolchains/1.99.0-aarch64-apple-darwin/bi
 - From the repo root: `corepack yarn -s rust:build-wasm`, your private tape
   script, then `corepack yarn -s rust:gate --venue <venue> --tape sdk-rs/harness/tapes/<venue>-private.jsonl --runs 1 --books ''` → PASS.
 - Public: `corepack yarn -s rust:record --venue <venue> --seconds 20 --books <two symbols> --out sdk-rs/harness/tapes/<venue>-smoke.jsonl`, trim with `rust:trim-tape` into `sdk-rs/harness/fixtures/<venue>-public.jsonl.gz`, and `rust:gate` on it → PASS (identical output, Rust CPU and memory below TS).
+- Sizes: tests against recorded data prove the order book, positions, open orders, fills, 24h volume and order
+  placing in coins and in dollars, on a market where a contract is not one coin and on an inverse market, where the
+  venue lists them. Contracts must stay inside the adapter: `packages/safe-cex/CLAUDE.md` → "RULE — sizes are coins or
+  dollars, never contracts".
 - Binance still passes: `rust:gate` on `sdk-rs/harness/fixtures/binance-public.jsonl.gz`, and `rust:private-tape` + its gate.
 
 ## Rules

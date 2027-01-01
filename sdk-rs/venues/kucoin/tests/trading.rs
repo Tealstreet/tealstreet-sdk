@@ -506,9 +506,8 @@ fn late_batch_format_failure_sends_no_writes() {
     let mut h = Harness::new();
     let mut second = order();
     second.client_order_id = None;
-    second.amount = 0.1; // Rounds to zero; above-max sizes are sent for TS parity.
+    second.amount = 0.1; // Nothing is left of it; above-max sizes are sent for TS parity.
     place(&mut h, vec![order(), second]);
-    h.metadata(false, "CROSS");
     assert!(!h.has("/api/v1/orders"));
     assert!(h.done(1).is_err());
 }
@@ -4229,4 +4228,32 @@ fn protective_metadata_refusal_keeps_original_and_typed_error() {
         h.engine.store().order("old").unwrap().status,
         OrderStatus::Open
     );
+}
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (side, held) in [(OrderSide::Sell, "LONG"), (OrderSide::Buy, "SHORT")] {
+            let mut h = Harness::new();
+            let mut opts = order();
+            opts.side = side;
+            opts.close = Some(true);
+            place(&mut h, vec![opts]);
+            h.metadata(hedged, "CROSS");
+            let request = h.take("/api/v1/orders");
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["reduceOnly"], true, "{body}");
+            assert_eq!(
+                body["positionSide"],
+                if hedged {
+                    held.into()
+                } else {
+                    serde_json::Value::Null
+                },
+                "{body}"
+            );
+        }
+    }
 }

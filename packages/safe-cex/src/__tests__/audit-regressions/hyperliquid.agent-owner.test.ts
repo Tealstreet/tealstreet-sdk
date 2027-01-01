@@ -15,17 +15,7 @@ const SIGNATURE = `0x${'11'.repeat(32)}${'22'.repeat(32)}1b`;
 // Deterministic synthetic wallet; no live key or account is used.
 const AGENT = ethers.HDNodeWallet.fromSeed(new Uint8Array(32).fill(3));
 const CANCELLED = { success: false, message: 'Agent wallet creation stopped because the account connection changed' };
-const stages = [
-  'switch',
-  'switch-failed',
-  'add',
-  'add-failed',
-  'switch-again',
-  'accounts',
-  'signer',
-  'address',
-  'sign',
-] as const;
+const stages = ['accounts', 'signer', 'address', 'network', 'sign'] as const;
 type Stage = (typeof stages)[number] | 'submit' | 'reply';
 type Retirement = 'owner' | 'profile' | 'logout' | 'unmount' | 'aba';
 const deferred = () => {
@@ -53,15 +43,8 @@ function creation(stage: Stage, testnet = false, guarded = true, agentName?: str
     if (fails) throw new Error('synthetic wallet refusal');
     return value;
   };
-  let switches = 0;
-  const needsAdd = ['switch-failed', 'add', 'add-failed', 'switch-again'].includes(stage);
-  const request = vi.fn(async ({ method, params }: { method: string; params?: unknown }) => {
-    wire.push({ method, params });
-    if (method === 'wallet_addEthereumChain')
-      return step(stage === 'add-failed' ? stage : 'add', null, stage === 'add-failed');
-    expect(method).toBe('wallet_switchEthereumChain');
-    return ++switches === 1 ? step(needsAdd ? 'switch-failed' : 'switch', null, needsAdd) : step('switch-again', null);
-  });
+  // Nothing but the provider may reach the wallet: no request to switch or add a chain.
+  const request = vi.fn(async () => null);
   const signer = {
     getAddress: vi.fn(() => step('address', ADDRESS)),
     signTypedData: vi.fn((...args: unknown[]) => {
@@ -75,6 +58,7 @@ function creation(stage: Stage, testnet = false, guarded = true, agentName?: str
       return step('accounts', [ADDRESS]);
     }),
     getSigner: vi.fn(() => step('signer', signer)),
+    getNetwork: vi.fn(() => step('network', { chainId: 8453n })),
     destroy: vi.fn(),
   };
   vi.mocked(ethers.BrowserProvider).mockImplementation(function () {
@@ -171,36 +155,32 @@ describe.each([false, true])('agent creation testnet=%s', (testnet) => {
       legacy.release.resolve();
       expect(await legacy.result).toEqual(guardedResult);
       expect(JSON.stringify(guarded.wire)).toBe(JSON.stringify(legacy.wire));
-      if (stage === 'add-failed') {
-        expect(guardedResult.success).toBe(false);
-        expect(guarded.fetch).not.toHaveBeenCalled();
-      } else {
-        expect(guardedResult).toEqual({
-          success: true,
-          message: 'Agent wallet created successfully',
-          agentAddress: AGENT.address,
-          agentPrivateKey: AGENT.privateKey,
-        });
-        expect(guarded.fetch).toHaveBeenCalledExactlyOnceWith(
-          testnet ? 'https://api.hyperliquid-testnet.xyz/exchange' : 'https://api.hyperliquid.xyz/exchange',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: {
-                type: 'approveAgent',
-                hyperliquidChain: testnet ? 'Testnet' : 'Mainnet',
-                signatureChainId: testnet ? '0x66eee' : '0xa4b1',
-                agentAddress: AGENT.address,
-                agentName: 'Custom agent',
-                nonce: NONCE,
-              },
-              signature: { r: `0x${'11'.repeat(32)}`, s: `0x${'22'.repeat(32)}`, v: 27 },
+      expect(guarded.request).not.toHaveBeenCalled();
+      expect(guardedResult).toEqual({
+        success: true,
+        message: 'Agent wallet created successfully',
+        agentAddress: AGENT.address,
+        agentPrivateKey: AGENT.privateKey,
+      });
+      expect(guarded.fetch).toHaveBeenCalledExactlyOnceWith(
+        testnet ? 'https://api.hyperliquid-testnet.xyz/exchange' : 'https://api.hyperliquid.xyz/exchange',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: {
+              type: 'approveAgent',
+              hyperliquidChain: testnet ? 'Testnet' : 'Mainnet',
+              signatureChainId: '0x2105',
+              agentAddress: AGENT.address,
+              agentName: 'Custom agent',
               nonce: NONCE,
-            }),
-          },
-        );
-      }
+            },
+            signature: { r: `0x${'11'.repeat(32)}`, s: `0x${'22'.repeat(32)}`, v: 27 },
+            nonce: NONCE,
+          }),
+        },
+      );
     });
   });
   it.each(['submit', 'reply'] as const)('does not expose an agent key after retirement during %s', async (stage) => {

@@ -166,6 +166,10 @@ pub fn corpus(load: Load, speed: usize, frames: usize) -> Corpus {
             Section::ManagedOrders,
             &Value::Object(owners.into_iter().collect::<Map<_, _>>()),
         );
+        section(
+            Section::ActiveGrids,
+            &json!([{"id": "perf-grid", "status": "running", "realizedPnl": prices[0], "levels": [{"open": 1.0, "filled": prices[0]}]}]),
+        );
         let delta = deltas.rewrite(&frame).expect("native sections");
         out.full.push(frame);
         out.delta.push(delta);

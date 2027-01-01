@@ -1173,7 +1173,7 @@ describe('$roe', () => {
   it('refuses on an inverse market rather than answering with a drifting divisor', () => {
     const ctx = makeCtx([long()]);
     (ctx.exchange as unknown as { store: { markets: unknown[] } }).store.markets = [
-      { symbol: 'BTCUSDT', base: 'BTC', quote: 'USD', isInverse: true },
+      { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USD', isInverse: true },
     ];
     expect(() => preprocessSegment('sell $roe25', ctx)).toThrow(/not supported on inverse/);
   });

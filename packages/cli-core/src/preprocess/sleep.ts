@@ -1,3 +1,5 @@
+import { commaNumberHint, parseOrderNumber } from '../order/orderNumber';
+
 /** Hard cap on a single `sleep` command — 10 minutes per spec. */
 export const MAX_SLEEP_MS = 10 * 60 * 1000;
 
@@ -14,9 +16,10 @@ export function parseDuration(input: string): number {
   }
   const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(ms|s|m)?$/);
   if (!match) {
-    throw new Error(`sleep: invalid duration "${input}" (expected e.g. 250ms, 5s, 2m)`);
+    const hint = commaNumberHint(input) ?? 'expected e.g. 250ms, 5s, 2m';
+    throw new Error(`sleep: invalid duration "${input}" (${hint})`);
   }
-  const n = parseFloat(match[1]);
+  const n = parseOrderNumber(match[1]);
   const unit = match[2] || 's';
 
   let ms: number;

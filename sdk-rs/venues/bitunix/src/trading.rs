@@ -22,15 +22,17 @@ use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePl
 use safe_cex_engine::{Command, Cx, ErrorKind, Method, Outcome, Response, VenueError, num};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+mod cover;
 const PLACE: &str = "/api/v1/futures/trade/place_order";
 const BATCH: &str = "/api/v1/futures/trade/batch_order";
 const TPSL: &str = "/api/v1/futures/tpsl/place_order";
 const FULL_TPSL: &str = "/api/v1/futures/tpsl/position/place_order";
-const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
+pub(crate) const ORDER_DETAIL: &str = "/api/v1/futures/trade/get_order_detail";
 const CANCEL: &str = "/api/v1/futures/trade/cancel_orders";
 const CANCEL_ALL: &str = "/api/v1/futures/trade/cancel_all_orders";
 const CANCEL_TPSL: &str = "/api/v1/futures/tpsl/cancel_order";
-const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
+pub(crate) const TPSL_HISTORY: &str = "/api/v1/futures/tpsl/get_history_orders";
 const AMEND: &str = "/api/v1/futures/trade/modify_order";
 const AMEND_TPSL: &str = "/api/v1/futures/tpsl/modify_order";
 const AMEND_FULL: &str = "/api/v1/futures/tpsl/position/modify_order";
@@ -107,6 +109,9 @@ struct Payload {
     sl_order_price: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sl_qty: Option<String>,
+    /// An entry placed again: the stop loss and take profit it had before, at their old prices.
+    #[serde(skip)]
+    had: (Option<f64>, Option<f64>),
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +207,11 @@ enum Call {
     Mode {
         hedged: bool,
     },
+    /// A read for a filled part's separate stop (TEAL-1292).
+    Keep {
+        symbol: String,
+        read: cover::KeepRead,
+    },
 }
 struct Step {
     protection: Option<Box<PositionProtection>>,
@@ -217,27 +227,15 @@ impl Step {
             Call::ReconcileReplacement { .. }
                 | Call::ReconcilePositionProtection { .. }
                 | Call::ConfirmProtectionCancel { .. }
+                | Call::Keep { .. }
         )
     }
-    /// An edit whose canceled order's fill could not be read: nothing was placed, and how
-    /// much of the order filled is unknown.
-    fn unplaced_edit(&self, cause: &str) -> Option<VenueError> {
-        let Call::ReconcileReplacement {
-            payload,
-            amend: Some(_),
-            ..
-        } = &self.call
-        else {
+    /// What the trader is told when the read of a cancelled entry fails.
+    fn unread_replacement(&self) -> Option<VenueError> {
+        let Call::ReconcileReplacement { payload, amend, .. } = &self.call else {
             return None;
         };
-        let message = format!(
-            "Bitunix didn’t confirm how much of your {} order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again.",
-            payload.symbol.as_deref().unwrap_or_default()
-        );
-        Some(error::malformed(
-            safe_cex_engine::error::with_detail(&message, cause),
-            true,
-        ))
+        Some(Unplaced::Unread.error(payload, payload.removed_leg(amend.is_some())))
     }
     fn single_place(&self) -> bool {
         matches!(self.call, Call::Place { batch: false, .. })
@@ -283,6 +281,8 @@ struct Job {
     recover: Option<Vec<PlaceOrderOpts>>,
     created: Vec<String>,
     cancel_report: Option<CancelReport>,
+    /// The symbol of an unfilled entry being placed again without the stop loss it had.
+    unstopped: Option<String>,
     /// Position identity and evidence of another in-flight write on that slot.
     active_position: Option<PositionWrite>,
     protection_cancel_positions: HashSet<String>,
@@ -347,13 +347,18 @@ struct Live {
     failure: Option<VenueError>,
     /// Native text that follows the journal's selected error.
     note: Option<String>,
+    /// The symbol of a cancelled entry whose replacement is being placed.
+    replacing: Option<String>,
     /// A settings write is released without a definitive answer yet.
     settings_released: bool,
     /// An amend job: its fallback replacement is fenced as a placement.
     amend: bool,
+    /// A resting entry's filled part is being given its stop.
+    keep: Option<Box<cover::Keep>>,
 }
 #[derive(Default)]
 pub struct TradingState {
+    pub(crate) gone: crate::gone_order::GoneTargets,
     live: HashMap<u32, Live>,
     settings: HashSet<String>,
     /// Settings scopes whose change may still execute: held until a read
@@ -361,6 +366,7 @@ pub struct TradingState {
     held: HashMap<String, Option<u64>>,
     /// Jobs the engine sealed itself; their rows restore at the next callback.
     retired: Vec<Job>,
+    separate: cover::Separate,
 }
 impl TradingState {
     pub(crate) fn plan(&self, command: u32) -> Option<&Plan> {
@@ -393,6 +399,16 @@ impl TradingState {
 }
 fn text<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).expect("finite request fields")
+}
+/// Unproven until the engine settles it; stands only when the command fails on its own.
+fn gone_element() -> ElementResult {
+    ElementResult::Unknown {
+        error: Box::new(safe_cex_engine::error::closed_unconfirmed(
+            "",
+            safe_cex_engine::error::GONE_ORDER_TEXT,
+            false,
+        )),
+    }
 }
 fn empty_list() -> &'static serde_json::value::RawValue {
     serde_json::from_str("[]").expect("literal empty array")
@@ -518,32 +534,13 @@ fn split_quantities(
     if maximum < step {
         return Err("Bitunix maximum quantity is smaller than one native unit".into());
     }
-    // Legacy bitunix.exchange.ts:2292-2302 rounds equal lots plus a remainder.
-    let lots = if amount > maximum {
-        (amount / maximum).ceil()
-    } else {
-        1.0
-    };
-    if lots > 10_000.0 {
-        return Err("Bitunix order exceeds split limit".into());
-    }
-    let rest = if amount > maximum {
-        num::adjust(amount % maximum, step)
-    } else {
-        0.0
-    };
-    let lot_size = num::adjust((amount - rest) / lots, step);
-    // Retain TS's rounded lots even when rounding crosses the maximum.
-    let quantity = |value: f64| -> Result<f64, String> {
-        if !value.is_finite() || value < minimum || value <= 0.0 {
-            return Err("Bitunix split quantity is outside native lot limits".into());
-        }
-        Ok(value)
-    };
-    // The finite integral count is bounded above before conversion.
-    let mut sizes = vec![quantity(lot_size)?; lots as usize];
-    if rest != 0.0 {
-        sizes.push(quantity(rest)?);
+    let sizes = num::split_lots(amount, maximum, minimum, step, 10_000)
+        .ok_or("Bitunix order exceeds split limit")?;
+    if sizes
+        .iter()
+        .any(|value| !value.is_finite() || *value < minimum || *value <= 0.0)
+    {
+        return Err("Bitunix split quantity is outside native lot limits".into());
     }
     Ok(sizes)
 }
@@ -642,6 +639,7 @@ impl BitunixFutures {
             Command::PlaceOrders { .. }
             | Command::CancelOrders { .. }
             | Command::CancelSymbolOrders { .. }
+            | Command::CoverFilledPart { .. }
             | Command::AmendOrder { .. } => None,
             Command::SetLeverage { symbol, .. } | Command::SetMarginType { symbol, .. } => {
                 Some(format!("symbol:{symbol}"))
@@ -672,6 +670,7 @@ impl BitunixFutures {
             Command::PlaceOrders { command, .. }
             | Command::CancelOrders { command, .. }
             | Command::CancelSymbolOrders { command, .. }
+            | Command::CoverFilledPart { command, .. }
             | Command::AmendOrder { command, .. }
             | Command::SetLeverage { command, .. }
             | Command::SetMarginType { command, .. }
@@ -691,8 +690,10 @@ impl BitunixFutures {
                 waiting: None,
                 failure: None,
                 note: None,
+                replacing: None,
                 settings_released: false,
                 amend: matches!(command, Command::AmendOrder { .. }),
+                keep: None,
             },
         );
         self.restore_retired(cx);
@@ -731,6 +732,7 @@ impl BitunixFutures {
                 }
                 return self.start_place(cx, command, orders, false);
             }
+            Command::CoverFilledPart { command, id } => return self.start_keep(cx, command, &id),
             Command::CancelOrders { ids, .. } => self.plan_cancel(cx, &ids),
             Command::CancelSymbolOrders { symbol, .. } => {
                 let ids: Vec<_> = cx
@@ -911,6 +913,9 @@ impl BitunixFutures {
                     ErrorKind::InvalidInput,
                 ),
             );
+        }
+        if live.keep.is_some() {
+            return self.keep_listed(cx, command);
         }
         let Some(p) = live.prepare.as_mut() else {
             return;
@@ -1305,16 +1310,21 @@ impl BitunixFutures {
             if !seen.insert(n.raw_id.clone()) {
                 continue;
             }
+            let mut replaced = false;
             if n.attached {
                 let parent = cx
                     .store
                     .order(&n.raw_id)
                     .ok_or("Bitunix attached parent missing")?;
+                if parent.filled > 0.0 && !selected.contains(parent.id.as_str()) {
+                    return Err(part_filled_leg(parent, o.kind));
+                }
                 let keep_tp =
                     n.tp.is_some() && !selected.contains(format!("{}__tp", parent.id).as_str());
                 let keep_sl =
                     n.sl.is_some() && !selected.contains(format!("{}__sl", parent.id).as_str());
-                if !selected.contains(parent.id.as_str()) && (keep_tp || keep_sl) {
+                // Only a cancel of the entry itself ends it: without its legs it is placed again.
+                if !selected.contains(parent.id.as_str()) {
                     let mut metadata = n.clone();
                     if !keep_tp {
                         metadata.tp = None;
@@ -1324,9 +1334,11 @@ impl BitunixFutures {
                         metadata.sl = None;
                         metadata.sl_execution.clear();
                     }
-                    if let Some(p) = self.replacement(cx, parent, &metadata)? {
-                        replacements.push((parent.id.clone(), p));
-                    }
+                    let mut p = (self.replacement(cx, parent, &metadata)?)
+                        .ok_or("Bitunix entry cannot be placed again")?;
+                    p.had = (n.sl, n.tp);
+                    replacements.push((parent.id.clone(), p));
+                    replaced = true;
                 }
             }
             let standalone =
@@ -1373,7 +1385,7 @@ impl BitunixFutures {
                     },
                     delay: 0.0,
                 });
-            } else {
+            } else if !replaced {
                 if let Some((_, rows)) = regular.iter_mut().find(|(s, _)| s == &o.symbol) {
                     rows.push(n.raw_id.clone());
                 } else {
@@ -1388,48 +1400,13 @@ impl BitunixFutures {
             }
         }
         for (symbol, ids) in regular {
-            let mut affected: Vec<_> = ids
-                .iter()
-                .flat_map(|id| {
-                    cx.store
-                        .orders()
-                        .iter()
-                        .filter(|o| {
-                            o.id == *id
-                                || self
-                                    .account
-                                    .native
-                                    .get(&o.id)
-                                    .is_some_and(|n| n.raw_id == *id)
-                        })
-                        .map(|o| o.id.clone())
-                })
-                .collect();
-            affected.extend(
-                ids.iter()
-                    .filter_map(|id| routable_lost_order(cx.store, id))
-                    .map(|o| o.id.clone()),
-            );
-            let covered = ids.iter().flat_map(|id| kept_legs(cx.store, id)).collect();
-            job.steps.push_back(Step {
-                protection: None,
-                path: CANCEL,
-                body: text(&Cancel {
-                    symbol: &symbol,
-                    order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
-                }),
-                call: Call::Cancel {
-                    protection_order_id: None,
-                    protection_position: None,
-                    ids: affected,
-                    covered,
-                    require_ack: true,
-                    kept: None,
-                },
-                delay: 0.0,
-            });
+            job.steps.push_back(self.cancel_entries(cx, &symbol, &ids));
         }
+        // One entry at a time: if one is not placed again, the next is still untouched.
         for (parent, p) in replacements {
+            let symbol = p.symbol.as_deref().unwrap_or_default();
+            job.steps
+                .push_back(self.cancel_entries(cx, symbol, std::slice::from_ref(&parent)));
             job.steps.push_back(Step {
                 protection: None,
                 path: ORDER_DETAIL,
@@ -1443,6 +1420,49 @@ impl BitunixFutures {
             });
         }
         Ok(job)
+    }
+    /// One native cancel of entries on `symbol`, with every row that ends with them.
+    fn cancel_entries(&self, cx: &Cx<'_, Pending>, symbol: &str, ids: &[String]) -> Step {
+        let mut affected: Vec<_> = ids
+            .iter()
+            .flat_map(|id| {
+                cx.store
+                    .orders()
+                    .iter()
+                    .filter(|o| {
+                        o.id == *id
+                            || self
+                                .account
+                                .native
+                                .get(&o.id)
+                                .is_some_and(|n| n.raw_id == *id)
+                    })
+                    .map(|o| o.id.clone())
+            })
+            .collect();
+        affected.extend(
+            ids.iter()
+                .filter_map(|id| routable_lost_order(cx.store, id))
+                .map(|o| o.id.clone()),
+        );
+        let covered = ids.iter().flat_map(|id| kept_legs(cx.store, id)).collect();
+        Step {
+            protection: None,
+            path: CANCEL,
+            body: text(&Cancel {
+                symbol,
+                order_list: ids.iter().map(|id| Identity { order_id: id }).collect(),
+            }),
+            call: Call::Cancel {
+                protection_order_id: None,
+                protection_position: None,
+                ids: affected,
+                covered,
+                require_ack: true,
+                kept: None,
+            },
+            delay: 0.0,
+        }
     }
     /// The edit that leaves a two-leg TP/SL with only its `kept` leg, unchanged.
     fn without_other_leg(&self, kept: &Order) -> Result<(&'static str, Payload), String> {
@@ -1744,6 +1764,7 @@ impl BitunixFutures {
                 if let Ok(Some(mut replace)) = self.replacement(cx, parent, n) {
                     replace.tp_price = p.tp_price.clone();
                     replace.sl_price = p.sl_price.clone();
+                    replace.had = (n.sl, n.tp);
                     fallback = Some(Box::new(replace));
                 }
             }
@@ -1815,12 +1836,26 @@ impl BitunixFutures {
         }
     }
     fn advance(&mut self, cx: &mut Cx<'_, Pending>, command: u32) {
+        if (self.trading.live.get(&command)).is_some_and(|live| live.job.steps.is_empty())
+            && let Err(error) = self.keep_next(cx, command)
+        {
+            return self.end(cx, command, error);
+        }
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };
         let Some(mut step) = live.job.steps.pop_front() else {
             return self.finish(cx, command);
         };
+        if let Some(plan) = &live.plan {
+            // The engine ends an unproven reply itself, with these words.
+            if step.path != PLACE && live.replacing.take().is_some() {
+                let _ = cx.present_plan_failure(plan, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+            } else if let Some(symbol) = &live.replacing {
+                let gone = safe_cex_engine::error::order_gone_text(symbol, true);
+                let _ = cx.present_plan_failure(plan, gone);
+            }
+        }
         // Native's gap between batch chunks: the Plan timer issues the call.
         if step.delay > 0.0
             && let Some(plan) = live.plan.clone()
@@ -1936,7 +1971,7 @@ impl BitunixFutures {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
             // Both the history and the pending list are read by symbol.
-            Call::ConfirmProtectionCancel { symbol, .. } => (
+            Call::ConfirmProtectionCancel { symbol, .. } | Call::Keep { symbol, .. } => (
                 Method::Get,
                 Params::default().str("symbol", symbol).str("limit", "100"),
                 None,
@@ -2113,13 +2148,25 @@ impl BitunixFutures {
     }
     /// Fails the job under its owner; the journal projects the outcome.
     fn end(&mut self, cx: &mut Cx<'_, Pending>, command: u32, mut error: VenueError) {
-        if error.outcome == Some(Outcome::Unknown) {
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        let replacing = (self.trading.live.get_mut(&command))
+            .and_then(|live| live.replacing.take())
+            .map(|symbol| safe_cex_engine::error::order_gone_text(&symbol, unknown));
+        // The entry is gone, so these words describe it better than the first leg's refusal.
+        if let Some(gone) = &replacing {
+            error.message = safe_cex_engine::error::with_detail(gone, &error.message);
+            error.presents = true;
+        } else if unknown {
             error.message = unknown_failure_text(&error.message);
             error.presents = true;
         }
-        let Some(live) = self.take_live(command) else {
+        let Some(mut live) = self.take_live(command) else {
             return;
         };
+        if let Some(keep) = &mut live.keep {
+            error = keep.failed(error, cx.store, &mut self.trading.separate);
+            cover::tell(cx, &mut keep.plan);
+        }
         Self::cleanup(cx, &live.job);
         self.reread_held(cx);
         if let Some(report) = &live.job.cancel_report {
@@ -2166,7 +2213,12 @@ impl BitunixFutures {
                 if let Some((slot, context)) = &live.current {
                     let _ = cx.finish_plan_call(plan, slot, context);
                 }
-                if cx.done_plan(plan, result).is_err() {
+                let done = match live.keep {
+                    // Its reads may find nothing to place.
+                    Some(_) => cx.done_unwritten_plan(plan, result),
+                    None => cx.done_plan(plan, result),
+                };
+                if done.is_err() {
                     let error = VenueError::new("Bitunix job ended without its call");
                     let failed = cx.fail_plan(plan, error);
                     debug_assert!(failed.is_ok(), "Plan terminal stranded");
@@ -2340,7 +2392,8 @@ impl BitunixFutures {
         if let Some(plan) = self.trading.plan(request.command).cloned() {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         }
-        if let Some(error) = request.step.unplaced_edit(message) {
+        if let Some(error) = request.step.unread_replacement() {
+            unplaced_cause(cx, message);
             return self.end(cx, request.command, error);
         }
         // A lost in-job read leaves earlier facts selected; its text follows.
@@ -2363,8 +2416,10 @@ impl BitunixFutures {
         if let Some(live) = self.trading.live.get_mut(&request.command) {
             live.settings_released = false;
         }
-        // An unreleased call the engine already stopped leaves it the terminal.
-        if let Some(plan) = self.trading.plan(request.command).cloned()
+        // An unreleased call the engine already stopped leaves it the terminal. The read of a
+        // cancelled entry wrote nothing to stop: its own words end the job below.
+        if request.step.unread_replacement().is_none()
+            && let Some(plan) = self.trading.plan(request.command).cloned()
             && cx
                 .finish_plan_failed_call(&plan, &request.slot, &request.context)
                 .is_err()
@@ -2374,7 +2429,8 @@ impl BitunixFutures {
             }
             return self.debounce(cx, Axis::Orders);
         }
-        if let Some(unplaced) = request.step.unplaced_edit(&error.message) {
+        if let Some(unplaced) = request.step.unread_replacement() {
+            unplaced_cause(cx, &error.message);
             error = unplaced;
         }
         self.end(cx, request.command, error);
@@ -2397,6 +2453,9 @@ impl BitunixFutures {
         }
         if matches!(request.step.call, Call::ConfirmProtectionCancel { .. }) {
             return self.protection_cancel_answer(cx, request, response);
+        }
+        if matches!(request.step.call, Call::Keep { .. }) {
+            return self.keep_answer(cx, request, response);
         }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
@@ -2468,6 +2527,12 @@ impl BitunixFutures {
                     error::malformed("Unproven Bitunix position TP/SL acknowledgement", true),
                 );
             }
+        }
+        if skipped_cancel.is_some()
+            && let Call::Cancel { ids, .. } = &request.step.call
+        {
+            let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+            self.note_gone(cx, &request, &ids);
         }
         let accepted = match &request.step.call {
             Call::Place {
@@ -2555,7 +2620,8 @@ impl BitunixFutures {
             }
             Call::ReconcileReplacement { .. }
             | Call::ReconcilePositionProtection { .. }
-            | Call::ConfirmProtectionCancel { .. } => unreachable!("a Read call"),
+            | Call::ConfirmProtectionCancel { .. }
+            | Call::Keep { .. } => unreachable!("a Read call"),
         };
         // Settings writes record their acceptance here; order writes did above.
         if accepted.is_ok()
@@ -2941,7 +3007,18 @@ impl BitunixFutures {
         if let (Ok(id), Some(live)) = (&accepted, self.trading.live.get_mut(&request.command)) {
             live.job.ids.push(id.clone());
         }
-        Self::record(cx, request, accepted.map(|id| vec![id]))
+        let result = Self::record(cx, request, accepted.map(|id| vec![id]));
+        if result.is_ok()
+            && let Some(symbol) = (self.trading.live.get_mut(&request.command))
+                .and_then(|live| live.job.unstopped.take())
+        {
+            cx.notice(
+                safe_cex_engine::log::Level::Warn,
+                safe_cex_engine::log::code::SETTING_CAUTION,
+                format!("Your {symbol} order was placed again without a stop loss."),
+            );
+        }
+        result
     }
     /// A batch ACK retains accepted identities; the caller applies the TS
     /// catch policy to later chunks without erasing uncertain outcomes.
@@ -3137,8 +3214,8 @@ impl BitunixFutures {
             return;
         }
         let targets: Vec<_> = ids.iter().chain(covered).map(String::as_str).collect();
+        self.note_gone(cx, &request, &targets);
         cx.store.forget_lost_orders(&targets);
-        self.report_canceled(request.command, &targets);
         self.account.generations[2] += 1;
         self.debounce(cx, Axis::Orders);
         let command = request.command;
@@ -3147,24 +3224,30 @@ impl BitunixFutures {
         }
         self.advance(cx, command);
     }
-    fn report_canceled(&mut self, command: u32, ids: &[&str]) {
-        let Some(report) = self
-            .trading
-            .live
-            .get_mut(&command)
-            .and_then(|live| live.job.cancel_report.as_mut())
-        else {
-            return;
+    /// Bitunix no longer has these, which does not say how they ended: the engine settles
+    /// each one the caller named. Call before their rows go.
+    fn note_gone(&mut self, cx: &mut Cx<'_, Pending>, request: &Request, ids: &[&str]) {
+        let tpsl = match &request.step.call {
+            Call::Cancel {
+                protection_order_id,
+                ..
+            } => protection_order_id.as_deref(),
+            _ => None,
         };
+        let live = self.trading.live.get_mut(&request.command);
+        let mut report = live.and_then(|live| live.job.cancel_report.as_mut());
+        let mut named = Vec::new();
         for id in ids {
-            report.record(
-                id,
-                ElementResult::Applied {
-                    effect: AppliedEffect::Cancel,
-                    target_order_id: Some((*id).to_owned()),
-                    position_key: None,
-                },
-            );
+            if let Some(report) = &mut report {
+                if !report.targets.iter().any(|target| target == id) {
+                    continue;
+                }
+                report.record(id, gone_element());
+            }
+            named.push(*id);
+        }
+        for id in named {
+            self.cancel_found_gone(cx, request.command, id, tpsl);
         }
     }
     fn unproven_cancel(
@@ -3601,6 +3684,12 @@ impl BitunixFutures {
             })
             .map(|(id, _)| id.as_str())
             .collect();
+        let gone: Vec<&str> = reported
+            .iter()
+            .filter(|(_, raw)| not_found(raw))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        self.note_gone(cx, request, &gone);
         cx.store.forget_lost_orders(&ended);
         if let Some(report) = self
             .trading
@@ -3683,14 +3772,7 @@ impl BitunixFutures {
                     let native = native(failure);
                     let verdict = table.verdict(&native, Intent::Cancel);
                     if matches!(verdict, Verdict::Satisfied(_)) {
-                        report.record(
-                            id,
-                            ElementResult::Applied {
-                                effect: AppliedEffect::Cancel,
-                                target_order_id: Some((*id).clone()),
-                                position_key: None,
-                            },
-                        );
+                        report.record(id, gone_element());
                         continue;
                     }
                     classify::error(
@@ -4008,8 +4090,13 @@ impl BitunixFutures {
         else {
             return;
         };
+        let symbol = payload.symbol.as_deref().unwrap_or_default();
+        let removed = payload.removed_leg(amend.is_some());
+        let mut part_filled = None;
+        let mut unstopped = None;
         let result = (|| {
-            let body = error::response_data(&response, false).map_err(|e| e.message)?;
+            let unread = |cause: String| (Unplaced::Unread, cause);
+            let body = error::response_data(&response, false).map_err(|e| unread(e.message))?;
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct FinalOrder<'a> {
@@ -4022,26 +4109,26 @@ impl BitunixFutures {
                 qty: crate::wire::StrictNum,
                 trade_qty: crate::wire::StrictNum,
             }
-            let row: FinalOrder<'_> = serde_json::from_str(body).map_err(|e| e.to_string())?;
-            if row.order_id != parent.as_str()
-                || row.symbol != payload.symbol.as_deref().unwrap_or("")
-            {
-                return Err("Bitunix canceled order identity is not reconciled".to_owned());
+            let row: FinalOrder<'_> =
+                serde_json::from_str(body).map_err(|e| unread(e.to_string()))?;
+            if row.order_id != parent.as_str() || row.symbol != symbol {
+                return Err(unread("The read answered for another order".into()));
             }
             let status = row.status.to_ascii_uppercase();
-            if !matches!(status.as_str(), "CANCELED" | "CANCELLED" | "FILLED") {
-                return Err(
-                    "The order may still be open: Bitunix hasn’t finished cancelling it".into(),
-                );
+            match status.as_str() {
+                // Live 2026-12-24: an entry cancelled after a partial fill.
+                "CANCELED" | "CANCELLED" | "PART_FILLED_CANCELED" => {}
+                "FILLED" => return Err((Unplaced::Filled, status)),
+                "SYSTEM_CANCELED" | "EXPIRED" | "REJECTED" | "FAILED" => {
+                    return Err((Unplaced::Ended, status));
+                }
+                "INIT" | "NEW" | "NEW_" | "PART_FILLED" => {
+                    return Err((Unplaced::Working, status));
+                }
+                _ => return Err(unread(format!("Unknown order status {status}"))),
             }
-            let m = cx
-                .store
-                .market(&row.symbol)
-                .ok_or("Bitunix market missing")?;
-            // The parent filled before its cancel: its TP/SL went live with the old triggers.
-            if status == "FILLED" {
-                return Err(filled_before_edit(&row.symbol));
-            }
+            let m = (cx.store.market(&row.symbol))
+                .ok_or_else(|| unread("Bitunix market missing".into()))?;
             if row.qty.0 <= 0.0
                 || row.trade_qty.0 < 0.0
                 || row.trade_qty.0 > row.qty.0
@@ -4049,16 +4136,36 @@ impl BitunixFutures {
                     .account
                     .filled
                     .get(parent)
-                    .is_some_and(|(filled, _)| row.trade_qty.0 < *filled)
+                    .is_some_and(|filled| row.trade_qty.0 < *filled)
             {
-                return Err("Bitunix canceled fill total is stale or invalid".into());
+                return Err(unread("The filled total is stale or invalid".into()));
             }
-            let remaining = num::adjust(row.qty.0 - row.trade_qty.0, m.precision.amount);
-            if !remaining.is_finite() || remaining < 0.0 {
-                return Err("Bitunix canceled quantity is not reconciled".into());
+            let remaining = unfilled(row.qty.0, row.trade_qty.0, m.precision.amount);
+            if !remaining.is_finite() {
+                return Err(unread("The unfilled rest is invalid".into()));
             }
-            if remaining == 0.0 {
-                return Err(filled_before_edit(&row.symbol));
+            let left = num::decimal_subtract(row.qty.0, row.trade_qty.0);
+            if left <= 0.0 {
+                return Err((Unplaced::Filled, status));
+            }
+            let minimum = (self.minima.get(&*row.symbol).copied())
+                .unwrap_or(m.limits.amount.min)
+                .max(m.precision.amount);
+            if remaining < minimum {
+                return Err((
+                    Unplaced::TooSmall {
+                        filled: row.trade_qty.0,
+                        qty: row.qty.0,
+                        left,
+                        minimum,
+                    },
+                    status,
+                ));
+            }
+            if row.trade_qty.0 > 0.0 {
+                part_filled = Some(payload.filled_part(row.trade_qty.0, row.qty.0, removed));
+            } else if removed.is_some() && payload.had.0.is_some() && payload.sl_price.is_none() {
+                unstopped = payload.symbol.clone();
             }
             let mut p = (**payload).clone();
             p.qty = Some(num::format(remaining));
@@ -4081,28 +4188,32 @@ impl BitunixFutures {
                 delay: 0.0,
             }))
         })();
-        let unplaced = result
-            .as_ref()
-            .err()
-            .filter(|message| !message.contains(FILLED_BEFORE_EDIT))
-            .and_then(|message| request.step.unplaced_edit(message));
+        let result = result.map_err(|(why, cause)| {
+            unplaced_cause(cx, &cause);
+            why.error(payload, removed)
+        });
+        // Said even if placing the rest then fails: the filled part is on the position either way.
+        if let Some(message) = part_filled {
+            cx.notice(
+                safe_cex_engine::log::Level::Warn,
+                safe_cex_engine::log::code::ORDER_PARTIALLY_FILLED,
+                message,
+            );
+        }
         let Some(live) = self.trading.live.get_mut(&command) else {
             return;
         };
         live.current = Some((request.slot, request.context));
+        live.job.unstopped = unstopped;
         match result {
             Ok(replacement) => {
                 if let Some(step) = replacement {
+                    live.replacing = payload.symbol.clone();
                     live.job.steps.push_front(step);
                 }
                 self.advance(cx, command);
             }
-            Err(message) => {
-                // A filled parent says why the edit was not applied, not the first leg's refusal.
-                let mut error = unplaced.unwrap_or_else(|| VenueError::new(message.clone()));
-                error.presents = message.contains(FILLED_BEFORE_EDIT);
-                self.end(cx, command, error)
-            }
+            Err(error) => self.end(cx, command, error),
         }
     }
 }
@@ -4256,7 +4367,12 @@ impl PositionProtection {
                         witness.tp,
                         &witness.tp_stop,
                         witness.sl,
-                        &witness.sl_stop,
+                        // The push omits only a lone stop's MARK trigger; the list row must state it (TEAL-1144).
+                        if witness.tp.is_none() && witness.sl_stop.is_empty() {
+                            "MARK_PRICE"
+                        } else {
+                            &witness.sl_stop
+                        },
                     )
             });
             let corroborated = witness.is_some()
@@ -4298,7 +4414,9 @@ fn serial(step: &Step) -> SerialCall {
         },
         timeout_ms: if matches!(
             step.call,
-            Call::ReconcilePositionProtection { .. } | Call::ConfirmProtectionCancel { .. }
+            Call::ReconcilePositionProtection { .. }
+                | Call::ConfirmProtectionCancel { .. }
+                | Call::Keep { .. }
         ) {
             5_000
         } else {
@@ -4376,10 +4494,157 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
         )
     }
 }
-const FILLED_BEFORE_EDIT: &str = "order filled before its";
-/// An ordinary cancellation rebuild whose parent filled before replacement.
-fn filled_before_edit(symbol: &str) -> String {
-    format!("Your {symbol} {FILLED_BEFORE_EDIT} edit; the edit was not applied")
+/// Before anything is sent: only the position can drop a leg of what already filled.
+fn part_filled_leg(parent: &Order, kind: OrderType) -> String {
+    format!(
+        "{} of {} of your {} order has filled, so its {} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then.",
+        num::format(parent.filled),
+        num::format(parent.amount),
+        parent.symbol,
+        if kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop loss"
+        }
+    )
+}
+const BOTH_LEGS: &str = "stop loss and take profit";
+/// "was" or "were", "is" or "are": after one leg's name, or both.
+fn verb(leg: &str, one: &'static str, both: &'static str) -> &'static str {
+    if leg == BOTH_LEGS { both } else { one }
+}
+impl Payload {
+    /// What a cancel took off the entry placed again; none for an edit.
+    fn removed_leg(&self, edit: bool) -> Option<&'static str> {
+        let sl = self.had.0.is_some() && self.sl_price.is_none();
+        let tp = self.had.1.is_some() && self.tp_price.is_none();
+        match (edit, sl, tp) {
+            (true, ..) => None,
+            (false, true, true) => Some(BOTH_LEGS),
+            (false, false, true) => Some("take profit"),
+            (false, _, false) => Some("stop loss"),
+        }
+    }
+    /// The stop loss and take profit Bitunix put on the filled part (live 2026-12-24).
+    fn old_legs(&self) -> String {
+        [("stop loss", self.had.0), ("take profit", self.had.1)]
+            .into_iter()
+            .filter_map(|(leg, price)| Some(format!("{leg} at {}", num::format(price?))))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+    fn filled_part(&self, filled: f64, qty: f64, removed: Option<&str>) -> String {
+        let (filled, qty) = (num::format(filled), num::format(qty));
+        let symbol = self.symbol.as_deref().unwrap_or_default();
+        let old = self.old_legs();
+        match removed {
+            None => format!(
+                "{filled} of {qty} of your {symbol} order had filled before this edit. That part keeps its old {old}; the edit covers only the rest. Check your position."
+            ),
+            Some(leg) => format!(
+                "{filled} of {qty} of your {symbol} order had filled before its {leg} {} cancelled. That part still has its {old}; only the rest goes without the {leg}. Check your position.",
+                verb(leg, "was", "were")
+            ),
+        }
+    }
+}
+/// Why the rest of an entry cancelled for an edit, or to drop a leg, was not placed again.
+enum Unplaced {
+    /// It filled first: any TP/SL it had went live at the old prices.
+    Filled,
+    /// What had not filled is under the smallest order Bitunix takes.
+    TooSmall {
+        filled: f64,
+        qty: f64,
+        left: f64,
+        minimum: f64,
+    },
+    /// Its cancel is not final yet.
+    Working,
+    /// Bitunix ended it, not our cancel.
+    Ended,
+    /// How much of it filled is not known.
+    Unread,
+}
+impl Unplaced {
+    fn error(self, entry: &Payload, removed: Option<&str>) -> VenueError {
+        let symbol = entry.symbol.as_deref().unwrap_or_default();
+        let mut error = VenueError::new(match (self, removed) {
+            (Self::Filled, None) => format!(
+                "Your {symbol} order filled before its edit; the edit was not applied. Any stop loss or take profit it had stays at its old price. Check your position."
+            ),
+            (Self::Filled, Some(leg)) => format!(
+                "Your {symbol} order filled before its {leg} {} cancelled, so the {leg} {} still active. Check your position.",
+                verb(leg, "was", "were"),
+                verb(leg, "is", "are")
+            ),
+            (
+                Self::TooSmall {
+                    filled,
+                    qty,
+                    left,
+                    minimum,
+                },
+                removed,
+            ) => format!(
+                "{} of {} of your {symbol} order had filled before {}. The remaining {} was not placed again because Bitunix’s smallest order is {}. The filled part {} {}. Check your position.",
+                num::format(filled),
+                num::format(qty),
+                removed.map_or("this edit".into(), |leg| format!(
+                    "its {leg} {} cancelled",
+                    verb(leg, "was", "were")
+                )),
+                num::format(left),
+                num::format(minimum),
+                if removed.is_none() {
+                    "keeps its old"
+                } else {
+                    "still has its"
+                },
+                entry.old_legs()
+            ),
+            (Self::Working, None) => format!(
+                "Bitunix hasn’t finished cancelling your {symbol} order for this edit, so the edit was not applied and nothing was placed. The order may still be open. Check your open orders and position before trying again."
+            ),
+            (Self::Working, Some(leg)) => format!(
+                "Bitunix hasn’t finished cancelling your {symbol} order to remove its {leg}, so nothing was placed. The order may still be open. Check your open orders and position before trying again."
+            ),
+            (Self::Ended, None) => format!(
+                "Bitunix ended your {symbol} order before its edit, so the edit was not applied and nothing was placed again. Check your position before trying again."
+            ),
+            (Self::Ended, Some(leg)) => format!(
+                "Bitunix ended your {symbol} order before its {leg} {} cancelled, so nothing was placed again. Check your position before trying again.",
+                verb(leg, "was", "were")
+            ),
+            (Self::Unread, None) => format!(
+                "Bitunix didn’t confirm how much of your {symbol} order filled before it was cancelled for this edit, so the rest was not placed again. Check your open orders and position before trying again."
+            ),
+            (Self::Unread, Some(leg)) => format!(
+                "Bitunix didn’t confirm how much of your {symbol} order filled before it was cancelled to remove its {leg}, so the rest was not placed again. Check your open orders and position before trying again."
+            ),
+        });
+        // The cancel landed, so these words describe it better than the first leg's refusal.
+        error.presents = true;
+        error
+    }
+}
+/// Diagnostics only: the cause can be parser text.
+fn unplaced_cause(cx: &mut Cx<'_, Pending>, cause: &str) {
+    cx.notice(
+        safe_cex_engine::log::Level::Debug,
+        safe_cex_engine::log::code::REQUEST_FAILED,
+        format!("Bitunix cancelled entry was not placed again: {cause}"),
+    );
+}
+/// What had not filled, down to a whole size step: never more than was asked for.
+fn unfilled(qty: f64, filled: f64, step: f64) -> f64 {
+    let rest = num::decimal_subtract(qty, filled);
+    let near = num::adjust(rest, step);
+    if near > rest {
+        num::adjust(near - step, step)
+    } else {
+        near
+    }
 }
 
 fn append_protection(
@@ -4431,24 +4696,19 @@ mod split_tests {
     use super::split_quantities;
 
     #[test]
-    fn ts_equal_lots_keep_input_checks_and_the_equal_lot_count_bound() {
-        let rounded_above_max = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(rounded_above_max, [1.0, 1.0]);
-        assert_eq!(rounded_above_max.iter().sum::<f64>(), 2.0);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 1.9 of requested 2); kept for exact TS parity per Sam's decision
+    fn lots_add_up_and_keep_input_checks_and_the_lot_count_bound() {
+        let off_step_maximum = split_quantities(1.9, 0.1, 0.1, 0.95).unwrap();
+        assert_eq!(off_step_maximum, [0.6, 0.6, 0.6, 0.1]);
         let awkward = split_quantities(2.0, 0.1, 0.1, 0.95).unwrap();
-        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.1]);
-        assert!((awkward.iter().sum::<f64>() - 1.9).abs() < 1e-12);
-        // KNOWN-ISSUE: legacy TS under-allocates (sum 0.9 of requested 1); kept for exact TS parity per Sam's decision
+        assert_eq!(awkward, [0.6, 0.6, 0.6, 0.2]);
         let tenths = split_quantities(1.0, 0.1, 0.1, 0.3).unwrap();
-        assert_eq!(tenths, [0.2, 0.2, 0.2, 0.2, 0.1]);
-        assert!((tenths.iter().sum::<f64>() - 0.9).abs() < 1e-12);
-        assert!(split_quantities(1.25, 0.25, 0.5, 1.0).is_err());
+        assert_eq!(tenths, [0.3, 0.2, 0.2, 0.2, 0.1]);
+        // The remainder of 0.25 is below the minimum, so it joins the other lots.
+        assert_eq!(split_quantities(1.25, 0.25, 0.5, 1.0).unwrap(), [0.75, 0.5]);
         let with_remainder = split_quantities(9_999.5, 0.1, 0.1, 1.0).unwrap();
-        let mut expected = vec![1.0; 10_000];
-        expected.push(0.5);
-        assert_eq!(with_remainder, expected);
-        assert_eq!(with_remainder.iter().sum::<f64>(), 10_000.5);
+        assert_eq!(with_remainder.len(), 10_001);
+        let tenths: f64 = with_remainder.iter().map(|lot| (lot * 10.0).round()).sum();
+        assert_eq!(tenths, 99_995.0);
         let exact = split_quantities(10_000.0, 0.1, 0.1, 1.0).unwrap();
         assert_eq!(exact, vec![1.0; 10_000]);
         assert_eq!(exact.iter().sum::<f64>(), 10_000.0);

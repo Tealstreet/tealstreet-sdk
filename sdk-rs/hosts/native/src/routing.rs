@@ -507,6 +507,23 @@ pub(crate) struct TunnelMessage {
     data: Option<TunnelResponse>,
 }
 
+impl TunnelMessage {
+    /// An `rpc.auth` that accepts a sign-in, as opposed to a refusal or a request to renew.
+    pub(crate) fn accepts_sign_in(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// An `rpc.http` the tunnel refused, before forwarding any of it, because the sign-in
+    /// had ended. Only this exact text proves that; the tunnel prefixes every other error.
+    pub(crate) fn refused_for_sign_in(&self) -> bool {
+        self.data
+            .as_ref()
+            .and_then(|data| data.error.as_ref())
+            .and_then(|error| serde_json::from_str::<String>(error.get()).ok())
+            .is_some_and(|error| error == "Unauthorized: Please authenticate first")
+    }
+}
+
 #[derive(Deserialize)]
 struct TunnelResponse {
     #[serde(default)]
@@ -678,64 +695,68 @@ pub(crate) async fn ping(socket: &mut Socket) -> Result<(), String> {
     .await
 }
 
+pub(crate) async fn send_token(socket: &mut Socket, token: &str) -> Result<(), String> {
+    send(
+        socket,
+        &Auth {
+            kind: "rpc.auth",
+            token,
+            source: "worker",
+        },
+    )
+    .await
+}
+
 async fn send_current_token(
     socket: &mut Socket,
     tokens: &ProxyTokenProvider,
-) -> Result<(), String> {
+) -> Result<String, String> {
     loop {
         let token = tokens()
             .await
             .map_err(|_| "Proxy authorization failed".to_owned())?;
         if !token.is_empty() {
-            return send(
-                socket,
-                &Auth {
-                    kind: "rpc.auth",
-                    token: &token,
-                    source: "worker",
-                },
-            )
-            .await;
+            send_token(socket, &token).await?;
+            return Ok(token);
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
-/// HOW waits for the server greeting and honors IP-whitelist authentication.
+/// HOW waits for the server greeting and honors IP-whitelist authentication. Returns the
+/// token it signed in with, if it sent one.
 pub(crate) async fn authenticate_how(
     socket: &mut Socket,
     tokens: &ProxyTokenProvider,
-) -> Result<(), String> {
-    let mut auth_sent = false;
+) -> Result<Option<String>, String> {
+    let mut sent = None;
     let mut rejected = 0;
     loop {
         let (message, _) = receive(socket).await?;
         match message.kind.as_str() {
-            "rpc.auth" if message.error.is_none() => return Ok(()),
+            "rpc.auth" if message.error.is_none() => return Ok(sent),
             "rpc.auth" => {
                 rejected += 1;
                 if rejected > 10 {
                     return Err("tunnel authentication rejected".into());
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                send_current_token(socket, tokens).await?;
-                auth_sent = true;
+                sent = Some(send_current_token(socket, tokens).await?);
             }
-            "serverTime" if !auth_sent => {
+            "serverTime" if sent.is_none() => {
                 // HOW's existing adapter polls at 25 ms; let automatic auth arrive first.
                 tokio::task::yield_now().await;
                 let pending =
                     tokio::time::timeout(Duration::from_millis(25), receive(socket)).await;
                 if let Ok(Ok((message, _))) = pending {
                     if message.kind == "rpc.auth" && message.error.is_none() {
-                        return Ok(());
+                        return Ok(None);
                     }
                     if message.kind == "heartbeat" {
                         ping(socket).await?;
                     }
                 }
-                send_current_token(socket, tokens).await?;
-                auth_sent = true;
+                sent = Some(send_current_token(socket, tokens).await?);
             }
             "heartbeat" => ping(socket).await?,
             _ => {}
@@ -749,15 +770,7 @@ pub(crate) async fn authenticate_relay(
     upstream: &str,
 ) -> Result<(), String> {
     let token = tokens().await?;
-    send(
-        socket,
-        &Auth {
-            kind: "rpc.auth",
-            token: &token,
-            source: "worker",
-        },
-    )
-    .await?;
+    send_token(socket, &token).await?;
     let mut relay_sent = false;
     loop {
         let (message, _) = receive(socket).await?;

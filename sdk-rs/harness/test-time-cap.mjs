@@ -11,7 +11,7 @@ const HEADER = /^\s+(Running .+|Doc-tests .+)$/;
 const WARNED = /^test (.+) has been running for over (\d+) seconds$/;
 // libtest appends its test-mode suffix to the result name but not to the warning name.
 const MODE = '(?: - (?:should panic|compile fail|compile))?';
-const RESULT = new RegExp(`^test (.+?)${MODE} \\.\\.\\. (?:ok|FAILED|ignored\\b.*)$`);
+const RESULT = new RegExp(`^test (.+?)${MODE} \\.\\.\\. (ok|FAILED|ignored\\b.*)$`);
 const STARTED = new RegExp(`^test (.+?)${MODE} \\.\\.\\. $`);
 
 export const BUDGET_GUIDANCE = 'Default-run tests must finish within 120 s (TEAL-544). Keep every assertion: '
@@ -79,4 +79,32 @@ export function createTestClock(capSeconds = TEST_TIME_CAP_SECONDS) {
     },
     violations,
   };
+}
+
+const byTarget = (output, pattern) => {
+  const found = [];
+  let target = '(unknown test binary)';
+  for (const raw of output.split('\n')) {
+    const text = raw.replace(ANSI, '').trimEnd();
+    target = HEADER.exec(text)?.[1] ?? target;
+    const match = pattern.exec(text);
+    if (match) found.push({ target, name: match[1], result: match[2] });
+  }
+  return found;
+};
+
+export const reportedTests = (output) =>
+  byTarget(output, RESULT).map(({ target, name, result }) => ({ target, name, ok: result !== 'FAILED' }));
+
+// Tests libtest lists (`NAME: test`) that gave no result, per binary: later binaries never started.
+export function unreportedTests({ listing, ignored, output }) {
+  const LISTED = new RegExp(`^(.+?)${MODE}: test$`);
+  const key = ({ target, name }) => `${target}\n${name}`;
+  const settled = new Set([...reportedTests(output), ...byTarget(ignored, LISTED)].map(key));
+  const missing = new Map();
+  for (const entry of byTarget(listing, LISTED)) {
+    if (settled.has(key(entry))) continue;
+    missing.set(entry.target, [...missing.get(entry.target) ?? [], entry.name]);
+  }
+  return [...missing].map(([target, names]) => ({ target, names }));
 }

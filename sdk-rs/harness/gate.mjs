@@ -18,7 +18,6 @@ import { replayVenueOf } from './venues.mjs';
 import { RUST_ONLY_FAILURE, rustOnlyOracle, rustOnlyDifferences } from './rust-only-oracle.mjs';
 import { COINBASE_TS_FIXES } from './known-ts-fixes-coinbase.mjs';
 import { ORDERLY_TS_FIXES } from './known-ts-fixes-orderly.mjs';
-import { BITRUE_TS_FIXES } from './known-ts-fixes-bitrue.mjs';
 import { memoryMetricErrors } from './memory.mjs';
 import { requestKey, callerIdsOf } from './requests.mjs';
 import { assertLiveSmokeComplete } from './live-smoke-proof.mjs';
@@ -330,10 +329,6 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
     if (missingWrites) differences.push(`${impl}: ${missingWrites} required taped write(s) never sent`);
     if (invalidSignatures) differences.push(`${impl}: ${invalidSignatures} invalid signatures`);
   }
-  if (JSON.stringify(ts.wsRequests) !== JSON.stringify(rust.wsRequests))
-    differences.push(
-      `websocket requests differ: ts=${JSON.stringify(ts.wsRequests)} rust=${JSON.stringify(rust.wsRequests)}`,
-    );
   const candidateBefore = structuredClone(rust);
   const overwritten = runAuditedFixer(values.venue, ts, applyTsCorrections);
   fixerReports.push({ run, ...overwritten });
@@ -342,6 +337,10 @@ for (let run = 0; run < (rustOnly ? 0 : correctnessRuns); run++) {
     console.log(`fixer ${values.venue} ${field}: ${count} overwritten field(s)`);
   console.log(`fixer ${values.venue}: ${overwritten.total} overwritten field(s)`);
   if (!isDeepStrictEqual(candidateBefore, rust)) differences.push('fixer modified Rust candidate output');
+  if (JSON.stringify(ts.wsRequests) !== JSON.stringify(rust.wsRequests))
+    differences.push(
+      `websocket requests differ: ts=${JSON.stringify(ts.wsRequests)} rust=${JSON.stringify(rust.wsRequests)}`,
+    );
   if (isPrivate && ts.account && rust.account) {
     for (const field of ['hedged', 'balance', 'orders', 'positions', 'flatPositionPnl', 'settings', 'fills']) {
       differences.push(...valueDifferences(ts.account[field], rust.account[field], `account ${field}`));
@@ -433,8 +432,6 @@ if (venue.family === 'orderly')
   console.log(
     `(documented Orderly corrections: ${ORDERLY_TS_FIXES.length}; native protocol and independent oracles checked)`,
   );
-if (values.venue === 'bitrue' && isPrivate)
-  console.log(`(documented Bitrue corrections: ${BITRUE_TS_FIXES.length}; exact fixture and TS baseline checked)`);
 if (values.venue.startsWith('okx'))
   console.log(
     `(documented OKX corrections: ${KNOWN_TS_FIXES.okx.length}; output is compared without OKX-specific normalization)`,

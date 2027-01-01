@@ -23,6 +23,7 @@ export function readStoreStatus(status: Status): {
       positions: (loaded & LOADED_FLAG.POSITIONS) !== 0,
       positionsComplete: (loaded & LOADED_FLAG.POSITIONS_COMPLETE) !== 0,
       ordersStale: (loaded & LOADED_FLAG.ORDERS_STALE) !== 0,
+      positionsStale: (loaded & LOADED_FLAG.POSITIONS_STALE) !== 0,
     },
     options: { isHedged: status.hedged },
     latency: status.latency,

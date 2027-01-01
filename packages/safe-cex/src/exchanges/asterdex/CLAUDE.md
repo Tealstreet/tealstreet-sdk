@@ -386,6 +386,8 @@ When `takeProfit` or `stopLoss` is provided with a limit/market order (`AsterDEX
 - Built-in maker/taker policy rates default to `0.0001` (1 bps). A real
   builder wallet address is still required; placeholder builder constants keep
   attribution disabled.
+- A trader's own rate (`setBuilderFeeBps`, TEAL-758) replaces both policy rates. An unknown or
+  zero rate sends neither `builder` nor `feeRate`.
 - Futures fee cap is `0.001` (10 bps). Reject invalid, negative, scientific-notation,
   NaN, or over-cap rates. Do not clamp them.
 - Resolver skips attribution entirely when unconfigured, when both configured rates are
@@ -415,6 +417,9 @@ When `takeProfit` or `stopLoss` is provided with a limit/market order (`AsterDEX
   - do not reuse the Aster Code query/order signer chain ids (`1666`/`714`)
     for approval signatures; using them opens or signs in some wallets but
     Aster rejects the submit with signature verification failure
+- A wallet that already approved the builder changes its cap with `UpdateBuilder`
+  (`POST /fapi/v3/updateBuilder`, `alreadyApproved: true`): the same fields without
+  `BuilderName`. Aster's `aster-code-demo/06_updateBuilder.js` is the reference.
 - Browser account-form approval checks/submits use the Tealstreet JP proxy when
   a proxy token is available. A direct local browser request can fail with
   `Ip not in whitelist` even when the saved account would work through the

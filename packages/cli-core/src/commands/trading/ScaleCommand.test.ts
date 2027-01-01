@@ -16,8 +16,8 @@ function makeExchange(): ExchangeLike {
     name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50_000 },
@@ -165,7 +165,7 @@ describe('ScaleCommand — modifier honesty', () => {
     const ex = makeExchange();
     ex.store!.markets = [
       ...(ex.store!.markets ?? []),
-      { symbol: 'CUBICUSDT', base: 'CUBIC', quote: 'USDT', precision: { amount: 1, price: 0.01 } } as never,
+      { id: 'CUBICUSDT', symbol: 'CUBICUSDT', base: 'CUBIC', quote: 'USDT', precision: { amount: 1, price: 0.01 } } as never,
     ];
     ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: 'CUBICUSDT', last: 5 } as never];
     const r = await cmd.execute(
@@ -281,7 +281,7 @@ describe('ScaleCommand — order distribution', () => {
 
   it.each(['$20', '10%bal'])('sizes %s using the tick-rounded outgoing rung prices', async (size) => {
     const ex = makeExchange();
-    Object.assign(ex.store!.markets![0], { symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
+    Object.assign(ex.store!.markets![0], { id: 'MEMEUSDT', symbol: 'MEMEUSDT', base: 'MEME', precision: { amount: 1, price: 0.001 } });
     Object.assign(ex.store!.tickers![0], { symbol: 'MEMEUSDT', last: 0.002 });
     ex.store!.balance = { free: 200, total: 200, used: 0, upnl: 0 };
 
@@ -535,6 +535,20 @@ describe('ScaleCommand — multi-order single placeOrders call', () => {
   });
 });
 
+// The same rows as `sdk-rs/algos/exec/tests/order_tools.rs`.
+describe('ScaleCommand — scaled orders never add up to more than the size entered', () => {
+  const rows = async (command: string, positions: unknown[] = []) => {
+    const ex = makeExchange();
+    ex.store!.positions = positions as never;
+    await new ScaleCommand().execute(ctx(command.split(' '), ex));
+    return placedOrders(ex).map((order) => order.amount);
+  };
+
+  it('splits 11 steps over 3 rows without rounding a row up', async () => {
+    expect(await rows('scale buy $550 into 3 from 49000 to 51000')).toEqual([0.003, 0.003, 0.003]);
+  });
+});
+
 describe('ScaleCommand — suffix-USD size regression', () => {
   let cmd: ScaleCommand;
   beforeEach(() => {
@@ -545,7 +559,7 @@ describe('ScaleCommand — suffix-USD size regression', () => {
     const ex = makeExchange();
     ex.store!.markets = [
       ...(ex.store!.markets ?? []),
-      { symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
+      { id: '1000USDT', symbol: '1000USDT', base: '1000', quote: 'USDT', precision: { amount: 1, price: 0.0001 } } as never,
     ];
     ex.store!.tickers = [...(ex.store!.tickers ?? []), { symbol: '1000USDT', last: 0.5 } as never];
     await cmd.execute(ctx(['scale', 'buy', '1000$', 'into', '5', 'from', '49000', 'to', '50000'], ex));

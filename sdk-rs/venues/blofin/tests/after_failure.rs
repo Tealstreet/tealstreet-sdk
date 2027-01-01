@@ -702,16 +702,21 @@ fn assert_unknown_halt(h: &mut Harness, expected_writes: &[&str], index: usize, 
     assert!(
         rows[index + 1..]
             .iter()
-            .all(|row| matches!(row.result, ElementResult::NotSent { error: None }))
+            .all(|row| matches!(row.result, ElementResult::NotSent { .. }))
     );
     let guidance = ENGINE_UNKNOWN_TEXT;
     // The composed message keeps one action, last, and no ".;" join (#3726).
-    let message_ok = error.message.contains("couldn’t confirm this change")
+    // A cancel of several orders names them (TEAL-1306).
+    let unconfirmed = |text: &str| {
+        text.contains("couldn’t confirm this change")
+            || text.contains("We couldn’t confirm the cancel of ")
+    };
+    let message_ok = unconfirmed(&error.message)
         && error.message.matches("Check your open orders").count() == 1
         && !error.message.contains(".;")
         && !error.message.to_ascii_lowercase().contains("reject")
         && !error.message.to_ascii_lowercase().contains("refused")
-        && unknown.message.contains(guidance);
+        && unconfirmed(&unknown.message);
     let telemetry = h.actions.iter().filter(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(event))
         if event.code == safe_cex_engine::log::code::CHILD_LEG_FAILED
@@ -1147,6 +1152,35 @@ fn sibling_compensation_stops_after_an_unknown_cancel() {
         r#"{"code":"0","data":[{"tpslId":"91","code":"103013"}]}"#,
     );
     assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 1, &[]);
+}
+
+/// TEAL-1252: 102067 ("filled, triggered, canceled or does not exist") on the amend-tpsl that
+/// drops one leg may follow a stop that already fired: nothing more is sent, and it is Unknown.
+#[test]
+fn a_leg_drop_answered_102067_sends_nothing_more() {
+    for reply in [
+        r#"{"code":"102067","msg":"Order modification failed as the order has been filled, triggered, canceled or does not exist.","data":null}"#,
+        r#"{"code":"1","msg":"","data":[{"tpslId":"91","code":"102067","msg":"Order modification failed as the order has been filled, triggered, canceled or does not exist."}]}"#,
+    ] {
+        let mut h = setup(5);
+        seed_siblings(&mut h);
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["91__take_profit".into()],
+            }),
+        );
+        h.collect();
+        h.reply("amend-tpsl", reply);
+        assert_unknown_halt(&mut h, &["amend-tpsl"], 0, &[]);
+        // Only the census may follow: no cancel, no put-back.
+        assert!(
+            h.pending.iter().all(|r| r.method == Method::Get),
+            "{reply}: {:?}",
+            h.requests
+        );
+    }
 }
 
 #[test]

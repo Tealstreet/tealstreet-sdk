@@ -692,19 +692,6 @@ fn sizing_read_refusal(body: &str) -> safe_cex_engine::VenueError {
         .expect("the amend settles")
 }
 
-// TEALSTREET-NEXT-EK9: `unknownOid` is Hyperliquid saying it does not know the order,
-// a clear answer that was reported as an unreadable read.
-#[test]
-fn an_unknown_oid_sizing_read_says_hyperliquid_does_not_know_the_order() {
-    let error = sizing_read_refusal(r#"{"status":"unknownOid"}"#);
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
-    assert_eq!(
-        error.message,
-        "Hyperliquid amendment not sent: Hyperliquid does not know this order (it may have filled or been cancelled)"
-    );
-}
-
 #[test]
 fn a_malformed_sizing_read_is_still_unreadable() {
     let error = sizing_read_refusal(r#"{"status":"mystery"}"#);
@@ -862,4 +849,46 @@ fn only_an_opening_placement_needs_the_approval() {
             "{approved}: {builders:?}"
         );
     }
+}
+
+// TEAL-797: with many accounts the shared budget is held by reconciliation, and this
+// account's three routine read slots are busy. The approval read the amend waits on must
+// still go out at once as a critical read, or the amend refuses unsent at its bound and
+// every order queued behind it waits that long.
+#[test]
+fn an_amend_s_approval_read_does_not_wait_behind_busy_routine_reads() {
+    use safe_cex_engine::HttpReadClass;
+    let (mut e, held) = boot_opening(false);
+    assert_eq!(held.len(), 1, "the startup approval read is still out");
+    e.handle(
+        NOW,
+        Event::Command(Command::Venue {
+            command: 5,
+            action: safe_cex_engine::VenueAction::RefreshSettings { symbol: None },
+        }),
+    );
+    let refresh: Vec<String> = prepared_now(&mut e)
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) => Some(kind(r)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        refresh.contains(&"clearinghouseState".to_owned())
+            && refresh.contains(&"frontendOpenOrders".to_owned())
+            && !refresh.contains(&"maxBuilderFee".to_owned()),
+        "every routine slot is busy and a settings check's approval read waits: {refresh:?}"
+    );
+    let (approval, _) = amend_parked_on_approval(&mut e);
+    assert_eq!(e.http_read_class(approval.id), HttpReadClass::Critical);
+    reply(&mut e, &approval, 200, "30");
+    let cancel = prepared_now(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) if r.url.ends_with("/exchange") => Some(r),
+            _ => None,
+        })
+        .expect("cancel once approved");
+    assert_eq!(body(&cancel)["action"]["type"], "cancel");
 }

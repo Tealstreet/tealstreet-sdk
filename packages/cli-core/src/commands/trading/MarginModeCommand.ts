@@ -2,6 +2,7 @@ import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { MarginType, type ExchangeName } from '@tealstreet/safe-cex/src/types';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { marketRefusal } from '../../utils/resolveMarketSymbol';
 
 const MODES: Record<string, MarginType> = { cross: MarginType.Cross, isolated: MarginType.Isolated };
 
@@ -48,7 +49,7 @@ export class MarginModeCommand extends TradingBaseCommand {
     if (symbolArg && !symbol) {
       return this.error(
         mode
-          ? `Unknown symbol '${symbolArg}'. Nothing was changed.`
+          ? `${marketRefusal(exchange, symbolArg) ?? `Unknown symbol '${symbolArg}'.`} Nothing was changed.`
           : `marginmode: '${symbolArg}' is not cross, isolated or a loaded symbol.`,
       );
     }
@@ -91,7 +92,7 @@ export class MarginModeCommand extends TradingBaseCommand {
     try {
       await exchange.changeMarginType(mode === MarginType.Isolated, symbol);
     } catch (e) {
-      return this.error(`Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
+      return this.failure(e, `Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
     }
     const venue = metadata?.prettyName ?? exchange.name;
     const scope = ACCOUNT_WIDE_MARGIN_VENUES.has(exchange.name) ? ` (${venue} applies it account-wide)` : '';

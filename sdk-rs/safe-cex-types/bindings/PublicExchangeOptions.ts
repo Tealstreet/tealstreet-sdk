@@ -85,6 +85,15 @@ export type PublicExchangeOptions = {
     readonly localSigner?: LocalSignerMetadata;
     readonly hyperliquidFastBook?: boolean;
     readonly callerReportsPlacementFailures?: boolean;
+    /**
+     * Placements wait for the venue's own decision where its answer to one is provisional.
+     */
+    readonly confirmPlacements?: boolean;
+    /**
+     * The host's own id for this account, never sent anywhere: a new page engine finds the
+     * account's unanswered orders by it.
+     */
+    readonly accountId?: string;
     readonly workerMirror?: boolean;
     readonly engine?: "rust";
     readonly publicFeed?: RustPublicFeedPolicy;

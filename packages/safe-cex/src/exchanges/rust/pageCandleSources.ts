@@ -103,6 +103,7 @@ const ACCOUNT_FIELDS = [
   'builderFeeExempt',
   'tuning',
   'callerReportsPlacementFailures',
+  'confirmPlacements',
 ] as const;
 
 /** The credential-free options every mirror's page candle source is built from. */

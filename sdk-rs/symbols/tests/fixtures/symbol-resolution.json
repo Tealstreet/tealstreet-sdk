@@ -1,6 +1,17 @@
 {
   "_doc": "Shared symbol-resolution fixture (TEAL-569). Run by sdk-rs/symbols/tests/symbol_resolution.rs and packages/safe-cex/src/utils/symbolResolver.test.ts. Market rows are live public markets captured 2026-12-13 (volumes rounded). Canonical is the Binance spelling. Every row is a decided answer; a `_why` records where today's normalizers disagreed.",
   "marketSets": {
+    "okxspot": [
+      {
+        "id": "BTC-USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 398118985
+      }
+    ],
     "bybit": [
       {
         "id": "BTCUSDT",
@@ -1074,6 +1085,28 @@
   },
   "venueToCanonical": [
     {
+      "exchange": "okxspot",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "okxspot",
+      "symbol": "BTCUSDT_UM",
+      "canonical": "BTCUSDT",
+      "_why": "no live spot symbol has a suffix; pins that both languages apply the OKX family rule"
+    },
+    {
+      "exchange": "okxdemospot",
+      "symbol": "BTCUSDT",
+      "canonical": "BTCUSDT"
+    },
+    {
+      "exchange": "okxdemospot",
+      "symbol": "BTCUSDT_UM",
+      "canonical": "BTCUSDT",
+      "_why": "no live spot symbol has a suffix; pins that both languages apply the OKX family rule"
+    },
+    {
       "exchange": "binance",
       "symbol": "BTCUSDT",
       "canonical": "BTCUSDT"
@@ -1643,6 +1676,32 @@
   ],
   "tradingViewSymbol": [
     {
+      "exchange": "okxspot",
+      "tv": "OKX:BTCUSDT",
+      "market": {
+        "id": "BTC-USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 398118985
+      }
+    },
+    {
+      "exchange": "okxdemospot",
+      "tv": "OKX:BTCUSDT",
+      "market": {
+        "id": "BTC-USDT",
+        "symbol": "BTCUSDT",
+        "base": "BTC",
+        "quote": "USDT",
+        "active": true,
+        "isSpot": true,
+        "volume24h": 398118985
+      }
+    },
+    {
       "exchange": "binance",
       "tv": "BINANCE:BTCUSDT.P",
       "market": {
@@ -1924,6 +1983,50 @@
     }
   ],
   "resolve": [
+    {
+      "exchange": "okxspot",
+      "markets": "okxspot",
+      "input": "BTC-USDT",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "okxspot",
+      "markets": "okxspot",
+      "input": "OKX:BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "okxspot",
+      "markets": "okxspot",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
+    {
+      "exchange": "okxdemospot",
+      "markets": "okxspot",
+      "input": "BTC-USDT",
+      "symbol": "BTCUSDT",
+      "step": "exact"
+    },
+    {
+      "exchange": "okxdemospot",
+      "markets": "okxspot",
+      "input": "OKX:BTCUSDT",
+      "symbol": "BTCUSDT",
+      "step": "tradingView"
+    },
+    {
+      "exchange": "okxdemospot",
+      "markets": "okxspot",
+      "input": "BTC",
+      "defaultQuote": "USDT",
+      "symbol": "BTCUSDT",
+      "step": "baseQuote"
+    },
     {
       "exchange": "bybit",
       "markets": "bybit",

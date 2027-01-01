@@ -51,6 +51,7 @@ export type {
   Timeframe,
   UpdateOrderOpts,
   UpdateOrderPatch,
+  UpdateOrderResult,
 } from './api/CoreApi.types';
 
 export {
@@ -146,6 +147,7 @@ export { bySymbol } from './adapter/HostBindings';
 export type {
   HostAccount,
   HostAcknowledgedOpening,
+  HostAdmissionOutcome,
   HostBindings,
   HostExchange,
   HostOpeningAdmission,
@@ -153,15 +155,18 @@ export type {
   HostWriteEvent,
 } from './adapter/HostBindings';
 export { ScriptValidationError } from './order/ScriptValidationError';
+export { marketsNotLoadedMessage } from './order/marketsNotLoaded';
 export {
   assertCloseLikeOrderAmount,
   isStopLikeOrderType,
   roundMarketCloseSize,
   roundPercentageCloseSize,
   roundMarketOrderSize,
+  roundOpeningSizeDown,
   roundOrderPrice,
   roundOrderSize,
   roundOrderSizeToNearest,
+  sendableOrderSize,
   venueAutoDownsizesReduceOrders,
   venueUsesBaseAmountRails,
   venueSupportsInfinityStops,

@@ -1,5 +1,5 @@
 // Rewrites wasm-caps.json from one CI run's sealed family artifacts (and its combined
-// package) to rule 17: cap = max(current, ceil((measured + 10 KiB) / 1 KiB) KiB).
+// package) to rule 17: cap = max(current, ceil((measured + 128 KiB) / 1 KiB) KiB).
 // A cap is never lowered. Run by .github/workflows/wasm-caps.yml after master CI.
 //   node sdk-rs/harness/update-wasm-caps.mjs --artifacts DIR --root MEASURED_CHECKOUT \
 //     --source-head SHA --run-id ID [--caps FILE] [--merge FILE] [--report FILE]

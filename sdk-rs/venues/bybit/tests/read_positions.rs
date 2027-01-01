@@ -521,6 +521,10 @@ fn an_owned_row_this_product_cannot_hold_is_named_and_a_flat_one_is_not() {
             "{variant:?}"
         );
         assert!(!h.engine.store().positions_complete());
+        assert_eq!(
+            h.engine.store().positions_complete_except().join(","),
+            "BTC-27JUN25-100000-C"
+        );
     }
 }
 

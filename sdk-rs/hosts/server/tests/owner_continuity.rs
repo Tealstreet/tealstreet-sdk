@@ -217,6 +217,7 @@ async fn different_owner_stops_running_twap_and_fences_queued_work() {
                     data: "\"retired\"".into(),
                     origin: "old-u".into(),
                     twap_owner: owner.clone(),
+                    signing: None,
                     action: None,
                 })
                 .unwrap();
@@ -261,6 +262,7 @@ async fn returning_owner_cannot_reuse_retired_generation_or_queued_work() {
                     data: "\"retired\"".into(),
                     origin: "old-u".into(),
                     twap_owner: owner.clone(),
+                    signing: None,
                     action: None,
                 })
                 .unwrap();

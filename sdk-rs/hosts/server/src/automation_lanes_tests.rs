@@ -23,8 +23,10 @@ fn dispatch(owner: &str, account: &str, n: u32, life_ms: u64) -> Dispatch {
     }
 }
 
+/// Enters at the moment it was minted, so a slow machine never finds it expired already.
 fn mine(lanes: &Arc<Lanes>, dispatch: &Dispatch) -> Ticket {
-    match lanes.enter(dispatch, now_ms()) {
+    let minted = crate::order_contract::key_time(&dispatch.intent_id).unwrap();
+    match lanes.enter(dispatch, minted) {
         Entry::Mine(ticket) => ticket,
         _ => panic!("not a first copy"),
     }
@@ -190,10 +192,11 @@ async fn a_call_that_never_ends_gives_its_turn_back_at_the_limit() {
     let (_answer, turn) = mine(&lanes, &dispatch("A", "a", 1, 9_000)).turn().await;
     let turn = turn.unwrap();
     assert_eq!(turn.ends() - tokio::time::Instant::now(), TURN_MAX);
-    tokio::time::sleep(TURN_MAX - Duration::from_millis(1)).await;
+    // Its own millisecond must end well before the turn does.
+    tokio::time::sleep(TURN_MAX - Duration::from_millis(100)).await;
     let blocked = mine(&lanes, &dispatch("A", "a", 2, 1)).turn().await;
     assert_eq!(blocked.1.err(), Some(Reason::Expired));
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    tokio::time::sleep(Duration::from_millis(101)).await;
     let next = mine(&lanes, &dispatch("A", "a", 3, 9_000)).turn().await;
     assert!(next.1.is_ok(), "the hung call still holds its work");
 }

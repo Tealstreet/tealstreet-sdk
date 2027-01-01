@@ -112,6 +112,16 @@ pub struct ProtectionEvidence<'a> {
     pub id: crate::wire::Str<'a>,
     pub parents: Vec<String>,
     pub linked: bool,
+    /// Its only link is the entry it belongs to: `li` on a take profit or stop is BingX's
+    /// parent order ID, never TP/SL attached to that order.
+    pub own_leg: bool,
+    pub closed: bool,
+}
+impl ProtectionEvidence<'_> {
+    /// Whether this row fences its own order. A closed leg has no edit left to fence.
+    pub fn fences(&self) -> bool {
+        self.linked && !(self.own_leg && self.closed)
+    }
 }
 
 pub fn protection_evidence(item: &str) -> Option<ProtectionEvidence<'_>> {
@@ -156,9 +166,28 @@ pub fn protection_evidence(item: &str) -> Option<ProtectionEvidence<'_>> {
                 })
             })
     });
+    let text = |keys: [&str; 2]| {
+        keys.into_iter()
+            .filter_map(|key| fields.0.get(key))
+            .find_map(|raw| serde_json::from_str::<&str>(raw.get()).ok())
+    };
+    let beside = read_id("groupId").is_some() || attached;
     Some(ProtectionEvidence {
         id: identity,
-        linked: !parents.is_empty() || read_id("groupId").is_some() || attached,
+        linked: !parents.is_empty() || beside,
+        own_leg: !parents.is_empty()
+            && !beside
+            && text(["type", "o"]).is_some_and(|kind| {
+                ["STOP", "TAKE_PROFIT", "TRIGGER"]
+                    .into_iter()
+                    .any(|leg| kind.starts_with(leg))
+            }),
+        closed: text(["status", "X"]).is_some_and(|status| {
+            matches!(
+                status,
+                "CANCELED" | "CANCELLED" | "EXPIRED" | "REJECTED" | "FILLED"
+            )
+        }),
         parents,
     })
 }

@@ -233,6 +233,18 @@ it('mints a fixed-length Bitget ID that Auto SL can retag in place', () => {
   }
 });
 
+it('marks a Bitget whole-position stop, and Auto SL tagging removes the mark (TEAL-1189)', () => {
+  const { exchange } = setup('bitget', { passphrase: 'fixture' });
+  const minted = [OrderType.StopLoss, OrderType.TakeProfit].map((type) =>
+    exchange.mintClientOrderId(order({ type, side: OrderSide.Sell, price: 60_000, amount: 0 })),
+  );
+  for (const id of minted) {
+    expect(id).toMatch(/^tsfullpos[A-Za-z0-9]{23}$/);
+    // As NX and the enforced-risk crate tag it: same length, first five characters replaced.
+    expect(`tsasl${id?.slice(5)}`).toMatch(/^tsasl(?!.*fullpos)[A-Za-z0-9]{12,31}$/);
+  }
+});
+
 // OKX and BloFin merge a whole-position SL and TP into one order and refuse that merge when
 // either leg carries a caller ID. Every manual stop asks for a mint, so a whole-position stop
 // must get none there, or a full SL would block the full TP placed after it.

@@ -35,8 +35,8 @@ export class HistoryCommand extends BaseCommand {
     const limitArg = this.getArg(ctx, 1);
     let limit = DEFAULT_LIMIT;
     if (limitArg !== undefined) {
-      const n = parseInt(limitArg, 10);
-      if (!Number.isFinite(n) || n <= 0) {
+      const n = this.parseOrderNumber(limitArg);
+      if (!Number.isSafeInteger(n) || n <= 0) {
         this.printError(ctx, `Usage: history [N]   (N is a positive integer, max ${MAX_LIMIT})`);
         return this.error('Invalid limit');
       }

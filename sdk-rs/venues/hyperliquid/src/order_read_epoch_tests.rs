@@ -93,9 +93,6 @@ impl Venue for WeightedReads {
     fn guard_order_mutations(&self) -> bool {
         self.inner.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.inner.fence_uncertain_cancel_all()
-    }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         self.inner.start(cx);
     }
@@ -192,7 +189,7 @@ impl Venue for WeightedReads {
         } else if matches!(&command, Command::SetTickerSymbols { symbols } if symbols == &["queue_builders"])
         {
             for _ in 0..60 {
-                self.inner.check_builder(cx);
+                self.inner.check_builder(cx, false);
             }
         } else if matches!(&command, Command::SetTickerSymbols { symbols } if symbols == &["metadata_xyz"])
         {

@@ -41,7 +41,9 @@ test('Blofin missing fill timestamps use one tape epoch across different wall st
 
 test('Blofin epoch metadata adds no delivered frame or checkpoint boundary', () => {
   const records = tape(), original = records.filter((record) => record.type !== 'meta');
-  const current = expectedCheckpointPlan(records), prior = expectedCheckpointPlan(original);
-  assert.deepEqual(current.map(({ ordinal, t }) => ({ ordinal, t })), prior.map(({ ordinal, t }) => ({ ordinal, t })));
-  for (let index = 1; index < current.length; index++) assert.equal(current[index].recordIndex, prior[index].recordIndex + 1);
+  for (const impl of ['ts', 'rust']) {
+    const current = expectedCheckpointPlan(records, {}, impl), prior = expectedCheckpointPlan(original, {}, impl);
+    assert.deepEqual(current.map(({ ordinal, t }) => ({ ordinal, t })), prior.map(({ ordinal, t }) => ({ ordinal, t })));
+    for (let index = 1; index < current.length; index++) assert.equal(current[index].recordIndex, prior[index].recordIndex + 1);
+  }
 });

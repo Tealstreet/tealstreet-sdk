@@ -67,7 +67,7 @@ fn canonical_position_contract_matches_typescript_fields_and_closed_unions() {
         String::from_utf8_lossy(&out.stderr)
     );
     let spec: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(spec["fields"].as_array().unwrap().len(), 24);
+    assert_eq!(spec["fields"].as_array().unwrap().len(), 25);
     union::<PositionCloseReason>(&spec["unions"]["PositionCloseReason"]);
     union::<PositionProvenance>(&spec["unions"]["PositionProvenance"]);
     union::<PositionSourceAxis>(&spec["unions"]["PositionSourceAxis"]);
@@ -83,6 +83,7 @@ fn canonical_position_contract_matches_typescript_fields_and_closed_unions() {
             complete[name] = match field["type"].as_str().unwrap() {
                 "number" => json!(1.5),
                 "string" => json!("venue"),
+                "readonly string[]" => json!(["order"]),
                 "PositionCloseReason" => json!("user"),
                 other => panic!("unexpected source optional {other}"),
             };

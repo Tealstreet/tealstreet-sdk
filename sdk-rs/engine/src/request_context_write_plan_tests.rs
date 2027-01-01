@@ -360,7 +360,25 @@ fn latest_unproven_journal_follows_callback_completion_not_registration() {
     }
 }
 
+/// TEALSTREET-NEXT-FH3: an order known to be gone before anything was sent keeps its cause.
+#[test]
+fn only_a_gone_order_keeps_its_cause_unsent() {
+    for (cause, kept) in [
+        (crate::ErrorCause::OrderGone, true),
+        (crate::ErrorCause::ReduceOnlyNoPosition, false),
+        (crate::ErrorCause::PostOnlyWouldTake, false),
+    ] {
+        let mut unsent = CommandWrites::new(2).unwrap();
+        let error = unsent
+            .fail(VenueError::new("refused").cause_code(cause))
+            .unwrap();
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(error.cause_code, kept.then_some(cause));
+    }
+}
+
 /// TEALSTREET-NEXT-ENQ: an already-gone target is reported only when nothing else happened.
+/// Unsent refusals moved to `only_a_gone_order_keeps_its_cause_unsent`; every case here is released.
 #[test]
 fn order_gone_survives_only_a_rejected_projection() {
     for cause in [

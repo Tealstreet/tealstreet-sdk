@@ -32,11 +32,11 @@ function makeAdapter(): CLIPlatformAdapter {
 
 function makeExchange(): ExchangeLike {
   return {
-    name: 'test-exchange',
+    name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [],
       orders: [],
@@ -70,9 +70,10 @@ describe('executeCommand — exchange-reported order failures', () => {
     expect(placeOrder).toHaveBeenCalledTimes(1);
     // The exchange error listener filters and deduplicates (suppressed categories,
     // once-per-account auth, 10s console dedupe), so the result line always prints.
-    expect(adapter.printError).toHaveBeenCalledWith(`Command failed: ${error.message}`);
+    const shown = `${error.message}. Placed: ID accepted.`;
+    expect(adapter.printError).toHaveBeenCalledWith(`Command failed: ${shown}`);
     expect(adapter.printError).toHaveBeenCalledTimes(mode === 'unreported' ? 1 : 2);
-    expect(result).toMatchObject({ handled: true, success: false, error: error.message, errorReported: true, errorDetails: {
+    expect(result).toMatchObject({ handled: true, success: false, error: shown, errorReported: true, errorDetails: {
       code: 'COMMAND_TIMEOUT', command: 'placeOrders', outcome: 'unknown', clientOrderId: 'requested',
       actualClientOrderIds: ['actual'], partialOrderIds: ['accepted'],
     } });
@@ -96,6 +97,37 @@ describe('executeCommand — bare-instrument shorthand', () => {
     const exchange = makeExchange();
     const result = await executeCommand('btcusdt', 'ETHUSDT', undefined, exchange, adapter);
     expect(result.newSession?.currentSymbol).toBe('BTCUSDT');
+  });
+
+  it('reads any spelling safe-cex resolves (TEAL-582)', async () => {
+    for (const typed of ['btc', 'BINANCE:BTCUSDT.P', 'BTC/USDT:USDT']) {
+      const result = await executeCommand(typed, 'ETHUSDT', undefined, makeExchange(), makeAdapter());
+      expect(result.newSession?.currentSymbol, typed).toBe('BTCUSDT');
+    }
+  });
+
+  it.each(['BYBIT:BTCUSDT.P', 'BTC/USD'])(
+    'refuses `%s` with the choices `symbol` gives, rather than "Unknown command"',
+    async (typed) => {
+      const viaSymbol = makeAdapter();
+      const expected = await executeCommand(`symbol ${typed}`, 'ETHUSDT', undefined, makeExchange(), viaSymbol);
+      expect(expected.error).toMatch(/BTCUSDT/);
+
+      const adapter = makeAdapter();
+      const result = await executeCommand(typed, 'ETHUSDT', undefined, makeExchange(), adapter);
+      expect(result).toMatchObject({ handled: true, success: false, error: expected.error });
+      expect(result.sessionChanged).toBeFalsy();
+      expect(vi.mocked(adapter.printError).mock.calls).toEqual(vi.mocked(viaSymbol.printError).mock.calls);
+      expect(adapter.setDefaultSymbol).not.toHaveBeenCalled();
+    },
+  );
+
+  it('never reads a bare number as a market, though Lighter ids are numbers', async () => {
+    const exchange = makeExchange();
+    exchange.name = 'lighter';
+    exchange.store!.markets!.push({ id: '69', symbol: 'VVV', base: 'VVV', quote: 'USDC' } as never);
+    const result = await executeCommand('69', 'BTCUSDT', undefined, exchange, makeAdapter());
+    expect(result.handled).toBe(false);
   });
 
   it('does NOT match unknown markets — falls through to legacy router', async () => {

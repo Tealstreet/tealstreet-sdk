@@ -29,6 +29,7 @@ import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
+import { orderSize } from '../orderSizes';
 import { BITGET_UTA_VARIANT_UNSUPPORTED_MESSAGE, BitgetExchange } from './bitget.exchange';
 
 /**
@@ -387,10 +388,14 @@ export class BitgetInverseExchange extends BitgetExchange {
     }
   };
 
+  // Inverse amounts are whole USD contracts, which a position keeps as its notional.
+  protected stopSizeUnit = (market: Market): string => market.quote;
+  protected stopPositionSize = (position: Position): number => position.notional ?? 0;
+
   /**
    * Override formatAlgoOrder to use per-symbol marginCoin
    */
-  formatAlgoOrder = async (opts: PlaceOrderOpts) => {
+  formatAlgoOrder = async (opts: PlaceOrderOpts, batch: PlaceOrderOpts[] = []) => {
     const market = this.store.marketsBySymbol[opts.symbol];
     if (!market) throw new Error(`Market ${opts.symbol} not found`);
 
@@ -414,23 +419,25 @@ export class BitgetInverseExchange extends BitgetExchange {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getInverseAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
     }
 
     if (opts.type === OrderType.StopLoss && opts.price) {
       const price = adjust(opts.price, market.precision.price);
       payload.triggerPrice = `${price}`;
       payload.holdSide = this.getInverseAlgoOrderSide(opts, positionMode);
-      const [planType, amount] = await this.getOrderPlanTypeAndAmount(opts);
+      const [planType, amount, cover] = await this.getOrderPlanTypeAndAmount(opts, batch);
       payload.planType = planType;
       if (amount) payload.size = `${adjust(amount, market.precision.amount)}`;
+      if (cover) this.stopCovers.set(payload, cover);
     }
 
     if (opts.type === OrderType.TrailingStopLoss && opts.price) {
       const price = adjust(opts.price, market.precision.price);
-      const amount = adjust(opts.amount, market.precision.amount);
+      const amount = orderSize(opts, market.precision.amount);
 
       const ticker = this.store.tickersBySymbol[opts.symbol];
       if (!ticker) throw new Error(`Ticker ${opts.symbol} not found`);

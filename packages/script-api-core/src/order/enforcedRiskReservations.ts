@@ -520,8 +520,8 @@ export interface ReservationBaseline {
  * Accepted edge (lead decision, 2026-12-24), only for an order that fills at once: the proof rests on the ledger's
  * premise that an order no reservation holds is heard filling before its frame. Broken by a move of a matching size,
  * our heard fill reads as in the position and the count is LOW by it, until our own frame or the other order's fill
- * comes. The web host loosens no stop for 15 s after an opening, so a resting one does not move farther within that;
- * with neither having come by then, it can.
+ * comes. A host moves no resting stop farther until something proves the position holds our fill, however long that takes
+ * (web: `countMayBeLow`; box resident: `count_may_be_low`); time alone proves nothing.
  */
 export const openFillJournal = (
   state: EnforcedRiskReservations,
@@ -958,7 +958,7 @@ export const restingSendId = (account: string, symbol: string, venueOrderId: str
  */
 export const reserveRestingEntries = (
   state: EnforcedRiskReservations,
-  book: EnforcedRiskBook,
+  book: Pick<EnforcedRiskBook, 'orders' | 'nativeRemaining' | 'legOf' | 'referencePrice'>,
   account: string,
   symbol: string,
   options: { readonly at: number; readonly hedged: boolean },

@@ -27,12 +27,16 @@ fn options(variant: Variant) -> Options {
 }
 
 fn startup(variant: Variant) -> Harness {
+    startup_as(variant, support::ACCOUNT_INFO)
+}
+
+fn startup_as(variant: Variant, account_info: &str) -> Harness {
     let mut h = Harness::started(options(variant));
     if h.has_request("/v5/account/fee-rate") {
         h.respond("/v5/account/fee-rate", 200, support::FEE_RATES);
     }
     if h.has_request("/v5/account/info") {
-        h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+        h.respond("/v5/account/info", 200, account_info);
     }
     if h.has_request("status=PreLaunch") {
         h.respond("status=PreLaunch", 200, EMPTY);
@@ -436,19 +440,121 @@ fn hyro_order_fill_deltas_use_executed_value_and_ignore_duplicates() {
 }
 
 #[test]
-fn cumulative_preparation_hyro_unpriced_report_keeps_corrected_fill_eligible() {
+fn a_hyro_report_without_a_value_does_not_misprice_the_next_fill() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    // The frame's average is 106 throughout.
+    h.message(
+        "/v5/private",
+        &hyro_fill_frame("PartiallyFilled", "0.4", "0"),
+    );
+    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.4)]);
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.6)], "not the average");
+}
+
+#[test]
+fn a_hyro_average_prices_only_an_orders_first_fill() {
+    let without_value = |quantity: &str, average: &str| {
+        hyro_fill_frame("PartiallyFilled", quantity, "0")
+            .replace("\"cumExecValue\":\"0\",", "")
+            .replace(
+                "\"avgPrice\":\"106\"",
+                &format!("\"avgPrice\":\"{average}\""),
+            )
+    };
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    for (quantity, average, fills) in [
+        ("0.4", "100", vec![(100.0, 0.4)]),
+        ("0.4", "100", vec![]),
+        ("0.6", "101", vec![(0.0, 0.6 - 0.4)]),
+        ("0.4", "100", vec![]),
+    ] {
+        h.message("/v5/private", &without_value(quantity, average));
+        let emitted = emitted_fills(&mut h);
+        assert_eq!(emitted.len(), fills.len(), "{quantity}");
+        for (fill, expected) in emitted.iter().zip(&fills) {
+            assert_eq!(fill.0, expected.0, "{quantity}");
+            assert!((fill.1 - expected.1).abs() < 1e-12, "{quantity}");
+        }
+    }
+}
+
+#[test]
+fn only_a_hyro_price_taken_from_the_average_is_held_to_the_limit() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    h.message(
+        "/v5/private",
+        &hyro_fill_frame("PartiallyFilled", "0.5", "50"),
+    );
+    assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.5)]);
+    // It bought at 130 before its limit was lowered to 120, and is reported after that.
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "115"));
+    assert_eq!(emitted_fills(&mut h), vec![(130.0, 0.5)]);
+
+    for (average, price) in [("120", 120.0), ("120.1", 120.0), ("121", 0.0)] {
+        let mut h = startup(Variant::Hyrotrader);
+        handshake(&mut h);
+        hyro_snapshot(&mut h);
+        emitted_fills(&mut h);
+        let row = hyro_fill_frame("PartiallyFilled", "0.5", "0").replace(
+            "\"avgPrice\":\"106\"",
+            &format!("\"avgPrice\":\"{average}\""),
+        );
+        h.message("/v5/private", &row);
+        assert_eq!(emitted_fills(&mut h), vec![(price, 0.5)], "{average}");
+    }
+}
+
+#[test]
+fn a_hyro_value_stated_later_makes_the_next_fill_exact() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    for (value, fills) in [("0", vec![(106.0, 0.4)]), ("40", vec![])] {
+        let frame = hyro_fill_frame("PartiallyFilled", "0.4", value);
+        h.message("/v5/private", &frame);
+        assert_eq!(emitted_fills(&mut h), fills);
+    }
+    h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
+    assert_eq!(emitted_fills(&mut h), vec![(110.0, 0.6)]);
+}
+
+#[test]
+fn a_hyro_fill_priced_from_executed_value_has_no_binary_noise() {
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    emitted_fills(&mut h);
+    // 361.9302 / 0.006 is 60321.700000000004 in binary.
+    let frame = hyro_fill_frame("PartiallyFilled", "0.006", "361.9302");
+    h.message("/v5/private", &frame);
+    assert_eq!(emitted_fills(&mut h), vec![(60321.7, 0.006)]);
+}
+
+#[test]
+fn a_hyro_fill_without_a_price_is_not_known_and_its_value_prices_the_next() {
     let mut h = startup(Variant::Hyrotrader);
     handshake(&mut h);
     hyro_snapshot(&mut h);
     emitted_fills(&mut h);
     let unpriced = hyro_fill_frame("PartiallyFilled", "0.4", "0")
-        .replace("\"price\":\"120\"", "\"price\":\"0\"")
         .replace("\"avgPrice\":\"106\"", "\"avgPrice\":\"0\"");
     h.message("/v5/private", &unpriced);
-    assert!(emitted_fills(&mut h).is_empty());
+    // Not 120, which is only what the order asked for.
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.4)]);
     let corrected = hyro_fill_frame("PartiallyFilled", "0.4", "40");
     h.message("/v5/private", &corrected);
-    assert_eq!(emitted_fills(&mut h), vec![(100.0, 0.4)]);
+    assert!(emitted_fills(&mut h).is_empty(), "announced once");
     h.message("/v5/private", &corrected);
     assert!(emitted_fills(&mut h).is_empty());
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
@@ -527,7 +633,7 @@ fn cumulative_seed_hyro_unavailable_average_does_not_invent_zero_quote() {
     h.respond("/v5/account/wallet-balance", 200, WALLET);
     assert!(emitted_fills(&mut h).is_empty());
     h.message("/v5/private", &hyro_fill_frame("Filled", "1", "106"));
-    assert_eq!(emitted_fills(&mut h), vec![(106.0, 0.6)]);
+    assert_eq!(emitted_fills(&mut h), vec![(0.0, 0.6)]);
 }
 
 #[test]
@@ -2100,5 +2206,196 @@ fn unlisted_explicit_spot_row_withholds_proof_without_blocking_listed_orders() {
     assert!(
         !sections(h.engine.snapshot_frame(h.now))
             .any(|(kind, _)| kind == section::ORDERS_READ_TOKEN)
+    );
+}
+
+fn spot_wallet(account: &str, coins: &str) -> String {
+    format!(
+        r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"accountType":"UNIFIED","totalEquity":"2000","totalWalletBalance":"2000",{account},"coin":[{coins}]}}]}}}}"#
+    )
+}
+fn spot_push(account: &str, coins: &str) -> String {
+    format!(
+        r#"{{"topic":"wallet","creationTime":1,"data":[{{"accountType":"UNIFIED","totalEquity":"2000","totalWalletBalance":"2000",{account},"coin":[{coins}]}}]}}"#
+    )
+}
+/// A published coin's (total, used, free).
+fn spot_coin(h: &Harness, currency: &str) -> Option<(f64, f64, f64)> {
+    let rows = h.engine.store().currency_balances()?;
+    let row = rows.iter().find(|row| row.currency == currency)?;
+    Some((row.balance.total, row.balance.used, row.balance.free))
+}
+const NO_MARGIN: &str = r#""totalInitialMargin":"0","totalAvailableBalance":"1900""#;
+const MARGIN_USED: &str = r#""totalInitialMargin":"500","totalAvailableBalance":"300""#;
+const USDT: &str = r#"{"coin":"USDT","equity":"1000","usdValue":"1000","walletBalance":"1000","totalPositionIM":"0","totalOrderIM":"0","locked":"200","bonus":"0"}"#;
+const BTC: &str = r#"{"coin":"BTC","equity":"0.5","usdValue":"1000","walletBalance":"0.5","totalPositionIM":"0","totalOrderIM":"0","locked":"0.125","bonus":"0"}"#;
+
+#[test]
+fn spot_publishes_each_coin_less_what_resting_orders_lock() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    assert_eq!(h.engine.store().currency_balances(), None, "not read yet");
+    let coins = format!("{USDT},{BTC}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, &coins),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 200., 800.)));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+    // A resting buy locks more; the push names only the coin that changed.
+    let locked = USDT.replace(r#""locked":"200""#, r#""locked":"700""#);
+    h.message("/v5/private", &spot_push(NO_MARGIN, &locked));
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 700., 300.)));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+    // A coin sold out is a known zero.
+    let sold = BTC.replace(r#""walletBalance":"0.5""#, r#""walletBalance":"0""#);
+    let sold = sold.replace(r#""locked":"0.125""#, r#""locked":"0""#);
+    h.message("/v5/private", &spot_push(NO_MARGIN, &sold));
+    assert_eq!(spot_coin(&h, "BTC"), Some((0., 0., 0.)));
+}
+
+#[test]
+fn a_spot_push_before_the_first_wallet_read_publishes_no_partial_list() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    let overtaken = h.take("/v5/account/wallet-balance");
+    h.message("/v5/private", &spot_push(NO_MARGIN, USDT));
+    assert_eq!(h.engine.store().currency_balances(), None);
+    h.reply(overtaken.id, 200, &spot_wallet(NO_MARGIN, USDT));
+    assert_eq!(h.engine.store().currency_balances(), None);
+    // The read is asked for again at once, not at the next safety reconcile.
+    let coins = format!("{USDT},{BTC}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, &coins),
+    );
+    assert_eq!(spot_coin(&h, "BTC"), Some((0.5, 0.125, 0.375)));
+}
+
+#[test]
+fn a_spot_figure_bybit_did_not_send_is_unknown_and_never_zero() {
+    for (account, coin) in [
+        (NO_MARGIN, USDT.replace(r#""locked":"200","#, "")),
+        (
+            NO_MARGIN,
+            USDT.replace(r#""locked":"200""#, r#""locked":"""#),
+        ),
+        (NO_MARGIN, USDT.replace(r#""walletBalance":"1000","#, "")),
+        // Margin is in use, or may be, and the account's available balance is not known.
+        (r#""totalInitialMargin":"500""#, USDT.into()),
+        (
+            r#""totalInitialMargin":"","totalAvailableBalance":"""#,
+            USDT.into(),
+        ),
+        (MARGIN_USED, USDT.replace(r#""usdValue":"1000","#, "")),
+    ] {
+        let mut h = startup(Variant::Spot);
+        authenticate(&mut h);
+        let coins = format!("{coin},{BTC}");
+        h.respond(
+            "/v5/account/wallet-balance",
+            200,
+            &spot_wallet(account, &coins),
+        );
+        let (_, used, free) = spot_coin(&h, "USDT").expect("a held coin stays listed");
+        assert!(free.is_nan() && used.is_nan(), "{account} {coin}");
+    }
+}
+
+#[test]
+fn spot_free_is_held_to_the_margin_available_while_positions_use_it() {
+    let mut h = startup(Variant::Spot);
+    authenticate(&mut h);
+    let other = BTC.replace(
+        r#""bonus":"0""#,
+        r#""bonus":"0","marginCollateral":true,"collateralSwitch":false"#,
+    );
+    let coins = format!("{USDT},{other}");
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(MARGIN_USED, &coins),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 700., 300.)));
+    assert_eq!(
+        spot_coin(&h, "BTC"),
+        Some((0.5, 0.125, 0.375)),
+        "backs no margin"
+    );
+    // A push for one coin moves the account's available balance for the rest too.
+    h.message(
+        "/v5/private",
+        &spot_push(
+            r#""totalInitialMargin":"600","totalAvailableBalance":"100""#,
+            &other,
+        ),
+    );
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 900., 100.)));
+}
+
+#[test]
+fn isolated_spot_free_leaves_out_margin_and_bonus() {
+    let info = support::ACCOUNT_INFO.replace("REGULAR_MARGIN", "ISOLATED_MARGIN");
+    let mut h = startup_as(Variant::Spot, &info);
+    authenticate(&mut h);
+    let coin = USDT
+        .replace(r#""totalPositionIM":"0""#, r#""totalPositionIM":"100""#)
+        .replace(r#""totalOrderIM":"0""#, r#""totalOrderIM":"50""#)
+        .replace(r#""bonus":"0""#, r#""bonus":"10""#);
+    let blank = r#""totalInitialMargin":"","totalAvailableBalance":"""#;
+    while h.has_request("/v5/account/wallet-balance") {
+        h.respond(
+            "/v5/account/wallet-balance",
+            200,
+            &spot_wallet(blank, &coin),
+        );
+    }
+    assert_eq!(spot_coin(&h, "USDT"), Some((1000., 360., 640.)));
+}
+
+#[test]
+fn a_derivatives_engine_lists_no_spot_coins() {
+    let mut h = startup(Variant::Inverse);
+    authenticate(&mut h);
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &spot_wallet(NO_MARGIN, USDT),
+    );
+    assert!(h.engine.store().loaded().balance);
+    assert_eq!(h.engine.store().currency_balances(), None);
+}
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let mut h = startup(Variant::Spot);
+    h.respond("/v5/order/realtime", 200, SPOT_OPEN_ORDERS);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    authenticate(&mut h);
+    let private = h.socket("/v5/private").unwrap();
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut h.engine,
+        h.now,
+        private,
+        |r| r.url.contains("/v5/account/wallet-balance"),
+        |sent| {
+            let sent: serde_json::Value = serde_json::from_str(sent).ok()?;
+            let op = sent["op"].as_str().filter(|op| *op != "ping")?;
+            Some(format!(r#"{{"success":true,"ret_msg":"","op":"{op}"}}"#))
+        },
+        |r| {
+            let url = &r.url;
+            let body = if url.contains("/v5/account/wallet-balance") {
+                WALLET
+            } else if url.contains("/v5/order/realtime") {
+                SPOT_OPEN_ORDERS
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
     );
 }

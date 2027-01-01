@@ -985,3 +985,83 @@ fn a_market_without_a_positive_tick_is_skipped_as_malformed() {
         );
     }
 }
+
+/// `[row, flags]` of every ticker receipt in the next frame.
+fn receipts(e: &mut Engine<Polymarket>, now: f64) -> Vec<(u32, u32)> {
+    let Some(frame) = e.take_frame(now) else {
+        return Vec::new();
+    };
+    safe_cex_engine::wire::sections(frame)
+        .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
+        .map(|row| {
+            let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        })
+        .collect()
+}
+
+fn quote(h: &mut H, at: u32) {
+    h.message(&format!(r#"{{"event_type":"price_change","timestamp":"{at}","price_changes":[{{"asset_id":"{TOKEN}","price":"0.4","size":"1","side":"BUY","best_bid":"0.4","best_ask":"0.8"}}]}}"#));
+}
+fn trade(h: &mut H, at: u32, price: &str) {
+    h.message(&format!(r#"{{"event_type":"last_trade_price","asset_id":"{TOKEN}","price":"{price}","timestamp":"{at}"}}"#));
+}
+fn watch_receipts(h: &mut H) {
+    h.event(Event::Command(Command::SetTickerReceipts {
+        symbols: vec!["election-Yes".into()],
+    }));
+    receipts(&mut h.e, h.now);
+}
+
+// Polymarket seeds `last` with the midpoint; a price trigger must not act on it (TEAL-750).
+#[test]
+fn a_seeded_midpoint_is_never_receipted_as_a_trade() {
+    let mut h = H::new();
+    h.load();
+    h.subscribe();
+    watch_receipts(&mut h);
+    quote(&mut h, 101);
+    assert_eq!(h.e.store().ticker("election-Yes").unwrap().last, 0.5);
+    assert_eq!(receipts(&mut h.e, h.now), [(0, 0)]);
+    trade(&mut h, 102, "0.6");
+    assert_eq!(receipts(&mut h.e, h.now), [(0, 3)]);
+    quote(&mut h, 103);
+    assert_eq!(receipts(&mut h.e, h.now), [(0, 1)], "last was kept");
+}
+
+#[test]
+fn a_print_that_outlives_the_midpoint_seed_stays_a_trade_until_a_reconnect() {
+    let mut h = H::new();
+    h.response("/markets", 200, MARKETS);
+    h.subscribe();
+    watch_receipts(&mut h);
+    trade(&mut h, 101, "0.6");
+    h.response(
+        "/midpoints",
+        200,
+        &format!(r#"{{"{TOKEN}":"0.5","2":"0.5"}}"#),
+    );
+    quote(&mut h, 102);
+    assert_eq!(h.e.store().ticker("election-Yes").unwrap().last, 0.6);
+    assert_eq!(receipts(&mut h.e, h.now), [(0, 3)]);
+
+    let old = h.socket.unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    let timer = h.retry_after(1000.);
+    h.event(Event::TimerFired { timer });
+    h.event(Event::WsOpened {
+        socket: h.socket.unwrap(),
+    });
+    quote(&mut h, 103);
+    assert_eq!(
+        receipts(&mut h.e, h.now),
+        [(0, 0)],
+        "the print is from before the reconnect"
+    );
+    trade(&mut h, 104, "0.6");
+    assert_eq!(receipts(&mut h.e, h.now), [(0, 3)]);
+}

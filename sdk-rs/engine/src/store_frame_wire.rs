@@ -21,6 +21,16 @@ pub enum Section {
     DisplayedMargin = 31,
     BalanceInfo = 32,
     ManagedOrders = 33,
+    /// Sent only once the account has had a grid. Older readers skip it.
+    ActiveGrids = 41,
+}
+
+impl Section {
+    /// Whether `kind` is one of these sections.
+    pub fn is_native(kind: u16) -> bool {
+        (Self::SocketHealth as u16..=Self::ManagedOrders as u16).contains(&kind)
+            || kind == Self::ActiveGrids as u16
+    }
 }
 
 pub fn encode<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {

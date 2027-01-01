@@ -290,13 +290,14 @@ describe('the option flag (TEAL-426)', () => {
     const bounded = boundOemsContext(
       context({
         positions: [{ ...position(0), isOption: true }],
-        orders: [{ ...order, isOption: true }],
+        orders: [{ ...order, isOption: true, closesPosition: true }],
         markets: [{ ...market, isOption: true }],
       }),
     );
     const again = JSON.parse(JSON.stringify(boundOemsContext(bounded))) as OemsContext;
     expect(again.positions[0].isOption).toBe(true);
     expect(again.orders[0].isOption).toBe(true);
+    expect(again.orders[0].closesPosition).toBe(true);
     expect(again.markets[0].isOption).toBe(true);
   });
 
@@ -305,12 +306,13 @@ describe('the option flag (TEAL-426)', () => {
       const bounded = boundOemsContext(
         context({
           positions: [{ ...position(0), isOption }],
-          orders: [{ ...order, isOption }],
+          orders: [{ ...order, isOption, closesPosition: isOption }],
           markets: [{ ...market, isOption }],
         }),
       );
       expect(Object.keys(bounded.positions[0])).not.toContain('isOption');
       expect(Object.keys(bounded.orders[0])).not.toContain('isOption');
+      expect(Object.keys(bounded.orders[0])).not.toContain('closesPosition');
       expect(Object.keys(bounded.markets[0])).not.toContain('isOption');
     }
   });

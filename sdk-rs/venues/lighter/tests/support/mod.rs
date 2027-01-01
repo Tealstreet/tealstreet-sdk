@@ -1,5 +1,6 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::{Action, Engine, Event, HttpRequest, Response, SocketId, TimerId};
 use safe_cex_venue_lighter::Lighter;
 pub const ENGINE_UNKNOWN_TEXT: &str =
@@ -354,6 +355,7 @@ pub struct Options {
     pub api_key_index: Option<String>,
     pub integrator_account_index: Option<u64>,
     pub skip_builder_fee: bool,
+    pub builder_fee: BuilderFee,
     pub stop_slippage_pct: f64,
     pub ws_routed: bool,
 }
@@ -371,6 +373,7 @@ impl From<Options> for safe_cex_venue_lighter::Options {
             api_key_index: options.api_key_index,
             integrator_account_index: options.integrator_account_index,
             skip_builder_fee: options.skip_builder_fee,
+            builder_fee: options.builder_fee,
             stop_slippage_pct: options.stop_slippage_pct,
             ws_routed: options.ws_routed,
         }
@@ -393,6 +396,7 @@ impl Default for Options {
             api_key_index: None,
             integrator_account_index: None,
             skip_builder_fee: false,
+            builder_fee: BuilderFee::Standard,
             stop_slippage_pct: 1.0,
             ws_routed: false,
         }
@@ -432,6 +436,35 @@ pub fn answer_proofs(
 }
 pub fn prove_open(e: &mut Engine<Lighter>, now: f64) -> Vec<Action> {
     prove_with(e, now, "open")
+}
+/// Answer a cancel's proof reads among `actions` with `ids` cancelled; return the rest.
+pub fn answer_cancels(
+    e: &mut Engine<Lighter>,
+    now: f64,
+    actions: Vec<Action>,
+    ids: &[u64],
+) -> Vec<Action> {
+    let rows: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({"order_index": id, "client_order_index": 0, "status": "canceled",
+                "filled_base_amount": "0", "initial_base_amount": "2"})
+        })
+        .collect();
+    let body = serde_json::json!({"code":200,"orders":rows}).to_string();
+    let mut rest = Vec::new();
+    for action in actions {
+        match &action {
+            Action::Http(r)
+                if r.url.contains("/api/v1/accountInactiveOrders?")
+                    || r.url.contains("/api/v1/accountOrders?") =>
+            {
+                reply_at(e, now, r, 200, &body);
+            }
+            _ => rest.push(action),
+        }
+    }
+    rest
 }
 /// The client order indexes a placement-proof read asks for.
 pub fn proof_ids(r: &HttpRequest) -> Vec<String> {

@@ -92,7 +92,7 @@ Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
 
-## Reduce-only market closes larger than the position (TEAL-1092)
+## Orders KuCoin cancels instead of refusing (TEAL-1092, TEAL-1184)
 
 KuCoin accepts a reduce-only market order larger than the open position, then cancels all of it.
 Nothing fills and the position stays open. The placement reply is a plain success, and the
@@ -100,9 +100,13 @@ Nothing fills and the position stays open. The placement reply is a plain succes
 (captured live 2026-12-23; it arrived before the HTTP reply). The app sends such an order when its
 position is stale or shrank meanwhile.
 
-So the engine remembers the client order ID of each reduce-only market placement until its terminal
-event. An unfilled cancel of one is reported once as `ORDER_REJECTED`. Fills, limit orders, stops
-and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
+A reduce-only limit larger than the position and a post-only order that would trade end the same way
+(captured live 2026-12-24): `canceled` is their only event, while an accepted order starts with
+`open` or `match`.
+
+So the engine remembers the client order ID of each placement until its first event. An unfilled
+cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. Later
+cancels and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
 position, which the engine's copy may trail. A cancel missed while the private socket is down is
 not reported. A repeated client order ID or a replayed event does not repeat the message. The web
 shows it as a yellow warning (`packages/safe-cex/src/health/errorPatterns.ts`).

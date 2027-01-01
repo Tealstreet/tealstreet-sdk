@@ -437,6 +437,34 @@ fn client_id_lookup_is_pure_and_misses_are_never_definitive() {
     let miss = result(&mut e);
     assert_eq!(miss["definitive"], false);
 }
+/// A stop that fired is still "open" here, but its close may yet be refused, so the answer says so.
+#[test]
+fn client_id_lookup_names_a_stop_that_has_triggered() {
+    let (mut e, _) = ready("disabled");
+    for (status, triggered) in [("triggered", Some(true)), ("open", None)] {
+        query(
+            &mut e,
+            Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: "0x00000000000000000000000000000001".into(),
+            },
+        );
+        let r = read(&mut e);
+        let row = r#"{"status":"order","order":{"order":{"coin":"BTC","oid":9,"cloid":"0x00000000000000000000000000000001","side":"A","limitPx":"80","triggerPx":"90","isTrigger":true,"reduceOnly":true,"origSz":"1","sz":"1","orderType":"Stop Market"},"status":"STATUS"}}"#;
+        reply(&mut e, &r, 200, &row.replace("STATUS", status));
+        let found = result(&mut e);
+        assert_eq!(found["order"]["status"], "open", "{found}");
+        assert_eq!(found["triggered"].as_bool(), triggered, "{found}");
+        // A grid compares these with what it sent before it takes the order for its own.
+        let order = &found["order"];
+        assert_eq!(order["type"], "stop_market", "{found}");
+        assert_eq!(order["side"], "sell", "{found}");
+        assert_eq!(
+            (&order["price"], &order["amount"]),
+            (&serde_json::json!(90.0), &serde_json::json!(1.0))
+        );
+    }
+}
 #[test]
 fn execution_limit_sorts_by_original_milliseconds_before_serialized_seconds() {
     let (mut e, _) = ready("disabled");
@@ -1016,4 +1044,48 @@ fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
             assert_eq!(answer["definitive"], definitive, "{status}");
         }
     }
+}
+/// A waiting stop has no row of its own, so its level's lookup names it.
+#[test]
+fn client_id_lookup_names_the_stop_last_listed_under_its_entry() {
+    const LEVEL: &str = "0x74736764000000000000000000000001";
+    const STOP: &str = "0x74736764000000000000000000000002";
+    let (mut e, socket) = ready("disabled");
+    let row = |children: &str| {
+        format!(
+            r#"{{"coin":"BTC","oid":9,"cloid":"{LEVEL}","side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Alo","children":[{children}]}}"#
+        )
+    };
+    let stop = format!(
+        r#"{{"coin":"BTC","oid":10,"cloid":"{STOP}","side":"A","limitPx":"90","origSz":"1","sz":"1","reduceOnly":true,"orderType":"Stop Market","isTrigger":true,"triggerPx":"80","children":[]}}"#
+    );
+    let lookup = |e: &mut Engine<Hyperliquid>| {
+        query(
+            e,
+            Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: LEVEL.into(),
+            },
+        );
+    };
+    let update = |row: String| {
+        format!(r#"{{"channel":"orderUpdates","data":[{{"order":{row},"status":"open"}}]}}"#)
+    };
+    // A stream row carries no link, so it proves nothing about the stop.
+    message(&mut e, socket, 4000., &update(row("")));
+    lookup(&mut e);
+    let found = result(&mut e);
+    assert_eq!(found["order"]["id"], "9");
+    assert!(found.get("attached").is_none(), "{found}");
+
+    let attached = serde_json::json!([
+        {"id":"10","clientOrderId":STOP,"price":80.0,"amount":1.0}
+    ]);
+    message(&mut e, socket, 4100., &update(row(&stop)));
+    lookup(&mut e);
+    assert_eq!(result(&mut e)["attached"], attached);
+    // A later row without it does not take the name away.
+    message(&mut e, socket, 4200., &update(row("")));
+    lookup(&mut e);
+    assert_eq!(result(&mut e)["attached"], attached);
 }

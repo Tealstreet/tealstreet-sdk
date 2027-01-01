@@ -214,6 +214,8 @@ const TRADINGVIEW_VENUES: Record<ExchangeName, TradingViewVenue | TradingViewUnm
   bitgetinverse: tv('BITGET', { inverse: true }),
   okx: tv('OKX', { linearQuotes: USDT }),
   okxdemo: tv('OKX', { linearQuotes: USDT }),
+  okxspot: tv('OKX', { spot: true }),
+  okxdemospot: tv('OKX', { spot: true }),
   okxeu: tv('OKX', { linearQuotes: USDT }),
   okxeudemo: tv('OKX', { linearQuotes: USDT }),
   coinbasespot: tv('COINBASE', { spot: true }),

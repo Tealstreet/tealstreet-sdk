@@ -57,8 +57,8 @@ pub struct PositionSnapshot {
     holdings: Vec<PredictionHolding>,
     ids: HashSet<String>,
     invalid: bool,
-    /// An owned holding on an unlisted market: the census cannot prove absence.
-    unlisted: bool,
+    /// Owned holdings on unlisted markets, by token.
+    unlisted: Vec<String>,
 }
 #[derive(Default)]
 pub(crate) struct Account {
@@ -511,7 +511,7 @@ impl Polymarket {
                 holdings: vec![],
                 ids: HashSet::new(),
                 invalid: false,
-                unlisted: false,
+                unlisted: Vec::new(),
             }),
         );
     }
@@ -679,7 +679,7 @@ impl Polymarket {
                         // The catalogue loads only open markets. A redeemable share sits on a
                         // resolved market: a settled claim, not an open leg withholding proof.
                     } else {
-                        snapshot.unlisted = true;
+                        snapshot.unlisted.push(row.asset.into());
                         if self.account.unlisted.insert(row.asset.into()) {
                             cx.notice(
                                 Level::Warn,
@@ -1006,12 +1006,13 @@ impl Polymarket {
                     if snapshot.rows.rejected() == 0 {
                         self.account.skip_logged.clear();
                     }
-                    let complete = current && snapshot.rows.rejected() == 0 && !snapshot.unlisted;
+                    let read = current && snapshot.rows.rejected() == 0;
                     let rows = snapshot
                         .rows
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
-                    cx.store.reconcile_positions(complete);
+                    cx.store
+                        .reconcile_positions_except(read, &snapshot.unlisted);
                     // Committed rows include retained copies; a rejected row with none is
                     // the only unknown PnL, and it is absent from the sum.
                     if cx.store.loaded().balance {

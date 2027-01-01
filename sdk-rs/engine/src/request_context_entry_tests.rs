@@ -511,7 +511,6 @@ fn deferred_cancel_gets_its_own_entry_after_the_placement_releases() {
                 orders: vec![],
             },
             &e.store,
-            true,
         )
         .unwrap();
     e.handle(
@@ -753,7 +752,6 @@ fn unissued_locked_place_releases_only_its_own_scope_without_uncertainty() {
                 amount: None,
             },
             &e.store,
-            true,
         )
         .unwrap();
     e.handle(

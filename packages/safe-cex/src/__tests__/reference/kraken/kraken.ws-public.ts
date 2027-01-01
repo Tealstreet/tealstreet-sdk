@@ -334,17 +334,13 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
     const cache = this.orderBookCache[symbol];
     if (!cache) return;
 
-    // Get the market to find contract size
-    const market = this.parent.store.markets.find((m) => m.symbol === symbol);
-    const contractSize = market?.contractSize || 1;
-
-    // Convert maps to sorted arrays and multiply quantities by contract size
+    // Convert maps to sorted arrays; quantities stay plain contracts (TEAL-1400)
     const bids: OrderBook['bids'] = Array.from(cache.bids.entries())
       .sort((a, b) => b[0] - a[0]) // Sort descending by price
       .slice(0, 100) // Limit depth
       .map(([price, amount]) => ({
         price,
-        amount: amount * contractSize, // Multiply by contract size
+        amount,
         total: 0,
       }));
 
@@ -353,7 +349,7 @@ export class KrakenPublicWebsocket extends BaseWebSocket<KrakenExchange> {
       .slice(0, 100) // Limit depth
       .map(([price, amount]) => ({
         price,
-        amount: amount * contractSize, // Multiply by contract size
+        amount,
         total: 0,
       }));
 

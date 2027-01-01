@@ -46,20 +46,31 @@ fn delegated_uses_hosted_support_and_requires_a_server_origin() {
 
 #[test]
 fn delegated_support_matches_hosted_signing_and_server_origins() {
-    // Sam's 2026-11-13 ruling removes the former per-venue DELEGATED list.
+    // Sam's 2026-11-13 ruling removes the former per-venue DELEGATED list. The exceptions
+    // are refused until OKX Spot's live check on our servers passes (TEAL-1256).
+    const HELD: [&str; 2] = ["okxspot", "okxdemospot"];
     let rules: Value = serde_json::from_str(include_str!(
         "../../../../packages/safe-cex/src/exchanges/rust/construction-rules.json"
     ))
     .unwrap();
-    for (venue, rule) in rules["venues"].as_object().unwrap() {
+    let venues = rules["venues"].as_object().unwrap();
+    for venue in HELD {
+        assert!(venues.contains_key(venue), "{venue}: stale exception");
+    }
+    for (venue, rule) in venues {
         assert!(rule.get("delegated").is_none(), "{venue}");
         let hosted = supports_remote_signing(venue)
             && safe_cex_exchange_server::accounts::refuse_unhosted(venue).is_ok()
             && safe_cex_native::resolve::rest_base_url(venue, false).is_ok();
+        let held = HELD.contains(&venue.as_str());
+        assert!(
+            hosted || !held,
+            "{venue}: only a hosted venue needs an exception"
+        );
         assert_eq!(
             safe_cex_exchange_server::delegated::enabled(venue),
-            hosted,
-            "{venue}"
+            hosted && !held,
+            "{venue}: remove its exception when Delegated opens"
         );
     }
 }

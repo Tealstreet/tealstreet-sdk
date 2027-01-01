@@ -1,7 +1,7 @@
 # Hyperliquid request.failed names the failing read
 
 Hyperliquid account `request.failed` notices now carry `readKind`: `role`,
-`mode`, `state`, `orders`, `spot`, `asset`, `builder`, `fees`, `amendSource`,
+`mode`, `state`, `orders`, `spot`, `asset`, `builder`, `fees`, `amendSource`, `amendOpen`,
 `amendRole` or `discovery`, beside the existing `lastFailedPrivateReadKind`.
 The amend reads ("Hyperliquid amendment not sent: the order read did not
 answer") previously sent a notice with no fields.

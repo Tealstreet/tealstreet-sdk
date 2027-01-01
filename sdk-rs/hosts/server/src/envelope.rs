@@ -1,5 +1,6 @@
 //! Today's `wss /account` JSON envelope (NX `services/exchange-server/src/server.ts`).
 pub use crate::publication::{RequestedInterval, RequestedTickers};
+use safe_cex_engine::builder_fee::BuilderFee;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +65,10 @@ pub struct InitPayload {
     /// selects keyed patches. Absent or anything else keeps whole sections.
     #[serde(default, skip_serializing)]
     pub scxf_section_deltas: Option<serde_json::Value>,
+    /// The trader's own builder rate (TEAL-758), `null` while the client does not know it.
+    /// Never part of the fingerprint: a running resident takes it as `set-builder-fee`.
+    #[serde(default, skip_serializing)]
+    pub builder_fee_bps: BuilderFee,
     #[serde(default, deserialize_with = "key")]
     pub key: String,
     #[serde(default, deserialize_with = "text")]
@@ -114,16 +119,42 @@ pub struct InitPayload {
         skip_serializing_if = "Option::is_none"
     )]
     pub okx_broker_id: Option<String>,
+    /// The browser's `options.extra`, of which only the HyroTrader demo mark is read.
+    #[serde(
+        default,
+        deserialize_with = "hyrotrader_extra",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extra: Option<InitExtra>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InitExtra {
+    pub hyrotrader_mode: HyrotraderDemo,
+}
+
+/// The one mode that changes anything: every other value is an ordinary account.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HyrotraderDemo {
+    Demo,
+}
+
 impl InitPayload {
+    /// The shared HyroTrader demo account, which only the demo simulator knows.
+    pub(crate) fn is_hyrotrader_demo(&self) -> bool {
+        self.exchange_name == "hyrotrader" && self.extra.is_some() && self.testnet != Some(true)
+    }
+
     /// Drops the client's own choice of broker or builder, leaving the server's defaults.
     pub(crate) fn drop_client_broker(&mut self) {
         self.hyperliquid_builder = None;
         self.okx_broker_id = None;
+        self.builder_fee_bps = BuilderFee::Standard;
     }
 }
 
@@ -164,6 +195,15 @@ fn lenient_text<'de, D: serde::Deserializer<'de>>(
         Value::String(text) => Some(text),
         _ => None,
     })
+}
+
+fn hyrotrader_extra<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<InitExtra>, D::Error> {
+    let extra = Value::deserialize(deserializer)?;
+    Ok((extra["hyrotraderMode"] == "demo").then_some(InitExtra {
+        hyrotrader_mode: HyrotraderDemo::Demo,
+    }))
 }
 
 fn key<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -239,6 +279,81 @@ pub struct ApplySettings {
     pub instance_id: Option<String>,
 }
 
+/// A client's risk policy report. `mode` alone serves the automated-opening gate; the resident's
+/// Auto SL also needs every record, each `{}` when empty (`RiskPolicy::delivery`).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskPolicy {
+    pub account_name: String,
+    pub instance_id: Option<String>,
+    pub revision: u64,
+    pub mode: Value,
+    /// The client holds records it cannot send (unreadable or over its size limit), so the ones the
+    /// resident has may be out of date. An older client that never sends records leaves it out.
+    #[serde(default)]
+    pub unsendable: bool,
+    #[serde(default)]
+    pub planned_stops: Value,
+    #[serde(default)]
+    pub frozen: Value,
+    #[serde(default)]
+    pub excluded: Value,
+    #[serde(default)]
+    pub owned: Value,
+    /// The opaque key this client's pages know the account by between devices (TEAL-1248). An
+    /// older client leaves it out, and then no page is told that the resident writes.
+    #[serde(default)]
+    pub lease: Option<String>,
+}
+
+impl RiskPolicy {
+    /// What the resident reads: only this account's rows, filed under the name it runs as, since a
+    /// second device may label the same venue account differently.
+    pub fn delivery(&self, resident: &str) -> crate::resident_auto_stop::Delivery {
+        let row = |record: &Value| match record.get(&self.account_name) {
+            Some(row) => json!({ resident: row }),
+            None => json!({}),
+        };
+        let planned = row(&self.planned_stops);
+        let planned_stops = serde_json::from_value(planned).ok();
+        let mode_only = self.unsendable
+            || planned_stops.is_none()
+            || [
+                &self.planned_stops,
+                &self.frozen,
+                &self.excluded,
+                &self.owned,
+            ]
+            .iter()
+            .any(|record| !record.is_object());
+        // the ownership record is maps by account, beside a few members of its own
+        let owned = self.owned.as_object().into_iter().flatten();
+        let owned = owned.map(|(key, member)| {
+            let member = if member.is_object() {
+                row(member)
+            } else {
+                member.clone()
+            };
+            (key.clone(), member)
+        });
+        crate::resident_auto_stop::Delivery {
+            revision: self.revision,
+            mode: self.mode.clone(),
+            planned_stops: planned_stops.unwrap_or_default(),
+            frozen: row(&self.frozen),
+            excluded: row(&self.excluded),
+            owned: Value::Object(owned.collect()),
+            mode_only,
+            unsendable: self.unsendable,
+            lease: self
+                .lease
+                .clone()
+                .filter(|key| tealstreet_events::v1::valid_lease_key(key)),
+            transit: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "t", content = "d", rename_all = "kebab-case")]
 pub enum Inbound {
@@ -252,6 +367,8 @@ pub enum Inbound {
     OrderCancelQueued(crate::order_contract::CancelQueued),
     Init(Box<InitPayload>),
     ApplySettings(ApplySettings),
+    #[serde(rename = "risk.policy")]
+    RiskPolicy(RiskPolicy),
     Msg(AccountMsg),
     SignRes(Value),
     Dispose {
@@ -284,6 +401,28 @@ pub struct PingData {
 /// keys sorted, which put `d` ahead.
 fn envelope(t: &str, d: Value) -> String {
     format!(r#"{{"t":"{t}","d":{d}}}"#)
+}
+
+/// A dropped frame's `t`, for the log only: a short `[A-Za-z.-]` name, or a fixed label.
+/// Nothing else from the frame is ever read for it (TEAL-1264).
+pub(crate) fn frame_kind(text: &str) -> String {
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return "unparsable".into();
+    };
+    let Some(kind) = frame.get("t") else {
+        return "untyped".into();
+    };
+    match kind.as_str() {
+        Some(kind)
+            if (1..=32).contains(&kind.len())
+                && kind
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || b == b'.' || b == b'-') =>
+        {
+            kind.into()
+        }
+        _ => "unnamed".into(),
+    }
 }
 
 pub(crate) fn account_name(text: &str) -> Option<String> {
@@ -337,7 +476,21 @@ pub(crate) fn with_account_label(text: String, label: &str) -> String {
             }
         }
     }
-    data.insert("accountName".into(), label.into());
+    let named = data.insert("accountName".into(), label.into());
+    // the ownership record is keyed by account name, and a client reads only its own (TEAL-656)
+    if data.get("op").and_then(Value::as_str) == Some("auto-stop-owned")
+        && let Some(named) = named.as_ref().and_then(Value::as_str)
+        && let Some(maps) = data
+            .get_mut("data")
+            .and_then(|data| data.get_mut("autoStopOwned"))
+            .and_then(Value::as_object_mut)
+    {
+        for map in maps.values_mut().filter_map(Value::as_object_mut) {
+            if let Some(rows) = map.remove(named) {
+                map.insert(label.into(), rows);
+            }
+        }
+    }
     envelope(kind, frame["d"].take())
 }
 
@@ -720,12 +873,12 @@ pub fn delegated_released(account_name: &str) -> String {
 pub(crate) const DELEGATED_NOT_OFFERED: &str =
     "Delegated is not available for this account. Connect it in Cosigned mode.";
 
-pub(crate) fn delegated_not_offered(account_name: &str) -> String {
+pub(crate) fn delegated_not_offered(account_name: &str, message: &str) -> String {
     msg(
         account_name,
         "error",
         json!([
-            DELEGATED_NOT_OFFERED,
+            message,
             {
                 "forceToast": true,
                 "initRefused": true,
@@ -839,7 +992,7 @@ impl InitRefusalReasonClass {
                         "bybit" | "bybitinverse" | "bybitspot" | "bybitdemo",
                         Some(10003 | 10010)
                     ) | (
-                        "okx" | "okxeu" | "okxdemo" | "okxeudemo",
+                        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot",
                         Some(50110 | 50111)
                     )
                 );
@@ -1087,6 +1240,45 @@ pub fn pong(accounts: &[String]) -> String {
 mod tests {
     use super::*;
 
+    /// TEAL-1248: a key that is no short token is dropped, never the report.
+    #[test]
+    fn a_risk_policy_names_the_accounts_key_only_as_a_short_token() {
+        let lease = |key: serde_json::Value| {
+            let policy = json!({
+                "accountName": "a", "revision": 1, "mode": {"enabled": false},
+                "plannedStops": {}, "frozen": {}, "excluded": {}, "owned": {}, "lease": key,
+            });
+            let policy: RiskPolicy = serde_json::from_value(policy).unwrap();
+            let delivery = policy.delivery("a");
+            assert!(!delivery.mode_only);
+            delivery.lease
+        };
+        assert_eq!(lease(json!("asl:0123")).as_deref(), Some("asl:0123"));
+        assert_eq!(lease(json!(null)), None);
+        assert_eq!(lease(json!("has space")), None);
+    }
+
+    /// The dropped-frame warning names only a short, plain `t` (TEAL-1264).
+    #[test]
+    fn frame_kind_names_only_a_plain_short_type() {
+        let long = format!(r#"{{"t":"{}"}}"#, "a".repeat(33));
+        for (text, kind) in [
+            (
+                r#"{"t":"risk.policy","d":{"accountName":"secret-label"}}"#,
+                "risk.policy",
+            ),
+            (r#"{"t":"sign-res","d":{}}"#, "sign-res"),
+            (r#"{"t":"a b","d":{}}"#, "unnamed"),
+            (r#"{"t":"x/\"secret\"","d":{}}"#, "unnamed"),
+            (long.as_str(), "unnamed"),
+            (r#"{"t":7}"#, "unnamed"),
+            (r#"{"d":{}}"#, "untyped"),
+            ("not json", "unparsable"),
+        ] {
+            assert_eq!(frame_kind(text), kind, "{text}");
+        }
+    }
+
     #[test]
     fn refusal_reason_class_is_a_closed_wire_enum() {
         for (class, name) in [
@@ -1141,7 +1333,14 @@ mod tests {
                 &[10003, 10010][..],
             ),
             (
-                &["okx", "okxeu", "okxdemo", "okxeudemo"][..],
+                &[
+                    "okx",
+                    "okxeu",
+                    "okxdemo",
+                    "okxeudemo",
+                    "okxspot",
+                    "okxdemospot",
+                ][..],
                 &[50110, 50111][..],
             ),
         ] {

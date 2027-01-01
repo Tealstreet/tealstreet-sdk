@@ -1,15 +1,16 @@
 import { formatPrice } from '@tealstreet/utils/src/formatting/formatPrice';
 import { OrderSide, OrderStatus, PositionSide } from '@tealstreet/safe-cex/src/types';
-import { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
+import type { ChaserOrderInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderInstance';
 import { chaserOrderManagerInstance } from '@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderManager';
-import { gateCliAlgoStart } from '../../order/enforcedRisk/gate';
-import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import type { ExchangeLike } from '../../types';
 import { formatOrderBaseSize } from '../../utils/formatBaseSize';
 import { GREEN, RED, YELLOW, CYAN, RESET, DIM, BOLD } from './colors';
-import { isOptionMarket, optionRefusal } from '../../order/optionMarket';
+import { awaitCliAlgoFillSizes } from '../../order/enforcedRisk/gate';
+import { ORDER_NUMBER } from '../../order/orderNumber';
+import { refuseOptionChase, startCliChase } from '../../order/startCliChase';
+import { displayPriceStep } from '../../utils/marketPrecision';
 
 /**
  * Chase watch mode parameters - returned when watch mode is requested
@@ -194,12 +195,12 @@ export function formatChaserStatus(
 
   const market = exchange.store?.markets?.find((m) => m.symbol === options.symbol);
   const ticker = exchange.store?.tickers?.find((t) => t.symbol === options.symbol);
-  const pricePrecision = market?.precision?.price;
   const amountPrecision = market?.precision?.amount;
 
   // Get current order info
   const currentOrders = exchange.store?.orders?.filter((o) => instance.currentOrderIds.includes(o.id)) ?? [];
   const openOrder = currentOrders.find((o) => o.status === OrderStatus.Open);
+  const pricePrecision = displayPriceStep(market, ticker?.last, openOrder?.price);
 
   const sideColor = options.side === OrderSide.Buy ? GREEN : RED;
   const sideStr = options.side === OrderSide.Buy ? 'BUY' : 'SELL';
@@ -290,6 +291,8 @@ export function formatAllChasersStatus(priceHistoryMap?: Map<string, number[]>):
   return output;
 }
 
+const TERMINATE_LENGTH_RE = new RegExp(String.raw`^(\$)?(${ORDER_NUMBER})([%$])?$`);
+
 export class ChaseCommand extends TradingBaseCommand {
   readonly name = 'chase';
   readonly description = 'Chases the price to execute order at best bid/ask';
@@ -327,9 +330,7 @@ export class ChaseCommand extends TradingBaseCommand {
     reduceOnly: boolean,
     terminate?: import('@tealstreet/safe-cex/src/webworker/chaserOrder/ChaserOrderOptions').ChaserTerminate,
   ): Promise<string> {
-    if (isOptionMarket(exchange.store?.markets?.find((market) => market.symbol === symbol))) {
-      throw new Error(optionRefusal('Chase', symbol));
-    }
+    refuseOptionChase(exchange, symbol);
     const size = this.parseSizeAndConvertIfUsd(
       exchange,
       symbol,
@@ -341,21 +342,8 @@ export class ChaseCommand extends TradingBaseCommand {
       reduceOnly ? 'position' : 'balance',
     );
     if (!reduceOnly) this.enforceFatfinger(ctx, symbol, size);
-    // Enforced risk mode gates the whole chase at start, capped to fit (Sam, 2026-12-13)
-    const admitted = gateCliAlgoStart(exchange, { symbol, side, nativeSize: size, reduceOnly, kind: 'chase' });
-    // The legacy chaser consumes the full runtime exchange behind this command port.
-    const instance = new ChaserOrderInstance(exchange as Exchange, {
-      symbol,
-      size: admitted,
-      side,
-      maxAttempts: 1000,
-      reduceOnly,
-      delay: 1_000,
-      origin: 'cli',
-      ...(terminate ? { terminate } : {}),
-    });
-    chaserOrderManagerInstance.add(instance);
-    return instance.id;
+    await awaitCliAlgoFillSizes(exchange, { symbol, reduceOnly, kind: 'chase' });
+    return startCliChase(exchange, { symbol, side, nativeSize: size, reduceOnly, terminate });
   }
 
   /**
@@ -369,25 +357,13 @@ export class ChaseCommand extends TradingBaseCommand {
    *   `$50` / `50$`     → USD price delta from anchor
    */
   protected parseTerminateLength(arg: string): { type: 'price' | 'percent' | 'usd'; value: number } | null {
-    const t = arg.trim();
-    if (!t) return null;
-    if (/^\d+(?:\.\d+)?%$/.test(t)) {
-      const v = parseFloat(t.slice(0, -1));
-      if (!Number.isFinite(v) || v <= 0) return null;
-      return { type: 'percent', value: v };
-    }
-    if (/^\$\d+(?:\.\d+)?$/.test(t) || /^\d+(?:\.\d+)?\$$/.test(t)) {
-      const raw = t.startsWith('$') ? t.slice(1) : t.slice(0, -1);
-      const v = parseFloat(raw);
-      if (!Number.isFinite(v) || v <= 0) return null;
-      return { type: 'usd', value: v };
-    }
-    if (/^\d+(?:\.\d+)?$/.test(t)) {
-      const v = parseFloat(t);
-      if (!Number.isFinite(v) || v <= 0) return null;
-      return { type: 'price', value: v };
-    }
-    return null;
+    const match = TERMINATE_LENGTH_RE.exec(arg.trim());
+    if (!match) return null;
+    const [, dollarFirst, number, unit] = match;
+    if (dollarFirst && unit) return null;
+    const value = this.parseOrderNumber(number);
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return { type: unit === '%' ? 'percent' : dollarFirst || unit ? 'usd' : 'price', value };
   }
 
   async execute(ctx: CommandContext): Promise<CommandResult> {
@@ -526,7 +502,7 @@ export class ChaseCommand extends TradingBaseCommand {
         }
       }
       if (chaserIds.length === 0) {
-        return this.error('No chasers started');
+        return this.failure(new Error('No chasers started'));
       }
       return this.formatStartMessage(ctx, chaserIds, startedSymbols);
     }
@@ -554,7 +530,7 @@ export class ChaseCommand extends TradingBaseCommand {
         }
       }
       if (chaserIds.length === 0) {
-        return this.error('No chasers started');
+        return this.failure(new Error('No chasers started'));
       }
       return this.formatStartMessage(ctx, chaserIds, startedSymbols);
     }
@@ -563,7 +539,7 @@ export class ChaseCommand extends TradingBaseCommand {
     const id = await spawn(ctx.symbol, args[2]);
     if (id) chaserIds.push(id);
     if (chaserIds.length === 0) {
-      return this.error('No chasers started');
+      return this.failure(new Error('No chasers started'));
     }
     return this.formatStartMessage(ctx, chaserIds, [ctx.symbol]);
   }

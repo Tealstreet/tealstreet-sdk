@@ -16,12 +16,19 @@ const ALLOWED: &[&str] = &[
     // The one venue action the port offers: `AlgoCx::fresh_price`.
     "engine::VenueAction::ReadTicker",
     "error",
+    // The names of the order decisions a port hears (`decisions.rs`).
+    "log::code",
     "write_plan",
     "command::decode_command",
+    // TEAL-1400: the engine's own rounding of an opening size, so an algo knows what its order
+    // rests at. It takes numbers, never the Store.
+    "num::floor_to_step",
     "Capabilities",
     "capabilities",
     "order_minimum::OrderMinimum",
     "order_minimum::OrderMinimums",
+    // The one rule for what a position list proves; it takes model rows, never the Store.
+    "store::positions_cover",
 ];
 
 /// Host-side adapters that read the engine Store for the port.

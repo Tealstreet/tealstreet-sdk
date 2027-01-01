@@ -81,6 +81,8 @@ struct Port {
     placed: RefCell<BTreeSet<String>>,
     /// Orders the algos watch themselves; their exchange cancels are logged, never shown.
     managed: RefCell<safe_cex_engine::exchange_cancel::ManagedOrders>,
+    #[cfg(feature = "paradex")]
+    decisions: Rc<safe_cex_algos::decisions::Decisions>,
 }
 
 impl AccountPort for Port {
@@ -131,6 +133,16 @@ impl AccountPort for Port {
             }
         })
     }
+    #[cfg(feature = "paradex")]
+    fn place(&self, command: Command) -> CommandFuture {
+        let legs = safe_cex_algos::decisions::Legs::of(&command);
+        let sent = self.command(command);
+        if !safe_cex_algos::decisions::decides_after_answer(&self.store.borrow().venue) {
+            return sent;
+        }
+        let decisions = self.decisions.clone();
+        Box::pin(async move { decisions.decided(sent, legs).await })
+    }
     fn emit(&self, op: &str, data: String) {
         self.emits.borrow_mut().push((op.to_owned(), data));
     }
@@ -155,6 +167,9 @@ impl Port {
     /// Engines without a store (host test doubles) have nothing to project.
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_variables))]
     fn refresh(&self, engine: &dyn AnyEngine, now_ms: f64, fills: Vec<Fill>) {
+        #[cfg(feature = "paradex")]
+        self.decisions
+            .note_fills(fills.iter().map(|fill| fill.order_id.as_str()));
         let Some(store) = engine.store() else { return };
         let since = self.store.borrow().engine_read;
         #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
@@ -277,6 +292,8 @@ impl Algos {
             store_inputs,
             placed: RefCell::default(),
             managed: RefCell::default(),
+            #[cfg(feature = "paradex")]
+            decisions: Default::default(),
         });
         port.refresh(engine, now_ms, Vec::new());
         let scope = Scope::new();
@@ -456,6 +473,15 @@ impl Algos {
                 Action::Notice(Notice::Event(mut event)) => {
                     if let Some(algos) = algos {
                         algos.port.managed.borrow().quiet(&mut event);
+                        #[cfg(feature = "paradex")]
+                        algos
+                            .port
+                            .decisions
+                            .note(event.code, &event.message, |name| {
+                                let (_, value) =
+                                    event.fields.iter().find(|(key, _)| *key == name)?;
+                                Some(value.as_str().unwrap_or("set").to_owned())
+                            });
                     }
                     Some(Action::Notice(Notice::Event(event)))
                 }

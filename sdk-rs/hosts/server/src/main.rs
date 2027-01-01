@@ -1,4 +1,5 @@
 use safe_cex_exchange_server::accounts::Registry;
+use safe_cex_exchange_server::accounts::partner_accounts::{PartnerAccounts, hyperliquid_roles};
 use safe_cex_exchange_server::auth::{PROXY_PUBLIC_KEY, Verifier};
 use safe_cex_exchange_server::config::{Config, FlowstackLimits, ResidentLimits};
 use safe_cex_exchange_server::http::{App, drain, router};
@@ -37,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_resident_limits(resident_limits)
                 .with_flowstack_limits(flowstack_limits)
                 .with_router_lease(config.router_lease.clone())
+                .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))
                 .with_events(outbox.clone()),
         );
         let _event_link = event_link.zip(outbox).map(|(event_link, outbox)| {

@@ -20,8 +20,13 @@ within those limits before the full namespace and leg marker are applied.
 Auto stop loss (TEAL-547) relies on the fixed-length `ts` mint and on placing a stop never cancelling
 another; see `README.md` "Auto stop loss replacement".
 
+Book sizes are Bitrue's plain contracts (TEAL-1400); readers must use `amountBase` / `amountQuote`
+and must not multiply; some still do ("Not there yet" in `packages/safe-cex/CLAUDE.md`). Ticker and candle
+volumes are still multiplied by `multiplier` here.
+
 KNOWN-ISSUE (TEAL-1113): order units are inconsistent here. The futures docs' own figures show `volume`
 counts contracts (a position of 30 E-BTC-USDT at 26017.69 has `positionBalance` 78.05, i.e. 30 x 0.0001),
 and placement sends `amount` as `volume` unscaled, yet the step, limits and position `contracts` are
 treated as coin. `contract_size` must stay the multiplier until those are fixed together: publishing 1
-would shrink every dollar-sized order by it. Not measured live (no team key).
+would shrink every dollar-sized order by it. Order units never measured live (no team key), so Bitrue is
+left out of the round-down rule for opening orders and of the shared lot splitting (TEAL-1400).

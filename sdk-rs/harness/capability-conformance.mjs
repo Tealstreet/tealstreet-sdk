@@ -10,7 +10,7 @@ const enums = {
   leverageQuery: ['settings', 'onRead', 'onMetadata', 'onReadAndMetadata'],
   maxLeverage: ['market', 'query', 'rails', 'unsupported'],
   quantityUnits: ['base', 'nativePlacement', 'inverseNative', 'contractCount', 'inverseContractSized'],
-  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix'],
+  positionHistory: ['unsupported', 'fillsAccount', 'fillsSymbol', 'bybit', 'okx', 'blofin', 'wooOrders', 'bitunix', 'bybitLifecycles'],
   closedPositionFormat: ['unsupported', 'bybit', 'okx', 'blofin', 'bitunix'],
   fillHistoryTime: ['asProvided', 'secondsOrMilliseconds', 'nonnegativeSecondsOrMilliseconds'],
 };
@@ -21,7 +21,7 @@ const policies = new Set([
   'finiteHistoryBounds', 'rejectOrderHistoryFilters', 'publicCatalogueValidation',
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'orderHistoryNeedsSymbol',
   'symbolCancelMissesUnseen', 'orderReadCovers', 'enforcesReduceOnly', 'reduceOnlyMarket',
-  'refusesRestingEntryLegs',
+  'refusesRestingEntryLegs', 'attachedStopStartsWhenWhole', 'linkedSellExits', 'linksRestingExits',
 ]);
 const conditional = {
   account: (v) => v !== 'unsupported' ? [{ op: 'fetchAccount' }] : [],
@@ -231,7 +231,8 @@ export function checkAdvertisedCommands(create, label) {
 
 // Construction data only; this does not say which capabilities any venue has.
 export function constructionProfiles(venue) {
-  const base = { publicDataOnly: true, testnet: true };
+  // OKX Spot refuses `testnet`: its simulated venue is the separate okxdemospot name.
+  const base = { publicDataOnly: true, testnet: venue !== 'okxspot' };
   // TxFlow and Derive classify public-only trading as Unsupported. Reach private
   // command ingress with a valid testnet setup, never a refusal exemption.
   // A 0x01-prefixed scalar is nonzero and below the secp256k1 order. This key

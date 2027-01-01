@@ -4,6 +4,7 @@ use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::CredentialUnavailable;
+use safe_cex_engine::error::{ErrorKind, Outcome};
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
@@ -186,6 +187,8 @@ struct Snapshot {
     /// The number of this snapshot's positions read, and whether it rejected a row.
     read: u32,
     rejected: bool,
+    /// What the positions read could not show, by `RowAdmission::unproven`.
+    missing: Vec<String>,
     positions: Option<Vec<Position>>,
     orders: Option<(Vec<Order>, OrdersRead)>,
     metadata: Option<(String, String, String)>,
@@ -243,6 +246,11 @@ pub struct Account {
     /// Resting STOP_MARKET and TAKE_PROFIT_MARKET orders: an edit or put-back
     /// keeps the market type, which fills through a gap where a limit may not.
     market_triggers: HashSet<String>,
+    /// Live stops and take profits marked `isPositionTpsl`, as those of a filled order are. The
+    /// stream owns these rows: an `/v3/open-orders` read never removes one (live 2026-12-30).
+    position_legs: HashSet<String>,
+    /// The client ids a live entry's own legs carry once ApeX makes orders of them, stop first.
+    leg_clients: HashMap<String, [Option<String>; 2]>,
     seen: HashSet<String>,
     seen_queue: VecDeque<String>,
     progress: HashMap<String, Progress>,
@@ -278,6 +286,45 @@ impl Account {
     }
     pub(crate) fn market_trigger(&self, id: &str) -> bool {
         self.market_triggers.contains(id)
+    }
+    /// Whether ApeX sent this order's row within the time a position row can lag a fill.
+    pub(crate) fn changed_lately(&self, id: &str, now: f64) -> bool {
+        self.progress
+            .get(id)
+            .is_some_and(|progress| now - progress.at < crate::trading::POSITION_LAG_MS)
+    }
+    /// An orders read asked for from now on shows what was sent before.
+    pub(crate) fn mark_orders(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
+    }
+    pub(crate) fn leg_clients(&self, entry: &str) -> [Option<String>; 2] {
+        self.leg_clients.get(entry).cloned().unwrap_or_default()
+    }
+    fn note_leg_clients(&mut self, raw: &wire::OrderRow<'_>) {
+        if matches!(raw.status.as_ref(), "FILLED" | "EXPIRED" | "CANCELED") {
+            self.leg_clients.remove(&raw.id);
+            return;
+        }
+        let client = |leg: Option<&wire::Leg>| {
+            leg.map(|leg| leg.client_order_id.clone())
+                .filter(|id| !id.is_empty())
+        };
+        let clients = [
+            client(raw.open_sl_params.as_ref().or(raw.open_sl_param.as_ref())),
+            client(raw.open_tp_params.as_ref().or(raw.open_tp_param.as_ref())),
+        ];
+        if clients.iter().any(Option::is_some) {
+            self.leg_clients.insert(raw.id.clone(), clients);
+        }
+    }
+    fn note_position_leg(&mut self, raw: &wire::OrderRow<'_>) {
+        if raw.is_position_tpsl && matches!(raw.status.as_ref(), "PENDING" | "OPEN" | "UNTRIGGERED")
+        {
+            self.position_legs.insert(raw.id.clone());
+        } else if raw.status != "CANCELING" {
+            self.position_legs.remove(&raw.id);
+        }
     }
     pub(crate) fn note_cancel(&mut self, id: &str, now: f64) {
         self.record_order(id, None);
@@ -792,7 +839,7 @@ impl ApexOmni {
             self.refresh_positions(cx);
             return true;
         }
-        false
+        self.part_fill_timer(cx, timer)
     }
 
     pub(crate) fn refresh_account(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -809,6 +856,7 @@ impl ApexOmni {
             revision: self.account.revision,
             read: self.account.positions_read + 1,
             rejected: false,
+            missing: Vec::new(),
             positions: None,
             orders: None,
             metadata: None,
@@ -969,16 +1017,20 @@ impl ApexOmni {
                     Ok(None) => {}
                     Err(_) => {
                         let key = wire::row_key(item);
-                        let symbol = cx
+                        let listed = cx
                             .store
                             .market_by_id(&key.symbol)
                             .or_else(|| cx.store.market(&key.symbol))
-                            .map_or(key.symbol.as_str(), |market| market.symbol.as_str())
-                            .to_owned();
+                            .map(|market| market.symbol.clone());
+                        let missing = match &listed {
+                            Some(_) => "",
+                            None => key.symbol.as_str(),
+                        };
+                        let symbol = listed.as_deref().unwrap_or(&key.symbol).to_owned();
                         let legs = [PositionSide::Long, PositionSide::Short]
                             .map(|side| position_id(&symbol, side))
                             .into();
-                        reject(cx, rows, "position", &symbol, legs, "");
+                        reject(cx, rows, "position", &symbol, legs, missing);
                     }
                 }
             }
@@ -992,6 +1044,7 @@ impl ApexOmni {
                             return Err("unknown owned order market".into());
                         }
                         self.account.note_trigger_type(&raw);
+                        self.account.note_leg_clients(&raw);
                         map_order(cx.store, &raw, cx.now)
                     })
                 {
@@ -1070,6 +1123,7 @@ impl ApexOmni {
                     return;
                 };
                 let rejected = rows.rejected() != 0;
+                let missing = rows.unproven().to_vec();
                 let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                 let fees = metadata
                     .contract_account
@@ -1089,13 +1143,15 @@ impl ApexOmni {
                     {
                         snapshot.positions = Some(rows);
                         snapshot.rejected = rejected;
+                        snapshot.missing = missing;
                         snapshot.metadata = Some((metadata.id, fees.0, fees.1));
                     }
                     self.commit_snapshot(cx);
                 } else {
                     let held = self.commit_positions(cx, rows, revision);
-                    cx.store.reconcile_positions(
-                        !rejected && !held && revision == self.account.revision,
+                    cx.store.reconcile_positions_except(
+                        !held && revision == self.account.revision,
+                        &missing,
                     );
                     self.settle_fresh_positions(cx, read, rejected, held);
                     self.account.account_id = metadata.id;
@@ -1163,7 +1219,7 @@ impl ApexOmni {
                     unproven.extend(refused);
                     cx.orders_reconciled_except(&unproven, read_epoch);
                 }
-                if self.account.reconcile_owed {
+                if self.account.reconcile_owed || self.trading.outruns(revision) {
                     self.heal_orders(cx);
                 }
             }
@@ -1315,8 +1371,9 @@ impl ApexOmni {
             snapshot.positions.expect("positions"),
             snapshot.revision,
         );
-        cx.store.reconcile_positions(
-            !snapshot.rejected && !held && snapshot.revision == self.account.revision,
+        cx.store.reconcile_positions_except(
+            !held && snapshot.revision == self.account.revision,
+            &snapshot.missing,
         );
         self.settle_fresh_positions(cx, snapshot.read, snapshot.rejected, held);
         let (orders, read) = snapshot.orders.expect("orders");
@@ -1357,7 +1414,7 @@ impl ApexOmni {
     ) {
         if rejected {
             let error = VenueError::new("ApeX positions: a row could not be mapped");
-            self.account.fresh_positions.failed(cx, 0, read, &error);
+            self.account.fresh_positions.unmapped(cx, 0, read, &error);
         } else if !held {
             self.account.fresh_positions.committed(cx, 0, read, &[]);
         }
@@ -1446,6 +1503,11 @@ impl ApexOmni {
         revision: u64,
         mut read: OrdersRead,
     ) -> Option<Vec<String>> {
+        if read.unproven.is_empty() {
+            for text in self.trading.settle_removal(revision, &rows) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            }
+        }
         let versions = &self.account.order_versions;
         let newer = |id: &str| versions.get(base_id(id)).is_some_and(|v| *v > revision);
         // ApeX still lists an order this client holds as ended or changed since, so the list
@@ -1463,7 +1525,9 @@ impl ApexOmni {
         // Rows read before a later local change never win, even if the store dropped the id.
         rows.retain(|row| !newer(&row.id));
         for current in cx.store.orders() {
-            if newer(&current.id) && current.status != OrderStatus::Canceled {
+            let unlisted = self.account.position_legs.contains(&current.id)
+                && !rows.iter().any(|row| row.id == current.id);
+            if (newer(&current.id) || unlisted) && current.status != OrderStatus::Canceled {
                 rows.push(current.clone());
             }
         }
@@ -1494,6 +1558,7 @@ impl ApexOmni {
         let refused =
             cx.commit_orders_read_from(read.mark, ORDERS_READ, |_| true, rows, &read.unproven);
         cx.store.set_orders_loaded();
+        self.watch_part_fills(cx);
         refused
     }
 
@@ -1618,6 +1683,9 @@ impl ApexOmni {
             return true;
         }
         let snapshot = message.kind == "snapshot";
+        if snapshot {
+            cx.order_stream_live();
+        }
         for (kind, skipped) in [
             ("fill", contents.fills.as_ref().map(|rows| &rows.skipped)),
             ("order", contents.orders.as_ref().map(|rows| &rows.skipped)),
@@ -1644,11 +1712,16 @@ impl ApexOmni {
             }
         }
         if let Some(orders) = contents.orders {
+            // A new socket's first frame lists every live order, so a leg it lacks has ended.
+            if snapshot && orders.skipped.is_empty() {
+                self.account.position_legs.clear();
+            }
             let canceled = orders.iter().any(|o| o.status == "CANCELED");
             for raw in orders.rows {
                 self.note_unlisted(cx, &raw.symbol, "order");
                 self.account_order(cx, &raw, snapshot);
             }
+            self.watch_part_fills(cx);
             if !canceled {
                 if let Some(timer) = self.account.orders_heal.take() {
                     cx.clear_timer(timer);
@@ -1892,6 +1965,8 @@ impl ApexOmni {
         snapshot: bool,
     ) {
         self.account.note_trigger_type(raw);
+        self.account.note_position_leg(raw);
+        self.account.note_leg_clients(raw);
         let rows = match map_order(cx.store, raw, cx.now) {
             Ok(rows) => rows,
             Err(error) => {
@@ -1925,6 +2000,15 @@ impl ApexOmni {
         );
         if self.account.terminal.contains_key(&raw.id) {
             return;
+        }
+        // `PENDING` is the answer again; the next status is the decision.
+        if order.filled > 0.0 || order.status != OrderStatus::Canceled && raw.status != "PENDING" {
+            cx.order_accepted(&raw.id);
+        }
+        if raw.status == "FILLED" {
+            for text in self.trading.left_after_fill(&raw.id) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            }
         }
         self.account.record_order(
             &raw.id,
@@ -1976,6 +2060,9 @@ impl ApexOmni {
                 });
             }
         }
+        if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+            cx.order_ended(&raw.id);
+        }
         match order.status {
             OrderStatus::Canceled => {
                 self.account.terminal.insert(
@@ -1989,19 +2076,29 @@ impl ApexOmni {
                 ];
                 cx.store
                     .remove_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+                // A socket that just opened may replay earlier orders; one created since is new.
+                let created = raw.created_at.map_or(0.0, execution_milliseconds);
                 if !snapshot
-                    && cx.now - self.account.opened_at > 5000.0
+                    && (cx.now - self.account.opened_at > 5000.0
+                        || created + 1000.0 >= self.account.opened_at)
                     && raw.updated_at.is_some_and(|at| cx.now - at <= 5000.0)
                     && !matches!(
                         raw.cancel_reason.as_ref(),
                         "" | "UNKNOWN_ORDER_CANCEL_REASON" | "INTERNAL_FAILED" | "USER_CANCELED"
                     )
                 {
-                    cx.notice(
-                        Level::Error,
-                        code::ORDER_REJECTED,
-                        raw.cancel_reason.as_ref(),
-                    );
+                    let reason = raw.cancel_reason.as_ref();
+                    // ApeX gives a post-only order that would trade the reason of any unfillable one.
+                    let error = if reason == "COULD_NOT_FILL"
+                        && order.time_in_force == Some(TimeInForce::PostOnly)
+                    {
+                        VenueError::post_only_refused(reason, reason)
+                    } else {
+                        VenueError::new(reason)
+                            .kind(ErrorKind::Rejected)
+                            .outcome(Outcome::Rejected)
+                    };
+                    cx.exchange_cancelled_row(Some(order), &error);
                 }
             }
             OrderStatus::Closed => {

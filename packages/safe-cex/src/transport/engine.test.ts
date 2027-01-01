@@ -526,7 +526,7 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     const input = request();
     const routed = createEngineTransport('bybit', options({ transport: directTransport }), raw);
     await routed.request(input);
-    expect(raw.request).toHaveBeenCalledExactlyOnceWith({ ...input, signal: expect.any(AbortSignal) });
+    expect(raw.request).toHaveBeenCalledExactlyOnceWith({ ...input, signal: expect.any(AbortSignal), endsBySignal: true });
     expect(mocks.token).not.toHaveBeenCalled();
     expect(mocks.createAdapter).not.toHaveBeenCalled();
     expect(routed.now()).toBe(42);
@@ -542,7 +542,7 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     // Bybit also resolves its inverse and spot product public routes.
     expect(wsRouting.mock.calls.map(([name]) => name)).toEqual(['bybit', 'bybitinverse', 'bybitspot']);
     await createEngineTransport('bybit', options({ transport: directTransport }), raw).request(request());
-    expect(raw.request.mock.calls[1][0]).toEqual({ ...request(), signal: expect.any(AbortSignal) });
+    expect(raw.request.mock.calls[1][0]).toEqual({ ...request(), signal: expect.any(AbortSignal), endsBySignal: true });
     expect(rest).toHaveBeenCalledTimes(1);
   });
 
@@ -564,7 +564,7 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     ).request(input);
     expect(raw.request).toHaveBeenCalledExactlyOnceWith({
       ...input,
-      signal: expect.any(AbortSignal),
+      signal: expect.any(AbortSignal), endsBySignal: true,
       url: `${prefix}/${input.url}`,
       headers: {
         ...input.headers,
@@ -623,10 +623,10 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     };
     await routed.request(publicRequest);
     await routed.request(listenKey);
-    expect(raw.request.mock.calls[0][0]).toEqual({ ...publicRequest, signal: expect.any(AbortSignal) });
+    expect(raw.request.mock.calls[0][0]).toEqual({ ...publicRequest, signal: expect.any(AbortSignal), endsBySignal: true });
     expect(raw.request.mock.calls[1][0]).toEqual({
       ...listenKey,
-      signal: expect.any(AbortSignal),
+      signal: expect.any(AbortSignal), endsBySignal: true,
       url: `${PRIVATE_PROXY_JP}/${listenKey.url}`,
       headers: { ...listenKey.headers, ...browserHeaders, Authorization: 'Bearer proxy-jwt' },
     });

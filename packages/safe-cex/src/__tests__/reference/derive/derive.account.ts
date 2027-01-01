@@ -52,6 +52,8 @@ type DeriveSubaccount = {
   subaccount_id: number;
   subaccount_value: DeriveDecimal;
   initial_margin: DeriveDecimal;
+  /** The portfolio could not be built: the lists are placeholders, not an empty account. */
+  failed_to_fetch?: boolean;
   positions: DeriveWirePosition[];
   open_orders: DeriveWireOrder[];
 };
@@ -80,6 +82,10 @@ type Context = {
 const num = (value: DeriveDecimal) => deriveNumber(value) ?? 0;
 const side = (direction: string) =>
   direction === 'buy' ? OrderSide.Buy : direction === 'sell' ? OrderSide.Sell : undefined;
+
+/** Begins the label of every reduce-only trigger the SDK sends. Derive's order rows never say
+ * reduce-only but return the label, so any session can tell that stop closes (TEAL-1145). */
+export const DERIVE_CLOSING_MARK = 'tsro:';
 
 export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | undefined => {
   const orderSide = side(row.direction);
@@ -113,6 +119,9 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
   }[row.time_in_force];
   const amount = num(row.amount);
   const filled = num(row.filled_amount);
+  // Only triggers are sent marked: on any other order the prefix is someone's own id.
+  const closes = Boolean(row.trigger_type) && row.label?.startsWith(DERIVE_CLOSING_MARK) === true;
+  const ownId = closes ? row.label!.slice(DERIVE_CLOSING_MARK.length) : row.label;
   return {
     id: row.order_id,
     status,
@@ -123,8 +132,8 @@ export const mapDeriveOrder = (row: DeriveWireOrder, market: Market): Order | un
     amount,
     filled,
     remaining: Math.max(amount - filled, 0),
-    reduceOnly: false,
-    ...(row.label ? { clientOrderId: row.label } : {}),
+    reduceOnly: closes,
+    ...(ownId ? { clientOrderId: ownId } : {}),
     ...(timeInForce ? { timeInForce } : {}),
     lastUpdate: row.last_update_timestamp,
   } as Order;
@@ -159,6 +168,8 @@ export class DeriveAccount {
   private ordersRevision = 0;
   private inflight = false;
   private due = false;
+  /** Positions may have changed since the subaccount read in flight was asked for. */
+  private positionsMoved = false;
   private loaded = false;
   private timer?: ReturnType<typeof setTimeout>;
   private readonly seen = new Set<string>();
@@ -173,13 +184,31 @@ export class DeriveAccount {
       });
       if (result.subaccount_ids.length === 0)
         throw new Error('Derive wallet has no subaccount; deposit on Derive first');
-      if (result.subaccount_ids.length > 1)
-        throw new Error('Derive wallet has several subaccounts; choose one in the account settings');
-      id = result.subaccount_ids[0];
+      const ids =
+        result.subaccount_ids.length > 1
+          ? await this.tradableSubaccounts(result.subaccount_ids)
+          : result.subaccount_ids;
+      if (ids.length > 1)
+        throw new Error(
+          `Derive wallet has several subaccounts (${ids.join(', ')}); enter one in the account's Subaccount field`,
+        );
+      id = ids[0];
     }
     this.subaccountId = id;
     void this.snapshot();
     this.schedule();
+  };
+
+  /** Without the fallback subaccount (risk universe 0) every wallet has, which cannot trade. */
+  private tradableSubaccounts = async (ids: number[]): Promise<number[]> => {
+    const rows = await deriveCall<{ subaccount_id: number; risk_universe_id: number; failed_to_fetch?: boolean }[]>(
+      this.cx.xhr,
+      'private/get_all_portfolios',
+      { wallet: this.cx.wallet },
+    ).catch(() => []);
+    return ids.filter(
+      (id) => !rows.some((row) => row.subaccount_id === id && row.risk_universe_id === 0 && !row.failed_to_fetch),
+    );
   };
 
   private schedule() {
@@ -204,10 +233,19 @@ export class DeriveAccount {
       // reading its list first means one that fires in between is never missed.
       const triggers = await this.triggerOrders();
       if (this.cx.disposed()) return;
+      this.positionsMoved = false;
       const row = await deriveCall<DeriveSubaccount>(this.cx.xhr, 'private/get_subaccount', {
         subaccount_id: this.subaccountId,
       });
       if (this.cx.disposed() || row.subaccount_id !== this.subaccountId) return;
+      if (row.failed_to_fetch) throw new Error('Derive account read failed');
+      const complete =
+        !this.positionsMoved &&
+        row.positions.every((p) =>
+          num(p.amount) === 0
+            ? num(p.mark_value) === 0
+            : p.instrument_type === 'perp' && this.cx.marketById(p.instrument_name) !== undefined,
+        );
       const positions = row.positions.flatMap((p) => {
         const market = this.cx.marketById(p.instrument_name);
         const position = market && mapPosition(p, market);
@@ -223,7 +261,7 @@ export class DeriveAccount {
       };
       applyReferenceFixture(
         this.cx.store,
-        { positions, balance, loaded: { positions: true, balance: true } },
+        { positions, balance, loaded: { positions: true, positionsComplete: complete, balance: true } },
         this.cx.store.markets.map((m) => m.symbol),
       );
       if (!triggers) return;
@@ -246,11 +284,23 @@ export class DeriveAccount {
       }
       this.loaded = true;
     } catch (error) {
+      this.withdrawPositionProof();
       this.cx.reportError(error instanceof Error ? error : new Error('Derive account read failed'));
     } finally {
       this.inflight = false;
       if (this.due && !this.cx.disposed()) void this.snapshot();
     }
+  };
+
+  private withdrawPositionProof() {
+    if (!this.cx.disposed()) applyReferenceFixture(this.cx.store, { loaded: { positionsComplete: false } });
+  }
+
+  /** A trade or balance frame: the stored positions, and a read already in flight, may be older. */
+  onPositionsChanged = () => {
+    this.positionsMoved = true;
+    this.withdrawPositionProof();
+    void this.snapshot();
   };
 
   /** Undefined when the read failed: positions and balance still refresh, orders do not. */
@@ -306,7 +356,7 @@ export class DeriveAccount {
         fee: num(row.trade_fee),
       });
     }
-    void this.snapshot();
+    this.onPositionsChanged();
   };
 
   dispose() {

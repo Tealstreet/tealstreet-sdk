@@ -540,6 +540,37 @@ fn non_direct_subscriptions_bypass_venue_public_requests_but_keep_private_comman
     }
 }
 
+/// A price rule waits on receipts, so its host must hear that none will come (TEAL-750).
+#[test]
+fn an_engine_without_its_own_feed_says_ticker_receipts_are_unsupported() {
+    let refusals = |engine: &mut Engine<Feeds>, symbols: Vec<String>| {
+        engine.drain_actions().for_each(drop);
+        engine.handle(0., Event::Command(Command::SetTickerReceipts { symbols }));
+        engine
+            .drain_actions()
+            .filter(|action| {
+                matches!(action, Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::TICKER_RECEIPTS_UNSUPPORTED)
+            })
+            .count()
+    };
+    let mut engines = vec![];
+    for policy in [PublicFeedPolicy::Disabled, PublicFeedPolicy::Shared] {
+        let mut engine = shared();
+        engine.set_public_feed_policy(policy).unwrap();
+        engines.push(engine);
+    }
+    let mut frame_fed = support::seeded_engine(Feeds::default());
+    frame_fed.set_frame_fed().unwrap();
+    engines.push(frame_fed);
+    for engine in &mut engines {
+        assert_eq!(refusals(engine, vec!["A".into()]), 1);
+        assert_eq!(refusals(engine, vec![]), 0, "stopping needs no feed");
+    }
+    let mut direct = support::seeded_engine(Feeds::default());
+    assert_eq!(refusals(&mut direct, vec!["A".into()]), 0);
+}
+
 #[test]
 fn provider_fields_stay_authoritative_after_venue_polls_and_partial_updates() {
     let mut engine = shared();

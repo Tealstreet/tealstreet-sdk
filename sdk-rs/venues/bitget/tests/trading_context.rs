@@ -440,10 +440,9 @@ fn a_mixed_batch_keeps_accepted_ids_and_fails() {
         r#"{"code":"00000","data":{"successList":[{"orderId":"a"}],"failureList":[{"errorMsg":"balance"}]}}"#,
     );
     let error = failure(&h, 1);
-    assert!(
-        error.message.contains(r#"["a"]"#),
-        "accepted IDs survive the failure: {}",
-        error.message
+    assert_eq!(
+        error.message,
+        "Bitget placed some of these orders but not all: balance"
     );
     // Batch level: an accepted order took effect, so no batch outcome.
     assert_eq!(error.outcome, None);
@@ -453,7 +452,6 @@ fn a_mixed_batch_keeps_accepted_ids_and_fails() {
     assert_eq!(partial.total, Some(2));
     assert_eq!(partial.failed_index, Some(1));
     assert_eq!(error.kind, Some(ErrorKind::Rejected));
-    assert!(error.message.contains("balance"), "{}", error.message);
 }
 
 #[test]

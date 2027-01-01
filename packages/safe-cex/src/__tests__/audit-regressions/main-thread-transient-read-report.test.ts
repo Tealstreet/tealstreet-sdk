@@ -68,8 +68,18 @@ describe('RustEngineExchange command reports', () => {
     return value as unknown as {
       command: (command: { op: string }) => Promise<unknown>;
       reportCommandError: (error: unknown) => void;
+      findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<unknown>;
     };
   };
+
+  // TEAL-797: the lookup settles a send whose answer was lost. Its caller owns that unknown
+  // outcome; a raw "HTTP admission deadline expired" toast beside it read as the order failing.
+  it('leaves a failed client-order-ID lookup to its caller', async () => {
+    const error = timeout('HTTP admission deadline expired');
+    await expect(rust(error).findOrderByClientOrderId('BTC-PERP', '0x01')).rejects.toBe(error);
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+  });
 
   it.each([
     ['fetchCandles', 'timeout', 'notSent'],

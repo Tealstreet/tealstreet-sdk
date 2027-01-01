@@ -44,6 +44,10 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
+Order book sizes are the venue's own order unit, unscaled: plain contracts wherever `Market.contractSize`
+is not 1, coins elsewhere and on Spot (TEAL-1400). The TypeScript frame reader adds `amountBase` (coins) and
+`amountQuote` (quote currency) to every level; an adapter or a screen that multiplies too shows sizes scaled twice. Rule: [`sdk-rs/README.md`](sdk-rs/README.md#order-book-sizes-teal-1400).
+
 Closed join-proof v1 payloads and canonical public identity facts are documented
 in `docs/plans/callers/public-key-admission.md`. The pure crypto helpers do not
 enable Session admission or venue readiness. The separate SDK/WASM device dispatch
@@ -61,10 +65,55 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+A stop-loss or take-profit whose `price` differs from its `triggerPrice` is a stop-limit; the engine
+refuses it `NotSent` unless the venue declares `Venue::places_stop_limits` (TEAL-1178, `sdk-rs/README.md`).
+A `limit` or `market` order with a `triggerPrice` becomes `conditional` where `Venue::trigger_entries`
+says so and is refused `NotSent` elsewhere, by the same rule (TEAL-1194).
+
+A `reduceOnly` or `close` buy on a Spot market (`Market.is_spot`) is refused `NotSent` by the engine,
+for every venue and order kind (`PlaceOrderOpts::position_only_buy`, TEAL-1255): Spot holds no short,
+so it would spend cash. The whole command is refused. A Spot sell with either flag is sent as a plain
+cash sell, so an adapter must accept it and leave the flag off the wire.
+
+An order marked `close` only ever reduces a position (TEAL-1370). On every market that is not Spot the
+engine sets `reduceOnly` on it before any lock, fence or venue sees it, so an adapter reads `reduce_only`
+alone: one-way mode sends the flag, hedge mode names the held side.
+
+An order that can open or grow a position is never sent larger than entered (TEAL-1400): the engine rounds its size
+down to the venue's step, for a placement and an amend's new size, and the lots of a split order add up to exactly the
+order. Orders that only reduce keep their size; on Spot only a stop, take profit or trailing stop that sells is one. An adapter states its step in the order's own unit in
+`Venue::order_minimum` and splits with `num::split_lots`; Bitrue is the one exception. Rule:
+[`sdk-rs/README.md`](sdk-rs/README.md#opening-orders-are-never-larger-than-entered-teal-1400).
+A size that rounds to 0 refuses the whole command `NotSent`, whatever its flags, except a `close` stop where
+`Venue::close_stops_ignore_size` holds. Only a typed 0 on a stop, take
+profit or trailing stop (on MEXC also on a plain `close` order) means the whole position; never send a 0 that came from rounding.
+An order may carry `size` in coins or dollars instead of `amount`, never both, and an edit of it is the command
+`amendOrderSize`. Rule: [`sdk-rs/README.md`](sdk-rs/README.md#orders-sized-in-coins-or-dollars-teal-1400).
+
 The capability `refusesRestingEntryLegs` (TEAL-1181, extension word bit 1) says the venue cannot tie
 a stop-loss or take-profit to a limit that may rest. The engine refuses such an order whole, `NotSent`,
-on that flag alone, so forms and the refusal cannot disagree. Unknown or older records read `false`.
+before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285); without
+`enforcesReduceOnly` an IOC or FOK limit is refused as well, so a form that mirrors the refusal reads
+both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
+
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin, Bitunix) says an
+entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
+There a cancel first gives the filled part its own stop (not on Bitunix, which lists one itself once the entry has ended; one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
+contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
+"cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
+The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's
+own works; other venues refuse it `Unsupported`. Only the holder of the account's Auto SL lease sends it, Auto SL on
+or off: the hosted resident, or the page. It asks the engine `filledPartsDue` (`sdk-rs/engine/src/cover_due.rs`) which
+entries are due and when to ask again, checks its lease right before each send, and sends one at a time.
+Unknown or older records read `false`.
+
+The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a
+stop-loss and a take-profit, and no price or trigger of its own, is placed as one linked pair (OCO). The
+engine refuses that shape `NotSent` for a buy and on every other venue, and never sends it as two orders,
+because on Spot both could fill. `reduceOnly` is accepted on it. Unknown or older records read `false`.
+`linksRestingExits` (bit 4) says that pair may name a resting stop-loss or take-profit in `replacesOrderId`,
+which becomes one side. OKX Spot must cancel it first, and puts it back if the pair is refused. Hosts must check it first: an engine without it would leave the resting order.
 
 The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag bit 31, TEAL-486) says
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
@@ -84,7 +133,8 @@ Hosted `callMethod:done` errors already forward the engine error with roles, so 
 those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
 `PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
-stop to cover the whole position or only that order. Only Bybit linear/inverse acts on it; every other
+stop to cover the whole position or only that order. Bybit linear/inverse acts on it. On a standalone
+Hyperliquid stop, `order` keeps the size as sent instead of covering the whole position. Every other
 venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
 
 `Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
@@ -112,6 +162,13 @@ independent writes.
 
 `builderFeeExempt` is the one engine switch that drops every venue's builder/integrator fee
 and its approval reads (TEAL-571); contract in `sdk-rs/README.md` "Builder-fee exemption".
+
+## RULE — sizes are coins or dollars, never contracts
+
+Every size a person or a script sees or types must be in the coin or in dollars. Contracts must stay inside the
+exchange's own adapter, and no screen, form, script or CLI may multiply by `contractSize`. Several still do. The full
+rule, what an integration must prove before it is finished, and what does not follow it yet:
+[`packages/safe-cex/CLAUDE.md`](packages/safe-cex/CLAUDE.md#rule--sizes-are-coins-or-dollars-never-contracts).
 
 ## Shared artifact census
 

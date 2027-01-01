@@ -3,17 +3,45 @@
 AGT-32 adds an ephemeral consumer check before an SDK import. It does not
 perform a Copybara import or change release certification.
 
-Every SDK pull request starts one `ubuntu-latest` job, cancelled by a newer
-push to that PR. A single blobless, full-history NX checkout resolves master
-and `copybara/sdk-import-ready`; the exact SDK PR head is checked out too, both
+Every SDK pull request starts one set of `ubuntu-latest` jobs, cancelled by a newer
+push to that PR (see Jobs). Each NX job uses `.github/actions/nx-candidate`, the only
+place NX is checked out: a blobless, full-history NX checkout and the exact SDK PR head, both
 with credentials persistence disabled. The SDK's automatic token cannot read private NX, so a
 read-only NX deploy key (`sdk-pr-nx-integration` on tealstreet-next) is
 required as `NX_INTEGRATION_DEPLOY_KEY`: it reads that one repository and
 nothing else, and every account that can push an SDK branch already reads NX.
 Fork PRs and a missing key refuse explicitly before private checkout.
-No production credentials, self-hosted runner, artifact upload or write
-credential are used. The key is present only during admission, checkout and
+No production credentials, self-hosted runner or write credential are used, and
+no job that holds NX uploads an artifact or saves a cache. The key is present only during admission, checkout and
 base selection, which holds it in a step-local file with GitHub's pinned host key.
+
+## Jobs
+
+| Job | Holds NX | Does |
+| --- | --- | --- |
+| NX base | yes | resolves the NX and SDK commits, applies the overlay, runs the reader and runbook tests, selects the test scope and the WASM source |
+| SDK beta WASM (4) | **no** | builds the beta families from public SDK commits |
+| NX typecheck and lint | yes | diagnostic consumers, `typecheck:ci`, `lint:ci` |
+| Enforced-risk web comparison | yes | the crate's web parity families |
+| NX package tests | yes | `test:ci` without the web app, or the whole affected graph |
+| NX web tests (3) | yes | the web app's suite in shards, full scope only |
+| NX web build | yes | the web build on the prepared WASM |
+| NX / SDK PR callers | no | red unless every part above has the result its scope requires |
+
+**One candidate.** Only the base job resolves NX master and the staged import. Every other NX job is pinned to those
+commits, rebuilds the candidate and refuses one whose Git tree differs, so a moving branch cannot split the check.
+
+**Only the web build needs the built WASM**, so nothing else waits for it. NX's own CI typechecks, lints and tests without it.
+
+**What may be shared.** This repository is public, so a job holds NX or shares files, never both; the workflow tests hold
+that line. The WASM jobs have no NX checkout and no key. The base job names the public SDK commits whose `sdk-rs` tree and
+display policy have the same Git object IDs as the candidate's, and the WASM job refuses unless they hash to the
+candidate's input fingerprint. Those files are cached by that fingerprint and passed on as a one-day artifact, and the build
+checks every file's hash. If no public commits match (an NX-side Rust edit), nothing is shared and the build job builds the
+families itself. NX's dependencies are not cached, since the cache would publish its dependency list; NX jobs only read the
+Yarn cache SDK CI saved from the public lockfile.
+
+After a day the shared files are gone, so "Re-run failed jobs" cannot repeat the web build. Push, or re-run all jobs.
 
 ## NX baseline
 
@@ -49,7 +77,7 @@ conflict names each conflicted mirrored path, the NX baseline, the SDK import
 it carries (its `SdkMirror-RevId`), the PR's SDK base and head, and per file
 whether the PR base lacks SDK commits NX already has (merge SDK master), NX
 lacks commits on the PR base (import lag), or NX's copy differs from the SDK
-(an NX-side edit). A final step lists every failed step and its kind, so
+(an NX-side edit). Each job's last step lists its failed steps and their kind, so
 checkout and baseline failures, which print nothing of the gate's own, are
 named as infra. Failures retain nonzero status. Reproducing the pinned command in an authorized NX checkout provides
 the detailed private output.
@@ -67,10 +95,10 @@ unrelated NX changes and handles deletions/modes. Conflicts, unsupported path
 syntax, uncovered paths and symlinks refuse. This is a disposable local tree;
 it is never pushed or labelled as an accepted mirror import.
 
-The job runs the NX unrolled-server reader and Rust release-runbook tests,
+The jobs run the NX unrolled-server reader and Rust release-runbook tests,
 then a frozen NX install, UI dependency builds, Next type generation, full
-`typecheck:ci`, `lint:ci`, `test:ci` and the web build script. Later gates still
-run after earlier gate failures once preparation succeeds; failures stay fatal.
+`typecheck:ci`, `lint:ci`, `test:ci` and the web build script. One failed part does
+not stop the others; failures stay fatal.
 NX root task aliases retain their maintained workspace exclusions.
 
 When candidate WASM inputs match the published pin, the ordinary strict
@@ -79,7 +107,7 @@ built from the candidate tree with pinned tools and required optimization.
 Only this unpublished integration job runs the exact web `build` script body
 after that candidate preparation, without invoking the publication-only
 `prebuild` lifecycle. No pin, production guard, package script or release
-workflow is changed. No candidate output is uploaded or promoted.
+workflow is changed. No candidate output is promoted; only the public WASM build above is uploaded.
 
 The existing `docker-native-server-pr.yml` already builds both production
 Dockerfiles from the SDK root with cache-only output and no push. Its existing
@@ -87,9 +115,11 @@ regressions and this gate's tests retain that coverage rather than duplicating
 two more image builds.
 
 Standard public-repository hosted minutes are free ([GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)).
-The new job has a 120-minute ceiling and executes serially on one runner;
-actual duration is unmeasured. A WASM input change can rebuild all beta
-families, so this is a real compute cost despite zero billed runner minutes.
+In one job this took 55 to 95 minutes, 20 of them building every beta family and 28 running tests. The jobs
+above run up to ten at a time per PR and cost more runner minutes in total, since each NX job installs NX again.
+Most of an install was Yarn 1 taking about 430,000 files off the front of one list. `.github/scripts/fast-yarn.mjs`
+runs the install with a copy of the pinned Yarn that reads the list from the end and links files from its cache. It
+refuses any other Yarn, and a test compares its result with the unedited one.
 The aggregate adds one job with a five-minute ceiling and no checkout/install.
 The two existing image jobs each retain their 30-minute ceiling. No extra
 Vultr runner capacity is consumed.

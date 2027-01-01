@@ -135,6 +135,21 @@ fn a_partial_fill_reports_what_filled_and_rests_nothing() {
         partial_notices(&trace),
         ["Only 0.5 of 2 BTC-PERP was filled by your market sell. The rest was cancelled."]
     );
+    let partial = |trace: &Trace| {
+        let mut events = trace.events.iter();
+        let event = events.find(|event| event.code == "order.partially_filled");
+        event.expect("a partial fill").fields.clone()
+    };
+    assert_eq!(
+        partial(&trace),
+        [
+            ("orderId", "1".into()),
+            ("symbol", "BTC-PERP".into()),
+            ("side", "sell".into()),
+            ("amount", 2.0.into()),
+            ("filled", 0.5.into()),
+        ]
+    );
     assert_eq!(trace.open_orders, 0);
 
     // A bracket's legs stay with the part that filled (live 2026-12-22).
@@ -148,6 +163,7 @@ fn a_partial_fill_reports_what_filled_and_rests_nothing() {
     assert_eq!(trace.wires.len(), 3);
     assert_eq!(trace.done.as_deref(), Some(r#"["1"]"#));
     assert_eq!(partial_notices(&trace).len(), 1);
+    assert_eq!(partial(&trace)[2], ("side", "buy".into()));
 }
 
 #[test]

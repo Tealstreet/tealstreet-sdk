@@ -208,6 +208,7 @@ fn a_malformed_reply_or_an_unmappable_row_fails_the_command() {
     );
     assert_eq!(h.failure(45).outcome, Some(Outcome::NotSent));
     assert_eq!(h.open(), 2.0, "the rejected row's stored copy stands");
+    assert_eq!(h.e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -266,6 +267,11 @@ fn an_owned_row_on_an_unknown_market_fails_and_a_flat_one_does_not() {
     h.read(70);
     h.answer(POSITIONS, &row("2"));
     assert!(h.failure(70).message.contains("could not be mapped"));
+    assert_eq!(
+        h.e.store().positions_complete_except().join(","),
+        "DOGE-USDT"
+    );
+    assert!(!h.e.store().positions_complete());
     let mut h = started();
     h.read(71);
     h.answer(POSITIONS, &row("0"));

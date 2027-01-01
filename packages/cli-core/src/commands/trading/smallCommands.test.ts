@@ -87,7 +87,7 @@ function makeExchange(opts: { positions?: Position[]; balance?: Balance } = {}):
     // and no longer exercises the branches these tests are about.
     name: 'binance',
     store: {
-      markets: [{ symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
+      markets: [{ id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } }],
       tickers: [{ symbol: 'BTCUSDT', last: 50_000 }],
       orders: [],
       positions: opts.positions ?? [],
@@ -669,6 +669,7 @@ function exchangeWithTickers(
   const ex = makeExchange();
   (ex.store as { tickers: typeof tickers }).tickers = tickers;
   (ex.store as { markets: unknown[] }).markets = tickers.map((t) => ({
+    id: t.symbol,
     symbol: t.symbol,
     base: t.symbol.replace(/USDT$/, ''),
     quote: 'USDT',

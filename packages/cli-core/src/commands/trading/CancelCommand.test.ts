@@ -32,11 +32,11 @@ function createMockExchange(
   overrides: Partial<ExchangeLike> = {},
 ): ExchangeLike {
   return {
-    name: 'test-exchange',
+    name: 'binance',
     store: {
       markets: [
-        { symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
-        { symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
+        { id: 'BTCUSDT', symbol: 'BTCUSDT', base: 'BTC', quote: 'USDT', precision: { amount: 0.001, price: 0.01 } },
+        { id: 'ETHUSDT', symbol: 'ETHUSDT', base: 'ETH', quote: 'USDT', precision: { amount: 0.01, price: 0.01 } },
       ],
       tickers: [
         { symbol: 'BTCUSDT', last: 50000 },
@@ -177,7 +177,7 @@ describe('CancelCommand', () => {
     function hyperliquidExchange(orders: Order[] = []): ExchangeLike {
       const exchange = createMockExchange(orders, { name: 'hyperliquid' });
       const store = exchange.store as unknown as { markets: unknown[]; tickers: unknown[] };
-      store.markets.push({ symbol: 'BTC-PERP', base: 'BTC', quote: 'USDC', precision: { amount: 0.001, price: 1 } });
+      store.markets.push({ id: 'BTC-PERP', symbol: 'BTC-PERP', base: 'BTC', quote: 'USDC', precision: { amount: 0.001, price: 1 } });
       store.tickers.push({ symbol: 'BTC-PERP', last: 50000 });
       return exchange;
     }
@@ -232,7 +232,7 @@ describe('CancelCommand', () => {
       ];
       const exchange = createMockExchange(orders, { name: 'hyperliquid' });
       const store = exchange.store as unknown as { markets: unknown[]; tickers: unknown[] };
-      store.markets.push({ symbol: 'BTC-PERP', base: 'BTC', quote: 'USDC', precision: { amount: 0.001, price: 1 } });
+      store.markets.push({ id: 'BTC-PERP', symbol: 'BTC-PERP', base: 'BTC', quote: 'USDC', precision: { amount: 0.001, price: 1 } });
       store.tickers.push({ symbol: 'BTC-PERP', last: 50000 });
 
       const result = await command.execute(createMockContext(['cancel', selector, 'btcusdc'], exchange, 'ETHUSDT'));
@@ -293,7 +293,7 @@ describe('CancelCommand', () => {
         createMockOrder('other-stop', 'SUSDT', OrderSide.Sell, OrderType.StopLoss),
       ], { name: 'blofin' });
       const store = exchange.store as unknown as { markets: unknown[]; tickers: unknown[] };
-      store.markets.push({ symbol: 'SUSDT', base: 'S', quote: 'USDT', precision: { amount: 1, price: 0.0001 } });
+      store.markets.push({ id: 'SUSDT', symbol: 'SUSDT', base: 'S', quote: 'USDT', precision: { amount: 1, price: 0.0001 } });
       store.tickers.push({ symbol: 'SUSDT', last: 1 });
 
       const result = await command.execute(createMockContext(['cancel', ...filter, 'sx9'], exchange));
@@ -476,7 +476,7 @@ describe('CancelCommand', () => {
       const exchange = createMockExchange(orders);
       const store = exchange.store as unknown as { markets: unknown[]; tickers: unknown[] };
       for (const base of ['B', 'S', 'T']) {
-        store.markets.push({ symbol: `${base}USDT`, base, quote: 'USDT', precision: { amount: 1, price: 0.0001 } });
+        store.markets.push({ id: `${base}USDT`, symbol: `${base}USDT`, base, quote: 'USDT', precision: { amount: 1, price: 0.0001 } });
         store.tickers.push({ symbol: `${base}USDT`, last: 1 });
       }
       return exchange;
@@ -1020,5 +1020,22 @@ describe('CancelCommand', () => {
       const cancelled = (exchange.cancelOrders as ReturnType<typeof vi.fn>).mock.calls[0][0] as Order[];
       expect(cancelled.map((o) => o.id)).toEqual(['order-abc-1234']);
     });
+  });
+});
+
+describe('cancel … anyway (TEAL-1267)', () => {
+  const orders = [createMockOrder('1234abcd', 'BTCUSDT', OrderSide.Buy, OrderType.Limit)];
+
+  it('cancels the named order without asking for a stop first', async () => {
+    const exchange = createMockExchange(orders);
+    await new CancelCommand().execute(createMockContext(['cancel', '1234abcd', 'anyway'], exchange));
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith(orders, null, { withoutStop: true });
+  });
+
+  it('never reads "anyway" alone as every order', async () => {
+    const exchange = createMockExchange(orders);
+    await new CancelCommand().execute(createMockContext(['cancel', 'anyway'], exchange));
+    expect(exchange.cancelOrders).not.toHaveBeenCalled();
+    expect(exchange.cancelSymbolOrders).not.toHaveBeenCalled();
   });
 });

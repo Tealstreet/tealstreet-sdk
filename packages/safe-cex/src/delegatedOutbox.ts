@@ -9,6 +9,7 @@ import {
   isDelegatedAction,
   isDelegatedActionResult,
   isDelegatedFullWriteAction,
+  isDelegatedGridAction,
 } from './delegatedActions';
 import { DelegatedActivationError, requireDelegatedAction, requireDelegatedActivation } from './delegatedActivation';
 import { unsupportedAlgoAmendField } from './delegatedAlgoActions';
@@ -148,6 +149,9 @@ export interface OutboxConnection extends OutboxScope {
   capabilities: DelegatedActivationCapabilities & {
     delegatedFullWriteActionsV1?: boolean;
     delegatedFullWriteLedgerV1?: boolean;
+    /** The box's grid ops. Needed on top of the full writes, as is the router's flag below. */
+    delegatedGridV1?: boolean;
+    delegatedGridLedgerV1?: boolean;
   };
   instanceId?: string;
   /**
@@ -167,7 +171,8 @@ export const DELEGATED_RECEIPT_MAX_AGE_MS = 20_000;
 /**
  * A box-ACKed intent is admitted and may wait in the venue's write queue; that wait is not
  * the admission budget. It waits for its outcome this long (the receipt bound + the engine's
- * 120 s command wait + one 20 s venue write attempt), then is unknown (AGT-125). A write
+ * 120 s command wait + one 20 s venue write attempt), then is unknown (AGT-125). That wait
+ * is flat here: it grows only past 32 orders in one command, the most a box admits. A write
  * plan's own span can run longer, so this age never proves the box is done. Pinned by
  * `delegatedOutboxBounds.test.ts` against the Rust sources.
  */
@@ -961,7 +966,10 @@ export class DelegatedOutbox {
       (!action ||
         !isDelegatedFullWriteAction(action) ||
         (connection.capabilities.delegatedFullWriteActionsV1 === true &&
-          connection.capabilities.delegatedFullWriteLedgerV1 === true))
+          connection.capabilities.delegatedFullWriteLedgerV1 === true)) &&
+      (!action ||
+        !isDelegatedGridAction(action) ||
+        (connection.capabilities.delegatedGridV1 === true && connection.capabilities.delegatedGridLedgerV1 === true))
     );
   }
 

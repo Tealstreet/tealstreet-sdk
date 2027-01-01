@@ -771,13 +771,18 @@ impl Venue for WeexFutures {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, _: safe_cex_engine::RequestId, pending: &mut Pending) {
         if let Task::Trade(trade) = &mut pending.task {
             trade.withdraw_release();
         }
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: false,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("WEEX")
     }
@@ -841,6 +846,10 @@ impl Venue for WeexFutures {
         _store: &safe_cex_engine::Store,
     ) -> Option<safe_cex_engine::AuthOutcome> {
         self.account_auth(pending, response)
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
     }
 
     fn guard_order_mutations(&self) -> bool {

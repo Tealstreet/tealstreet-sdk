@@ -320,7 +320,8 @@ fn an_already_gone_entry_is_read_back_and_decided_the_same_way() {
     let back = h.expect_read();
     h.reply(back, &entry_row("FILLED", "1"));
     h.no_order_calls();
-    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+    let message = h.failure(2);
+    assert!(message.contains("already filled"), "{message}");
 }
 
 #[test]
@@ -1151,6 +1152,10 @@ fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
         h.cancel(&["100"]);
         let cancel = h.take(Method::Delete);
         h.reply(cancel, &body);
+        if body == UNKNOWN_ORDER {
+            let read = h.expect_read();
+            h.reply(read, &row("100", "", "LIMIT", "BUY", "CANCELED", "0"));
+        }
         assert!(h.result(2).is_ok(), "{body}: {:?}", h.result(2));
     }
 }

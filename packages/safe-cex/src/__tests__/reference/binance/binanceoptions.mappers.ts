@@ -16,6 +16,7 @@ import { OrderSide, OrderStatus, OrderTimeInForce, OrderType, PositionSide } fro
 import { inverseObj } from '../../../utils/inverseObj';
 import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust } from '../../../utils/safe-math';
+import { orderSize } from '../orderSizes';
 import { TIME_IN_FORCE } from './binanceoptions.types';
 
 /**
@@ -342,7 +343,7 @@ export const formatBinanceOptionOrder = (opts: PlaceOrderOpts, market: Market, c
     symbol: opts.symbol,
     side: opts.side === OrderSide.Sell ? 'SELL' : 'BUY',
     type: 'LIMIT',
-    quantity: `${adjust(opts.amount, market.precision.amount)}`,
+    quantity: `${orderSize(opts, market.precision.amount)}`,
     price: `${adjust(opts.price!, market.precision.price)}`,
     timeInForce: postOnly ? 'GTC' : inverseObj(TIME_IN_FORCE)[opts.timeInForce ?? OrderTimeInForce.GoodTillCancel],
     postOnly: postOnly ? true : undefined,

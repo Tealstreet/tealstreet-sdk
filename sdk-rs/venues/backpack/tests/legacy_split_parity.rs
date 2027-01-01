@@ -349,7 +349,7 @@ fn definite_not_sent_child_refusal_still_allows_sl() -> Result {
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: backpack | sdk-rs/venues/backpack/src/trading.rs:522 pair-batching-and-serial-rows
 #[test]
 fn legacy_rounds_without_rechecking_wire_quantity_bounds() -> Result {
-    for (min, raw, wire) in [(0.1, 0.95, "1.0"), (0.14, 0.14, "0.1")] {
+    for (min, raw, wire) in [(0.1, 0.95, "0.9"), (0.1, 0.14, "0.1")] {
         let (mut engine, _) = ready();
         let mut transport = vec![];
         engine.store_mut().update_markets(|market| {
@@ -493,9 +493,11 @@ fn legacy_cancel_failure_halts_without_inventing_ids() -> Result {
 
 // Legacy TS: packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts:1104-1135.
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: backpack | amendment changed-fill/fresh-reference gates
+// PARITY-EXCEPTION: TEAL-1160; TS places the whole total again (:1105-1131), buying the filled
+// part twice. The replacement is the new total less the 3 the cancel's reply reports filled.
 #[test]
-fn legacy_amend_preserves_requested_total_after_cancel_fills() -> Result {
-    for (amount, expected) in [(None, "5.00"), (Some(4.), "4.00"), (Some(1.), "1.00")] {
+fn an_amend_replaces_only_what_the_cancel_leaves_of_the_total() -> Result {
+    for (amount, expected) in [(None, "2.00"), (Some(4.), "1.00"), (Some(8.), "5.00")] {
         let old = ORDER.replace("\"executedQuantity\":\"0\"", "\"executedQuantity\":\"2\"");
         let (mut engine, _) = ready_orders(&format!("[{old}]"));
         let mut transport = vec![];
@@ -596,7 +598,7 @@ fn legacy_bracket_sends_each_rounded_quantity_without_a_wire_bound_gate() -> Res
             } else {
                 "triggerQuantity"
             }],
-            "1.0"
+            "0.9"
         );
         reply(&mut engine, &request, 200, &json!({"id":id}).to_string());
     }

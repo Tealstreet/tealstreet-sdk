@@ -401,31 +401,32 @@ fn latency(h: &Harness) -> f64 {
     f64::from_le_bytes(status[8..16].try_into().unwrap())
 }
 
-/// `frame` without the ORDERS_STALE bit of its STATUS.
-fn but_stale_orders(mut frame: Vec<u8>) -> Vec<u8> {
+/// `frame` without the ORDERS_STALE and POSITIONS_STALE bits of its STATUS.
+fn but_stale_lists(mut frame: Vec<u8>) -> Vec<u8> {
     use safe_cex_engine::wire::{loaded_flag, section, sections};
     let at = sections(&frame)
         .find(|(section, _)| *section == section::STATUS)
         .map(|(_, status)| status.as_ptr() as usize - frame.as_ptr() as usize)
         .unwrap();
     let loaded = u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
-    frame[at..at + 4].copy_from_slice(&(loaded & !loaded_flag::ORDERS_STALE).to_le_bytes());
+    let stale = loaded_flag::ORDERS_STALE | loaded_flag::POSITIONS_STALE;
+    frame[at..at + 4].copy_from_slice(&(loaded & !stale).to_le_bytes());
     frame
 }
 
 fn full_denied_ingress(h: &mut Harness, socket: SocketId, now: f64, text: &str) {
     let before = store_frame(h);
-    let was_stale = h.engine.store().loaded().orders_stale;
+    let was = h.engine.store().loaded();
     let timers: Vec<_> = h.timers.iter().map(|(id, _)| *id).collect();
     let reads: Vec<_> = h.http.iter().map(|r| r.id).collect();
     h.engine.handle(now, Event::WsMessage { socket, text });
     h.engine.prepare_dispatch(now);
     let actions: Vec<_> = h.engine.drain_actions().collect();
-    // Denied ingress may retire its socket, and losing the private one marks loaded orders stale
-    // (TEAL-933, #4447). Nothing else of the Store may move.
+    // Denied ingress may retire its socket, and losing the private one marks loaded lists stale
+    // (TEAL-933, TEAL-1099). Nothing else of the Store may move.
     assert_eq!(
-        but_stale_orders(store_frame(h)),
-        but_stale_orders(before),
+        but_stale_lists(store_frame(h)),
+        but_stale_lists(before),
         "complete public/private Store unchanged"
     );
     let loaded = h.engine.store().loaded();
@@ -438,7 +439,11 @@ fn full_denied_ingress(h: &mut Harness, socket: SocketId, now: f64, text: &str) 
             .any(|action| matches!(action, Action::WsClose { .. }));
     assert_eq!(
         loaded.orders_stale,
-        was_stale || lost_private && loaded.orders
+        was.orders_stale || lost_private && loaded.orders
+    );
+    assert_eq!(
+        loaded.positions_stale,
+        was.positions_stale || lost_private && loaded.positions
     );
     for action in actions {
         match action {

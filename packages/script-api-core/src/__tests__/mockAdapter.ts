@@ -219,6 +219,7 @@ export const createMockAdapter = (seed: MockSeed): MockAdapter => {
     },
     updateOrder: (orderId, patch, account) => {
       logs.writes.push({ kind: 'updateOrder', orderId, patch, account });
+      return {};
     },
     amendEntryStop: (entryOrderId, stopPrice, account) => {
       logs.writes.push({ kind: 'amendEntryStop', entryOrderId, stopPrice, account });

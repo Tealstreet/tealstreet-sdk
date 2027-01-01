@@ -1,5 +1,34 @@
 # Bitunix futures
 
+## A later fill waits for its trade (TEAL-1453)
+
+The order stream states only an order's filled total and its average, and Bitunix cuts that average off at the
+market's price step (all 12 orders with fills at several prices that were compared with their fills, 2026-12-31).
+So the average is within a step of an order's first fill, which is announced at once, but says nothing reliable
+about a later one: the error grows with the order's size over the fill's. `src/settle.rs` holds later fills back
+and looks up their trades with [`get_history_trades`](https://www.bitunix.com/api-docs/futures/trade/get_history_trades.html).
+
+- One look-up answers for every fill that waits: by `orderId` for one order, else from the oldest order's
+  creation on. It goes out half a second after a fill, never two at once and never within 2 s of the last one.
+  Its pages are a quarter of a second apart (Bitunix allows 10 requests a second).
+- An order's trades are announced once they add up to exactly the last total the stream stated, each once with
+  its own ID and price. Until then none is: an earlier trade may be missing from the list, and a later one must
+  not take its place. The IDs announced are remembered per order.
+- 30 s after a fill, at the next answer, its order's listed trades are announced anyway, and only what they lack goes
+  without a price ("not known"); after 15 minutes if Bitunix can't be asked. No average or order price ever stands
+  in for it, and a trade listed after that is not announced again.
+- The order's own row shows the new total at once. Only the fill event waits.
+
+What the live API does (2026-12-31, 2,572 trades of one account, read and with one small order):
+
+- A trade is listed within 0.2 s of its order's answer. Quantities are in coins, as in the stream.
+- `ctime` is cut to whole seconds, so a trade can read older than its order. Trade IDs are random. **The list has
+  no fixed order within a second:** the same three trades came back in another order with and without `orderId`.
+  So trades of one second are taken in the order an order works through the book: a buy's prices only rise, a
+  sell's only fall, and what then rests fills at its limit (all 23 resting orders in parts had one price).
+- An order that takes several prices at once is one stream event with the whole total, so it is a first fill.
+  Later fills are mostly those of a resting order.
+
 ## Position TP/SL acknowledgements (TEAL-808)
 
 The full-position place and modify endpoints can accept a write with code zero
@@ -9,6 +38,13 @@ timeout. A unique match must prove the full-position identity, closing side
 and exact submitted triggers. The [pending TP/SL list](https://www.bitunix.com/api-docs/futures/tp_sl/get_pending_tp_sl_order.html)
 does not document a type or side. A typeless row therefore needs a fresh
 private `POSITION_TPSL` update for the same ID with matching side and triggers.
+When a position holds only a stop on the mark price, that push leaves out
+`slStopType` (captured live 2026-12-24, long and short, hedge and one-way,
+TEAL-1144). A stop on the last price, a take profit and a two-leg order all state
+theirs. So a lone stop's missing field reads as the mark price and nothing else:
+the push must still match the price, and the list row must state the mark price
+itself. A push that names another type, or leaves it out for a stop sent on the
+last price, is a mismatch.
 A row already matching before the write or overlapping writes on the same
 position cannot prove a change. An amend also
 requires the same trusted native ID as the original stop. A successful read
@@ -80,15 +116,22 @@ a lost read does at once. Any other receipt stays Unknown without a read. The re
 never resend the cancel. Ordinary order history never lists TP/SL IDs, so it cannot
 serve as this proof.
 
-A `20007` (order not found) answer to a cancel that places nothing afterwards also
-counts as cancelled (TEAL-1147), without a history read. It must be the whole reply,
+A `20007` (order not found) answer to a cancel that places nothing afterwards means the
+order ended (TEAL-1147), but not how: it covers a fill too. It must be the whole reply,
 under a 2xx status, to a cancel of one native order, or that order's only failure row.
-It does not say how the order ended, so listed rows keep their status until the order
-read that follows. Before a placement, and as the whole reply for
+A plain cancel then ends as the order's own row says (TEAL-1262, `src/gone_order.rs`):
+`get_order_detail`, or TP/SL history for a TP/SL order, where only a cancelled status proves
+anything. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
+Listed rows keep their status until the order read that follows. Before a placement, and as the whole reply for
 several orders, `20007` stays refused.
 
 An entry that just filled can show its attached legs as cancelled until the next read:
-Bitunix has moved them onto the position, but the cancel only knows the entry is gone.
+Bitunix has moved them onto the position, but the cancel only knows the entry is gone. A leg
+named in such a cancel ends Unknown, since it may now rest on the position. It counts as cancelled only
+when the entry's row says cancelled with a `tradeQty` of zero.
+
+Bitunix also answers _success_ to cancelling an order that had filled (live, 2026-12-24). That reply
+is not covered here: a plain cancel still reports it as cancelled.
 
 ## Cancelling one leg of a TP/SL (TEAL-1104)
 
@@ -135,8 +178,8 @@ second time. Asked for alone, a kept leg is still refused, as above.
 
 An accepted cancel ends every covered row and copy, including rows a private CREATE
 restored before the reply; a Closed row and its fill stay. A `20007` (order
-not found) ends every covered copy. When nothing is placed afterwards it also counts as
-cancelled, as it does for a listed row. It must be that target's only failure row in a
+not found) ends every covered copy. When nothing is placed afterwards the cancel
+ends as the order's own row says, as it does for a listed row. It must be that target's only failure row in a
 well-formed reply, or the whole reply to a cancel of one native order; rows it covers are
 left to the next order read, as listed rows are. A malformed reply, or one that also accepts
 or fails the same target, proves nothing about it, nor does one with a failure row that
@@ -156,4 +199,22 @@ and [`get_pending_tp_sl_order`](https://www.bitunix.com/api-docs/futures/tp_sl/g
 return at most 100 rows and page only by `skip`. The TP/SL list has no cursor, total or stated
 order, so nothing shows that it held still between two pages, and one symbol can hold more than
 100 orders. Such an account would never get a cover, and an uncertain-order hold would then last
-until a reload. Both lists default to 10 rows, and the account polls send no `limit`.
+until a reload. Both lists default to 10 rows, and the account polls send no `limit`; only `CoverFilledPart` asks for 100.
+
+## A stop for the filled part (TEAL-1292)
+
+An entry's attached stop is listed only once the entry has ended (live 2026-12-24), so the filled part of a resting one
+has none. `CoverFilledPart { id }` reads positions, orders and TP/SL, then places one sized TP/SL with the attached
+stop's price, trigger source and execution price, for what no stop at least as near covers yet. It is confirmed from the
+pending list, asked ten times at most, 500 ms apart. When it is due and who sends it is the same as in the Hyperliquid
+README, "While the entry still rests".
+
+- **Not tested live:** 20 small orders on 2026-12-31 filled whole or not at all, never in part.
+- The rules for a stop that was refused, lost or cancelled, and for one too many, are the shared ones (Hyperliquid README, same
+  section). A stop of ours that is gone is looked up in the TP/SL history, at most once a minute per entry.
+- Once the entry has ended, whole or cancelled in part, and its own stop is listed for the filled size, ours is cancelled.
+- These reads ask both lists for 100 rows, the most Bitunix gives. A full page proves nothing about what it leaves out: an
+  entry missing from it has not ended, and a lost stop missing from it may still be open.
+- **Known limit:** Bitunix takes no client ID on a TP/SL order, so ours are known by order ID and only while this client
+  runs. After a reload, or when the answer naming one was lost, a listed one still counts as cover, but one the trader
+  cancelled can be placed again, and one whose entry ended meanwhile stays beside Bitunix's own. Both only reduce the position.

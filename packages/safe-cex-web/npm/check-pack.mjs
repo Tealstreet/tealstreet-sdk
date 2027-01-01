@@ -18,7 +18,8 @@ const FORBIDDEN = [
 ];
 const INTERNAL_IMPORT = /(from|import|require)\s*\(?\s*["']@tealstreet\//;
 
-export function checkPack(tarball, venues) {
+/** `release` is the version of a tarball meant for npm; any other must be one npm refuses. */
+export function checkPack(tarball, venues, release) {
   const files = tar(['-tzf', tarball], 'utf8').trim().split('\n').map((name) => name.replace(/^package\//, '')).sort();
   const expected = new Set([
     ...['LICENSE', 'README.md', 'THIRD_PARTY_LICENSES.md', 'index.d.ts', 'index.js', 'package.json'],
@@ -49,7 +50,10 @@ export function checkPack(tarball, venues) {
   }
   const manifest = JSON.parse(tar(['-xzOf', tarball, 'package/package.json'], 'utf8'));
   // npm refuses to publish a private package, and never lets a version be reused.
-  if (manifest.private !== true) problems.push('package.json is not private');
+  if (!release && manifest.private !== true) problems.push('package.json is not private');
+  if (release && manifest.private !== undefined) problems.push('package.json is private');
+  if (release && manifest.version !== release) problems.push(`package.json is ${manifest.version}, not ${release}`);
+  if (manifest.license !== 'MIT') problems.push('package.json is not MIT');
   for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies', 'scripts'])
     if (manifest[field]) problems.push(`package.json has ${field}`);
   if (problems.length) throw new Error(`The package cannot ship:\n${problems.map((line) => `- ${line}`).join('\n')}`);

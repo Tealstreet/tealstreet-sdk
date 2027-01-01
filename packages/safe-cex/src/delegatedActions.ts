@@ -16,7 +16,12 @@ export type DelegatedAction =
   | { kind: 'cancelAll'; symbols?: string[] }
   | { kind: 'nuke' }
   | { kind: 'place'; orders: DelegatedOrderParams[] }
-  | { kind: 'cancelOrders'; orders: { id: string; symbol: string; type?: DelegatedOrderParams['type'] }[] }
+  | {
+      kind: 'cancelOrders';
+      orders: { id: string; symbol: string; type?: DelegatedOrderParams['type'] }[];
+      /** The trader's own "cancel anyway" after a held cancel (TEAL-1267). */
+      withoutStop?: true;
+    }
   | { kind: 'cancelSymbol'; symbol: string }
   | { kind: 'setLeverage'; symbol: string; leverage: number; side?: 'long' | 'short' }
   | { kind: 'setAllLeverage'; leverage: number }
@@ -39,6 +44,9 @@ export const isDelegatedFullWriteAction = (action: DelegatedAction): boolean =>
   (action.kind === 'cancel' && action.order.type !== undefined) ||
   (action.kind === 'cancelAll' && action.symbols !== undefined) ||
   (action.kind === 'amend' && action.update.amount === 0);
+/** Typed grid ops, which the box and the router attest on top of the full writes. */
+export const isDelegatedGridAction = (action: DelegatedAction): boolean =>
+  action.kind === 'algo' && action.op.startsWith('grid:');
 export type DelegatedActionOutcome =
   | { outcome: 'applied'; result: DelegatedActionResult; error: null }
   | { outcome: 'unsupported'; result: null; error: { message: string; outcome: 'unsupported' } }
@@ -76,7 +84,8 @@ export function isDelegatedAction(value: unknown): value is DelegatedAction {
       return keys(value, ['kind', 'order']) && isDelegatedOrderParams(value.order, true);
     case 'cancelOrders':
       return (
-        keys(value, ['kind', 'orders']) &&
+        keys(value, ['kind', 'orders', 'withoutStop']) &&
+        (!('withoutStop' in value) || value.withoutStop === true) &&
         Array.isArray(value.orders) &&
         value.orders.length > 0 &&
         value.orders.length <= 32 &&

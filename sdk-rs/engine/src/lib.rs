@@ -3,12 +3,17 @@ pub mod backoff;
 pub mod book;
 pub mod book_output;
 pub mod bracket_link;
+#[cfg(feature = "cancel-split")]
+pub mod cancel_split;
 pub mod candle_output;
 pub mod capabilities;
 pub mod classify;
 pub mod client_order_id;
 pub mod command;
 mod control_frame;
+pub mod cover;
+#[cfg(feature = "command-cover-filled-part")]
+mod cover_due;
 pub mod coverage;
 pub mod credential_selection;
 pub mod credentials;
@@ -23,11 +28,15 @@ pub mod execution_group;
 mod execution_rows;
 pub mod fence;
 pub mod fresh_positions;
+#[cfg(feature = "gone-orders")]
+pub mod gone_order;
+mod held_openings;
 pub mod history;
 pub mod history_output;
 mod id_map;
 pub(crate) use id_map::IdMap;
 mod balance_output;
+pub mod builder_fee;
 mod fill_output;
 pub mod json;
 pub mod log;
@@ -46,7 +55,10 @@ pub mod option_listing;
 mod order_locks;
 pub mod order_minimum;
 mod order_output;
+mod order_pace;
 pub mod order_read_cover;
+pub mod order_size;
+pub mod order_worth;
 pub mod paging;
 mod placement_acks;
 mod position_output;
@@ -122,6 +134,7 @@ pub use error::{
 };
 pub use log::{Health, Level, LogEvent, Redacted, Value};
 pub use model::{OrderIdentityKind, OrderIdentityReceipt};
+pub use order_pace::{MAX_PLANNED_ORDERS, OrderLimit, OrderTurn, stopped_early, too_many_orders};
 pub use store::{OrderSnapshotToken, Store};
 
 pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate};

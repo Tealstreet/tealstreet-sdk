@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { CommandTimeoutError, EngineHost, commandTimeoutEvidenceFromError, commandTimeoutEvidenceOf } from './host.mjs';
+import { CommandTimeoutError, DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, commandWaitMs, commandTimeoutEvidenceFromError, commandTimeoutEvidenceOf } from './host.mjs';
 
 // What a timed command reached when the host's caller deadline fired (TEALSTREET-NEXT-ES4).
 // The evidence is diagnostic only: the outcome stays exactly what it was. Managed requests
@@ -334,4 +335,36 @@ test('a group member whose dispatch throws after handoff still counts as an owne
   const error = await timedOut(r, { op: 'placeOrders', orders: [] }, stages());
   assert.equal(error.timeoutEvidence.ownedSent, true);
   r.host.dispose();
+});
+
+test('a placement waits longer for each order past the 32 its default covers (TEAL-1219)', async () => {
+  const seen = [];
+  const r = rig();
+  const run = r.engine.command;
+  r.engine.command = (json) => { seen.push(JSON.parse(json).timeoutMs); return run(json); };
+  const orders = (length) => Array.from({ length }, () => ({ symbol: 'BTCUSDT' }));
+  const ladder = r.host.command({ op: 'placeOrders', orders: orders(341) }).catch((error) => error);
+  const small = r.host.command({ op: 'placeOrders', orders: orders(32) }).catch((error) => error);
+  const exact = r.host.command({ op: 'placeOrders', orders: orders(341) }, { timeoutMs: 500 }).catch((error) => error);
+  // The engine is told the same wait the host's own timer uses.
+  assert.deepEqual(seen, [1000 + 309 * 2000, 1000, 500]);
+  r.advance(500);
+  assert.equal((await exact).timeoutMs, 500);
+  r.advance(500);
+  assert.equal((await small).timeoutMs, 1000);
+  r.advance(308 * 2000);
+  assert.equal(await Promise.race([ladder, tick().then(() => 'waiting')]), 'waiting');
+  r.advance(2000);
+  assert.equal((await ladder).timeoutMs, 619_000);
+});
+
+test('the engine and the host size a placement\'s default wait by one rule', () => {
+  const engine = readFileSync(new URL('../../../engine/src/request_context_entry.rs', import.meta.url), 'utf8');
+  const constant = (name) => Number(new RegExp(`pub const ${name}: u32 = ([\\d_]+);`).exec(engine)[1].replaceAll('_', ''));
+  const base = constant('DEFAULT_COMMAND_WAIT_MS');
+  const covered = constant('COMMAND_WAIT_ORDERS');
+  assert.equal(base, DEFAULT_COMMAND_TIMEOUT_MS);
+  assert.equal(commandWaitMs(base, covered), base);
+  assert.equal(commandWaitMs(base, covered + 1), base + constant('COMMAND_WAIT_PER_ORDER_MS'));
+  assert.equal(commandWaitMs(2_147_483_647, 1000), constant('MAX_COMMAND_WAIT_MS'));
 });

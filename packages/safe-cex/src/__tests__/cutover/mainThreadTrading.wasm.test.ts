@@ -1,6 +1,7 @@
 // Rule 5: pin the calmer message; refusal, dispatch and ownership assertions stay intact.
 // @vitest-environment node
 import type { Transport } from '@tealstreet/safe-cex-wasm/host';
+import type { PlaceOrderOpts, SizedOrderOpts } from '../../types';
 import type { AppSettingsWorkerType } from '../../webworker/AppSettingsWorkerType';
 import type { ExchangeMetadataWorkerType } from '../../webworker/ExchangeMetadataWorkerType';
 
@@ -8,8 +9,10 @@ import { webcrypto } from 'node:crypto';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { HttpPreparationError } from '@tealstreet/safe-cex-wasm/host';
 import { loadNodeEngine } from '../../exchanges/rust/loadNodeEngine';
 import { RustEngineExchange, setRustEngineTransport, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
+import { sentSizesOf } from '../../sentSizes';
 import { FrameStore } from '../../store/frameStore';
 import { OrderSide, OrderType } from '../../types';
 import { virtualClock } from '../../utils/virtualClock';
@@ -93,7 +96,11 @@ const RESPONSES: Record<string, string> = {
 };
 
 /** Canned Binance USD-M venue; records every request the worker's engine sends. */
-const venue = (positionRead?: (closes: number) => { status: number; body: string }, streamDelayed = false) => {
+const venue = (
+  positionRead?: (closes: number) => { status: number; body: string },
+  streamDelayed = false,
+  batchAnswer?: string,
+) => {
   const requests: string[] = [];
   let closes = 0;
   // A market close flattens the account: Nuke reads flat back from the stream before it reports.
@@ -142,7 +149,9 @@ const venue = (positionRead?: (closes: number) => { status: number; body: string
                 origQty: parsed.searchParams.get('quantity'),
                 executedQty: '0',
               })
-            : RESPONSES[name];
+            : name === 'batchOrders'
+              ? batchAnswer
+              : RESPONSES[name];
       return { status: body ? 200 : 404, headers: '', body: new TextEncoder().encode(body ?? '{}') };
     },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -186,11 +195,16 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
   });
 
   // The web posts full `store` payloads today; `acceptsFrames` is the opt-in frame mode.
-  const start = async (frames: boolean, positionRead?: Parameters<typeof venue>[0], streamDelayed = false) => {
+  const start = async (
+    frames: boolean,
+    positionRead?: Parameters<typeof venue>[0],
+    streamDelayed = false,
+    batchAnswer?: string,
+  ) => {
     // SDK setup supplies a minimal window in Node; the engine generates Binance
     // client order IDs from the first crypto source it finds there.
     Object.defineProperty(window, 'crypto', { configurable: true, value: webcrypto });
-    const tape = venue(positionRead, streamDelayed);
+    const tape = venue(positionRead, streamDelayed, batchAnswer);
     const loader = vi.fn(loadNodeEngine);
     setWasmEngineLoader(loader);
     setRustEngineTransport(() => tape.transport);
@@ -274,6 +288,35 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
       expect(nuke.some((write) => write.startsWith('DELETE') && write.includes('BTCUSDT'))).toBe(true);
     },
   );
+
+  // TEAL-1400: the engine tells every size as the batch starts, so what an error says depends on what became of it.
+  const refused = '{"code":-2019,"msg":"Margin is insufficient."}';
+  it.each([
+    ['the first order is sent and the second is not', '{"orderId":4242,"status":"NEW"}', ['placed', 'notSent'], [0, 1]],
+    ['no order is sent', refused, ['notSent', 'notSent'], []],
+  ])('sizes on the error of a batch in coins: %s', async (_case, first, statuses, places) => {
+    const { tape } = await start(true, undefined, false, `[${first},${refused}]`);
+    const order = (value: number): SizedOrderOpts => ({
+      symbol: 'BTCUSDT',
+      type: OrderType.Limit,
+      side: OrderSide.Buy,
+      price: 90,
+      size: { unit: 'base', value },
+    });
+
+    const error = await main!.placeOrders([order(0.1234), order(0.2345)] as unknown as PlaceOrderOpts[]).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+
+    expect(tape.writes()).toHaveLength(1);
+    expect((error as { elements?: { status: string }[] }).elements?.map((element) => element.status)).toEqual(statuses);
+    const sizes = [
+      { index: 0, symbol: 'BTCUSDT', unit: 'base', entered: 0.1234, sent: 0.123 },
+      { index: 1, symbol: 'BTCUSDT', unit: 'base', entered: 0.2345, sent: 0.234 },
+    ];
+    expect(sentSizesOf(error)).toEqual(sizes.filter(({ index }) => places.includes(index)));
+  });
 
   const closesIn = (writes: string[]) => writes.filter((write) => write.includes('type=MARKET'));
 
@@ -363,6 +406,37 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
     expect(tape.writes()).toEqual([]);
   });
 
+  // TEAL-823: the proxy edge refuses our login before it forwards, so the order never left us.
+  it('reports an order our own proxy refused as not sent, sends it once and leaves the symbol free', async () => {
+    const { tape } = await start(true);
+    const answer = tape.transport.request;
+    const send = vi.spyOn(tape.transport, 'request').mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw Object.assign(new Error('Tealstreet proxy refused our proxy authorization'), {
+        code: 'PROXY_AUTHORIZATION_REFUSED',
+      });
+    });
+    const orders = () => send.mock.calls.filter(([request]) => request.method === 'POST');
+    const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 0.01, price: 91 };
+    await expect(main!.placeOrder(order)).rejects.toMatchObject({
+      outcome: 'notSent',
+      causeCode: 'PROXY_AUTHORIZATION',
+    });
+    expect(orders()).toHaveLength(1);
+
+    send.mockImplementation(answer);
+    await expect(main!.placeOrder(order)).resolves.toEqual(['4242']);
+
+    // Control: a loss that proves nothing stays unknown and is not resent either.
+    send.mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw new Error('connection lost');
+    });
+    const before = orders().length;
+    await expect(main!.placeOrder(order)).rejects.toMatchObject({ outcome: 'unknown' });
+    expect(orders()).toHaveLength(before + 1);
+  });
+
   it('times out an unanswered placement as an unknown outcome carrying the caller ID', async () => {
     main = new RustEngineExchange(
       'binance',
@@ -386,6 +460,21 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
       outcome: 'unknown',
       clientOrderIds: ['lost-01'],
     });
+  });
+
+  // TEALSTREET-NEXT-EJZ: naming the lost answer a timeout proves nothing about the order.
+  it('keeps a sent order whose transport deadline expired unknown, and sends it once', async () => {
+    const { tape } = await start(true);
+    const answer = tape.transport.request;
+    const send = vi.spyOn(tape.transport, 'request').mockImplementation(async (request) => {
+      if (request.method !== 'POST') return answer(request);
+      throw new HttpPreparationError('timedOut');
+    });
+    const failure = await main!
+      .placeOrder({ symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 0.01, price: 91 })
+      .catch((error: unknown) => error);
+    expect(failure).toMatchObject({ outcome: 'unknown' });
+    expect(send.mock.calls.filter(([request]) => request.method === 'POST')).toHaveLength(1);
   });
 
   it('keeps an unstarted instance without a worker bridge local, sending nothing', async () => {

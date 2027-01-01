@@ -35,4 +35,7 @@ pub const UTA_CANCEL_SYMBOL: &str = "/api/v3/trade/cancel-symbol-order";
 pub const UTA_CANCEL_STRATEGY: &str = "/api/v3/trade/cancel-strategy-order";
 pub const UTA_SET_LEVERAGE: &str = "/api/v3/account/set-leverage";
 pub const UTA_SET_MODE: &str = "/api/v3/account/set-hold-mode";
+pub const UTA_ORDER_INFO: &str = "/api/v3/trade/order-info";
+pub const UTA_STRATEGY_HISTORY: &str = "/api/v3/trade/history-strategy-orders";
+pub const PLAN_HISTORY: &str = "/api/v2/mix/order/orders-plan-history";
 pub const ORDER_DETAIL: &str = "/api/v2/mix/order/detail";

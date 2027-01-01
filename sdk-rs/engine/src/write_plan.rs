@@ -118,6 +118,12 @@ pub struct WritePlan {
     journal: Vec<ElementOutcome>,
 }
 
+impl From<Vec<ElementOutcome>> for WritePlan {
+    fn from(journal: Vec<ElementOutcome>) -> Self {
+        Self { journal }
+    }
+}
+
 impl WritePlan {
     /// Describe logical elements without validating or retaining wire payloads.
     pub fn new(elements: Vec<Element>) -> Self {
@@ -130,6 +136,14 @@ impl WritePlan {
                 })
                 .collect(),
         }
+    }
+
+    /// One more logical element, planned after the first writes were answered.
+    pub fn push(&mut self, element: Element) {
+        self.journal.push(ElementOutcome {
+            element,
+            result: ElementResult::NotSent { error: None },
+        });
     }
 
     /// Record exactly the supplied fact, including after an earlier refusal.

@@ -34,6 +34,14 @@ export interface DeriveInstrument {
   base_fee: DeriveDecimal;
   base_asset_address: string;
   base_asset_sub_id: string;
+  risk_universe_id?: number;
+  option_details?: {
+    index: string;
+    expiry: number;
+    strike: DeriveDecimal;
+    option_type: string;
+    settlement_price?: DeriveDecimal;
+  } | null;
   perp_details?: {
     srm_perp_margin_requirements?: { im_perp_req?: DeriveDecimal; max_leverage?: DeriveDecimal } | null;
   } | null;
@@ -47,6 +55,9 @@ export interface DeriveInstrumentPage {
 export interface DeriveSlimTicker {
   t?: number;
   a?: DeriveDecimal;
+  A?: DeriveDecimal;
+  B?: DeriveDecimal;
+  option_pricing?: Partial<Record<'i' | 'bi' | 'ai' | 'f' | 'd' | 'g' | 't' | 'v' | 'r', DeriveDecimal>> | null;
   b?: DeriveDecimal;
   M?: DeriveDecimal;
   I?: DeriveDecimal;

@@ -39,6 +39,7 @@ pub struct ExchangeMetadataOptions<'a> {
     pub is_unified: bool,
     pub bitget_account_mode: Option<&'a str>,
     pub tpsl_order_path: Option<&'a str>,
+    pub symbol: Option<&'a str>,
 }
 
 pub fn get_exchange_metadata(exchange: &str, is_unified: bool) -> Result<ExchangeMetadata, String> {
@@ -63,6 +64,19 @@ pub fn get_exchange_metadata_with_options(
         .get(exchange)
         .cloned()
         .ok_or_else(|| format!("Unknown exchange metadata: {exchange}"))?;
+    // Coinbase's USDC perpetuals take a trigger source; its US futures and spot refuse one.
+    if exchange == "coinbase"
+        && options.symbol.is_some_and(|symbol| {
+            symbol.ends_with("_USDC-PERPETUAL") || symbol.ends_with("-PERP-INTX")
+        })
+    {
+        metadata.supported_tpsl_trigger_types = vec![
+            OrderStopTriggerType::LastPrice,
+            OrderStopTriggerType::MarkPrice,
+        ];
+        metadata.default_tp_trigger_type = Some(OrderStopTriggerType::LastPrice);
+        metadata.default_sl_trigger_type = Some(OrderStopTriggerType::LastPrice);
+    }
     if matches!(exchange, "bitget" | "bitgetusdc" | "bitgetinverse") {
         // The inverse engine has no UTA route, including position protection.
         if exchange == "bitgetinverse" && options.bitget_account_mode == Some("uta") {

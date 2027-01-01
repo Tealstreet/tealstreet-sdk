@@ -4,4 +4,4 @@
  * The catalog as a fieldless enum, for subscriptions (§4.4 `selects`),
  * interest and allowlists.
  */
-export type AccountKind = "fill" | "order.accepted" | "order.rejected" | "order.cancelled" | "position.changed" | "positions" | "account" | "algos" | "algo.started" | "algo.stopped" | "risk.autoStop.failed" | "risk.gate.refused" | "account.keyRefused" | "delegated.shutdownWarning" | "delegated.shutdown" | "trigger.executed" | "trigger.refused" | "alert.fired";
+export type AccountKind = "fill" | "order.accepted" | "order.rejected" | "order.cancelled" | "position.changed" | "positions" | "account" | "algos" | "algo.started" | "algo.stopped" | "risk.autoStop.failed" | "risk.autoStop.paused" | "risk.autoStop.resumed" | "risk.gate.refused" | "account.keyRefused" | "delegated.shutdownWarning" | "delegated.shutdown" | "trigger.executed" | "trigger.refused" | "alert.fired";

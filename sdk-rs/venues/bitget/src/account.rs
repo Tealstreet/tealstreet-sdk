@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// Private REST pause after a 418/429 that carries no usable `Retry-After`.
 /// While the private stream is live, REST re-reads the account only this often.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
+/// How long an order that triggered before it was listed may take to show that it rests on.
+const FIRED_MS: f64 = 60_000.0;
 /// The retry of a failed order list while `loaded.orders_stale`.
 const ORDERS_RELIST_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
@@ -224,6 +226,9 @@ pub struct Account {
     position_connection_seen: bool,
     position_repair_owed: bool,
     terminal: HashMap<String, f64>,
+    /// Those of them that only triggered, so far as Bitget said, and when. One may rest on under the
+    /// same ID, so its placement's answer still gives it a cancel route.
+    fired: HashMap<String, f64>,
     opened: HashMap<String, f64>,
     pub plans: HashMap<String, String>,
     pub trailing: HashMap<String, (String, f64)>,
@@ -233,7 +238,7 @@ pub struct Account {
     executed: HashSet<String>,
     executed_order: std::collections::VecDeque<String>,
     filled: HashMap<String, (Cursor, f64)>,
-    rest_paused_until: f64,
+    pub(crate) rest_paused_until: f64,
     last_payload: f64,
     write_check: Option<(TimerId, f64)>,
     /// A census the stream outran owes another, no sooner than this timer.
@@ -977,7 +982,12 @@ impl BitgetFutures {
                             "skipped Bitget position record {}: {error}",
                             key.as_ref().map_or("without symbol", |(s, _)| s.as_str())
                         );
-                        skipped.skip(cx, key, Level::Warn, message);
+                        let missing = key
+                            .as_ref()
+                            .map(|(symbol, _)| symbol.clone())
+                            .filter(|symbol| cx.store.market(symbol).is_none())
+                            .unwrap_or_default();
+                        skipped.skip_in(cx, key, &missing, Level::Warn, message);
                     }
                 }
             }
@@ -1062,6 +1072,15 @@ impl BitgetFutures {
         }
     }
 
+    /// The pause this answer asks for, which every account read then keeps; 0 for none.
+    pub(crate) fn observe_rest_pause(&mut self, now: f64, response: &Response<'_>) -> f64 {
+        let pause = safe_cex_engine::startup::rate_limit_pause_ms(response, REST_PAUSE_MS);
+        if pause > 0.0 {
+            self.account.rest_paused_until = self.account.rest_paused_until.max(now + pause);
+        }
+        pause
+    }
+
     pub(crate) fn account_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1069,10 +1088,7 @@ impl BitgetFutures {
         response: Response<'_>,
     ) {
         let envelope = serde_json::from_str::<Envelope<IgnoredAny>>(response.body);
-        let pause = safe_cex_engine::startup::rate_limit_pause_ms(&response, REST_PAUSE_MS);
-        if pause > 0.0 {
-            self.account.rest_paused_until = self.account.rest_paused_until.max(cx.now + pause);
-        }
+        let pause = self.observe_rest_pause(cx.now, &response);
         if let Request::Probe = request {
             self.probe_response(cx, response, envelope.ok(), pause);
             return;
@@ -1085,7 +1101,7 @@ impl BitgetFutures {
             return;
         }
         let valid = envelope
-            .map_err(|e| e.to_string())
+            .map_err(|_| crate::wire::unreadable(response.status))
             .and_then(|header| header.checked().map(|_| ()));
         if let Err(error) = valid {
             self.account_refused(cx, request, read_error(&response, error));
@@ -1213,8 +1229,9 @@ impl BitgetFutures {
                 // A position message since this read's cut, even an empty one, supersedes it:
                 // like a held read, it neither proves absence nor answers; the next read can.
                 let superseded = cut.ordinal != self.account.position_ordinal;
-                cx.store.reconcile_positions(
-                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
+                cx.store.reconcile_positions_except(
+                    conflicts.is_empty() && !stream_held && !superseded,
+                    skipped.unproven(),
                 );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
@@ -1492,6 +1509,7 @@ impl BitgetFutures {
                         cx.store.set_orders_loaded();
                         if !snapshot.virtual_only {
                             unproven.extend(refused);
+                            self.retire_fired(cx.store, snapshot.started, &unproven);
                             cx.orders_reconciled_except(&unproven, u64::MAX);
                         }
                     }
@@ -1573,7 +1591,7 @@ impl BitgetFutures {
     ) {
         if rejected {
             let error = VenueError::new("Bitget positions: a row could not be mapped");
-            self.account.fresh_positions.failed(cx, 0, read, &error);
+            self.account.fresh_positions.unmapped(cx, 0, read, &error);
         } else if !stream_held {
             self.account.fresh_positions.committed(cx, 0, read, &[]);
         }
@@ -2264,8 +2282,20 @@ impl BitgetFutures {
                     .cloned(),
             );
         } else {
+            let native = |o: &Order| o.parent_id.clone().unwrap_or_else(|| o.id.clone());
             for current in cx.store.orders() {
+                // The read lists this strategy under other row names: it gained or lost a leg.
+                let reshaped = self
+                    .account
+                    .plans
+                    .get(&current.id)
+                    .is_some_and(|plan| plan == "uta_tpsl")
+                    && self.order_revision(&current.id) <= stream_revision
+                    && rows
+                        .iter()
+                        .any(|r| r.id != current.id && native(r) == native(current));
                 if current.status == OrderStatus::Open
+                    && !reshaped
                     && !confirmed_absent.contains(&current.id)
                     && !is_preset_child(current)
                     && !rows.iter().any(|r| r.id == current.id)
@@ -2740,6 +2770,10 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
+                    if self.account.uta && channel == "strategy-order" {
+                        self.drop_reshaped_rows(cx, &orders);
+                        self.whole_listed(&orders);
+                    }
                     self.note_exchange_cancel(cx, &raw, order);
                     useful = true;
                     let status = raw_status(&raw);
@@ -2786,6 +2820,15 @@ impl BitgetFutures {
                                     .terminal
                                     .insert(order.id.clone(), cx.now + 10_000.0);
                                 self.account.opened.remove(&order.id);
+                                // One that triggered may rest on under the same ID.
+                                if order.status == OrderStatus::Canceled
+                                    || matches!(status, "filled" | "full_fill")
+                                {
+                                    self.account.fired.remove(&order.id);
+                                    cx.order_ended(&order.id);
+                                } else if cx.store.order(&order.id).is_none() {
+                                    self.account.fired.insert(order.id.clone(), cx.now);
+                                }
                                 // A first sight of a terminal row (a post-only that crossed) still shows.
                                 if cx.store.order(&order.id).is_none()
                                     && order
@@ -2953,14 +2996,12 @@ impl BitgetFutures {
             raw.filled_qty,
             raw.acc_fill_sz,
         ]);
-        let price = first(&[
-            raw.fill_price,
-            raw.price_avg,
-            raw.avg_price,
-            raw.price,
-            raw.px,
-        ])
-        .unwrap_or(order.price);
+        // The first that is stated: 0 states none, and a negative one makes the report invalid.
+        let prices = [raw.fill_price, raw.price_avg, raw.avg_price].map(|n| n.0.unwrap_or(0.0));
+        let invalid = prices.into_iter().find(|price| *price < 0.0);
+        let [own, averages @ ..] = prices;
+        let price = invalid.unwrap_or(own);
+        let average = averages.into_iter().find(|price| *price > 0.0);
         let report = if let Some(amount) = raw.base_volume.0 {
             Report::Last {
                 amount,
@@ -2973,9 +3014,10 @@ impl BitgetFutures {
                 price: CumulativePrice::Direct(price),
             }
         };
-        let Ok(Some(prepared)) = previous.prepare(report, Arithmetic::Binary) else {
+        let Ok(Some(prepared)) = previous.prepare_unpriced(report, Arithmetic::Binary) else {
             return;
         };
+        let prepared = previous.with_average(prepared, cumulative, average);
         let execution = first_text(&[&raw.trade_id.text(), &raw.exec_id.text()]).to_owned();
         let key = if execution.is_empty() {
             format!(
@@ -2991,14 +3033,16 @@ impl BitgetFutures {
         if !self.remember_execution(key) {
             return;
         }
-        cx.fill(Fill {
+        let fill = Fill {
             id: (raw.base_volume.0.is_some() && !execution.is_empty()).then_some(execution),
             order_id: order.id.clone(),
             symbol: order.symbol.clone(),
             side: order.side,
             price: prepared.price(),
             amount: prepared.amount(),
-        });
+        };
+        let limit = order.limit_price().filter(|_| own == 0.0);
+        cx.fill(cx.within_limit(fill, limit));
         self.account
             .filled
             .insert(order.id.clone(), (prepared.next(), cx.now));
@@ -3044,6 +3088,26 @@ impl BitgetFutures {
             .is_some_and(|until| *until > now)
     }
 
+    /// Bitget said that this order is over, not just that it triggered.
+    pub(crate) fn order_ended(&self, id: &str) -> bool {
+        self.order_terminal(id) && !self.account.fired.contains_key(id)
+    }
+
+    /// Drops what neither an order in `waits`, whose row is still to come, nor one that is still to
+    /// be answered needs.
+    pub(crate) fn prune_fired(&mut self, waits: &[String], now: f64) {
+        self.account
+            .fired
+            .retain(|id, at| waits.contains(id) || now - *at < FIRED_MS);
+    }
+
+    /// Whether this order had triggered long enough before `then` for a list read since to show it, if
+    /// it rests on.
+    pub(crate) fn fired_before(&self, id: &str, then: f64) -> bool {
+        let at = self.account.fired.get(id);
+        at.is_some_and(|at| then - *at >= FIRED_MS)
+    }
+
     pub(crate) fn order_terminal(&self, id: &str) -> bool {
         self.account.terminal.contains_key(id)
     }
@@ -3063,6 +3127,45 @@ impl BitgetFutures {
         self.account.execution_prices.remove(id);
         self.account.cancel_checks.retain(|c| c.target.id != id);
         cx.store.remove_orders(&[id]);
+    }
+
+    /// A strategy that gains or loses a leg keeps its ID while its rows are named anew.
+    fn drop_reshaped_rows(&mut self, cx: &mut Cx<'_, Pending>, listed: &[Order]) {
+        let native = |o: &Order| o.parent_id.clone().unwrap_or_else(|| o.id.clone());
+        let Some(id) = listed.first().map(native) else {
+            return;
+        };
+        let stale: Vec<_> = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|o| {
+                native(o) == id
+                    && !listed.iter().any(|row| row.id == o.id)
+                    && self
+                        .account
+                        .plans
+                        .get(&o.id)
+                        .is_some_and(|p| p == "uta_tpsl")
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for id in &stale {
+            self.account.opened.remove(id);
+            self.account.plans.remove(id);
+        }
+        let stale: Vec<_> = stale.iter().map(String::as_str).collect();
+        cx.store.remove_orders(&stale);
+    }
+
+    pub(crate) fn revive_strategy_rows(&mut self, id: &str) {
+        for row in [
+            id.to_owned(),
+            format!("{id}__stop_loss"),
+            format!("{id}__take_profit"),
+        ] {
+            self.account.terminal.remove(&row);
+        }
     }
 
     pub(crate) fn mark_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
@@ -3187,7 +3290,10 @@ impl BitgetFutures {
                     .is_none_or(|at| cx.now - at >= SAFETY_RECONCILE_MS)
                     // A rate-limit pause sends nothing: keep the turn for after it.
                     && cx.now >= self.account.rest_paused_until;
-                if reconcile || cx.store.positions().iter().any(|p| p.contracts > 0.0) {
+                if reconcile
+                    || cx.store.loaded().positions_stale
+                    || cx.store.positions().iter().any(|p| p.contracts > 0.0)
+                {
                     self.refresh_positions(cx);
                 }
                 if reconcile {
@@ -3567,6 +3673,9 @@ impl BitgetFutures {
         // A whole-position TP/SL closes whatever is open when it triggers: it holds no size, even
         // when its row reports the current position size (AGT-70).
         let amount = if raw.tpsl_mode == "full"
+            || (self.account.uta
+                && kind.is_none()
+                && crate::trading::is_whole_tag(&raw.client_oid.text()))
             || matches!(plan_type(&raw.plan_type), Some("pos_loss" | "pos_profit"))
         {
             0.0

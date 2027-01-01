@@ -32,7 +32,9 @@ impl Signer for Recorder {
 fn body(url: &str) -> Option<String> {
     let okx = url.contains("okx.com");
     if okx && url.contains("instruments") {
-        let row = if url.contains("instType=FUTURES") {
+        let row = if url.contains("instType=SPOT") {
+            r#"{"instId":"BTC-USDT","instType":"SPOT","baseCcy":"BTC","quoteCcy":"USDT","state":"live","lotSz":"0.00001","tickSz":"0.1","minSz":"0.0001","maxLmtSz":"100"}"#.into()
+        } else if url.contains("instType=FUTURES") {
             OKX_MARKET
                 .replace("BTC-USDT-SWAP", "BTC-USDT-261225")
                 .replace(
@@ -140,6 +142,8 @@ fn native_login_work_matches_each_declared_seconds_suffix_for_both_families() {
         ("okxeu", 2),
         ("okxdemo", 2),
         ("okxeudemo", 2),
+        ("okxspot", 2),
+        ("okxdemospot", 2),
         ("bitget", 1),
         ("bitgetusdc", 1),
         ("bitgetinverse", 1),

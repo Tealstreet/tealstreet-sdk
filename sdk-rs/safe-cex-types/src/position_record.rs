@@ -262,6 +262,12 @@ pub struct PositionRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub venue_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub closing_order_ids: Option<Vec<String>>,
     pub avg_entry_price: f64,
     #[serde(
         default,
@@ -336,6 +342,12 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         venue_id: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        closing_order_ids: Option<Vec<String>>,
         avg_entry_price: f64,
         #[serde(
             default,

@@ -192,7 +192,7 @@ async fn login(user: &str, init: &InitPayload, account: Arc<Mutex<VenueAccount>>
         account,
     };
     // The production derivation, as `build` runs it for each login's init.
-    let venue_account = shared_venue_account(user, "okx", &init.account_name, init);
+    let venue_account = shared_venue_account(user, "okx", &init.account_name, init, false);
     let (account, inbox) = account_sharing(
         venue,
         (user, &init.account_name, "okx"),
@@ -297,7 +297,7 @@ async fn only_the_placing_login_claims_fills_on_a_shared_venue_account() {
                 "one key is one venue account, whoever connects it"
             );
             assert_ne!(
-                shared_venue_account("auth0|other", "okx", "B's label", &okx_init("B's label", "another-key")),
+                shared_venue_account("auth0|other", "okx", "B's label", &okx_init("B's label", "another-key"), false),
                 a.scope.venue_account,
                 "another key is another venue account"
             );
@@ -358,14 +358,33 @@ async fn only_the_placing_login_claims_fills_on_a_shared_venue_account() {
         .await;
 }
 
+/// A public-only account (the signed-out `__pub_bybit` reader, a refused key's
+/// public fallback) carries no key and has no private fills: it gets its own
+/// account quietly, never the `unreadable_key` warning a real key earns.
+#[test]
+fn a_public_only_account_falls_back_without_a_warning() {
+    let capture = crate::state::log_capture::capture();
+    let init = InitPayload {
+        account_name: "__pub_bybit".into(),
+        exchange_name: "bybit".into(),
+        public_only: Some(true),
+        ..Default::default()
+    };
+    let a = shared_venue_account("", "bybit", "__pub_bybit", &init, true);
+    let b = shared_venue_account("auth0|b", "bybit", "__pub_bybit", &init, true);
+    assert_ne!(a, b, "still per login, so nothing is claimed across");
+    let lines = capture.finish();
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
 /// Review A: a key the venue-account hash cannot read falls back to this
 /// login's own account, and says so with a closed cause and no secrets.
 #[test]
 fn an_unreadable_key_falls_back_per_login_and_is_logged() {
     let capture = crate::state::log_capture::capture();
     let init = okx_init("label", "");
-    let a = shared_venue_account("auth0|a", "okx", "label", &init);
-    let b = shared_venue_account("auth0|b", "okx", "label", &init);
+    let a = shared_venue_account("auth0|a", "okx", "label", &init, false);
+    let b = shared_venue_account("auth0|b", "okx", "label", &init, false);
     assert_ne!(
         a, b,
         "the fallback is per login, so nothing is claimed across"

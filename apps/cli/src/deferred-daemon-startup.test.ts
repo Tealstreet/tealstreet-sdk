@@ -167,6 +167,7 @@ async function fixture(heldAccount: string, heldStep: string, fail = false) {
       chalk: { gray: identity, cyan: identity, yellow: identity, red: identity, green: identity },
       G: {},
       BRAND: {},
+      copiedTradesRiskNotice: async () => undefined,
       process: { once: (name: string, fn: () => void) => signals.set(name, fn) },
       onTerminalGone: () => () => {},
       recordCrossTradeEvent() {},

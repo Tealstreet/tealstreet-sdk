@@ -49,7 +49,7 @@ struct Rules {
 struct Reply<T> {
     data: T,
 }
-fn accepted(response: Response<'_>) -> Result<(), String> {
+pub(super) fn accepted(response: Response<'_>) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Envelope {
         code: i64,

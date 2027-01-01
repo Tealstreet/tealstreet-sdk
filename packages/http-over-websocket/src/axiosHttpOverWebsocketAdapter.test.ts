@@ -788,6 +788,40 @@ it('attaches caller config (with custom keys + headers) to the resolved tunnel r
     });
   });
 
+  it.each([
+    [true, 'counts'],
+    [false, 'is refused'],
+  ])('after a sleep, an answer to a sent request (write: %s) %s', async (isWrite) => {
+    vi.useFakeTimers();
+    const adapter = createAxiosHttpOverWebsocketAdapter();
+    try {
+      const config = {
+        url: '/exchange',
+        baseURL: 'https://example.com',
+        method: 'POST',
+        headers: new AxiosHeaders(),
+        timeout: 20_000,
+        isWrite,
+      };
+      const prepared = await adapter.prepare(config);
+      const outcome = prepared
+        .bind(config)
+        .dispatch()
+        .then(
+          ({ status }: { status: number }) => status,
+          (error: Error) => error.name,
+        );
+      const [{ nonce }] = mockWs.sentMessages;
+      vi.setSystemTime(Date.now() + 60_000);
+      mockWs.emitter.emit(`sub:${nonce}`, { status: 200, headers: {}, data_raw: '{}' });
+      expect(await outcome).toBe(isWrite ? 200 : 'TradeTunnelTimeoutError');
+      expect(mockWs.sentMessages).toHaveLength(1);
+    } finally {
+      adapter.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   describe.each(['prepare', 'prepareLegacy'] as const)('%s token-wait deadlines', (method) => {
     const config = () => ({
       url: '/v5/market/instruments-info',

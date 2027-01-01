@@ -114,6 +114,14 @@ Revised after uufub4's API-fit review (2026-10-24).
    Venues opt in by using `Remaining` as a root `Policy.timeout_ms`. The
    host's own timer and its `COMMAND_TIMEOUT` result are unchanged.
 
+6. **The default grows with the orders placed (TEAL-1219).** 120 s covers a
+   `placeOrders` of up to 32 orders, and each further order adds 2 s, because
+   many venues send them one at a time (341 orders: 738 s). `default_wait` in
+   the engine and `commandWaitMs` in the WASM host are the one rule, pinned by
+   `hostcommandtimeout.test.mjs`; the page's worker timer uses the host's. A
+   configured `rustCommandTimeoutMs` is the base and grows the same way; a
+   per-call `timeoutMs` is taken exactly.
+
 ## Consumers
 
 Hyperliquid history (next slice) sets its original Read root to the

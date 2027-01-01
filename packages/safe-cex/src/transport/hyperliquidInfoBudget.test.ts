@@ -1662,6 +1662,40 @@ it('financial reconciliation shares the critical reserve and never exceeds the t
   ).rejects.toMatchObject({ code: 'HTTP_PREPARATION_TIMED_OUT' });
 });
 
+// TEAL-797: eight accounts' reconciliation holds the shared debt above the 800 noncritical
+// ceiling. A client-ID lookup settling a lost placement was bulk, so it was refused at its
+// deadline ("HTTP admission deadline expired") while the order had filled; critical goes now.
+it("eight accounts' reconciliation debt refuses a bulk lookup but admits a critical one", async () => {
+  const lookup = JSON.stringify({ type: 'orderStatus', user: 'local-only', oid: '0x01' });
+  const engines = Array.from({ length: 8 }, client);
+  for (const engine of engines) {
+    for (let weight = 0; weight < 112; weight += 2) {
+      const grant = await engine.wait(
+        ORIGIN,
+        '{"type":"clearinghouseState"}',
+        Date.now() + 20_000,
+        signal(),
+        'reconciliation',
+      );
+      await engine.admitDispatch(ORIGIN, grant, Date.now() + 20_000, signal(), () => 0);
+    }
+  }
+  const page = engines[0];
+  const send = vi.fn();
+  const bulk = (async () => {
+    const grant = await page.wait(ORIGIN, lookup, Date.now() + 2_000, signal(), 'bulk');
+    await page.admitDispatch(ORIGIN, grant, Date.now() + 2_000, signal(), send);
+  })();
+  const refused = expect(bulk).rejects.toMatchObject({ code: 'HTTP_PREPARATION_TIMED_OUT' });
+  const sent = vi.fn();
+  const grant = await page.wait(ORIGIN, lookup, Date.now() + 2_000, signal(), 'critical');
+  await page.admitDispatch(ORIGIN, grant, Date.now() + 2_000, signal(), sent);
+  expect(sent).toHaveBeenCalledOnce();
+  await advance(2_100);
+  await refused;
+  expect(send).not.toHaveBeenCalled();
+});
+
 it('financial reconciliation cannot bypass the shared 429 pause', async () => {
   const a = client();
   const controller = new AbortController();

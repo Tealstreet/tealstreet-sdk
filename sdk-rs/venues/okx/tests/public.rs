@@ -31,7 +31,7 @@ fn accepts_sequence_reset_keepalive_and_recovers_gap_once() {
         socket,
         r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"snapshot","data":[{"seqId":100,"prevSeqId":-1,"bids":[["39999","5","0","1"]],"asks":[["40001","7","0","1"]]}]}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(39999.0, 0.05)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(39999.0, 5.0)]);
     ws(
         &mut e,
         socket,
@@ -226,7 +226,7 @@ fn malformed_levels_force_resnapshot_and_valid_depth_ignores_stale_trade() {
         socket,
         r#"{"arg":{"channel":"books","instId":"BTC-USDT-SWAP"},"action":"snapshot","data":[{"seqId":102,"bids":[["40001","8","0","1"]],"asks":[]}]}"#,
     );
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(40001.0, 0.08)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(40001.0, 8.0)]);
 }
 
 #[test]
@@ -506,7 +506,7 @@ fn price_channels_follow_last_duplicate_symbol_in_reordered_ticker_seed() {
     e.handle(3.0, Event::WsOpened { socket });
     prepared(&mut e, 3.0);
     for message in [
-        r#"{"arg":{"channel":"tickers"},"data":[{"instId":"BTC-USDT-SWAP","bidPx":"11","askPx":"13","last":"12","open24h":"8","volCcy24h":"4","vol24h":"5"}]}"#,
+        r#"{"arg":{"channel":"tickers"},"data":[{"instId":"BTC-USDT-SWAP","bidPx":"11","askPx":"13","last":"12","open24h":"8","volCcy24h":"4","vol24h":"400"}]}"#,
         r#"{"arg":{"channel":"mark-price"},"data":[{"instId":"BTC-USDT-SWAP","markPx":"14"}]}"#,
         r#"{"arg":{"channel":"mark-price"},"data":[{"instId":"BTCUSDT-SWAP","markPx":"15"},{"instId":"ETH-USDT-SWAP","markPx":"88"},{"instId":"SOL-USDT-SWAP","markPx":"99"},{"instId":"UNKNOWN-SWAP","markPx":"1"}]}"#,
         r#"{"arg":{"channel":"index-tickers"},"data":[{"instId":"BTC-USDT","idxPx":"16"}]}"#,
@@ -530,7 +530,7 @@ fn price_channels_follow_last_duplicate_symbol_in_reordered_ticker_seed() {
             t.volume,
             t.quote_volume
         ),
-        (15.0, 16.0, 17.0, 0.002, 1800.0, 4.0, 5.0)
+        (15.0, 16.0, 17.0, 0.002, 1800.0, 4.0, 48.0)
     );
     // Like TS, a catalogue market missing from the REST ticker seed stays absent.
     assert_eq!(e.store().tickers().len(), 3);
@@ -563,7 +563,7 @@ fn null_ticker_quote_seeds_zero_like_a_blank() {
     let t = e.store().ticker("BTCUSDT").unwrap();
     assert_eq!(
         (t.bid, t.ask, t.last, t.quote_volume),
-        (39999.9, 0.0, 0.0, 5.0)
+        (39999.9, 0.0, 0.0, 0.0)
     );
 }
 

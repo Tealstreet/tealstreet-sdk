@@ -4,14 +4,20 @@
 //! BingX keeps `clientOrderId` on LIMIT and MARKET orders only (ET2), so a leg is
 //! found by the order ID it was placed with, or else by the symbol's open orders.
 use super::*;
+use safe_cex_engine::gone_order::OrderEnd;
+use safe_cex_engine::restart_state::Refusal;
 
-/// Every link starts here. Generated plain IDs are 24 characters and caller IDs
-/// starting with it are refused, so only bracket links carry its full shape.
-pub(super) const LINK_PREFIX: &str = "tslk";
+#[path = "cascade/shared_links.rs"]
+mod shared_links;
+pub(super) use shared_links::Record;
+
+/// Every link starts here, and so can a plain `ts…` ID by chance (TEAL-1272): only
+/// a full stem marks a link. Generated plain IDs are at most 23 characters.
+const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
 /// Current All Open Orders, conditional orders included.
-const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
+pub(crate) const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -61,40 +67,39 @@ fn leg_name(kind: OrderType) -> &'static str {
         "take-profit"
     }
 }
+pub(super) const RESERVED_TEXT: &str =
+    "BingX client order ids starting with tslk and 32 hex digits are reserved for TP/SL links";
+/// The stem and what follows it.
+fn split_stem(id: &str) -> Option<(&str, &str)> {
+    let (stem, tail) = id.split_at_checked(STEM_LEN)?;
+    stem.strip_prefix(LINK_PREFIX)?
+        .bytes()
+        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        .then_some((stem, tail))
+}
+/// A full stem, whatever follows: a link with a damaged mark is still no plain ID.
 pub(super) fn reserved(id: &str) -> bool {
-    id.starts_with(LINK_PREFIX)
+    split_stem(id).is_some()
 }
 /// A leg's link: the stem and its own mark.
 fn leg_link(id: &str) -> bool {
-    id.len() == STEM_LEN + 1
-        && reserved(id)
-        && id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-            .iter()
-            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        && matches!(id.as_bytes()[STEM_LEN], b's' | b't')
+    matches!(split_stem(id), Some((_, "s" | "t")))
 }
 /// A linked entry's stem and the legs it names.
 fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
-    let id = client.filter(|id| id.len() == STEM_LEN + 2 && reserved(id))?;
-    if !id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
-        .iter()
-        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-        || id.as_bytes()[STEM_LEN] != b'e'
-    {
-        return None;
-    }
-    let legs: &'static [OrderType] = match id.as_bytes()[STEM_LEN + 1] {
-        b's' => &[OrderType::StopLoss],
-        b't' => &[OrderType::TakeProfit],
-        b'b' => &[OrderType::StopLoss, OrderType::TakeProfit],
+    let (stem, mark) = split_stem(client?)?;
+    let legs: &'static [OrderType] = match mark {
+        "es" => &[OrderType::StopLoss],
+        "et" => &[OrderType::TakeProfit],
+        "eb" => &[OrderType::StopLoss, OrderType::TakeProfit],
         _ => return None,
     };
-    Some((&id[..STEM_LEN], legs))
+    Some((stem, legs))
 }
 /// The links this client placed, by native ID: a store row whose update omitted
 /// the client ID still finds its legs, and each leg is found by its native ID,
-/// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to the last 256
-/// brackets (an entry and two legs each); old ones age out.
+/// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to 256 brackets
+/// (an entry and two legs each); closed ones go first, then the oldest.
 #[derive(Default)]
 pub(super) struct Links {
     placed: VecDeque<(String, Option<String>)>,
@@ -105,9 +110,7 @@ pub(super) struct Links {
     market_generations: HashMap<String, u64>,
     scopes: HashMap<String, Option<String>>,
     superseded: Vec<(String, String, String)>,
-    /// Placed native IDs this engine has seen open in its store, so a later
-    /// reconciled absence proves the order closed (restart state pruning).
-    seen_open: HashSet<String>,
+    shared: shared_links::Shared,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct LinkState {
@@ -130,11 +133,14 @@ impl LinkState {
         self.scopes.clear();
         self.superseded.clear();
     }
-    pub(super) fn valid(&self) -> bool {
+    pub(super) fn bounded(&self) -> bool {
         self.placed.len() <= Links::CAP
             && self.pending.len() <= Links::CAP
             && self.scopes.len() <= Links::CAP
             && self.superseded.len() <= Links::CAP
+    }
+    pub(super) fn valid(&self) -> bool {
+        self.bounded()
             && self.scopes.iter().all(|(client, market)| {
                 leg_link(client)
                     && market.as_deref().is_none_or(|market| {
@@ -250,8 +256,7 @@ impl Links {
         }
         self.placed.retain(|(known, _)| known != id);
         if self.placed.len() == Self::CAP {
-            self.placed.pop_front();
-            self.incomplete = true;
+            self.evict_one();
         }
         self.placed
             .push_back((id.to_owned(), client.map(str::to_owned)));
@@ -261,6 +266,24 @@ impl Links {
             .iter()
             .find(|(known, _)| known == id)
             .and_then(|(_, client)| client.as_deref())
+    }
+    /// Whether separate TP/SL orders this client placed may belong to entry `id`. A bracket
+    /// any tab dropped while open can no longer be named, so it may be this one.
+    pub(super) fn may_have_legs(&self, id: &str) -> bool {
+        self.unknown(id) || entry_link(self.get(id)).is_some() || self.dropped_open() > 0
+    }
+    /// The stem `order` was placed with, by its own client ID or its native ID here.
+    pub(super) fn stem(&self, order: &Order) -> Option<String> {
+        [order.client_order_id.as_deref(), self.get(&order.id)]
+            .into_iter()
+            .flatten()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .find_map(|id| split_stem(&id).map(|(stem, _)| stem.to_owned()))
+    }
+    /// Whether nothing tells which entry this leg was placed with, if any.
+    pub(super) fn unlinked(&self, leg: &Order) -> bool {
+        let known = [leg.client_order_id.as_deref(), self.get(&leg.id)];
+        self.stem(leg).is_none() && !known.into_iter().flatten().any(plain_id)
     }
     fn unknown(&self, id: &str) -> bool {
         self.placed
@@ -546,96 +569,11 @@ impl Links {
             pending_incomplete,
         }
     }
-    /// The links a restarted engine for this account restores
-    /// (`Engine::export_restart_state`, TEAL-501). Bounded like the handoff
-    /// snapshot, and smaller: once the store's orders are loaded, an order this
-    /// engine saw open and the store no longer holds open is dropped, and a
-    /// closed linked entry takes its whole bracket (legs, pending placements,
-    /// scopes and proofs) with it, since only cancelling an open entry cascades.
-    /// The incomplete-lineage marker stays with this session; a session that
-    /// lost pending evidence exports no links at all.
-    pub(super) fn restart_snapshot(
-        &mut self,
-        jobs: &HashMap<CommandId, Run>,
-        store: &safe_cex_engine::Store,
-    ) -> LinkState {
-        let open = |id: &str| {
-            store
-                .order(id)
-                .is_some_and(|order| order.status == OrderStatus::Open)
-        };
-        for (id, _) in &self.placed {
-            if open(id) {
-                self.seen_open.insert(id.clone());
-            }
-        }
-        let placed: HashSet<&str> = self.placed.iter().map(|(id, _)| id.as_str()).collect();
-        self.seen_open.retain(|id| placed.contains(id.as_str()));
-        // Lost pending evidence must keep fencing exact IDs; with no way to carry
-        // that without fencing every later session, this session keeps no links.
-        if self.pending_incomplete {
-            return LinkState {
-                pending_incomplete: false,
-                ..LinkState::default()
-            };
-        }
-        let mut state = self.snapshot(jobs);
-        state.incomplete = false;
-        if state.pending_incomplete {
-            return LinkState {
-                pending_incomplete: false,
-                ..LinkState::default()
-            };
-        }
-        if !store.loaded().orders {
-            return state;
-        }
-        // Closed only when the store says so, or no longer holds even a lost copy
-        // (and evicted none): an omitted row, or one mid-create, -amend or
-        // -cancel, is not proof.
-        let closed = |id: &str| {
-            self.seen_open.contains(id)
-                && store.order(id).map_or_else(
-                    || store.lost_order(id).is_none() && !store.lost_order_copies_evicted(),
-                    |order| matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled),
-                )
-        };
-        let closed_stems: HashSet<String> = state
-            .placed
+    pub(super) fn leg_count(&self) -> u32 {
+        self.placed
             .iter()
-            .filter(|(id, _)| closed(id))
-            .filter_map(|(_, client)| entry_link(client.as_deref()))
-            .map(|(stem, _)| stem.to_owned())
-            .collect();
-        let live = |client: &str| !closed_stems.contains(&client[..STEM_LEN]);
-        state
-            .placed
-            .retain(|(id, client)| !closed(id) && client.as_deref().is_none_or(live));
-        state.pending.retain(|client| live(client));
-        let active: HashSet<&str> = state
-            .placed
-            .iter()
-            .filter_map(|(_, client)| client.as_deref())
-            .chain(state.pending.iter().map(String::as_str))
-            .collect();
-        state
-            .superseded
-            .retain(|(_, _, client)| active.contains(client.as_str()));
-        state
-            .scopes
-            .retain(|(client, _)| active.contains(client.as_str()));
-        state
-    }
-    /// A restarted engine restores the links its predecessor for this same
-    /// account exported, through the same merge a handoff uses. A record
-    /// claiming lost pending evidence is never exported, so it is refused.
-    pub(super) fn restore(&mut self, mut state: LinkState) -> bool {
-        if state.pending_incomplete {
-            return false;
-        }
-        state.incomplete = false;
-        self.import(state);
-        true
+            .filter(|(_, client)| client.as_deref().is_some_and(leg_link))
+            .count() as u32
     }
     pub(super) fn import(&mut self, state: LinkState) {
         self.incomplete |= state.incomplete;
@@ -1778,7 +1716,7 @@ fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [Order
         .find_map(|id| entry_link(Some(&id)).map(|(stem, legs)| (stem.to_owned(), legs)))
 }
 /// A client ID that rules a link out: non-blank and outside the reserved
-/// namespace. A malformed `tslk…` id (caller ids there are refused) proves nothing.
+/// namespace. A full stem with a damaged mark (caller ids there are refused) proves nothing.
 fn plain_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
     !id.is_empty() && !reserved(&id)
@@ -2124,6 +2062,9 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if status == 0 {
+        return Err("no answer".into());
+    }
     if !(200..300).contains(&status) {
         return Err(format!("HTTP {status}"));
     }
@@ -2131,6 +2072,26 @@ fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
 }
 fn absent(reply: &Reply<'_>) -> bool {
     reply.code == 80016 || context::missing_order(reply.code, &reply.msg)
+}
+/// How the order in this one-order reply ended (TEAL-1262); `None` while it is live or
+/// not the one asked for.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    let row = (reply.code == 0).then(|| row(reply.data))??;
+    if row.id() != id {
+        return None;
+    }
+    match row.status.as_str() {
+        "FILLED" => Some(OrderEnd::Filled(None)),
+        "FAILED" | "REJECTED" => Some(OrderEnd::Cancelled),
+        _ => row.cancelled().then_some(OrderEnd::Cancelled),
+    }
+}
+/// The order's own row shows it cancelled with a fill of exactly zero.
+pub(super) fn cancelled_fill(body: &str, id: &str) -> Option<f64> {
+    order_end(body, id).filter(|end| *end == OrderEnd::Cancelled)?;
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    row(reply.data)?.filled()
 }
 fn read_step(link: Link, params: Params) -> Step {
     Step {
@@ -2174,6 +2135,15 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
                 .ok_or_else(|| "unreadable open order".to_owned())
         })
         .collect()
+}
+/// Whether this open-orders reply, read whole, does not list the order.
+pub(crate) fn not_open(status: u16, body: &str, id: &str) -> bool {
+    reply(status, body)
+        .and_then(|reply| match reply.code {
+            0 => open_rows(reply.data),
+            code => Err(format!("BingX {code}")),
+        })
+        .is_ok_and(|rows| rows.iter().all(|row| row.id() != id))
 }
 
 impl Cascade {
@@ -2242,6 +2212,18 @@ impl Cascade {
     /// Probes a linked entry's cancel queued, to follow every cancel in the command.
     pub(super) fn deferred(&mut self) -> Vec<Step> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The entry's own row is asked for, and decides its legs.
+    pub(super) fn reading(&self, index: usize) -> bool {
+        self.entries[index].state == State::Reading
+    }
+
+    /// The entry's row is not asked for after all.
+    pub(super) fn unread(&mut self, index: usize) {
+        self.entries[index].state = State::Settled;
+        let note = self.entries[index].unconfirmed("not checked");
+        self.notes.push(note);
     }
 
     pub(super) fn sent(&mut self, link: Link) {
@@ -2412,6 +2394,13 @@ impl Cascade {
         }
     }
 
+    /// The caller's order a linked entry's link names.
+    pub(super) fn entry_id(&self, link: Link) -> Option<&str> {
+        match link {
+            Link::Entry(index) => Some(&self.entries[index].id),
+            _ => None,
+        }
+    }
     /// A cascade read's reply: the entry's own row, or one leg's.
     pub(super) fn after_read(
         &mut self,
@@ -2556,6 +2545,7 @@ impl Cascade {
                                 symbol: entry.symbol.clone(),
                                 // Just read open, so "order not exist" proves nothing.
                                 absent_ok: false,
+                                stop: false,
                                 link: Some(link),
                             },
                             role: None,
@@ -2656,7 +2646,7 @@ impl Cascade {
 }
 
 /// One of the user's own cancels, not a cascade's leg cancel.
-fn user_cancel(step: &&Step) -> bool {
+pub(super) fn user_cancel(step: &&Step) -> bool {
     matches!(
         step.call,
         Call::Cancel {
@@ -2826,6 +2816,22 @@ impl Run {
             .outcome(Outcome::Rejected)
         })
     }
+    /// `step` could not be issued, so nothing of it was sent: it is told like those behind it.
+    pub(super) fn refuse(&mut self, write: usize, step: Step, error: VenueError) -> VenueError {
+        self.writes.record_failure(write, &step.call, error.clone());
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&step.call, self.job.cascade.as_mut())
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
+        self.job.steps.push_front(step);
+        self.abandon(&error);
+        self.failure(error)
+    }
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.
     pub(super) fn abandon(&mut self, cause: &VenueError) {
@@ -2888,7 +2894,7 @@ impl Job {
     pub(super) fn next_call(&self) -> safe_cex_engine::request_context::plan::SerialCall {
         use safe_cex_engine::request_context::{Operation, plan::SerialCall};
         match self.steps.front().map(|step| &step.call) {
-            Some(Call::Read { .. }) => SerialCall {
+            Some(Call::Read { .. } | Call::ReadMode) => SerialCall {
                 operation: Operation::Read,
                 attempts: 1,
                 ..SERIAL
@@ -2901,6 +2907,9 @@ impl Job {
                 ..SERIAL
             },
             Some(Call::Cancel { .. }) if self.cascade.is_some() => SERIAL,
+            Some(Call::Leverage { .. }) if self.leverage.as_ref().is_some_and(|c| c.repeats()) => {
+                SERIAL
+            }
             _ => SerialCall {
                 attempts: 1,
                 ..SERIAL

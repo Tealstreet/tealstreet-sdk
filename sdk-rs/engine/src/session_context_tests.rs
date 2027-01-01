@@ -903,7 +903,6 @@ fn session_writes_supply_no_legacy_placement_evidence() {
                 orders: vec![],
             },
             &engine.store,
-            true,
         )
         .unwrap();
     let session = open(&mut engine, true);

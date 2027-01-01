@@ -10,8 +10,9 @@ import { Frame } from '../hosts/wasm/js/wire.mjs';
 const require = createRequire(import.meta.url);
 const { WasmEngine } = require('../hosts/wasm/pkg/node/safe_cex_wasm.js');
 const KEY = 'product-fixture-key', SECRET = 'product-fixture-secret';
-const EXPIRY = 1798185600000;
-const CALL = 'BTC-25DEC26-100000-C-USDT', PUT = 'BTC-25DEC26-100000-P-USDT', ETH_PUT = 'ETH-25DEC26-3000-P-USDT';
+// A fixed expiry far ahead: the fixture's options expired on 2026-12-25 08:00 UTC and turned the comparison red.
+const EXPIRY = 2113891200000;
+const CALL = 'BTC-26DEC36-100000-C-USDT', PUT = 'BTC-26DEC36-100000-P-USDT', ETH_PUT = 'ETH-26DEC36-3000-P-USDT';
 const ok = (list, category) => ({ retCode: 0, retMsg: 'OK', result: { list, ...(category ? { category } : {}), nextPageCursor: '' } });
 const instrument = (symbol, category) => ({
   symbol, status: 'Trading', contractType: category === 'inverse' ? 'InversePerpetual' : 'LinearPerpetual',
@@ -299,7 +300,7 @@ for (const inverse of [false, true]) for (const options of [false, true]) {
         assert.deepEqual(await reference.exchange.placeOrders([order]), expected);
         const written = [native.requests, reference.requests].map((rows) => JSON.parse(rows.filter((r) => new URL(r.url).pathname === '/v5/order/create').at(-1).body));
         assert.deepEqual(written[0], written[1]);
-        assert.equal(written[0].category, 'option'); assert.equal(written[0].qty, '0.02'); assert.equal(written[0].orderLinkId, order.clientOrderId);
+        assert.equal(written[0].category, 'option'); assert.equal(written[0].qty, '0.01'); assert.equal(written[0].orderLinkId, order.clientOrderId);
         if (iv === undefined) assert.equal(written[0].price, '1000'); else { assert.equal(written[0].orderIv, '0.45'); assert(!Object.hasOwn(written[0], 'price')); }
         payloads.push(written[0]);
       }

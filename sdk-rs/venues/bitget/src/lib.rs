@@ -3,6 +3,7 @@ use safe_cex_engine::ControlFrame;
 mod account;
 mod book;
 mod exchange_cancel;
+mod gone_order;
 mod history;
 mod identity;
 mod leverage;
@@ -53,6 +54,7 @@ pub enum Pending {
     AuthClock(Context),
     Identity(Context),
     Leverage(leverage::Read),
+    GoneOrder(gone_order::Read),
     History(Box<history::Request>),
     Trade(Box<trading::Request>),
     Account {
@@ -943,6 +945,30 @@ impl Venue for BitgetFutures {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        self.shared_cancel(order)
+    }
+
+    /// A placement's remaining legs go on after a stop whose answer is unknown (TEAL-1297).
+    fn independent_write_plans() -> bool {
+        true
+    }
+
+    fn independent_write_expired(
+        &mut self,
+        _cx: &Cx<'_, Pending>,
+        owner: safe_cex_engine::request_context::Owner,
+        error: safe_cex_engine::VenueError,
+    ) -> safe_cex_engine::VenueError {
+        self.placement_expired(owner, error)
+    }
+
     /// `minTradeUSDT`. Coin-margined sizes are not dollar contracts, so it is not applied there.
     fn order_minimum(
         &self,
@@ -967,6 +993,10 @@ impl Venue for BitgetFutures {
         Some(telemetry::engine_unknown_outcome)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("Bitget")
     }
@@ -981,6 +1011,10 @@ impl Venue for BitgetFutures {
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.protective_release_veto(store, pending, release)
+    }
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
@@ -1130,6 +1164,13 @@ impl Venue for BitgetFutures {
     ) {
         self.trading_condition_expired(cx, owner);
     }
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
     fn on_http_owner_retired_preflight(
         &mut self,
         owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
@@ -1260,6 +1301,7 @@ impl Venue for BitgetFutures {
             Pending::AuthClock(_)
             | Pending::Identity(_)
             | Pending::Leverage(_)
+            | Pending::GoneOrder(_)
             | Pending::TickerRead(_) => {}
             Pending::History(request) => self.query_item(cx, request, item),
             Pending::Trade(_) => {}
@@ -1379,6 +1421,8 @@ impl Venue for BitgetFutures {
         if discovery_context(&pending).is_some() {
             let error = safe_cex_engine::startup::public_response_error(status, None, None);
             self.discovery_failed(cx, &pending, error);
+        } else if matches!(pending, Pending::Candles { .. } | Pending::History(_)) {
+            self.on_request_failed(cx, pending, &wire::unreadable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -1436,6 +1480,7 @@ impl Venue for BitgetFutures {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::Identity(root) | Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
@@ -1491,6 +1536,7 @@ impl Venue for BitgetFutures {
         match pending {
             Pending::AuthClock(context) => self.settle_auth_clock(cx, context, None),
             Pending::TickerRead(read) => self.on_ticker_read(cx, read, None),
+            Pending::GoneOrder(read) => self.gone_order_settled(cx, read, None),
             Pending::History(mut request) => {
                 if request.delivered(cx) {
                     self.query_failed(cx, *request, error);
@@ -1623,6 +1669,9 @@ impl BitgetFutures {
         if account::expired_request_clock(&response) {
             self.read_auth_clock(cx);
         }
+        if let Pending::GoneOrder(read) = pending {
+            return self.gone_order_settled(cx, read, Some(&response));
+        }
         if let Pending::Identity(root) = pending {
             self.identity_response(cx, &root, response);
             return;
@@ -1662,7 +1711,7 @@ impl BitgetFutures {
             return;
         }
         let valid = serde_json::from_str::<Envelope<IgnoredAny>>(response.body)
-            .map_err(|e| e.to_string())
+            .map_err(|_| wire::unreadable(response.status))
             .and_then(Envelope::checked);
         if valid.is_err() || response.status != 200 {
             if discovery_context(&pending).is_some() {

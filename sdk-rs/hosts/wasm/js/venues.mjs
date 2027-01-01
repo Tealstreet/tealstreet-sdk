@@ -40,6 +40,8 @@ const families = Object.freeze({
   'lighter-robinhood': 'lighter',
   mexc: 'mexc',
   okx: 'okx',
+  okxspot: 'okx',
+  okxdemospot: 'okx',
   okxdemo: 'okx',
   okxeu: 'okx',
   okxeudemo: 'okx',

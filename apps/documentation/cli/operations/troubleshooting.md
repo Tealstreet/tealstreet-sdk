@@ -89,26 +89,8 @@ Commands that do not need the venue — `alias`, `simulation`, `fatfinger`,
 
 ## "HyroTrader production REST URL is not configured"
 
-This is not an API-key rejection. Current CLI builds default to
-`https://sim-tealstreet.hyro.site`, so you should normally see this only on an
-older build or when a custom environment clears the configured Hyro endpoints.
-
-Update the CLI first. If HyroTrader or Tealstreet gave you a different
-challenge REST origin, set it in the same shell that launches the CLI, then
-reconnect:
-
-```bash
-export NEXT_PUBLIC_HYROTRADER_PROD_REST_URL="https://<hyro-production-origin>"
-tealstreet interactive --account <hyro-account-name>
-```
-
-Use the origin only, not a `/v5/...` path. The CLI normally derives the
-public and private WebSocket URLs from that REST origin. If HyroTrader or
-Tealstreet gives you separate WebSocket hosts, set the optional overrides
-listed in [Config files → Exchange endpoint overrides](./config-files.md#exchange-endpoint-overrides).
-
-The `NEXT_PUBLIC_HYROTRADER_SIMULATOR_*` variables are for Tealstreet's
-shared demo/development simulator path, not ordinary challenge accounts.
+This is not an API-key rejection. It comes from an older CLI build: current builds always
+connect challenge accounts to `https://sim-bybit.hyro.trade`. Update the CLI, then reconnect.
 
 ## "Why is Bybit returning a 403 geo-block?"
 

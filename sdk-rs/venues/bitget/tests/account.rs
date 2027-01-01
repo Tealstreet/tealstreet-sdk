@@ -192,19 +192,110 @@ fn cumulative_preparation_classic_rejects_negative_price_before_execution_dedup(
 }
 
 #[test]
-fn cumulative_preparation_classic_correction_uses_pre_observation_delivered_seed() {
+fn a_classic_fill_price_of_zero_gives_way_to_the_average_and_a_negative_one_to_none() {
+    for (fields, fills) in [
+        (r#""fillPrice":"0","priceAvg":"99""#, vec![(99.0, 0.4)]),
+        (r#""fillPrice":"98","priceAvg":"99""#, vec![(98.0, 0.4)]),
+        (r#""fillPrice":"0","priceAvg":"-1""#, vec![]),
+        (r#""fillPrice":"-1","priceAvg":"99""#, vec![]),
+        (r#""fillPrice":"98","priceAvg":"-1""#, vec![]),
+    ] {
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        h.private_message(&format!(
+            r#"{{"arg":{{"channel":"orders"}},"action":"update","data":[{{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0.4","accBaseVolume":"0.4",{fields},"price":"110","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"one"}}]}}"#
+        ));
+        assert_eq!(delivered_fills(&mut h), fills, "{fields}");
+    }
+}
+
+fn averaged_row(id: &str, side: &str, total: &str, fill: &str, average: &str) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"action":"update","data":[{{"orderId":"{id}","symbol":"BTCUSDT","size":"4","baseVolume":"{fill}","accBaseVolume":"{total}","priceAvg":"{average}","price":"100","side":"{side}","orderType":"limit","status":"partially_filled","tradeId":"{total}"}}]}}"#
+    )
+}
+
+#[test]
+fn a_classic_average_prices_only_an_orders_first_fill() {
     let mut h = Harness::classic();
     delivered_fills(&mut h);
-    let unpriced = r#"{"arg":{"channel":"orders"},"action":"update","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","accBaseVolume":"0.4","fillPrice":"0","price":"0","side":"buy","orderType":"market","status":"partially_filled","tradeId":"correctable-cumulative"}]}"#;
-    h.private_message(unpriced);
-    // A display observation is not evidence that a priced Fill was delivered.
-    assert_eq!(h.engine.store().order("1").unwrap().filled, 0.4);
+    let first = averaged_row("7", "buy", "0.5", "0.5", "99");
+    let second = averaged_row("7", "buy", "1", "0.5", "99.5");
+    let third = averaged_row("7", "buy", "1.5", "0.5", "99.6");
+    for (row, fills) in [
+        (&first, vec![(99.0, 0.5)]),
+        (&first, vec![]),
+        // Worked out it would be 100, give or take two price steps.
+        (&second, vec![(0.0, 0.5)]),
+        (&second, vec![]),
+        (&first, vec![]),
+        (&third, vec![(0.0, 0.5)]),
+    ] {
+        h.private_message(row);
+        assert_eq!(delivered_fills(&mut h), fills, "{row}");
+    }
+}
+
+#[test]
+fn a_classic_average_never_prices_the_first_fill_after_loading() {
+    // The open order list shows half of it filled, with its average, before the stream does.
+    let mut h = Harness::classic();
+    let listed = averaged_row("8", "buy", "0.5", "0.5", "99").replace("update", "snapshot");
+    h.private_message(&listed.replace(r#""tradeId":"0.5""#, r#""tradeId":"""#));
     delivered_fills(&mut h);
+    h.private_message(&averaged_row("8", "buy", "1", "0.5", "99.5"));
+    assert_eq!(delivered_fills(&mut h), vec![(0.0, 0.5)]);
+}
+
+#[test]
+fn an_average_is_never_past_the_orders_limit() {
+    // The limit is 100 and the price step 0.1.
+    for (side, average, price) in [
+        ("buy", "99.9", 99.9),
+        ("buy", "100", 100.0),
+        ("buy", "100.1", 100.0),
+        ("buy", "100.2", 0.0),
+        ("sell", "100.2", 100.2),
+        ("sell", "99.9", 100.0),
+        ("sell", "99.8", 0.0),
+    ] {
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        let row = averaged_row("9", side, "0.5", "0.5", average);
+        h.private_message(&row);
+        assert_eq!(
+            delivered_fills(&mut h),
+            vec![(price, 0.5)],
+            "{side} {average}"
+        );
+        // A price sent for the fill itself stays, and so does a market order's average.
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        h.private_message(&row.replace(r#""priceAvg""#, r#""fillPrice":"120","priceAvg""#));
+        assert_eq!(
+            delivered_fills(&mut h),
+            vec![(120.0, 0.5)],
+            "{side} {average}"
+        );
+        let mut h = Harness::classic();
+        delivered_fills(&mut h);
+        h.private_message(&row.replace(r#""orderType":"limit""#, r#""orderType":"market""#));
+        let average = average.parse().unwrap();
+        assert_eq!(delivered_fills(&mut h), vec![(average, 0.5)], "{side}");
+    }
+}
+
+#[test]
+fn a_classic_fill_without_a_price_of_its_own_is_never_priced_by_its_order() {
+    let mut h = Harness::classic();
+    delivered_fills(&mut h);
+    let unpriced = r#"{"arg":{"channel":"orders"},"action":"update","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","accBaseVolume":"0.4","fillPrice":"0","price":"101","side":"buy","orderType":"limit","status":"partially_filled","tradeId":"correctable-cumulative"}]}"#;
+    h.private_message(unpriced);
+    assert_eq!(h.engine.store().order("1").unwrap().filled, 0.4);
+    assert_eq!(delivered_fills(&mut h), vec![(0.0, 0.4)], "not known");
     let corrected = unpriced.replace("\"fillPrice\":\"0\"", "\"fillPrice\":\"99\"");
     h.private_message(&corrected);
-    assert_eq!(delivered_fills(&mut h), vec![(99.0, 0.4)]);
-    h.private_message(&corrected);
-    assert!(delivered_fills(&mut h).is_empty());
+    assert!(delivered_fills(&mut h).is_empty(), "announced once");
 }
 
 #[test]
@@ -1419,5 +1510,6 @@ fn unreadable_total_or_locked_exposure_cannot_fall_through_to_available_zero() {
         row["locked"] = serde_json::json!("0.552");
         position_census(&mut h, false, serde_json::json!([row]));
         assert!(!h.engine.store().positions_complete());
+        assert_eq!(h.engine.store().positions_complete_except().join(","), "");
     }
 }

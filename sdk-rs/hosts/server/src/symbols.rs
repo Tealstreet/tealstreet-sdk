@@ -6,7 +6,7 @@ pub use safe_cex_symbols::*;
 
 use std::collections::HashMap;
 
-use safe_cex_engine::model::{Market, Ticker};
+use safe_cex_engine::model::{InstrumentClassification, Market, Ticker};
 
 /// What the resolver reads from one market; `volume_24h` is its 24h quote volume.
 pub fn market_facts(market: &Market, volume_24h: Option<f64>) -> MarketFacts<'_> {
@@ -21,6 +21,18 @@ pub fn market_facts(market: &Market, volume_24h: Option<f64>) -> MarketFacts<'_>
         inverse: market.is_inverse,
         expiring: market.is_expiring,
         volume_24h,
+        kind: None,
+    }
+}
+
+/// Bybit's `symbolType`, the one label a venue publishes here. `innovation` is a coin.
+fn asset_kind(label: &InstrumentClassification) -> Option<AssetKind<'_>> {
+    match label.symbol_type.as_deref()?.trim() {
+        "stock" | "ETF" => Some(AssetKind::Stock {
+            region: label.market_region.as_deref().map(str::trim),
+        }),
+        "commodity" | "forex" => Some(AssetKind::Macro),
+        _ => None,
     }
 }
 
@@ -45,15 +57,38 @@ pub fn resolve_account_market<'a>(
     resolve_market(input, venue, &facts, default_quote).map(|r| (&markets[r.index], r.step))
 }
 
-/// The one of the session's `markets` that `input` names, for an unattended order (TEAL-656):
-/// never another quote, product or exchange, and none when several fit (`named_market`).
+/// Why a symbol named no market, with the markets to tell the user about.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UnnamedMarket<'a> {
+    NoMarket(Vec<&'a Market>),
+    NoStockMarket,
+    Ambiguous(Vec<&'a Market>),
+    Multiplier(Vec<&'a Market>),
+}
+
+/// The one of the session's `markets` that `input` means, for an unattended order
+/// (`named_market`): it never picks among several that fit. `labels` are the venue's own marks
+/// (`Store::instrument_classifications`), which tell a stock from the coin with its ticker.
 pub fn named_account_market<'a>(
     input: &str,
     venue: &str,
     markets: &'a [Market],
-) -> Option<(&'a Market, MatchStep)> {
-    let facts: Vec<MarketFacts<'_>> = markets.iter().map(|m| market_facts(m, None)).collect();
-    named_market(input, venue, &facts).map(|r| (&markets[r.index], r.step))
+    labels: &[InstrumentClassification],
+) -> Result<(&'a Market, MatchStep), UnnamedMarket<'a>> {
+    let mut facts: Vec<MarketFacts<'_>> = markets.iter().map(|m| market_facts(m, None)).collect();
+    for label in labels {
+        if let Some(market) = facts.get_mut(label.market as usize) {
+            market.kind = asset_kind(label);
+        }
+    }
+    let listed = |found: Vec<usize>| found.into_iter().map(|i| &markets[i]).collect();
+    match named_market(input, venue, &facts) {
+        Ok(found) => Ok((&markets[found.index], found.step)),
+        Err(NamedRefusal::NoMarket(found)) => Err(UnnamedMarket::NoMarket(listed(found))),
+        Err(NamedRefusal::NoStockMarket) => Err(UnnamedMarket::NoStockMarket),
+        Err(NamedRefusal::Ambiguous(found)) => Err(UnnamedMarket::Ambiguous(listed(found))),
+        Err(NamedRefusal::Multiplier(found)) => Err(UnnamedMarket::Multiplier(listed(found))),
+    }
 }
 
 #[cfg(test)]

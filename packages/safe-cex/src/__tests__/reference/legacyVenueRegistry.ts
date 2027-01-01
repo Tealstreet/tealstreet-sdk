@@ -206,6 +206,10 @@ export const legacyVenueRegistry: Record<ExchangeName, ExchangeLoader> = {
       (m) => m.OKXDemoExchange,
     ),
 
+  // OKX cash Spot is implemented by the Rust engine.
+  okxspot: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
+  okxdemospot: () => import('../../exchanges/rust/rust.exchange').then((m) => m.RustEngineExchange),
+
   // OKX EU (European entity, separate API host)
   okxeu: () =>
     import(/* webpackChunkName: "exchange-okxeu" */ './okx/okxeu.exchange').then((m) => m.OKXEUExchange),

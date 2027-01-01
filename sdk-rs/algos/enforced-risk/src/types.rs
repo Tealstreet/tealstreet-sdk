@@ -215,6 +215,9 @@ pub struct OrderExtra {
     pub stop_scope: Option<OrderStopScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conditional_order_price: Option<f64>,
+    /// Fills in the unit an amend's amount is in; `Order::filled` may be base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filled_in_placement_units: Option<f64>,
 }
 
 /// safe-cex `Position`: only the fields the policy reads. `notional` is required and nullable.
@@ -387,6 +390,9 @@ pub struct Candidate {
     pub position_side: Option<PositionSide>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached_stop: Option<f64>,
+    /// `ownStop?: true`. `attached_stop` is the trader's own, on a side Auto SL does not manage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_stop: bool,
 }
 
 /// `Omit<EnforcedRiskCandidate, 'legs' | 'attachedStop'>` (`EnforcedRiskAutoStopOptions.candidate`).
@@ -414,6 +420,14 @@ pub struct ReservationRef {
 pub type OrderHook<T> = Rc<dyn Fn(&Rc<Order>) -> T>;
 pub type EntryHook<T> = Rc<dyn Fn(&Rc<WorkingEntry>) -> T>;
 
+/// TS: `EnforcedRiskBook.entryStopRefused`: the entries the venue's engine refuses, before sending, when they carry a
+/// stop loss (TEAL-1038).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryStopRefused {
+    pub resting: bool,
+    pub market: bool,
+}
+
 /// TS: EnforcedRiskBook. Not serde: the parity layer builds books itself. Hooks receive the very
 /// `Rc` stored in `orders` / `extra_entries`, so identity-keyed hooks (`withReservations`) resolve.
 #[derive(Clone)]
@@ -431,6 +445,10 @@ pub struct Book {
     pub farthest_brackets: PerSide,
     pub reduce_only_market: bool,
     pub attached_stop_on_resting: bool,
+    pub entry_stop_refused: Option<EntryStopRefused>,
+    /// `partialStopMinimum`: per position side, what a stop loss closing only part of the position must be worth at its
+    /// trigger price (`partial_stop_minimum`).
+    pub partial_stop_minimum: Option<PerSide>,
     pub entry_stop_replacement_of: Option<OrderHook<Option<EntryStopReplacement>>>,
     /// `number | null | undefined`: `None` undefined, `Some(None)` null.
     pub bracket_stop_of: Option<OrderHook<Option<Option<f64>>>>,
@@ -463,6 +481,8 @@ impl fmt::Debug for Book {
             .field("farthest_brackets", &self.farthest_brackets)
             .field("reduce_only_market", &self.reduce_only_market)
             .field("attached_stop_on_resting", &self.attached_stop_on_resting)
+            .field("entry_stop_refused", &self.entry_stop_refused)
+            .field("partial_stop_minimum", &self.partial_stop_minimum)
             .field(
                 "entry_stop_replacement_of",
                 &hook(self.entry_stop_replacement_of.is_some()),
@@ -501,6 +521,8 @@ pub enum Refusal {
     UnknownBracket,
     PastMarket,
     RestingNeedsStop,
+    /// The order's own stop is at or past the price it fills at, so it closes nothing (TEAL-1281).
+    OwnStopWrongSide,
 }
 
 /// TS: EnforcedRiskWarning.
@@ -901,6 +923,7 @@ pub enum StopEditRefusal {
     InvalidFeeOrBuffer,
     StopNotFound,
     NotReduceOnly,
+    StopCoversLess,
     PastMarket,
     UnknownBracket,
     RemovesEntryStop,
@@ -1022,6 +1045,10 @@ pub struct OpeningAmend {
     pub to_native_size: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_limit_price: Option<f64>,
+    /// The host knows that here a stop that is part of the order, or that is listed at size 0, covers a new size after a
+    /// part fill too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_follows_part_fill: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1035,6 +1062,7 @@ pub enum OpeningAmendRefusal {
 #[serde(rename_all = "camelCase")]
 pub enum OpeningAmendOrderRefusal {
     OrderNotFound,
+    StopCoversLess,
     NotOpeningOrder,
 }
 

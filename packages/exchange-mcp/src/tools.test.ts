@@ -299,6 +299,41 @@ describe('order tools', () => {
     await run('cancel_all_orders', exchange, { symbol: 'ETHUSDT' });
     expect(cancelOrders).toHaveBeenCalledWith([order('2', 'ETHUSDT')]);
   });
+
+  it('cancel_all_orders says when an order in its scope is not confirmed, and cancels no other', async () => {
+    const calls: string[] = [];
+    const cancelOrders = vi.fn(async () => void calls.push('cancel'));
+    const ask = (answer: unknown, orders = [order('1', 'BTCUSDT'), order('2', 'ETHUSDT')]) => ({
+      fetchOrders: async () => orders,
+      cancelOrders,
+      fetchUnconfirmedOrders: async () => (calls.push('ask'), answer),
+    });
+    const held = { kind: 'coins', coins: [{ symbol: 'ETHUSDT' }] };
+    const warning = expect.stringContaining('may still be open');
+    const all = ['1', '2'];
+
+    expect(await run('cancel_all_orders', ask(held), { symbol: 'ETHUSDT' })).toEqual({
+      cancelled: ['2'],
+      unconfirmed: held.coins,
+      warning,
+    });
+    expect(cancelOrders.mock.calls).toEqual([[[order('2', 'ETHUSDT')]]]);
+    expect(calls).toEqual(['cancel', 'ask']);
+    expect(await run('cancel_all_orders', ask(held), { symbol: 'BTCUSDT' })).toEqual({
+      cancelled: ['1'],
+      unconfirmed: [],
+    });
+    expect(await run('cancel_all_orders', ask({ kind: 'account' }, []), {})).toEqual({
+      cancelled: [],
+      unconfirmed: 'account',
+      warning,
+    });
+    // Not knowing never reads as none.
+    const untold = { cancelled: all, unconfirmed: 'cannotTell' };
+    expect(await run('cancel_all_orders', ask({ kind: 'cannotTell' }), {})).toEqual(untold);
+    const { fetchUnconfirmedOrders: _, ...older } = ask(undefined);
+    expect(await run('cancel_all_orders', older, {})).toEqual(untold);
+  });
 });
 
 it.each(['get_order_history', 'get_fills', 'get_closed_pnl', 'get_income'])(

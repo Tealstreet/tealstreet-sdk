@@ -80,6 +80,13 @@ const decodeDiagnosticLayer = (text: string): string =>
       }
     });
 
+// Short names that mean a credential only as the whole name of a parameter or field.
+const SHORT_SECRET_NAME =
+  /^(?:pass|passwd|pwd|pw|passcode|pin|otp|totp|creds?|credentials?|bearer|jwt|hmac|seed|mnemonic|privkey|pkey|[as]k)$/;
+
+/** `normalized` is the name in lowercase without separators. */
+export const isShortSecretName = (normalized: string): boolean => SHORT_SECRET_NAME.test(normalized);
+
 export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): boolean => {
   let decoded = key;
   for (let depth = 0; depth < MAX_DECODE_DEPTH; depth++) {
@@ -91,6 +98,7 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   const normalized = decoded.replace(/[^a-z0-9]/gi, '').toLowerCase();
   return (
     /^(?:key|sign|sig|auth|session|.*(?:api|access)sign)$/.test(normalized) ||
+    isShortSecretName(normalized) ||
     /^(?:sub)?accountid$/.test(normalized) ||
     /apikey|secret|password|passphrase|privatekey|accesskey|token|signature|authorization|listenkey|cookie/.test(
       normalized,
@@ -105,11 +113,11 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
 /**
  * Text kept before a cut credential role (TEALSTREET-NEXT-E48) must be plainly free of
  * values: ASCII words of at most 15 letters (lowercase hyphen- or underscore-joined words of
- * at most 3 parts and 32 characters, so `private-uninitialized`), numbers of at most 8 digits, a lone `-`, and `[tag]`
- * tokens such as `[lighter-robinhood]`. Anything else fails and the caller redacts the
- * whole string as before: mixed letters and digits (`1000PEPEUSDT`), uppercase joined
- * symbols (`BTC-PERP`),
- * decimals, paths, apostrophes, assignments, quotes, `%` escapes, hex/base64 runs,
+ * at most 3 parts and 32 characters, so `private-uninitialized`), numbers of at most 8 digits in all
+ * (so `0.0123`), a market symbol (`1000PEPEUSDT`, `BTC-PERP`), a listed contraction (`can't`), a lone `-`,
+ * and `[tag]` tokens such as `[lighter-robinhood]`. Anything else fails and the caller redacts the
+ * whole string as before: other mixed letters and digits, other uppercase joined words,
+ * paths, other apostrophes, assignments, quotes, `%` escapes, hex/base64 runs,
  * JWTs, markers, non-ASCII lookalikes, and joined words with a credential part
  * (`X-CH-SIGN`). Fail closed: a kept prefix is the only text the cut can leak.
  */
@@ -139,6 +147,15 @@ const isCredentialWord = (word: string): boolean => {
 };
 const isShapedWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32;
 const isPlainWord = (word: string): boolean => isShapedWord(word) && !isCredentialWord(word);
+// Only a quote currency or contract suffix makes it a market, and only a 10, 100, 1000... multiplier may
+// carry digits, so the base holds no more than a plain word could.
+const MARKET_SYMBOL = /^(?:10{1,6})?([A-Z]{2,10})[-_/]?(?:USDT|USDC|USD|PERP)(?:-(?:SWAP|PERP))?$/;
+const isMarketSymbol = (word: string): boolean => {
+  const base = MARKET_SYMBOL.exec(word)?.[1];
+  return base !== undefined && !isCredentialWord(base) && !isCredentialWord(word);
+};
+const isPlainNumber = (word: string): boolean => /^\d+(?:\.\d+)?$/.test(word) && word.replace('.', '').length <= 8;
+const CONTRACTION = /^(?:ca|wo|do|did|does|is|are|was|were|has|have|had|could|would|should)n['’]t$/i;
 // A credential word is prose, not a label, when every word after it to the end of the
 // prefix is one of these (bare punctuation skipped), and there is at least one:
 // `API key is invalid (`. The run does not stop at punctuation: `password is: <value>`
@@ -183,7 +200,9 @@ export const isSafeDiagnosticPrefix = (text: string): boolean => {
       word === '-' ||
       isPlainWord(word) ||
       isCredentialProse(tokens, index) ||
-      /^\d{1,8}$/.test(word) ||
+      isPlainNumber(word) ||
+      isMarketSymbol(word) ||
+      CONTRACTION.test(word) ||
       (/^\[[^\]]+\]$/.test(word) && word !== REDACTED && isPlainWord(word.slice(1, -1)))
     );
   });

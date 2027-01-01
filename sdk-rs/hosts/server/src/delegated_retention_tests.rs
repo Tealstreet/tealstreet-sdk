@@ -1554,10 +1554,11 @@ fn notified(notifier: &crate::event_link::Outbox) -> Vec<serde_json::Value> {
         .collect()
 }
 
-const LEAD: Duration = crate::host_notify::WARNING_LEAD;
+const EARLY: Duration = crate::host_notify::WARNING_LEADS[0];
+const LEAD: Duration = crate::host_notify::WARNING_LEADS[1];
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown() {
+async fn warnings_fire_twelve_hours_and_one_hour_before_retention_expiry_then_shutdown() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let (registry, notifier) = notifying_registry();
@@ -1565,12 +1566,19 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             advance(RETAIN).await;
             assert!(notified(&notifier).is_empty(), "a held account arms nothing");
             registry.release(&account, 7, Disposal::SocketClosed);
-            advance(RETAIN - LEAD - Duration::from_secs(1)).await;
+            advance(RETAIN - EARLY - Duration::from_secs(1)).await;
             assert!(notified(&notifier).is_empty());
             advance(Duration::from_secs(1)).await;
+            assert_eq!(notified(&notifier).len(), 1);
+            advance(EARLY - LEAD - Duration::from_secs(1)).await;
+            assert_eq!(notified(&notifier).len(), 1);
+            advance(Duration::from_secs(1)).await;
             let queued = notified(&notifier);
-            assert_eq!(queued.len(), 1);
-            let warning = &queued[0];
+            assert_eq!(queued.len(), 2);
+            assert_ne!(queued[0]["id"], queued[1]["id"]);
+            assert_eq!(queued[0]["kind"], queued[1]["kind"]);
+            assert_eq!(queued[0]["t0"], queued[1]["t0"], "one deadline");
+            let warning = &queued[1];
             assert_eq!(warning["kind"], "delegated.shutdownWarning");
             assert_eq!(warning["owner"], "warned");
             assert_eq!(warning["account"]["venue"], "bybit");
@@ -1588,8 +1596,8 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
                 Ok(crate::algos::AlgoInput::Dispose { reason, .. }) if reason == "no client for 48 h"
             ));
             let queued = notified(&notifier);
-            assert_eq!(queued.len(), 2);
-            let shutdown = &queued[1];
+            assert_eq!(queued.len(), 3);
+            let shutdown = &queued[2];
             assert_eq!(shutdown["kind"], "delegated.shutdown");
             assert_eq!(shutdown["clientPresent"], false);
             assert_eq!(shutdown["t0"], serde_json::json!({"cause": "noClient48h"}));
@@ -1600,7 +1608,7 @@ async fn shutdown_warning_fires_one_hour_before_retention_expiry_then_shutdown()
             );
             assert_eq!(
                 (warning["stream"]["seq"].as_u64(), shutdown["stream"]["seq"].as_u64()),
-                (Some(1), Some(2))
+                (Some(2), Some(3))
             );
             assert_ne!(shutdown["id"], warning["id"]);
         })
@@ -1623,10 +1631,48 @@ async fn admitted_reconnect_cancels_the_pending_warning_and_rearms_with_the_next
             );
             assert!(inbox.try_recv().is_err());
             registry.release(&account, 8, Disposal::SocketClosed);
-            advance(RETAIN - LEAD).await;
+            advance(RETAIN - EARLY).await;
             let queued = notified(&notifier);
             assert_eq!(queued.len(), 1);
             assert_eq!(queued[0]["kind"], "delegated.shutdownWarning");
+            // Back between the two warnings: the second never comes, and the clock starts again.
+            hold(&account, 9);
+            advance(RETAIN).await;
+            assert_eq!(notified(&notifier).len(), 1);
+            assert!(inbox.try_recv().is_err());
+            registry.release(&account, 9, Disposal::SocketClosed);
+            advance(RETAIN - LEAD).await;
+            assert_eq!(notified(&notifier).len(), 3);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interval_under_twelve_hours_has_only_the_last_warning() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (registry, notifier) = notifying_registry();
+            let (account, _inbox) = keyless_resident(&registry, "six-hours", true);
+            account.token.set(Some((
+                "synthetic-token".into(),
+                now_ms() + 6 * 60 * 60 * 1000,
+            )));
+            registry.release(&account, 7, Disposal::SocketClosed);
+            advance(Duration::from_secs(4 * 60 * 60)).await;
+            assert!(
+                notified(&notifier).is_empty(),
+                "twelve hours before is past"
+            );
+            advance(Duration::from_secs(60 * 60)).await;
+            let kinds = |queued: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+                queued.iter().map(|event| event["kind"].clone()).collect()
+            };
+            assert_eq!(kinds(notified(&notifier)), ["delegated.shutdownWarning"]);
+            advance(Duration::from_secs(60 * 60)).await;
+            assert_eq!(
+                kinds(notified(&notifier)),
+                ["delegated.shutdownWarning", "delegated.shutdown"]
+            );
         })
         .await;
 }
@@ -2825,7 +2871,7 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
-            let (account, _inbox) = resident(&registry, "A");
+            let (account, mut inbox) = resident(&registry, "A");
             park(&account, 7);
             let gate = auto_stop_gate(&registry, &account);
             assert!(
@@ -2834,6 +2880,7 @@ async fn a_round_on_an_older_revision_is_refused_at_admission() {
                     ..Default::default()
                 })
             );
+            assert!(inbox.try_recv().is_ok(), "the resident took it");
             let mut queued = 0;
             assert!(
                 (gate.admit)(1, seen(&account), &mut || queued += 1).is_none(),
@@ -2990,7 +3037,7 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let registry = tests::registry();
-            let (account, _inbox) = resident(&registry, "A");
+            let (account, mut inbox) = resident(&registry, "A");
             let live = account
                 .holders
                 .lock()
@@ -3013,6 +3060,7 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
                 })
             );
             assert!(authority().is_none(), "revision 2 was delivered after it");
+            assert!(inbox.try_recv().is_ok(), "the resident took it");
             let authority = (gate.authority)(2, seen(&account)).unwrap();
             assert!(authority().is_some(), "control: a write on revision 2");
 
@@ -3047,6 +3095,40 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
             other.delegated().unwrap().revoke();
             assert!(authority().is_none(), "the resident key is erased");
             registry.dispose(&other, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// TEAL-656: a delivery at the same revision (a trader's claim or exclusion) fences the resident too:
+/// from ingress until the resident applied it nothing new is admitted and nothing queued is sent.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_delivery_the_resident_has_not_applied_fences_its_writes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (account, mut inbox) = resident(&registry, "A");
+            park(&account, 7);
+            let gate = auto_stop_gate(&registry, &account);
+            let deliver = || {
+                account.deliver_risk_policy(crate::resident_auto_stop::Delivery {
+                    revision: 1,
+                    ..Default::default()
+                })
+            };
+            assert!(deliver());
+            drop(inbox.try_recv());
+            let authority = (gate.authority)(1, seen(&account)).unwrap();
+            assert!(authority().is_some(), "control: applied");
+            assert!(deliver());
+            assert!(authority().is_none());
+            assert!((gate.admit)(1, seen(&account), &mut || {}).is_none());
+            let taken = inbox.try_recv();
+            assert!(authority().is_none(), "taken, not applied yet");
+            drop(taken);
+            assert!(authority().is_some());
+            assert!((gate.admit)(1, seen(&account), &mut || {}).is_some());
+            registry.dispose(&account, Disposal::PageDisposed);
         })
         .await;
 }

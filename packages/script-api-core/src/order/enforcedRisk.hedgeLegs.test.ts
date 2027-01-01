@@ -86,5 +86,16 @@ describe('enforced risk reads hedge closers by their leg (TEAL-487)', () => {
       expect(state.sends.map((send) => send.venueOrderIds)).toEqual([['entry']]);
       expect(withReservations(rows, state, 'acct', 'BTCUSDT').legOf).toBe(legOf);
     });
+
+    it(`${leg}: resting reservations read only the rows and how to read them, so a host can pass those alone`, () => {
+      const options = { at: 0, hedged: true };
+      const entry = limitEntry(other, at(60_500), 0.05, { id: 'entry' });
+      const rows = { ...book({ legOf }), orders: [...book().orders, entry] };
+      const { orders, nativeRemaining, referencePrice } = rows;
+      const alone = { orders, nativeRemaining, referencePrice, legOf };
+      const state = reserveRestingEntries(NO_RESERVATIONS, alone, 'acct', 'BTCUSDT', options);
+      expect(state.sends).toHaveLength(1);
+      expect(state).toEqual(reserveRestingEntries(NO_RESERVATIONS, rows, 'acct', 'BTCUSDT', options));
+    });
   }
 });

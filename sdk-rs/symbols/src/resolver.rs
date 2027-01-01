@@ -273,6 +273,7 @@ pub fn tradingview_venue(venue: &str) -> Result<TradingViewVenue, TradingViewUnm
         "coinbasespot" => tv_spot("COINBASE"),
         "krakenspot" => tv_spot("KRAKEN"),
         "kucoinspot" => tv_spot("KUCOIN"),
+        "okxspot" | "okxdemospot" => tv_spot("OKX"),
         "woo" => tv_perp("WOONETWORK", USDT),
         "kucoin" => tv_perp("KUCOIN", USDT),
         "mexc" => tv_perp("MEXC", None),
@@ -297,6 +298,15 @@ pub fn tradingview_venue(venue: &str) -> Result<TradingViewVenue, TradingViewUnm
     })
 }
 
+/// What the venue itself marks a market as, when that is not a coin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetKind<'a> {
+    /// A stock or ETF, with the country code the venue gives it.
+    Stock { region: Option<&'a str> },
+    /// Forex, a commodity or an index.
+    Macro,
+}
+
 /// What the resolver and TradingView mapping read from a market. Hosts fill it
 /// from their own `Market` plus the ticker's 24h quote volume.
 #[derive(Debug, Clone, Default)]
@@ -311,6 +321,8 @@ pub struct MarketFacts<'a> {
     pub inverse: Option<bool>,
     pub expiring: Option<bool>,
     pub volume_24h: Option<f64>,
+    /// `None` for a coin, and where the venue marks nothing. Only `named_market` reads it.
+    pub kind: Option<AssetKind<'a>>,
 }
 
 pub(crate) fn is_dated(symbol: &str) -> bool {

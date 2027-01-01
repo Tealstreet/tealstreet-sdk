@@ -210,9 +210,9 @@ describe('retained Orderly Rust family oracle', () => {
     exchange.on('log', (message: string) => logs.push(message));
     await exchange.start();
     const order = { symbol: 'BTCUSDC', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 50000 };
-    // Finite zero reaches native validation, which emits a diagnostic plus DoneErr.
+    // The engine refuses a zero size before the venue sees it, and says so once.
     for (let count = 1; count <= 2; count++) {
-      await expect(exchange.placeOrder({ ...order, amount: 0 })).rejects.toThrow(/market minimum/);
+      await expect(exchange.placeOrder({ ...order, amount: 0 })).rejects.toThrow(/not a valid size/);
       expect(errors).toHaveLength(count);
     }
     expect(errors[0]).toBe(errors[1]);

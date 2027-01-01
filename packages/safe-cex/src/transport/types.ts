@@ -62,6 +62,9 @@ export interface RestAdapterContext {
   variant: RestAdapterVariant;
 }
 
+/** An adapter may take only some of the engine's requests; `rest()` routes the others, as with no adapter. */
+export type RequestAdapter = AxiosAdapter & { carries?(request: { method: string; url: string }): boolean };
+
 export interface PrivateProxy {
   url: string;
   /** Credentials for the proxy; resolve once per operation. Empty means none available. */
@@ -81,7 +84,7 @@ export interface TransportProvider {
   readonly name: string;
   rest(context: RestTransportContext): RestTransport;
   /** The adapter a factory's tunnelled client should use, or undefined to stay on axios's own. */
-  restAdapter(context: RestAdapterContext): AxiosAdapter | undefined;
+  restAdapter(context: RestAdapterContext): RequestAdapter | undefined;
   /** Prefix for a single absolute-URL request routed like `rest()`; '' means direct. */
   proxyPrefix(context: RestTransportContext): string;
   /** CORS-unblocking proxy for public reads a browser cannot make directly, if any. */

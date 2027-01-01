@@ -1,30 +1,14 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runNxCommand } from './nx-command.mjs';
+import { installShared, planWasm } from './nx-wasm.mjs';
+
+export { planWasm };
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const load = (root, path) => import(pathToFileURL(resolve(root, path)).href);
-
-export async function planWasm(root) {
-  const pin = JSON.parse(readFileSync(join(root, 'scripts/rust-beta-wasm.pin.json'), 'utf8'));
-  const { betaVenueFamilies: families } = await load(root, 'sdk-rs/hosts/wasm/js/beta-venues.mjs');
-  const { betaWasmInputs } = await load(root, 'sdk-rs/harness/beta-wasm-inputs.mjs');
-  const { validatePin } = await load(root, 'scripts/fetch-rust-beta-wasm.mjs');
-  // A malformed published pin is an error, never a reason to select a fallback.
-  const publishedFamilies = Object.keys(pin.families ?? {});
-  if (!publishedFamilies.length) throw new Error('Published pin has no beta families');
-  validatePin(pin, publishedFamilies, pin.inputs);
-  const workflow = readFileSync(join(root, 'mirrors/tealstreet-sdk/.github/workflows/rust.yml'), 'utf8');
-  const versions = [...workflow.matchAll(/WASM_BINDGEN_VERSION:\s*([\d.]+)/g)].map((m) => m[1]);
-  if (!versions.length || new Set(versions).size !== 1) throw new Error('Missing or conflicting wasm-bindgen pin');
-  const toolchain = { wasmBindgen: versions[0], wasmOpt: 'required', profile: 'release', target: 'wasm32-unknown-unknown' };
-  const inputs = betaWasmInputs(root, toolchain);
-  const mode = inputs.fingerprint === pin.inputs.fingerprint ? 'published' : 'candidate';
-  if (mode === 'published') validatePin(pin, families, inputs);
-  return { mode, inputs, families, pin, bindgen: versions[0] };
-}
 
 function familyHashes(root, families) {
   const hashes = {};
@@ -44,11 +28,14 @@ function familyHashes(root, families) {
   return hashes;
 }
 
-export async function prepareWasm(root, receipt, logDirectory = process.env.RUNNER_TEMP) {
+// `shared` holds the candidate's families built from public SDK commits; without it they are built here.
+export async function prepareWasm(root, receipt, logDirectory = process.env.RUNNER_TEMP, shared = '') {
   const plan = await planWasm(root);
   if (plan.mode === 'published') {
     const { installBetaWasm } = await load(root, 'scripts/fetch-rust-beta-wasm.mjs');
     await installBetaWasm({ root, pin: plan.pin, families: plan.families, inputs: plan.inputs, log: console.log });
+  } else if (shared) {
+    installShared(root, shared, plan.families, plan.inputs.fingerprint);
   } else {
     runNxCommand(root, 'candidate-wasm', process.execPath, ['scripts/build-rust-beta-wasm.mjs'], logDirectory);
   }
@@ -76,14 +63,11 @@ export async function buildNx(root, receipt, logDirectory = process.env.RUNNER_T
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
-    const [command, directory, receipt] = process.argv.slice(2);
+    const [command, directory, receipt, shared] = process.argv.slice(2);
     const root = resolve(directory);
-    if (command === 'plan') {
-      const { mode, bindgen } = await planWasm(root);
-      appendFileSync(process.env.GITHUB_OUTPUT, `mode=${mode}\nbindgen=${bindgen}\n`);
-    } else if (command === 'prepare') {
-      const { mode } = await prepareWasm(root, receipt);
-      console.log(`NX WASM preparation: ${mode}`);
+    if (command === 'prepare') {
+      const { mode } = await prepareWasm(root, receipt, undefined, shared && resolve(shared));
+      console.log(`NX WASM preparation: ${mode}${mode === 'published' ? '' : shared ? ' (shared public build)' : ' (built here)'}`);
     } else if (command === 'build') {
       await buildNx(root, receipt);
     } else throw new Error('Unknown NX integration command');

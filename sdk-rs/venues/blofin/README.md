@@ -21,10 +21,15 @@ numeric `status` is emitted only in 100–599. No other fields, native diagnosti
 text, URL, endpoint, query, body or signed payload enter this projection.
 
 Both feeds use the engine-managed lifecycle with independent epochs and retries.
-Public keeps connect 20 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
+Public keeps connect 10 s, idle 20 s, ping 5 s and backoff cap 16 s. Private keeps a 10 s
 connection deadline, separate 10 s authentication deadline, ping 5 s and idle 20 s.
 Pongs refresh liveness but never extend authentication. Only definitive code 0
 login proof enables subscriptions and private financial payload publication.
+
+The public connect deadline must stay well under the engine's 20 s `ws.public_unavailable` wait. At
+20 s one hung dial showed that notice before its first retry (TEAL-1226); at 10 s the retry goes out
+about 11 s in. BloFin documents one new connection per second per IP, but on 2026-12-26 it accepted six
+at once and eight back to back, and one socket carried all 1,030 ticker and funding topics.
 
 The unchanged Primary SessionAuth provider signs a fresh login per current
 Opened. The signed login is never an interest or replayed on reconnect. Public
@@ -55,6 +60,10 @@ move past the band (`102123`) and a matching post-only move (`102060`, Rejected
 for amends only) left the order resting unchanged; that refusal's message ends
 with the engine's `POST_ONLY_REFUSED` (TEAL-209).
 
+A limit or market entry sends its attached TP/SL in the plain `tp*`/`sl*` fields only; a
+trigger order sends them in `attachAlgoOrders` only. BloFin refuses both forms on one order
+(`152612`, since 2026-12-23) and places nothing (TEAL-1216).
+
 An entry with attached TP/SL moves the same way (TEAL-247). BloFin's amend-order
 edits "a single limit order" and leaves TP/SL fields it is not sent unchanged.
 Live 2026-12-03 on DOGE-USDT (TP 0.07, SL 0.045): in-band moves kept the orderId
@@ -62,11 +71,27 @@ and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
 the entry, its price and both legs as they were. The read-back must show both
 legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
 `slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
-wherever the stored order knew them, read from the order or its first
-`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
-stays unconfirmed. Legacy TS
+wherever the stored order knew them, read from the order or else the
+`attachAlgoOrders` entry holding that leg (BloFin may list TP and SL as separate
+entries), as the census reads them; otherwise the accepted edit stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
+
+An attached leg's own trigger is edited through its level: `amend-order` with
+`attachAlgoOrders: [{attachTpslId, newSlTriggerPrice}]`. The plain `newSlTriggerPrice` on the
+order is refused every time with `102136` ("Please update the app to the latest version."),
+siblings or not, tighter or looser, and nothing moves (live 2026-12-27 on DOGE-USDT, TEAL-1252).
+BloFin names the level (`attachTpslId`) in the pending list, order detail and the orders channel;
+the level's trigger type, execution price and other leg stay as they were, and the read-back
+checks each leg's trigger and stored type. `102067` ("filled, triggered, canceled or does not
+exist") refuses this edit alone: on any other amend, the amend-tpsl that drops one leg above all,
+it is Unknown and nothing more is sent, since the stop may have fired. VENUE_STATE does not
+carry the id, on purpose: a page and its server update at different times, and a page refuses
+every write on a version it cannot read. A frame-fed page reads the order first instead.
+
+An `amend-tpsl` puts every leg whose trigger type it omits on `last`, edited or not, and even
+for a size-only edit; it refuses a type for a leg the order lacks (`102034`). Each edit therefore
+restates a present leg's `mark` or `index` (live 2026-12-27, TEAL-1252). `amend-algo` keeps it.
 
 An attached leg's native cancel target is its entry, so cancelling only the leg
 would cancel the entry. A listed inline leg named without its entry is refused
@@ -151,6 +176,17 @@ was carried, at planning and at the final send. A merged leg sends
 `last` for an unrecognised source. See
 [BloFin's trading API](https://docs.blofin.com/index.html#trading).
 
+Once an entry is fully filled BloFin replaces its attached leg with a TP/SL order under
+a new `tpslId`, with no client id. `sourceOrderId`, on the census and the
+`orders-algo` stream alike, is the only word of which entry it came from (live
+2026-12-27, TEAL-1252), so the row publishes it as `parentId` with `stopScope`
+`standalone`, as Orderly's do: Auto SL knows the stop of an entry it sent and places
+no second one, while the stop stays the position's own, with its own edit and cancel.
+OKX needs no such link, as its legs are separate orders under client ids derived from
+the entry's. A row with no `sourceOrderId` is never matched to an entry by
+price or size: Auto SL then treats the stop as the trader's. One that carries an `orderId` instead (not documented,
+never seen live) names that order as `parentId`, without `standalone`. TS published neither field.
+
 PARITY-EXCEPTION (AGT-46): TS refused reduce-only triggers; the port sends them
 on order-algo with the documented string `reduceOnly: "true"` and lists reduce-only
 trigger rows as reduce-only Conditionals. Close-only and non-GTC triggers stay refused.
@@ -164,7 +200,17 @@ overshoot: amount 6 with those bounds yields `[3,3,1]`.
 
 `WritePlan` reports per-element outcomes without selecting execution policy.
 The existing native amendment fast path retains its cancel/re-place fallback
-for a surviving TP/SL sibling after a definite refusal or failed verification.
+for a surviving TP/SL sibling after a definite refusal, or a read-back that answers
+without the kept leg. Accepting a leg removal does not prove it (TEAL-868): only a
+read-back without the removed leg ends its row and drops that leg from the kept leg's
+source, which the next edit's read-back compares against. When that read shows neither
+leg, the removed row still closes and the cancel/re-place fallback then runs. An HTTP
+answer that still lists both legs, is an error, or carries a malformed trigger is read
+again up to twice, 500 ms apart; the cancel then fails as unconfirmed and names the
+cause, both rows go back to what they were, a census is requested, and the kept
+leg is never cancelled for it. A read lost without an HTTP answer is not repeated. A frame sent
+before a proven removal does not bring the leg back, and a frame moving the leg after
+the removal was planned is newer than the proof.
 A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
 the held opposite leg a full-position placement merges) is re-checked when it is
 released: the kept leg must still be open on the same side at the same trigger, size
@@ -329,10 +375,78 @@ attached to it inline, and for a tpsl the kept copies of its legs. An accepted c
 or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
 a listed row; an Unknown answer keeps all of it and is never resent. A copy is
 never marked Canceling or reopened.
+
+**Already gone.** `1000` is documented as already cancelled, and is that proof unless its text is the
+"filled, triggered, canceled or does not exist" one, which `102068` and `500` carry too. That text says
+only that the order ended, so a plain cancel then reads it (TEAL-1262, `src/gone_order.rs`): `order-detail`,
+`orders-tpsl-history` or `orders-algo-history`, by its id. A leg attached inline counts as cancelled only when
+its entry's `order-detail` says cancelled with a zero `filledSize`. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
+
+## Cancelling a partly filled entry (TEAL-1292)
+
+BloFin has no working stop for a partly filled entry, and cancelling the rest drops the stop it was placed
+with (live 2026-12-27; `docs/plans/callers/teal-478-attached-stop-scope.md`). After a whole fill it lists one
+stop for the entry's size, a new order naming its entry. So `CancelOrders` gives the filled part a stop first.
+The engine's `cover` module (`sdk-rs/engine/src/cover.rs`) decides and words it, as for Hyperliquid;
+`src/trading/cover.rs` holds BloFin's reads and writes, all on the cancel's own Plan:
+
+1. Orders that need nothing go at once. A limit entry whose row carries a stop, or whose row or source this client does not
+   have, is read first: `orders-pending` for its instrument, and, when something has filled, `orders-tpsl-pending` and
+   `account/positions`. An entry that list leaves out is read by its own ID (`order-detail`): 0.2 s after a fill the list was still
+   empty (live 2026-12-27), so absence proves nothing. The larger of the read and streamed fills counts.
+2. The filled part gets one sized reduce-only `order-tpsl` at the attached stop's price, with that stop's
+   margin mode, position side, trigger source and execution price, never larger than what is held and not
+   already covered by a sized stop at least as near. A whole-position stop on that list is enough wherever it
+   stands: BloFin's carry no owner, so it may be auto stop loss's own.
+3. The entry is cancelled only once `orders-tpsl-pending` shows that stop by its ID.
+4. `order-detail` then says how the entry ended. More fills during the cancel get their own stop. An entry
+   that filled whole (its cancel then answers "gone", or is accepted) keeps BloFin's own stop, and the separate one is cancelled once
+   BloFin lists a stop naming that entry (`sourceOrderId`). Until then both stay and the trader is told; the filled part never has none.
+
+Each read is asked again every 500 ms, ten times at most, also when the call itself failed; other BloFin commands wait behind it. A stop that is
+refused, unconfirmed or never listed, or a read with no answer, **holds that cancel**: the error contains
+`CANCEL_HELD`, the other orders still go, and an unknown stop is never sent again. `CancelOrdersWithoutStop` is the
+trader's "cancel anyway". A stop named beside its entry, and a symbol cancel, give the stop up. An entry cancelled in part
+elsewhere raises one warning when its filled part is held with no stop. Pins: `tests/filled_part_stop.rs`.
+
+### While the entry still rests
+
+`CoverFilledPart { id }` (`coverFilledPart`) places the same stop without cancelling the entry. It is safe to
+repeat: each call reads the entry, its stops, their history and the position, and places at most one stop for what
+is not covered yet. The engine never sends it by itself: the holder of the account's Auto SL lease asks
+`filledPartsDue` when one is due (rules in the Hyperliquid README's section of this name) and sends it. That is the
+hosted resident or the web page.
+
+- Its `clientOrderId` is the 16-character default BrokerID, `f9`, a hash of the entry's ID and a random rest. Any
+  client can tell from BloFin's own rows what the filled part was given.
+- One the trader cancelled (`orders-tpsl-history`, the newest 100 of the instrument, asked at most once a minute per
+  entry, and at once when one of ours leaves the list) still counts as given, so none is put back. A definite refusal does not
+  count. One whose answer was lost follows the Hyperliquid README's rule: it counts until both lists miss it twice, 60 s
+  apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
+- One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
+  filled while the position stays. What it left open gets one more stop, once, and only while the price has not
+  reached it; otherwise the trader is told what is still open without a stop.
+- Extra stops, a closed position and a stop that goes right after an extra one follow the Hyperliquid README's rules too.
+- A whole-position stop on the list means nothing is placed.
+- Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.
+
+### Editing an attached leg of a partly filled entry
+
+BloFin cannot make that edit in place, so the entry is cancelled and placed again for the rest, and its stop now
+covers only the rest. The filled part first gets a stop at the edited price, listed before anything is cancelled;
+a separate stop it already has moves there instead. If that fails, the edit is not sent and the error says so.
+
+## A cancel that finds its order already gone (TEAL-1279)
+
+"Already gone" (1000, 102068, or 500 with BloFin's "does not exist" text) can mean the order
+filled. The engine reads the open orders once and new orders on the market go ahead meanwhile.
+An order that opens a position stays listed as `Canceling` until that read, so hosts keep
+counting its risk. A stop, take-profit or reduce-only order is removed at once: it adds no risk,
+and a new stop must not merge with one that is gone. An edit's own cancel is unchanged.
 
 ## Stale request timestamps (152405)
 

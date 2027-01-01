@@ -12,6 +12,20 @@ const VERSION: u8 = 1;
 /// Longest accepted account scope, in bytes.
 pub const MAX_SCOPE: usize = 256;
 
+/// Why a record was refused, applying nothing. The numbers reach the wasm host
+/// negated (`restartRefusals` in `host.mjs`), so keep both in step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Refusal {
+    /// Sealed for another account scope, or the scope itself is unusable.
+    Account = 1,
+    Version = 2,
+    Malformed = 3,
+    TooLarge = 4,
+    /// The record's own session had lost evidence its links depend on.
+    LostEvidence = 5,
+}
+
 fn valid_scope(scope: &str) -> bool {
     !scope.trim().is_empty() && scope.len() <= MAX_SCOPE
 }
@@ -30,21 +44,31 @@ pub fn seal(scope: &str, payload: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The venue payload of a record sealed for exactly `scope`; `None` for any
-/// other scope, version or a malformed record.
-pub fn open<'a>(scope: &str, record: &'a [u8]) -> Option<&'a [u8]> {
+/// The venue payload of a record sealed for exactly `scope`, or why any other
+/// scope, version or a malformed record is refused.
+pub fn open<'a>(scope: &str, record: &'a [u8]) -> Result<&'a [u8], Refusal> {
     if !valid_scope(scope) {
-        return None;
+        return Err(Refusal::Account);
     }
-    let rest = record.strip_prefix(MAGIC.as_slice())?;
-    let (&version, rest) = rest.split_first()?;
+    let rest = record.strip_prefix(MAGIC.as_slice());
+    let (&version, rest) = rest
+        .and_then(<[u8]>::split_first)
+        .ok_or(Refusal::Malformed)?;
     if version != VERSION {
-        return None;
+        return Err(Refusal::Version);
     }
+    let (stored, payload) = scoped(rest).ok_or(Refusal::Malformed)?;
+    if stored != scope.as_bytes() {
+        return Err(Refusal::Account);
+    }
+    Ok(payload)
+}
+
+/// The stored scope and the payload after it.
+fn scoped(rest: &[u8]) -> Option<(&[u8], &[u8])> {
     let (length, rest) = rest.split_at_checked(4)?;
     let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
-    let (stored, payload) = rest.split_at_checked(length)?;
-    (stored == scope.as_bytes()).then_some(payload)
+    rest.split_at_checked(length)
 }
 
 #[cfg(test)]
@@ -54,27 +78,27 @@ mod tests {
     #[test]
     fn a_record_opens_only_for_its_own_scope() {
         let record = seal("account-a", b"links").unwrap();
-        assert_eq!(open("account-a", &record), Some(b"links".as_slice()));
-        assert_eq!(open("account-b", &record), None);
-        assert_eq!(open("account-", &record), None);
-        assert_eq!(open("account-aa", &record), None);
+        assert_eq!(open("account-a", &record), Ok(b"links".as_slice()));
+        assert_eq!(open("account-b", &record), Err(Refusal::Account));
+        assert_eq!(open("account-", &record), Err(Refusal::Account));
+        assert_eq!(open("account-aa", &record), Err(Refusal::Account));
     }
 
     #[test]
     fn malformed_or_other_version_records_are_refused() {
         let record = seal("scope", b"x").unwrap();
-        assert_eq!(open("scope", &record[..8]), None);
-        assert_eq!(open("scope", &record[..4]), None);
-        assert_eq!(open("scope", b""), None);
+        assert_eq!(open("scope", &record[..8]), Err(Refusal::Malformed));
+        assert_eq!(open("scope", &record[..4]), Err(Refusal::Malformed));
+        assert_eq!(open("scope", b""), Err(Refusal::Malformed));
         let mut other = record.clone();
         other[4] = VERSION + 1;
-        assert_eq!(open("scope", &other), None);
+        assert_eq!(open("scope", &other), Err(Refusal::Version));
         let mut magic = record.clone();
         magic[0] = b'X';
-        assert_eq!(open("scope", &magic), None);
+        assert_eq!(open("scope", &magic), Err(Refusal::Malformed));
         let mut long = record;
         long[5] = 0xff;
-        assert_eq!(open("scope", &long), None);
+        assert_eq!(open("scope", &long), Err(Refusal::Malformed));
     }
 
     #[test]
@@ -87,6 +111,6 @@ mod tests {
         let mut forged = MAGIC.to_vec();
         forged.push(VERSION);
         forged.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(open("", &forged), None);
+        assert_eq!(open("", &forged), Err(Refusal::Account));
     }
 }

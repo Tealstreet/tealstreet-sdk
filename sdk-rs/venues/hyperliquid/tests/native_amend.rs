@@ -243,6 +243,32 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
     assert!(order_status_read(&actions).is_none(), "{actions:?}");
 }
 
+/// TEAL-1325: the distance refusal is documented like the others, and keeps HL's own number.
+#[test]
+fn a_modify_whose_new_order_was_too_far_away_is_a_known_loss() {
+    let (mut e, request) = boot_and_modify();
+    let refusal = "Error placing new order during modify: Order price cannot be more than 80% away from the reference price asset=0";
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": refusal }])),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("reported");
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Your BTC-PERP order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("more than 80% away"), "{error:?}");
+    assert!(!format!("{error:?}").contains("95%"), "{error:?}");
+    assert!(!unknown_event(&actions), "{actions:?}");
+    assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+}
+
 /// TEALSTREET-NEXT-F23: HL rests a modified order as ALO even when it was GTC, so a book
 /// that crossed in flight refuses the new order after the cancel. HL's words prove both
 /// halves, so it is a known partial like a declined cancel-replace, never Unknown or fenced.

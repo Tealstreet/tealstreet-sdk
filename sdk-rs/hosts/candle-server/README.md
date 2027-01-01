@@ -24,7 +24,10 @@ everything else is `no-store`.
 Upstream data comes from public-only native engines (`safe-cex-venues`, the
 public feed disabled, optional polling paused): one per venue, at most
 `CANDLE_MAX_RESIDENT_EXCHANGES` (8) resident, evicted after
-`CANDLE_EXCHANGE_IDLE_TTL_MS` (600000) idle. Candles go through the
+`CANDLE_EXCHANGE_IDLE_TTL_MS` (600000) idle. An account can add spot markets to
+`hyperliquid` and inverse markets to `bybit`, and its charts still ask for them
+under that venue, so those two engines always load them (`pool::engine_options`).
+Without them every such chart got a 503. Candles go through the
 `candle-cache-owner` binary from `safe-cex-candle-cache` (Redis when
 `REDIS_URL` is set, memory otherwise). It runs as a separate process, so that
 crate's `arbitrary_precision` serde_json features never unify into the engine.
