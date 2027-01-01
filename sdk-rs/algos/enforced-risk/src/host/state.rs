@@ -520,18 +520,6 @@ fn recorded_ids_of(id: &str) -> Vec<String> {
     }
 }
 
-/// TS: knownIdsOf. The names a stop may have been recorded under. Bitget lists one sharing its order
-/// with a take profit as `<order>__stop_loss`, and as `<order>` once that one is gone (TEAL-1540).
-fn known_ids_of(id: &str) -> Vec<String> {
-    let mut names = recorded_ids_of(id);
-    match id.strip_suffix("__stop_loss") {
-        Some(order) if !order.is_empty() => names.push(order.to_owned()),
-        None if !id.contains("__") => names.push(format!("{id}__stop_loss")),
-        _ => {}
-    }
-    names
-}
-
 /// Where a whole stop may be put back by the venue's engine (`may_be_placed_again`): a host notes
 /// those stops on every orders change (TS `noteSharedStops`).
 pub fn puts_stops_back(exchange_name: &str) -> bool {
@@ -1101,7 +1089,7 @@ impl AutoStopState {
                 &order.id,
                 &order.symbol,
                 stop_guards_side(order),
-            )) || known_ids_of(&order.id)
+            )) || recorded_ids_of(&order.id)
                 .iter()
                 .any(|name| recorded_at(&self.stored, OwnedMap::Ids, account, name).is_some()))
     }
@@ -1266,9 +1254,9 @@ impl AutoStopState {
                 .is_some_and(|reconciled| names.iter().any(|name| reconciled.contains(name)))
     }
 
-    /// The latest time `map` records `id` at, under any of its names (TEAL-959, TEAL-1540).
+    /// The latest time `map` records `id` at, under either of a Bitunix stop's names (TEAL-959).
     fn newest_recorded(&self, map: OwnedMap, account: &str, id: &str) -> Option<f64> {
-        known_ids_of(id)
+        recorded_ids_of(id)
             .iter()
             .filter_map(|name| recorded_at(&self.owned, map, account, name))
             .reduce(math_max)
@@ -1317,7 +1305,7 @@ impl AutoStopState {
         };
         let recorded: Vec<String> = stops
             .iter()
-            .flat_map(|o| known_ids_of(&o.id))
+            .flat_map(|o| recorded_ids_of(&o.id))
             .filter(|id| times.contains_key(id))
             .collect();
         if recorded.is_empty() {

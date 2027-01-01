@@ -1107,23 +1107,6 @@ fn bitunix_keeps_its_own_stop_under_both_names() {
     assert!(!state.owns_auto_stop(&paired, std::slice::from_ref(&paired), ACCOUNT, T0));
 }
 
-// TS: "keeps being moved by the id it was recorded under before its take profit was cancelled"
-#[test]
-fn a_pairs_stop_is_known_by_both_names_after_its_take_profit_went() {
-    for (recorded, listed) in [("7__stop_loss", "7"), ("7", "7__stop_loss")] {
-        let stop = Rc::new(untagged(stop(listed, 58_000.0)));
-        let open = std::slice::from_ref(&stop);
-        let mut state = state_with(json!({ "fresh": true, "ids": { ACCOUNT: { recorded: 1 } } }));
-        assert!(state.owns_auto_stop(&stop, open, ACCOUNT, T0));
-        state.disown_auto_stops(&[recorded.to_owned()], ACCOUNT, T0);
-        assert!(!state.owns_auto_stop(&stop, open, ACCOUNT, T0));
-    }
-    // neither the take profit's name nor another order's
-    let state =
-        state_with(json!({ "ids": { ACCOUNT: { "7__take_profit": 1, "8__stop_loss": 1 } } }));
-    assert!(!state.owns_auto_stop(&untagged(stop("7", 58_000.0)), &[], ACCOUNT, T0));
-}
-
 // TS: "never claims a whole stop on Bitunix by the price of its own entry's stop, which stays a sized one"
 #[test]
 fn bitunix_never_claims_a_whole_stop_by_an_entrys_price() {
