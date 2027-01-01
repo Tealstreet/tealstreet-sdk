@@ -7378,10 +7378,10 @@ impl<V: Venue> Engine<V> {
             accepted_tickers = true;
             match self.shared_tickers.entry(ticker.symbol.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().merge(ticker)
+                    entry.get_mut().merge(ticker, now)
                 }
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(ticker);
+                    entry.insert(ticker.received(now));
                 }
             }
         }
@@ -11402,7 +11402,8 @@ fn copy_shared_tickers(
     if added {
         store.set_loaded(|loaded| loaded.tickers = true);
     }
-    // Venue REST seeds may fill omitted fields, but cannot overwrite provider quotes.
+    // Venue REST seeds may fill omitted fields, but cannot overwrite a provider quote that is
+    // still current (`apply_shared_ticker`).
     for ticker in shared.values() {
         if store.market(&ticker.symbol).is_some() {
             store.apply_shared_ticker(ticker);
