@@ -813,13 +813,22 @@ impl Store {
         self.ticker_quoted_at.get(index as usize).copied()
     }
 
-    // Bits 0, 1 and 2 of `TICKER_FIELDS` are bid, ask and last.
+    // Bits 0, 1 and 2 of `TICKER_FIELDS` are bid, ask and last. A price repeated `unchanged` is
+    // news to whoever waits for a current one, so the row counts as changed for `tickers_since`,
+    // but not for each of many repeats in a row.
     #[cfg(not(target_arch = "wasm32"))]
-    fn mark_quoted(&mut self, index: u32, mask: u16) {
-        if mask & 0b111 != 0
-            && let Some(at) = self.ticker_quoted_at.get_mut(index as usize)
-        {
-            *at = self.clock;
+    fn mark_quoted(&mut self, index: u32, mask: u16, unchanged: bool) {
+        const REPEAT_MS: f64 = 250.0;
+        let Some(at) = self.ticker_quoted_at.get_mut(index as usize) else {
+            return;
+        };
+        if mask & 0b111 == 0 || unchanged && self.clock - *at < REPEAT_MS {
+            return;
+        }
+        *at = self.clock;
+        if unchanged {
+            self.ticker_revision = self.ticker_revision.wrapping_add(1);
+            self.ticker_row_revisions[index as usize] = self.ticker_revision;
         }
     }
 
@@ -829,7 +838,7 @@ impl Store {
         if let Some(index) = self.ticker_index(symbol) {
             self.note_ticker_receipt(index, mask);
             #[cfg(not(target_arch = "wasm32"))]
-            self.mark_quoted(index, mask);
+            self.mark_quoted(index, mask, true);
             self.mark_references_seen(index, mask);
             self.mark_observations_seen(index, mask);
         }
@@ -1027,12 +1036,6 @@ impl Store {
             self.without_receipt(&ticker.symbol.clone(), |store| {
                 store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
             });
-            // An unchanged price is news to an algo that holds it as old.
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.ticker_revision = self.ticker_revision.wrapping_add(1);
-                self.ticker_row_revisions[index as usize] = self.ticker_revision;
-            }
         }
     }
 
@@ -1135,7 +1138,7 @@ impl Store {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.mark_quoted(index, reported);
+        self.mark_quoted(index, reported, mask == 0);
         self.mark_references_seen(index, reported);
         self.mark_observations_seen(index, reported);
         if mask == 0 {
@@ -5016,6 +5019,28 @@ mod tests {
         );
         assert_eq!(mark_fresh_at(&store, "BTC", 18_000.), Some(103.));
         assert!(mark_fresh_at(&store, "BTC", 20_001.).is_none());
+    }
+
+    /// TEAL-1577: dated by the engine's receipt, and a repeated price still reaches the algos.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_quote_is_dated_by_its_own_report_and_a_repeat_counts() {
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.set_tickers(vec![priced("BTC", 99., 100.)]);
+        store.set_clock(20_000.);
+        store.set_tickers(store.tickers().to_vec());
+        assert_eq!(store.quoted_at("BTC"), Some(1_000.), "carried over, not new");
+        store.update_ticker("BTC", |ticker| ticker.mark = 102.);
+        store.observe_ticker_fields("BTC", 1 << 3);
+        assert_eq!(store.quoted_at("BTC"), Some(1_000.), "a mark is no quote");
+        let mark = store.read_mark();
+        store.observe_ticker_fields("BTC", 1 << 2);
+        assert_eq!(store.quoted_at("BTC"), Some(20_000.));
+        assert_eq!(store.tickers_since(Some(mark)).1.len(), 1, "told though unchanged");
+        store.show_ticker(priced("BTC", 98., 100.));
+        assert_eq!(store.quoted_at("BTC"), Some(f64::NEG_INFINITY));
+        assert_eq!(store.quoted_at("ETH"), None);
     }
 
     #[test]

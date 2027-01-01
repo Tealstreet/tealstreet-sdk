@@ -3,11 +3,12 @@
 //! tests, against a fake account port on a paused clock.
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
+use safe_cex_algos::{
+    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, PriceLink, PriceState, Scope,
+};
 use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
 };
@@ -787,6 +788,26 @@ async fn a_chase_that_opens_waits_for_live_updates_and_one_that_closes_goes_on()
     .await;
 }
 
+/// The price connection is down while the lock says so; BTCUSDT was quoted at 1.
+fn price_link(port: &FakePort, state: PriceState) -> Arc<Mutex<PriceState>> {
+    let state = Arc::new(Mutex::new(state));
+    let link = state.clone();
+    let mut store = port.store.borrow_mut();
+    store.price_link = PriceLink::new(move || *link.lock().unwrap());
+    store.quoted_at.insert("BTCUSDT".into(), 1.0);
+    state
+}
+
+const NEVER_DROPPED: PriceState = PriceState::Up {
+    since: f64::NEG_INFINITY,
+};
+
+fn pauses(port: &FakePort) -> usize {
+    (warnings(port).iter())
+        .filter(|text| text.contains("is paused"))
+        .count()
+}
+
 /// TEAL-1577: only the connection that brings prices is down; the account's updates are current.
 #[tokio::test(start_paused = true)]
 async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_on() {
@@ -798,48 +819,60 @@ async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_o
                 side: PositionSide::Short,
                 ..long(5.0)
             });
-            let down = Arc::new(AtomicBool::new(false));
-            let link = down.clone();
-            port.store.borrow_mut().price_link =
-                safe_cex_algos::PriceLink::new(move || link.load(Ordering::Relaxed));
+            let link = price_link(&port, NEVER_DROPPED);
             let (_factory, _cx) = start(&port, payload);
             settle(1_100).await;
             assert_eq!(port.placements().len(), 1, "a quiet price is not an old one");
-            let paused = |port: &FakePort| {
-                (warnings(port).iter())
-                    .filter(|text| text.contains("is paused"))
-                    .count()
-            };
-            down.store(true, Ordering::Relaxed);
-            // Nothing dated this quote, as for a row left over from before the drop.
+            *link.lock().unwrap() = PriceState::Down;
             port.set_ticker(101.0, 101.5);
             settle(5_000).await;
             assert_eq!(port.placements().len(), 1 + usize::from(moves), "{payload}");
-            assert_eq!(paused(&port), 0, "not told before 30 seconds");
+            assert_eq!(pauses(&port), 0, "not told before 30 seconds");
             settle(28_000).await;
-            assert_eq!(paused(&port), usize::from(!moves));
-            down.store(false, Ordering::Relaxed);
+            assert_eq!(pauses(&port), usize::from(!moves));
+            *link.lock().unwrap() = NEVER_DROPPED;
             settle(2_000).await;
             assert_eq!(port.placements().len(), 2, "it follows the price again");
-            assert_eq!(paused(&port), usize::from(!moves));
+            assert_eq!(pauses(&port), usize::from(!moves));
         }
     })
     .await;
 }
 
+/// TEAL-1577: a new connection counts for a symbol only once it has brought that symbol's price.
 #[tokio::test(start_paused = true)]
-async fn a_chase_that_starts_on_an_old_price_places_once_it_is_current() {
+async fn a_chase_that_waited_out_a_drop_goes_on_exactly_once() {
     local(async {
         let port = FakePort::new("bybit");
         port.accept_placements();
-        let down = Arc::new(AtomicBool::new(true));
-        let link = down.clone();
-        port.store.borrow_mut().price_link =
-            safe_cex_algos::PriceLink::new(move || link.load(Ordering::Relaxed));
+        let link = price_link(&port, PriceState::Down);
         let (_factory, _cx) = start(&port, BUY_ONE);
         settle(10_000).await;
         assert_eq!(port.placements().len(), 0);
-        down.store(false, Ordering::Relaxed);
+        *link.lock().unwrap() = PriceState::Up { since: 50.0 };
+        settle(10_000).await;
+        assert_eq!(port.placements().len(), 0, "connected, but no price for it yet");
+        let quoted = ("BTCUSDT".to_owned(), 60.0);
+        port.store.borrow_mut().quoted_at.extend([quoted]);
+        settle(60_000).await;
+        assert_eq!(port.placements().len(), 1, "it goes on, once");
+        assert_eq!(pauses(&port), 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_symbol_that_never_had_a_price_is_waited_for() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let _link = price_link(&port, NEVER_DROPPED);
+        port.store.borrow_mut().quoted_at.clear();
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(10_000).await;
+        assert_eq!(port.placements().len(), 0);
+        let quoted = ("BTCUSDT".to_owned(), 60.0);
+        port.store.borrow_mut().quoted_at.extend([quoted]);
         settle(1_000).await;
         assert_eq!(port.placements().len(), 1);
     })

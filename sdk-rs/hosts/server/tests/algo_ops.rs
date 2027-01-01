@@ -44,10 +44,8 @@ impl PriceLink {
         let (socket, events) = link.as_ref().unwrap();
         events.send(event(*socket)).unwrap();
     }
-    /// The open connection brings a frame that moves no price.
-    fn hears(&self) {
-        self.event(HostEvent::WsOpened);
-        self.event(|socket| HostEvent::WsMessage(socket, "pong".into()));
+    fn hears(&self, text: &str) {
+        self.event(|socket| HostEvent::WsMessage(socket, text.into()));
     }
 }
 impl Transport for PriceLink {
@@ -138,7 +136,12 @@ impl Venue for AlgoVenue {
         cx.connect("test");
     }
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
-    fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+    fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, text: &str) {
+        if text == "price" {
+            // Bid, ask and last, reported unchanged.
+            cx.store.observe_ticker_fields("BTCUSDT", 0b111);
+        }
+    }
     fn on_close(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, _: u16) {
         cx.connect("test");
     }
@@ -2264,7 +2267,8 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
         let link = PriceLink::default();
         let owner = Arc::new(safe_cex_exchange_server::twap_owner::Binding::new("u"));
         let algos = Algos::on(link.clone(), false, owner).await;
-        link.hears();
+        link.event(HostEvent::WsOpened);
+        link.hears("pong");
         // Older than any price an order may be sent on.
         tokio::time::sleep(Duration::from_millis(5_200)).await;
         link.event(|socket| HostEvent::WsClosed(socket, 1006));
@@ -2279,9 +2283,13 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
         algos.op(op, data);
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(placed() == 0, waits, "{op}");
-        link.hears();
+        link.event(HostEvent::WsOpened);
+        link.hears("pong");
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(placed() == 0, waits, "{op}: connected, with no price yet");
+        link.hears("price");
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert!(placed() > 0, "{op} goes on by itself");
+        assert_eq!(placed(), 1, "{op} goes on by itself, once");
     };
     LocalSet::new()
         .run_until(async {

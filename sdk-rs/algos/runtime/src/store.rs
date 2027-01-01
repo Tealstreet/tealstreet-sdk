@@ -109,20 +109,26 @@ pub struct PrivateSocketHealth {
     pub reconnect_paused: bool,
 }
 
-/// Whether the connections that bring the account's prices are up, asked at the moment of use: a
-/// connection drops without any change that would reach this store. None: nobody watches them.
+/// What the connections that bring the account's prices say about the stored ones.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PriceState {
+    /// All are up; a price from before `since` came over a connection that has ended.
+    Up { since: f64 },
+    /// Some connection is gone or silent.
+    Down,
+}
+
+/// Asked at the moment of use: a connection drops without any change that would reach this store.
+/// None: nobody watches them.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Default)]
-pub struct PriceLink(Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>);
+pub struct PriceLink(Option<std::sync::Arc<dyn Fn() -> PriceState + Send + Sync>>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PriceLink {
-    pub fn new(down: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self(Some(std::sync::Arc::new(down)))
-    }
-
-    fn down(&self) -> bool {
-        self.0.as_ref().is_some_and(|down| down())
+    pub fn new(state: impl Fn() -> PriceState + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(state)))
     }
 }
 
@@ -160,21 +166,34 @@ impl AlgoStore {
         !(sells && self.markets.get(symbol).is_some_and(spot))
     }
 
-    /// The stored price of `symbol` may be old: a connection that brings prices is down, and this
-    /// one was not reported lately. While they are all up a price that stands still is a quiet
-    /// market, not an old price (TEAL-1577).
+    /// `symbol` has no current price (TEAL-1577): it never had one, its price is from before the
+    /// connections now up, or one of them is down and the price was not reported lately. While
+    /// they stay up a price that stands still is a quiet market, not an old price.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn price_is_old(&self, symbol: &str) -> bool {
+        let Some(state) = &self.price_link.0 else {
+            return false;
+        };
         let quoted = self.quoted_at.get(symbol).copied();
-        let age = crate::executor::now_ms() - quoted.unwrap_or(f64::NEG_INFINITY);
-        // A negative or unknown age proves nothing recent.
-        !(0.0..=FRESH_TICKER_MS).contains(&age) && self.price_link.down()
+        let Some(quoted) = quoted.filter(|at| at.is_finite()) else {
+            return true;
+        };
+        match state() {
+            PriceState::Up { since } => quoted < since,
+            PriceState::Down => {
+                // A price from the future proves nothing recent.
+                !(0.0..=FRESH_TICKER_MS).contains(&(crate::executor::now_ms() - quoted))
+            }
+        }
     }
 
     /// An order on `symbol` priced from the stored quote could open something at an old price.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn opens_on_old_price(&self, symbol: &str, sells: bool) -> bool {
-        self.can_open(symbol, sells) && self.price_is_old(symbol)
+        // An unlisted market is refused by name, not waited for.
+        self.markets.contains_key(symbol)
+            && self.can_open(symbol, sells)
+            && self.price_is_old(symbol)
     }
 
     /// Whether the order list may miss an order on `symbol`.

@@ -1952,13 +1952,15 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
-/// The connection that brings prices is down while true; nothing dated the fixture's price.
-fn price_link(world: &World, down: bool) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(down));
-    let link = down.clone();
-    world.venue.store.borrow_mut().price_link =
-        safe_cex_algos::PriceLink::new(move || link.load(std::sync::atomic::Ordering::Relaxed));
-    down
+/// The fixture's price is from a minute ago; the connection that brings prices is down.
+fn price_link(world: &World) -> std::sync::Arc<std::sync::Mutex<safe_cex_algos::PriceState>> {
+    let state = safe_cex_algos::PriceState::Down;
+    let state = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let link = state.clone();
+    let mut store = world.venue.store.borrow_mut();
+    store.price_link = safe_cex_algos::PriceLink::new(move || *link.lock().unwrap());
+    store.quoted_at.insert(SYMBOL.into(), 940_000.0);
+    state
 }
 
 // TEAL-1577: a side without a stop asks for its price once, then gets its stop whatever came back
@@ -1967,7 +1969,7 @@ async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
     let clock = ClockGuard::at(1_000_000.0);
     for answered in [true, false] {
         let mut world = world();
-        let _down = price_link(&world, true);
+        let _link = price_link(&world);
         if !answered {
             *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
                 Command::Venue { .. } => Err(refusal(Some(Outcome::NotSent), &[])),
@@ -2004,7 +2006,7 @@ async fn a_resting_stop_moves_only_on_a_current_price() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     with_two_own_stops(&world);
-    let down = price_link(&world, true);
+    let link = price_link(&world);
     world.resident.deliver(&delivery(1, true));
     world.round(true).await;
     assert!(!world.writes().contains(&"amend"), "{:?}", world.writes());
@@ -2012,7 +2014,7 @@ async fn a_resting_stop_moves_only_on_a_current_price() {
         world.resident.rechecks.get(PRICE_RECHECK),
         Some(&1_001_000.0)
     );
-    down.store(false, std::sync::atomic::Ordering::Relaxed);
+    *link.lock().unwrap() = safe_cex_algos::PriceState::Up { since: 900_000.0 };
     clock.set(1_001_000.0);
     world.round(true).await;
     assert!(world.writes().contains(&"amend"), "{:?}", world.writes());

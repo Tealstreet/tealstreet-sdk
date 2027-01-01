@@ -623,16 +623,16 @@ mod tests {
         assert_eq!(covers(true, false, &[]), [false; 3], "not loaded");
     }
 
-    /// TEAL-1577: old only while a price connection is down, and by the engine's own time.
+    /// TEAL-1577: judged by the engine's own time and by the connection, never by when it was read.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_price_is_old_by_its_engine_time_and_only_while_its_connection_is_down() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let down = Arc::new(AtomicBool::new(true));
-        let link = down.clone();
+    fn a_price_is_current_only_from_the_connection_that_is_up() {
+        use crate::PriceState::{Down, Up};
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(Down));
+        let link = state.clone();
         let mut store = AlgoStore {
-            price_link: crate::PriceLink::new(move || link.load(Ordering::Relaxed)),
+            price_link: crate::PriceLink::new(move || *link.lock().unwrap()),
             ..AlgoStore::default()
         };
         let now = crate::executor::now_ms();
@@ -642,17 +642,23 @@ mod tests {
             ..Ticker::default()
         };
         let read = Snapshot {
-            tickers: vec![row("BTCUSDT"), row("ETHUSDT")],
-            quoted_at: vec![now, now - 60_000.0],
+            tickers: vec![row("MOVES"), row("QUIET"), row("EMPTY")],
+            quoted_at: vec![now, now - 60_000.0, f64::NEG_INFINITY],
             ..snapshot(false, false)
         };
         apply(&mut store, read, Vec::new(), false);
-        assert!(!store.price_is_old("BTCUSDT"));
-        assert!(store.price_is_old("ETHUSDT"), "however lately it was read");
-        assert!(store.price_is_old("NEWUSDT"), "never quoted");
-        assert!(store.opens_on_old_price("ETHUSDT", true));
-        down.store(false, Ordering::Relaxed);
-        assert!(!store.price_is_old("ETHUSDT"), "quiet, not old");
+        let since = |since| Up { since };
+        for (link, old) in [
+            (Down, ["QUIET", "EMPTY", "UNKNOWN"].as_slice()),
+            (since(f64::NEG_INFINITY), &["EMPTY", "UNKNOWN"]),
+            // Back after a drop: a symbol waits for its own price, not for any message.
+            (since(now - 1_000.0), &["QUIET", "EMPTY", "UNKNOWN"]),
+        ] {
+            *state.lock().unwrap() = link;
+            for symbol in ["MOVES", "QUIET", "EMPTY", "UNKNOWN"] {
+                assert_eq!(store.price_is_old(symbol), old.contains(&symbol), "{symbol} {link:?}");
+            }
+        }
     }
 
     /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.

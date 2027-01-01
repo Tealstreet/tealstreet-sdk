@@ -1152,12 +1152,21 @@ records never does. The settings route raises no revision for those records, so 
 ## Old prices (TEAL-1577)
 
 A price connection can drop while the account's own updates stay current, and nothing in the store
-changes when it does. `AlgoStore::price_is_old(symbol)` tells: a connection that brought prices is
-gone or silent for 30 s (`AccountHandle::prices_down`, `hosts/native/src/price_sockets.rs`) **and**
-the engine last heard a bid, ask or last for the symbol over 5 s ago (`Store::quoted_at`). Both, never
-the age alone: a quiet coin does not have an old price. Date a price by the engine's receipt, never by
-when a host read or copied it. Where one of several connections is down, a symbol that still moves is
-current and a quiet one waits, since which socket carries it is not known.
+changes when it does. `AlgoStore::price_is_old(symbol)` tells, from the connections
+(`AccountHandle::price_state`, `hosts/native/src/price_sockets.rs`) and from when the engine last heard
+the symbol's bid, ask or last (`Store::quoted_at`). A symbol has no current price when:
+
+- it never had one;
+- a connection that brought prices is gone, or silent for 30 s, and the price is over 5 s old. Where
+  one of several is down, a symbol that still moves is current and a quiet one waits, since which
+  socket carries it is not known;
+- the price is from before a connection ended. **A new connection counts for a symbol only once it
+  has brought that symbol's price, not on any message.**
+
+Never judge by age alone: on a connection that stays up, a quiet coin does not have an old price. Date
+a price by the engine's receipt, never by when a host read or copied it. A venue must report a price
+its snapshot repeats unchanged (`observe_ticker_fields`, `update_ticker_at_observed`), or a quiet coin
+waits after a reconnect until it moves.
 
 An opening chase, and a TWAP whose parts are priced from the quote (limit or chaser parts), wait and
 go on by themselves; the trader is told after 30 s with the texts of TEAL-1517. A closing one goes on.

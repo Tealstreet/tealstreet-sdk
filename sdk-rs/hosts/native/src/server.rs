@@ -692,13 +692,12 @@ impl AccountHandle {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Some connection that brought this account's prices is gone or silent, so a price that has
-    /// not moved lately may be old. Always false for an account that opens none.
-    pub fn prices_down(&self) -> bool {
+    /// What the connections that bring this account's prices say about the ones it holds.
+    pub fn price_state(&self) -> crate::PriceState {
         self.price_sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .down(crate::now_ms() as u64)
+            .state(crate::now_ms() as u64)
     }
 
     /// `client` must be unique among this account's live clients.
