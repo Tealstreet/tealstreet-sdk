@@ -86,6 +86,14 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
 
 /// The same snapshot with `more` orders resting beside order 42.
 fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
+    source_frame_holding(leverage, more, Vec::new())
+}
+
+fn source_frame_holding(
+    leverage: Option<f64>,
+    more: Vec<Order>,
+    held: Vec<safe_cex_engine::model::Position>,
+) -> Vec<u8> {
     let mut source = safe_cex_engine::Store::default();
     if let Some(leverage) = leverage {
         source.update_setting("ETH", |s| {
@@ -96,6 +104,7 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
     let mut orders = vec![resting()];
     orders.extend(more);
     source.set_orders(orders);
+    source.set_positions(held);
     snapshot_frame(&source)
 }
 
@@ -1109,7 +1118,23 @@ impl Desk {
             symbol: symbol.into(),
             ..resting()
         });
-        let frame = source_frame_of(None, more.into());
+        let held = safe_cex_engine::model::Position {
+            id: "ETH:long".into(),
+            symbol: "ETH".into(),
+            side: safe_cex_engine::model::PositionSide::Long,
+            entry_price: 90.,
+            notional: 90.,
+            leverage: 10.,
+            margin_type: None,
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: 1.,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        };
+        let frame = source_frame_holding(None, more.into(), vec![held]);
         e.apply_frame(NOW, &frame, true).unwrap();
         run(&mut e, &mut timers, NOW);
         Self {
@@ -1289,6 +1314,49 @@ fn a_lost_group_does_not_reset_the_nonce_after_a_later_cancel() {
     desk.later(1_000.0);
     let cancels = [(15, 11, Some(42)), (15, 12, Some(45))];
     assert_eq!(desk.sent[1..], cancels);
+}
+
+/// While an entry is being confirmed, a cancel overtakes an opening order queued before it, but never
+/// a close or a stop: that one goes as soon as the entry is confirmed, and the cancel after it.
+#[test]
+fn a_cancel_overtakes_an_opening_order_but_never_a_close_or_stop() {
+    let order = |kind: &str, side: &str, price: f64, reduces: bool| -> PlaceOrderOpts {
+        serde_json::from_value(serde_json::json!({"symbol":"ETH","type":kind,"side":side,
+            "amount":0.2,"price":price,"reduceOnly":reduces}))
+        .unwrap()
+    };
+    for (queued, overtaken) in [
+        (order("limit", "sell", 110., true), false),
+        (order("stop_market", "sell", 80., true), false),
+        (order("limit", "buy", 89., false), true),
+    ] {
+        let kind = queued.kind;
+        let mut desk = Desk::new();
+        desk.place(vec![grouped(90)]);
+        desk.command(Command::PlaceOrders {
+            command: 6,
+            orders: vec![queued],
+        });
+        desk.command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["42".into()],
+        });
+        desk.later(600.0);
+        let waiting: &[u64] = if overtaken { &[42] } else { &[] };
+        assert_eq!(desk.cancels(), waiting, "{kind:?}: {:?}", desk.sent);
+        desk.lists_placed = true;
+        desk.counts = 11 + waiting.len() as u64;
+        desk.later(8_000.0);
+        let cancel = desk.sent.iter().position(|(.., named)| *named == Some(42));
+        let own = (desk.sent.iter().skip(1)).position(|(.., named)| named.is_none());
+        let (cancel, own) = (cancel.expect("the cancel"), own.expect("its order") + 1);
+        assert_eq!(cancel < own, overtaken, "{kind:?}: {:?}", desk.sent);
+        for command in [5, 6, 9] {
+            let end = desk.end(command);
+            assert!(matches!(end, Some(Ok(()))), "{kind:?} {command}: {end:?}");
+        }
+        desk.nonces_follow();
+    }
 }
 
 /// A cancel-all ends the rest of a ladder and then cancels what was sent of it.

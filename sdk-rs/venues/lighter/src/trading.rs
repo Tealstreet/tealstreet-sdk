@@ -80,6 +80,19 @@ struct Parked {
     job: Job,
     timer: Option<TimerId>,
 }
+
+impl Trading {
+    /// The cancel that may go while others are parked: the first one in the queue, unless an order that
+    /// closes or protects, or an edit, was queued before it.
+    fn next_cancel(&self) -> Option<usize> {
+        let at = self.queue.iter().position(|job| job.sweep.is_some())?;
+        self.queue
+            .iter()
+            .take(at)
+            .all(|job| job.opens)
+            .then_some(at)
+    }
+}
 struct Aside {
     active: Option<Job>,
     timer: Option<TimerId>,
@@ -142,6 +155,8 @@ struct Job {
     head_refused: bool,
     /// A plain cancel's orders, each with its own outcome.
     sweep: Option<cancel::Sweep>,
+    /// A placement whose every order may open a position: only such a one is overtaken by a cancel.
+    opens: bool,
     /// The last nonce it sent, and the last of its own that Lighter accepted.
     sent_nonce: Option<u64>,
     accepted_nonce: Option<u64>,
@@ -155,12 +170,22 @@ struct UnknownJournal {
     unknown: Vec<String>,
 }
 
+/// Whether `order` may open a position. A stop, take-profit or closing order can't.
+fn opens(order: &PlaceOrderOpts) -> bool {
+    use OrderType::{StopLoss, TakeProfit, TrailingStopLoss};
+    !matches!(order.kind, StopLoss | TakeProfit | TrailingStopLoss)
+        && order.reduce_only != Some(true)
+        && order.close != Some(true)
+}
+
 impl Job {
-    /// It only waits for Lighter's own word on what it sent. A protective edit never gives way.
-    fn waits_for_proof(&self) -> bool {
+    /// It only waits for Lighter's own word on what it sent. A protective edit never gives way, nor
+    /// does a job whose next order closes or protects.
+    fn gives_way(&self) -> bool {
         self.waiting_plan
             && self.condition.is_some()
             && self.protection.is_none()
+            && (self.steps.is_empty() || self.opens || self.sweep.is_some())
             && (self.settled || self.sweep.is_some() || self.unproven())
     }
     fn unproven(&self) -> bool {
@@ -516,6 +541,7 @@ impl Lighter {
         let mut protection = None;
         let mut sweep = None;
         let places = matches!(cmd, Command::PlaceOrders { .. });
+        let opens = matches!(&cmd, Command::PlaceOrders { orders, .. } if orders.iter().all(opens));
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
                 // This venue cannot honor a caller ID, including on a later batch item.
@@ -989,6 +1015,7 @@ impl Lighter {
             unknown_reported: false,
             head_refused: false,
             sweep,
+            opens,
             sent_nonce: None,
             accepted_nonce: None,
             asked,
@@ -3111,14 +3138,14 @@ impl Lighter {
     /// whose next order may go, take its place.
     fn trade_give_way(&mut self, cx: &mut Cx<'_, Pending>) {
         let trading = &mut self.trading;
-        let wanted = trading.queue.iter().any(|job| job.sweep.is_some())
+        let wanted = trading.next_cancel().is_some()
             || trading.parked.iter().any(|parked| parked.job.may_go_on());
         if !wanted
             || trading.aside.is_some()
             || trading.inflight
             || trading.position_wait.is_some()
             || trading.setting_wait
-            || !(trading.active.as_ref()).is_some_and(Job::waits_for_proof)
+            || !(trading.active.as_ref()).is_some_and(Job::gives_way)
         {
             return;
         }
@@ -3400,8 +3427,8 @@ impl Lighter {
             .map(|_| ())
     }
 
-    /// The next job once no other is active. While some are parked, a cancel goes first, then one
-    /// whose next order may go, then the one that waits longest; other commands wait for them all.
+    /// The next job once no other is active. While some are parked, a cancel that no close or stop was
+    /// queued before (`Trading::next_cancel`) goes first, then one whose next order may go, then the one that waits longest; other commands wait for them all.
     fn trade_wake_next(&mut self, cx: &mut Cx<'_, Pending>) {
         let trading = &self.trading;
         if trading.aside.is_some() || trading.active.is_some() {
@@ -3410,7 +3437,7 @@ impl Lighter {
         let next = if trading.parked.is_empty() {
             trading.queue.front()
         } else {
-            trading.queue.iter().find(|job| job.sweep.is_some())
+            trading.next_cancel().map(|at| &trading.queue[at])
         };
         if let Some(job) = next {
             let _ = cx.request_preflight_ready(&job.preflight);
@@ -3431,7 +3458,7 @@ impl Lighter {
             let mut queue = trading.queue.iter();
             let at = queue.position(|job| job.preflight.owner() == preflight.owner());
             let goes = at.filter(|at| {
-                *at == 0 && trading.parked.is_empty() || trading.queue[*at].sweep.is_some()
+                *at == 0 && trading.parked.is_empty() || Some(*at) == trading.next_cancel()
             });
             let Some(at) = goes else {
                 let _ = cx.park_preflight_for(preflight, None);
@@ -3581,8 +3608,8 @@ impl Lighter {
             if trading.parked.is_empty() {
                 return trading.queue.front().map(|job| job.preflight.clone());
             }
-            if let Some(job) = trading.queue.iter().find(|job| job.sweep.is_some()) {
-                return Some(job.preflight.clone());
+            if let Some(at) = trading.next_cancel() {
+                return Some(trading.queue[at].preflight.clone());
             }
             let Parked { job, timer } = trading.parked.remove(0);
             trading.active = Some(job);

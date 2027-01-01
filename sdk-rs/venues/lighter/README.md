@@ -159,7 +159,9 @@ next is sent; a refused leg ends the ladder.
 One transaction goes out at a time, but a job that only waits for Lighter's word on what it sent
 (a placement, a plain edit, or a cancel's own proof) does not hold that place. It is parked
 (`Trading::parked`) as soon as a cancel waits, and its reads and bound run on. The cancels go first, then a
-ladder whose next order may go; any other command waits until nothing is parked, as before.
+ladder whose next order may go; any other command waits until nothing is parked, as before. A cancel
+overtakes only placements that open a position. A close, a stop or an edit queued before it goes first,
+and so does the rest of a placement whose unsent orders close or protect.
 
 Cancel-all sends the cancels of the resting orders at once. It also ends a ladder (`OrderLimit::UNSPACED`
 makes the engine say so): orders not sent yet are never sent, unless they only close. What the placement
