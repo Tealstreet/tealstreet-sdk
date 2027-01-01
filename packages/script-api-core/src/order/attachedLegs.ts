@@ -1,6 +1,7 @@
 import type { Exchange } from '@tealstreet/safe-cex/src/exchanges/base';
 import type { Order, OrderSide, Position } from '@tealstreet/safe-cex/src/types';
 
+import { isBitgetVirtualAttachedTpSlOrder } from '@tealstreet/safe-cex/src/exchanges/bitget/bitget.family';
 import {
   OrderSide as OrderSides,
   OrderStatus,
@@ -105,17 +106,49 @@ export const waitingEntryOf = <T extends Order>(order: Order, orders: readonly T
   );
 };
 
+export interface SideCancelScope {
+  readonly symbol?: string;
+  readonly side?: `${OrderSide}`;
+  readonly reduceOnly?: boolean;
+}
+
+export interface SideCancelOptions<T extends Order> {
+  /** Narrows what may be cancelled, such as to the rows a filtered list shows. `orders` itself stays the whole list. */
+  readonly among?: (order: T) => boolean;
+  /**
+   * Only for a list or command of stops alone: the attached ones are then what was asked for, so they go too. Needs the
+   * exchange's name, because on Bitget cancelling such a row cancels the waiting entry; there it stays all the same.
+   */
+  readonly takeAttached?: { readonly exchange: string | undefined };
+}
+
 /**
- * What a cancel chosen by side or by reduce-only takes: `chosen` without the stops and take profits attached to an entry
- * that stays. A waiting short's stop is a buy row of its own, so "cancel buys" would take it and leave the short
- * (TEAL-1576). Never for a list of ids, which means exactly those orders, nor for a cancel of everything.
+ * The orders a cancel by side or by reduce-only takes, for every host: `cancelled` is what to send, and its length the
+ * number to show. `orders` is ONE account's whole list. A waiting short's stop is a buy row of its own, so "cancel buys"
+ * would take it and leave the short; the stop and take profit of an entry that stays are `kept` instead (TEAL-1576).
+ * A scope with neither side nor reduce-only keeps nothing. Never for a list of ids, which means exactly those orders.
  */
-export const withoutLegsOfKeptEntries = <T extends Order>(chosen: readonly T[], orders: readonly Order[]): T[] => {
-  const ids = new Set(chosen.map(({ id }) => id));
-  return chosen.filter((order) => {
+export const ordersCancelledBySide = <T extends Order>(
+  orders: readonly T[],
+  { symbol, side, reduceOnly }: SideCancelScope,
+  { among = () => true, takeAttached }: SideCancelOptions<T> = {},
+): { readonly cancelled: T[]; readonly kept: T[] } => {
+  const matching = orders.filter(
+    (order) =>
+      (symbol === undefined || order.symbol === symbol) &&
+      (side === undefined || order.side === side) &&
+      (reduceOnly === undefined || Boolean(order.reduceOnly) === Boolean(reduceOnly)) &&
+      among(order),
+  );
+  if (side === undefined && reduceOnly === undefined) return { cancelled: matching, kept: [] };
+  const ids = new Set(matching.map(({ id }) => id));
+  const stays = (order: T): boolean => {
+    if (takeAttached && !isBitgetVirtualAttachedTpSlOrder(order, takeAttached.exchange)) return false;
     const entry = waitingEntryOf(order, orders);
-    return !entry || ids.has(entry.id);
-  });
+    return entry !== undefined && !ids.has(entry.id);
+  };
+  const kept = matching.filter(stays);
+  return { cancelled: matching.filter((order) => !kept.includes(order)), kept };
 };
 
 /**

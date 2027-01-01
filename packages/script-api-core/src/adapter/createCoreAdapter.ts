@@ -59,7 +59,7 @@ import {
   sendableOrderSize,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
-import { attachedStopLegOf, namesOrder, withoutLegsOfKeptEntries } from '../order/attachedLegs';
+import { attachedStopLegOf, namesOrder, ordersCancelledBySide } from '../order/attachedLegs';
 import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
@@ -756,17 +756,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const wanted = filter.ids;
         candidates = candidates.filter((order) => wanted.some((id) => namesOrder(id, order)));
       } else {
-        if (filter.symbol !== undefined) candidates = candidates.filter((o) => o.symbol === filter.symbol);
-        if (filter.side !== undefined) candidates = candidates.filter((o) => o.side === filter.side);
-        if (filter.reduceOnly !== undefined) {
-          const want = Boolean(filter.reduceOnly);
-          candidates = candidates.filter((o) => Boolean(o.reduceOnly) === want);
-        }
-        if (filter.side !== undefined || filter.reduceOnly !== undefined) {
-          const matched = candidates.length;
-          candidates = withoutLegsOfKeptEntries(candidates, listed);
-          keptAttached = matched - candidates.length;
-        }
+        const chosen = ordersCancelledBySide(listed, filter);
+        candidates = chosen.cancelled;
+        keptAttached = chosen.kept.length;
       }
       const kept = keptAttached > 0 ? { keptAttached } : {};
       const summary = `cancelOrders ${candidates.length}x ${filter.symbol ?? ''}`.trim();

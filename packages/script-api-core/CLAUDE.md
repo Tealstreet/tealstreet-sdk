@@ -1981,9 +1981,13 @@ that take profit is cancelled. `updateOrder`, `cancelOrder` and `cancelOrders({ 
 ### A cancel by side leaves a waiting entry's stop and take profit (TEAL-1576)
 
 A waiting short's attached stop is a buy row of its own, so a cancel by side or by reduce-only would take it and leave
-the short. `withoutLegsOfKeptEntries` (`order/attachedLegs.ts`) drops such rows unless their entry goes in the same call.
-Every caller that picks orders by side uses it, never a match of its own. Ids, a whole symbol and a whole account are not
-filtered. `keptAttached` says how many stayed, so a caller that cancelled nothing can say why.
+the short. `ordersCancelledBySide` (`order/attachedLegs.ts`) decides which orders go, for the adapter, the web buttons, the
+phone and the CLI: pass ONE account's whole list and narrow it with `among`, or the entry cannot be found. Such rows are
+`kept` unless their entry goes in the same call. Ids, a whole symbol and a whole account are not filtered. A button shows
+`cancelled.length`; `keptAttached` says how many stayed, so a caller that cancelled nothing can say why.
+
+`takeAttached` is for a list or command of stops alone, where the attached ones are what was asked for. Never the default.
+A Bitget row of a waiting entry stays even then: cancelling it cancels the entry (`cancel_calls` sends the entry's id).
 
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 

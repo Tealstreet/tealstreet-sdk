@@ -674,14 +674,14 @@ describe('CancelCommand', () => {
     } as Order;
     const own = createMockOrder('own', 'BTCUSDT', legSide, OrderType.StopLoss);
 
-    it('leaves the stop attached to it', async () => {
+    it('takes the stop attached to it, since stops were asked for', async () => {
       const exchange = createMockExchange([entry, attached, own]);
       await command.execute(createMockContext(['cancel', word, 'stops'], exchange));
-      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([own]);
+      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([attached, own]);
     });
 
-    it('sends nothing and says so when it is the only one', async () => {
-      const exchange = createMockExchange([entry, attached]);
+    it('sends nothing and says so on Bitget, where that would cancel the entry', async () => {
+      const exchange = Object.assign(createMockExchange([entry, attached]), { name: 'bitget' });
       const ctx = createMockContext(['cancel', word, 'stops'], exchange);
       await command.execute(ctx);
       expect(exchange.cancelOrders).not.toHaveBeenCalled();
