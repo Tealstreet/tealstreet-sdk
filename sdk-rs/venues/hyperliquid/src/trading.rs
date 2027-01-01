@@ -14,7 +14,7 @@ mod small_order;
 pub(crate) mod small_stop;
 pub(crate) mod small_stop_watch;
 mod stop_move;
-pub(crate) use stop_move::moves_whole_stop;
+pub(crate) use stop_move::moves_stop_first;
 mod trader_first;
 mod unknown_telemetry;
 mod write_plan;
