@@ -154,14 +154,11 @@ impl ApexOmni {
             return;
         };
         if let Some(moving) = job.moving.as_mut() {
-            match placed {
-                Some(id) => {
-                    moving.new.clone_from(&id);
-                    moving.since = cx.now;
-                    job.ids.push(id);
-                }
-                // The old stop stays listed until the read proves that it has ended.
-                None => {}
+            // The old stop stays listed until the read proves that it has ended.
+            if let Some(id) = placed {
+                moving.new.clone_from(&id);
+                moving.since = cx.now;
+                job.ids.push(id);
             }
             job.steps.push_back(moving.step(Call::Read));
         }
