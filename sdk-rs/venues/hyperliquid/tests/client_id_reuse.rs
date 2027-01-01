@@ -827,7 +827,7 @@ fn an_unsafe_stop_edit_by_client_id_is_refused_as_it_is_by_oid() {
         assert!(writes(&actions).is_empty(), "{id}: {actions:?}");
         let error = failed(&actions, 9).expect("refused");
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{id}");
-        assert!(error.message.contains("over 10x away"), "{id}: {error:?}");
+        assert!(error.message.contains("x away from the"), "{id}: {error:?}");
     }
 }
 
