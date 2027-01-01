@@ -14624,13 +14624,11 @@ mod streaming_tests {
         let mut engine = with_orders(&[]);
         engine.venue.whole = Some(true);
         let (reads, together, ends) = cancel_twenty_coins(&mut engine, 500.);
-        let done = ends.iter().filter(|(id, how)| *id >= 100 && how == "done");
-        assert_eq!(done.count(), 20, "{ends:?}");
+        // A, coin 100, has the close beside its cancel, whose answer names no order.
+        let done = (ends.iter()).filter(|(id, how)| *id > 100 && how == "done");
+        assert_eq!((done.count(), ends.len()), (19, 21), "{ends:?}");
         assert!(engine.store.order("late").is_some());
-        assert!(
-            reads <= 3 && together == 1,
-            "{reads} reads, {together} at once"
-        );
+        assert_eq!((reads, together), (3, 1));
     }
 
     /// Where each coin has a list of its own, only a few are read at once.
@@ -14640,12 +14638,10 @@ mod streaming_tests {
         let mut engine = with_orders(&[]);
         engine.venue.whole = Some(false);
         let (reads, together, ends) = cancel_twenty_coins(&mut engine, 500.);
-        let done = ends.iter().filter(|(id, how)| *id >= 100 && how == "done");
-        assert_eq!(done.count(), 20, "{ends:?}");
-        assert!(
-            reads <= 21 && together <= crate::cancel_split::LISTS_AT_ONCE,
-            "{reads} reads, {together} at once"
-        );
+        // A, coin 100, has the close beside its cancel, whose answer names no order.
+        let done = (ends.iter()).filter(|(id, how)| *id > 100 && how == "done");
+        assert_eq!((done.count(), ends.len()), (19, 21), "{ends:?}");
+        assert_eq!((reads, together), (21, crate::cancel_split::LISTS_AT_ONCE));
     }
 
     /// A list that is never whole is read a few times, each time later, and then it is not confirmed.
