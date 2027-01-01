@@ -220,6 +220,31 @@ impl Trading {
     pub(super) fn forget(&mut self, client: &str) {
         self.separate.retain(|k| k.leg.client != client);
     }
+    /// A separate stop placed outside an edit counts like the edit's own.
+    pub(super) fn adopt_stop(&mut self, stop: &Order, entry: &str, base: String) {
+        let Some(client) = stop.client_order_id.clone() else {
+            return;
+        };
+        if self.kept_mut(&client).is_some() || self.separate.len() >= KEPT {
+            return;
+        }
+        self.separate.push_back(Kept {
+            leg: Separate {
+                entry: entry.to_owned(),
+                symbol: stop.symbol.clone(),
+                base,
+                kind: OrderType::StopLoss,
+                trigger: stop.price,
+                reference: stop.trigger_type,
+                amount: stop.remaining,
+                phase: Phase::BeforeCancel,
+                client,
+            },
+            id: Some(stop.id.clone()),
+            known: Known::Resting,
+            sent_at: 0.0,
+        });
+    }
     /// Recorded before it is sent: an answer may be lost. A full list drops a leg whose state is
     /// known first; one never confirmed goes only when there is no other, and its text is returned.
     pub(super) fn record(&mut self, leg: &Separate, now: f64) -> Option<String> {
@@ -348,6 +373,12 @@ impl Trading {
         if self.is_editing(entry) {
             return vec![];
         }
+        // A stop tied to the order is taken back (`cover`), so it is nothing to tell.
+        self.separate.retain(|k| {
+            k.leg.entry != entry
+                || k.leg.kind != OrderType::StopLoss
+                || !filled_part::is_tied(&k.leg.client, entry)
+        });
         let texts = self.left_texts(entry);
         self.separate.retain(|k| k.leg.entry != entry);
         texts
@@ -573,7 +604,12 @@ impl ApexOmni {
             validate(std::slice::from_ref(&opts), cx)?;
             // Its client id names the order it belongs to, where ApeX's own ids name the account.
             if lots(&opts, market)?.len() == 1 {
-                let id = generated_id(cx, &edit.entry, cx.now, &mut issued)?;
+                // A stop's also ties it to its order for `cover`, which takes it back once the order
+                // has filled whole.
+                let id = match opts.kind {
+                    OrderType::StopLoss => filled_part::tied_id(cx, &edit.entry, &mut issued)?,
+                    _ => generated_id(cx, &edit.entry, cx.now, &mut issued)?,
+                };
                 opts.client_order_id = Some(id);
             }
             // The market type, as the legs ApeX makes of a whole fill: it fills through a gap.

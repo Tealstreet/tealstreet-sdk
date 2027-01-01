@@ -217,12 +217,47 @@ every host shows to the user. `setting.caution` reaches only the log.
 `/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a
 new socket's first frame, every row of it read, ends one it does not list.
 
+## A stop for the filled part (TEAL-1431)
+
+A stop attached to an ApeX order works only once the whole order has filled. Until then the filled part gets a separate
+reduce-only stop, and a cancel waits for it. Which stop is due, its size, and every message are the
+engine's (`sdk-rs/engine/src/cover.rs`, shared with Hyperliquid, BloFin and Bitunix);
+`src/trading/filled_part.rs` only reads and writes for it, one call after another on the command's Plan.
+
+`CoverFilledPart { id }` leaves the order waiting. It reads, in this order:
+
+1. `/v3/open-orders`: the order, its attached stop, and the separate stops. An order missing there is read by
+   itself (`/v3/order`), because only its own row says that it has ended.
+2. For one that filled whole, the stop ApeX makes of it, by client ID. No list of orders shows that one.
+3. `/v3/history-orders` of the market, when a separate stop is gone: one the trader cancelled is not put back, and
+   one that fired without closing its part is placed once more. Unreadable, it is skipped.
+4. `/v3/account`, for how much is still held. It is read again while it lags a fill of the last 5 s.
+
+The stop is a `STOP_MARKET` with the attached stop's trigger price and source. ApeX answers `PENDING`, so it is read until it
+is `UNTRIGGERED`, `OPEN` or `FILLED`; `CANCELED` there is a refusal. One without an answer is never sent
+again while it may still land. Its client ID carries the order's mark in the place of the account (`f9` and eight
+hex digits), which is how any other client finds it again. Once the order has filled whole and
+ApeX's own stop works, the separate one is cancelled.
+
+`CancelOrders` does the same for each named order that has an attached stop and a filled part: stop, proof that it
+rests, cancel, then how much had filled at the end. What filled in between gets a stop too. Without a proven stop the
+order stays and the error contains `CANCEL_HELD`. Orders that need none go first. Naming the attached stop as well, or
+`CancelOrdersWithoutStop`, cancels at once. `CancelSymbolOrders` is ApeX's own cancel-all and adds no stop;
+a partly filled order that ends that way, or outside Tealstreet, raises one warning when its part is held without a stop.
+
+An edit counts these stops as its own, and ties the stops it places the same way, so neither places a second one
+(`Trading::adopt`). The edit's own steps stay in `src/trading/separate.rs`, since they move a take profit too.
+
+These calls occupy ApeX's one command queue: another command waits until they end. Pins: `tests/trading/filled_part_stop.rs`.
+Not yet tried live: the command itself, and the rows of `/v3/history-orders` (from ApeX's documentation).
+
 ## Part fill warning (TEAL-1431)
 
 When part of an order with an attached stop or take profit has filled and the rest keeps resting,
 the trader is told once per order (`order.part_unprotected`, `src/part_fill.rs`), with the size no
 separate order covers. It is judged 5 s after the newest part fill, and at most 15 s after the first:
-by then the rest may have filled, or Auto SL may have placed its stop. An order being edited waits, since the edit covers the part.
+by then the rest may have filled, or Auto SL may have placed its stop. An order being edited waits, and so
+does one whose filled part is getting its stop.
 The record is in memory, so a new engine tells it again.
 
 ## Socket supervision
