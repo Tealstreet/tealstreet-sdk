@@ -2177,6 +2177,114 @@ fn a_replayed_cancel_of_a_repeated_client_order_id_is_reported_once() {
     assert_eq!(order_rejections(&h.actions).len(), 1);
 }
 
+fn resting_stop_row(size: u32) -> String {
+    format!(
+        r#"{{"id":"own-stop","symbol":"XBTUSDTM","type":"market","status":"open","side":"sell","stop":"down","stopPrice":"80","stopPriceType":"MP","size":{size},"filledSize":0,"closeOrder":false,"reduceOnly":true}}"#
+    )
+}
+
+/// The live events of 2027-01-01 with a synthetic ID and sizes: no reason, no reduce-only flag.
+fn stop_event(event: &str, size: u32) -> String {
+    format!(
+        r#"{{"createdAt":1610000000000,"marginMode":"CROSS","orderId":"own-stop","orderType":"stop","side":"sell","size":{size},"stop":"down","stopPrice":"80","stopPriceType":"MP","symbol":"XBTUSDTM","triggerSuccess":true,"ts":1610000001000000000,"type":"{event}"}}"#
+    )
+}
+
+fn fired_order_event(event: &str, size: u32, filled: u32) -> String {
+    format!(
+        r#"{{"symbol":"XBTUSDTM","orderType":"market","orderId":"own-stop","marginMode":"CROSS","type":"{event}","price":"0","tradeType":"trade","side":"sell","canceledSize":"{}","positionSide":"BOTH","size":"{size}","filledSize":"{filled}","remainSize":"0","status":"done","ts":1610000001001000000}}"#,
+        size - filled
+    )
+}
+
+fn stop_notices(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
+    h.actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::CHILD_LEG_FAILED =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A long of 10 lots and a resting stop for `size` of them.
+fn with_resting_stop(size: u32) -> Harness {
+    let mut h = Harness::new();
+    h.ready();
+    h.poll();
+    h.reply("/stopOrders?", &Harness::page(&resting_stop_row(size), 1));
+    h.reply("/orders?", &Harness::page(ORDER, 1));
+    h.reply(
+        "/positions",
+        &format!(r#"{{"code":"200000","data":[{POSITION}]}}"#),
+    );
+    assert!(h.engine.store().order("own-stop").is_some());
+    h
+}
+
+/// TEAL-1543: the position stays open without its stop, so the trader is told.
+#[test]
+fn a_stop_cancelled_as_it_fires_is_reported_once() {
+    let mut h = with_resting_stop(20);
+    h.ws(
+        "/contractMarket/advancedOrders",
+        &stop_event("triggered", 20),
+    );
+    for _ in 0..2 {
+        h.ws(
+            "/contractMarket/tradeOrders",
+            &fired_order_event("canceled", 20, 0),
+        );
+    }
+    let notices = stop_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].message,
+        "Your BTCUSDT stop loss was triggered, but KuCoin cancelled it (it was larger than the open position). Your position may still be open. Check your position."
+    );
+    for field in [
+        ("orderId", "own-stop".into()),
+        ("reduceOnly", true.into()),
+        ("fired", true.into()),
+    ] {
+        assert!(notices[0].fields.contains(&field), "{:?}", notices[0]);
+    }
+    assert!(h.engine.store().order("own-stop").is_none());
+}
+
+#[test]
+fn a_stop_that_filled_or_was_cancelled_before_it_fired_is_not_reported() {
+    let mut filled = with_resting_stop(10);
+    filled.ws(
+        "/contractMarket/advancedOrders",
+        &stop_event("triggered", 10),
+    );
+    filled.ws(
+        "/contractMarket/tradeOrders",
+        &fired_order_event("filled", 10, 10),
+    );
+    let mut cancelled = with_resting_stop(10);
+    cancelled.ws("/contractMarket/advancedOrders", &stop_event("cancel", 10));
+    let mut flat = with_resting_stop(10);
+    flat.engine.store_mut().set_positions(vec![]);
+    flat.ws(
+        "/contractMarket/advancedOrders",
+        &stop_event("triggered", 10),
+    );
+    flat.ws(
+        "/contractMarket/tradeOrders",
+        &fired_order_event("canceled", 10, 0),
+    );
+    for h in [&filled, &cancelled, &flat] {
+        assert!(stop_notices(h).is_empty(), "{:?}", stop_notices(h));
+        assert!(h.engine.store().order("own-stop").is_none());
+    }
+}
+
 /// The message needs the engine that places the close to also receive KuCoin's order events.
 /// Before adding KuCoin to `FRAME_FED_VENUES`, whose page engine places and opens no socket,
 /// move the TEAL-1092 record to where the events arrive.
