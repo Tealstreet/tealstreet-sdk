@@ -14539,7 +14539,10 @@ mod streaming_tests {
                 Event::Command(Command::CancelSymbolOrders { command, symbol }),
             );
         }
-        let (mut cancels, mut lists) = (VecDeque::new(), Vec::<(f64, f64, RequestId)>::new());
+        let (mut cancels, mut lists) = (
+            std::collections::VecDeque::new(),
+            Vec::<(f64, f64, RequestId)>::new(),
+        );
         let (mut reads, mut together, mut ends, mut shown) = (0, 0, Vec::new(), false);
         let (mut closed, mut timers) = (false, Vec::<(TimerId, f64)>::new());
         for step in 0..1_000 {
