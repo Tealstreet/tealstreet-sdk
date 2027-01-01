@@ -5,7 +5,7 @@ use safe_cex_engine::model::*;
 use safe_cex_engine::store_frame_wire::{self as wire, Section};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 mod codec;
 mod model;
 use model::*;
@@ -60,6 +60,18 @@ impl Inputs {
     pub fn algos<T: Serialize + ?Sized>(&mut self, chasers: &[ActiveChaser], twaps: &T) {
         self.active_chasers = chasers.to_vec();
         self.active_twaps = serde_json::to_value(twaps).expect("native TWAP options");
+    }
+    /// The markets the account's listed algos trade: each needs a live price.
+    pub fn algo_symbols(&self) -> BTreeSet<String> {
+        let chasers = (self.active_chasers.iter())
+            .filter(|chaser| !chaser.is_stopped)
+            .map(|chaser| chaser.symbol.clone());
+        let rows = [Some(&self.active_twaps), self.active_grids.as_ref()];
+        let rows = (rows.into_iter().flatten())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|row| row["symbol"].as_str().map(str::to_owned));
+        chasers.chain(rows).collect()
     }
     /// The grids' state rows. An account that never had one gets no section.
     pub fn grids(&mut self, grids: Vec<Value>) {
