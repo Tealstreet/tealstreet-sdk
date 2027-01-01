@@ -1716,6 +1716,7 @@ impl Venue for BinanceFutures {
                 account: safe_cex_engine::AccountLookup::Query,
                 order_history_needs_symbol: true,
                 fresh_positions: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::BASE
             },
             Variant::Spot => safe_cex_engine::Capabilities {

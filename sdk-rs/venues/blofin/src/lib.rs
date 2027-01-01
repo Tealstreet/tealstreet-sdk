@@ -710,6 +710,7 @@ impl Venue for Blofin {
             // Every census commits its covers and answers a refresh ask.
             order_read_covers: true,
             attached_stop_starts_when_whole: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

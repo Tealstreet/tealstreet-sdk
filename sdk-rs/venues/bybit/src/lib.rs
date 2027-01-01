@@ -3831,6 +3831,7 @@ impl Venue for BybitLinear {
             } else {
                 safe_cex_engine::LeverageQuery::OnReadAndMetadata
             },
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

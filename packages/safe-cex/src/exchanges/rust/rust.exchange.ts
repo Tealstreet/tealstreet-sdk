@@ -4643,23 +4643,13 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /**
-   * Every traded symbol's cancel, then, where the venue has one, its account-wide cancel:
-   * nuke means everything. Each runs whatever the other did; failures are named together.
+   * Every traded symbol's cancel, then the cancel of what is left on the account: nuke means
+   * everything. Each runs whatever the other did; failures are named together.
    */
   private cancelNukeOrders = async (assertCurrent: () => void, placedSymbols?: string[]): Promise<void> => {
-    const failures: unknown[] = [];
     const symbols = await this.nukeCancelSymbols(placedSymbols);
     assertCurrent();
-    await this.cancelAllOrders(symbols).catch((error) => failures.push(error));
-    assertCurrent();
-    const capabilities = await this.capabilitiesFor('nuke');
-    assertCurrent();
-    if (capabilities.nukeAccountCancel)
-      await this.command({ op: 'cancelAccountOrders' }).catch((error) =>
-        failures.push(withWarning(error, NUKE_ORDERS_MAY_REMAIN)),
-      );
-    if (failures.length === 1) throw failures[0];
-    if (failures.length) throw new Error(failures.map(errorMessage).join('; '));
+    await this.cancelEverything(symbols, NUKE_ORDERS_MAY_REMAIN);
   };
 
   /** Running chasers and TWAPs would place again behind the nuke: stop them first. */
@@ -4710,6 +4700,11 @@ export class RustEngineExchange extends BaseExchange {
       if (cancelOrders) await leg(() => this.cancelNukeOrders(assertCurrent, placedSymbols));
       assertCurrent();
       await leg(() => this.closeUntilFlat(assertCurrent));
+      // Once more at the end: an order may have appeared while the positions closed (TEAL-1426).
+      if (cancelOrders && (await this.capabilitiesFor('nuke')).nukeAccountCancel) {
+        assertCurrent();
+        await leg(() => this.command({ op: 'cancelAccountOrders' }).then(() => undefined));
+      }
       const warning = cancelOrders ? unseenOrdersWarning(await this.capabilitiesFor('nuke')) : undefined;
       if (failed) {
         this.logNukeRemainder();
@@ -4963,7 +4958,10 @@ export class RustEngineExchange extends BaseExchange {
    * `alsoSymbols` reach a nuke's traded symbols the store cannot show. A venue-wide cancel
    * covers them; otherwise each is cancelled with the native orders and attempted placements.
    */
-  cancelAllOrders = async (alsoSymbols: string[] = []) => {
+  cancelAllOrders = async (alsoSymbols: string[] = []) => this.cancelEverything(alsoSymbols);
+
+  /** `mayRemain` warns beside a failed cancel of what is left on the account. */
+  private cancelEverything = async (alsoSymbols: string[], mayRemain?: string) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelAllOrders', [alsoSymbols]);
     this.refuseWriteBeforeEngine();
     const ready = this.writeCapabilitiesFor('cancelAllOrders');
@@ -4978,6 +4976,7 @@ export class RustEngineExchange extends BaseExchange {
     const held = this.coinsHeldForCancelAll();
     const orders = capabilities.cancelAll === 'eachOpenSymbol' ? await this.fetchOrders() : this.store.orders;
     assertCurrent();
+    const failures: unknown[] = [];
     await this.cancelEachSymbol(
       assertCurrent,
       new Set([
@@ -4988,7 +4987,19 @@ export class RustEngineExchange extends BaseExchange {
         ...held.filter((coin) => coin !== WHOLE_ACCOUNT),
         ...alsoSymbols,
       ]),
-    );
+    ).catch((error) => failures.push(error));
+    assertCurrent();
+    // Last, for what no coin known here reaches (TEAL-1215).
+    if (capabilities.nukeAccountCancel)
+      await this.command({ op: 'cancelAccountOrders' }).catch((error) =>
+        failures.push(mayRemain ? withWarning(error, mayRemain) : error),
+      );
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) {
+      const message = failures.map(errorMessage).join('; ');
+      if (!failures.some((error) => classifiedError(error)?.outcome === 'unknown')) throw new Error(message);
+      throw new ExchangeError(message, { message, outcome: 'unknown' });
+    }
     if (!held.includes(WHOLE_ACCOUNT)) return;
     // The held order's coin is unknown, so no cancel above could speak for it.
     const error = new ExchangeError(UNCONFIRMED_AFTER_CANCEL_ALL, {

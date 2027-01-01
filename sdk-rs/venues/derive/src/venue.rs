@@ -775,6 +775,7 @@ impl Venue for Derive {
                 .options
                 .enable_option_markets
                 .then_some(crate::option_markets::CAPABILITIES),
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

@@ -377,6 +377,8 @@ struct Sweep {
     /// What that proof said of a symbol-wide first request: the rest is still cancelled first.
     verdict: Option<VenueError>,
     look: Look,
+    /// It is the cancel of everything left on the account, after the others (`begin_account`).
+    last_of_all: bool,
     /// How often it asked for the exchange's list.
     looks: u8,
     stage: Stage,
@@ -919,12 +921,56 @@ impl Splits {
             || self
                 .sweeps
                 .iter()
-                .any(|own| own.due(locks) || own.owes_list(locks))
+                .any(|own| own.due(locks) || self.may_look(own, locks))
+    }
+
+    /// Whether `own` may have the exchange's list read now. The cancel of what is left on the account
+    /// lets every other cancel end first, so the list shows what those did not reach.
+    fn may_look(&self, own: &Sweep, locks: &OrderLocks) -> bool {
+        let others = || {
+            self.active.iter().any(|split| split.command != own.command)
+                || (self.sweeps.iter())
+                    .any(|other| other.command != own.command && !other.last_of_all)
+        };
+        own.owes_list(locks) && !(own.last_of_all && others())
+    }
+
+    /// Takes a cancel of everything on the account over for a venue without one of its own: it waits
+    /// for what is under way, has the whole list read, cancels all that shows and looks again.
+    pub(crate) fn begin_account(
+        &mut self,
+        command: CommandId,
+        store: &Store,
+        locks: &OrderLocks,
+        shape: &Shape,
+        misses: bool,
+    ) {
+        if self.sweeps.iter().any(|own| own.command == command) {
+            return;
+        }
+        self.catch_up(store, locks);
+        let mut own = Sweep::new(command, "", misses, locks);
+        own.fenced = shape.fenced;
+        own.parts = shape.parts;
+        own.passes_cancelled = shape.passes_cancelled;
+        own.needs_row = shape.needs_row;
+        own.by_id = true;
+        own.wide = false;
+        own.last_of_all = true;
+        own.look = Look::Owed;
+        own.stage = Stage::Waiting;
+        own.beside = self.writes.iter().map(|write| write.command).collect();
+        own.beside.extend(locks.cancels_on(""));
+        own.covers = open_on("", store).map(|row| row.id.clone()).collect();
+        for landed in &self.landed {
+            own.expect(landed, true, false);
+        }
+        self.sweeps.push(own);
     }
 
     /// The symbol (empty: the account) whose list a cancel-all waits for and nobody asked for yet.
     pub(crate) fn owes_list(&self, locks: &OrderLocks) -> Option<String> {
-        let own = self.sweeps.iter().find(|own| own.owes_list(locks))?;
+        let own = self.sweeps.iter().find(|own| self.may_look(own, locks))?;
         Some(own.symbol.clone())
     }
 
@@ -936,8 +982,11 @@ impl Splits {
         now: f64,
         locks: &OrderLocks,
     ) {
-        let owed = |own: &&mut Sweep| own.symbol == symbol && own.owes_list(locks);
-        for own in self.sweeps.iter_mut().filter(owed) {
+        let owed = |own: &&Sweep| own.symbol == symbol && self.may_look(own, locks);
+        let owed: Vec<CommandId> = (self.sweeps.iter().filter(owed))
+            .map(|own| own.command)
+            .collect();
+        for own in (self.sweeps.iter_mut()).filter(|own| owed.contains(&own.command)) {
             own.looks += 1;
             own.look = since.map_or(Look::Missed, |since| Look::Asked(since, now + LIST_WAIT_MS));
         }
@@ -1437,6 +1486,7 @@ impl Sweep {
             proving: false,
             verdict: None,
             look: Look::Never,
+            last_of_all: false,
             looks: 0,
             stage: Stage::Whole,
         }

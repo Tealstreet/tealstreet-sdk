@@ -1020,6 +1020,9 @@ impl Venue for BitgetFutures {
     fn symbol_cancel_names_accepted(&self) -> bool {
         true
     }
+    fn cancels_whole_account(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,

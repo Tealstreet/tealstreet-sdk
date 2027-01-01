@@ -971,6 +971,7 @@ impl Backpack {
         let unproven = rows.unproven().to_vec();
         let rows = rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
         let _ = cx.commit_orders_read(ORDERS_READ, |_| true, rows, &unproven);
+        cx.orders_reconciled_except(&unproven, u64::MAX);
         cx.store.set_orders_loaded();
         true
     }

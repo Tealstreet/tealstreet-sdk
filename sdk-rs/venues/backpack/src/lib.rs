@@ -840,12 +840,14 @@ impl Venue for Backpack {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             order_read_covers: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
-        // An uncertain write keeps waiting for the next poll, as before; only a refresh ask reads.
-        if cx.orders_refresh_pending() {
+        // An uncertain write keeps waiting for the next poll, as before; only a refresh ask or a
+        // cancel of everything reads.
+        if cx.orders_refresh_pending() || cx.cancel_all_awaits_list() {
             self.refresh_orders(cx);
         }
     }

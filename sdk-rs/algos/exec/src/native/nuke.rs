@@ -123,11 +123,12 @@ impl Adapter {
                         cancelled_symbols.push(target);
                     }
                     Err(error) => {
-                        // A cancel refused unsent (OKX while its order list is stale) still lets
-                        // the orders the store shows be cancelled by id before any close.
+                        // A refused cancel still lets the orders the store shows be cancelled by id
+                        // before any close (TEAL-1426). One without an answer is never sent again here:
+                        // the look at the exchange's list at the end names what it left.
                         // Counted apart from `completed`; an accepted cancel still drops the
                         // refusal's whole-action `notSent`, since the nuke took effect.
-                        if error["outcome"] == "notSent" {
+                        if error["outcome"] != "unknown" {
                             match self.cancel_known_orders(&target).await {
                                 Ok(count) => cancelled_by_id += count,
                                 Err(fallback) => {

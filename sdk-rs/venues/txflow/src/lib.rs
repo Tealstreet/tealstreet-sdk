@@ -868,6 +868,7 @@ impl Venue for TxFlow {
         safe_cex_engine::Capabilities {
             reject_order_history_filters: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

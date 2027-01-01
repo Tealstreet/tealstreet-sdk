@@ -1057,6 +1057,7 @@ impl Venue for Bingx {
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
             fresh_positions: true,
             order_read_covers: self.refreshes_orders(),
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

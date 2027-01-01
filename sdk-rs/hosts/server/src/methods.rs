@@ -610,19 +610,20 @@ pub fn translate(
                 let mut symbols = open_order_symbols.to_vec();
                 symbols.sort();
                 symbols.dedup();
-                if symbols.is_empty() {
+                // Last, for what no symbol known here reaches: the engine lets the others end first.
+                let account = (capabilities.nuke_account_cancel)
+                    .then(|| command("cancelAccountOrders", Map::new(), true));
+                if symbols.is_empty() && account.is_none() {
                     return one(Plan::Reply(Value::Null));
                 }
-                Ok(symbols
-                    .into_iter()
-                    .map(|symbol| {
-                        command(
-                            "cancelSymbolOrders",
-                            fields([("symbol", symbol.into())]),
-                            true,
-                        )
-                    })
-                    .collect())
+                let each = symbols.into_iter().map(|symbol| {
+                    command(
+                        "cancelSymbolOrders",
+                        fields([("symbol", symbol.into())]),
+                        true,
+                    )
+                });
+                Ok(each.chain(account).collect())
             }
         },
         "findOrderByClientOrderId" => {
@@ -1180,6 +1181,17 @@ mod tests {
             translate("cancelAllOrders", &[], &each, &[], false).unwrap(),
             vec![Plan::Reply(Value::Null)]
         );
+        // The account's own cancel comes last, also when no open order is known (TEAL-1215).
+        let account = Capabilities {
+            nuke_account_cancel: true,
+            ..each
+        };
+        for (symbols, count) in [(&symbols[..], 3), (&[], 1)] {
+            let plans = translate("cancelAllOrders", &[], &account, symbols, false).unwrap();
+            assert_eq!(plans.len(), count);
+            assert!(matches!(plans.last(), Some(Plan::Command { command, .. })
+                if *command == json!({"op":"cancelAccountOrders"})));
+        }
     }
 
     /// Translates the web's real `args` and proves the engine's typed decoder takes the command.

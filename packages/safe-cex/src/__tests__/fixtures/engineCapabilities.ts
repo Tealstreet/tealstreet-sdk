@@ -140,7 +140,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex', 'coinbase',
     ),
     inverseClosedPositions: is('bybitinverse'),
-    nukeAccountCancel: is('krakenspot', 'bitget', 'bitgetinverse', 'bitgetusdc', 'phemex'),
+    nukeAccountCancel: !is('mexc', 'weex', 'bitrue', 'grvt', 'kucoin', 'kucoinspot', 'polymarket', 'woo', ...ORDERLY),
     symbolCancelMissesUnseen: is(
       'krakenspot', 'bitget', 'bitgetinverse', 'bitgetusdc', 'hyperliquid', 'hyperliquidspot', 'lighter',
       'lighter-robinhood', ...OKX, 'blofin', 'hyrotrader', 'paradex', 'phemex',

@@ -1241,6 +1241,7 @@ impl Venue for Okx {
                 order_read_covers: true,
                 linked_sell_exits: true,
                 links_resting_exits: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::BASE
             };
         }
@@ -1256,6 +1257,7 @@ impl Venue for Okx {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

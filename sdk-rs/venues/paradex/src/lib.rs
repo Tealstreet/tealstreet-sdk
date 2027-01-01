@@ -213,6 +213,7 @@ impl Venue for Paradex {
             // An order names no parent or group (api.prod.paradex.trade/swagger/doc.json `OrderRequest`)
             // and a flat account's leg closes `REDUCE_ONLY_WILL_INCREASE` (live, TEAL-1181).
             refuses_resting_entry_legs: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

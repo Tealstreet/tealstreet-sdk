@@ -552,6 +552,7 @@ impl Venue for Cryptocom {
             // `plan_place` sends exec_inst REDUCE_ONLY; it "can only reduce an existing position, not
             // increase or open a new position" (exchange-developer.crypto.com trading.md, TEAL-486).
             enforces_reduce_only: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

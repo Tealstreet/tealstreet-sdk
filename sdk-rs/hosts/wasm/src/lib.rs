@@ -3100,16 +3100,19 @@ mod tests {
                 public_catalogue_validation: false,
                 isolated_book_subscriptions: venue == "asterdex",
                 inverse_closed_positions: venue == "bybitinverse",
-                nuke_account_cancel: any(
+                nuke_account_cancel: !any(
                     &[
-                        "bitget",
-                        "bitgetinverse",
-                        "bitgetusdc",
-                        "krakenspot",
-                        "phemex",
+                        "mexc",
+                        "weex",
+                        "bitrue",
+                        "grvt",
+                        "kucoin",
+                        "kucoinspot",
+                        "polymarket",
+                        "woo",
                     ],
                     venue,
-                ),
+                ) && !any(&ORDERLY, venue),
                 symbol_cancel_misses_unseen: any(
                     &[
                         "bitget",

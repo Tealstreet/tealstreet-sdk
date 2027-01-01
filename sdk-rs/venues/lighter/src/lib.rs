@@ -1239,6 +1239,7 @@ impl Venue for Lighter {
             // position reaches zero (docs.lighter.xyz order-types-and-matching, TEAL-486). Robinhood
             // runs on Lighter's matching engine, so it relies on those same docs.
             enforces_reduce_only: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

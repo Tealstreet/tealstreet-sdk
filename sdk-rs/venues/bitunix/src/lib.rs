@@ -677,6 +677,7 @@ impl Venue for BitunixFutures {
             // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
             attached_stop_starts_when_whole: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

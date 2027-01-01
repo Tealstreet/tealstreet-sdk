@@ -1070,6 +1070,7 @@ impl Venue for AsterDex {
             order_book_query: true,
             fresh_positions: true,
             order_read_covers: true,
+            nuke_account_cancel: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

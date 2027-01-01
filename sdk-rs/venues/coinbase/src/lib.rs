@@ -370,6 +370,9 @@ impl Venue for Coinbase {
     ) -> Option<Result<(), String>> {
         Some(self.public_repair(cx, topic))
     }
+    fn cancels_whole_account(&self) -> bool {
+        self.drb_authenticated()
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
@@ -380,7 +383,7 @@ impl Venue for Coinbase {
             income_history: false,
             account: safe_cex_engine::AccountLookup::AfterLoad,
             leverage_query: safe_cex_engine::LeverageQuery::OnRead,
-            nuke_account_cancel: self.drb_authenticated(),
+            nuke_account_cancel: true,
             fresh_positions: !self.options.spot_only,
             ..safe_cex_engine::Capabilities::BASE
         }

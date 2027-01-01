@@ -1621,6 +1621,7 @@ impl Venue for Hyperliquid {
                 // entry's stop and it did not fire; cancelling that entry cancelled it.
                 attached_stop_starts_when_whole: true,
                 referrer: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::BASE
             }
         }

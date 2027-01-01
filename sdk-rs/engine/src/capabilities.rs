@@ -65,7 +65,7 @@ pub struct Capabilities {
     pub order_history_needs_symbol: bool,
     /// The `ReadPositions` venue action: a positions read issued after the command.
     pub fresh_positions: bool,
-    /// The `CancelAccountOrders` venue action, which only a nuke sends.
+    /// The `CancelAccountOrders` venue action: a cancel of everything left on the account.
     pub nuke_account_cancel: bool,
     /// A symbol cancel acts on the store's rows, so it can miss an order the store
     /// has not seen yet (one placed seconds ago, its frame still in flight).
