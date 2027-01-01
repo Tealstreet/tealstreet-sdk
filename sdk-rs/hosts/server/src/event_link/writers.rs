@@ -174,7 +174,7 @@ impl Writers {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Saying {
-    lease: String,
+    leases: Vec<String>,
     covers: Vec<StopCover>,
     asks: bool,
 }
@@ -183,6 +183,9 @@ struct Saying {
 pub(crate) struct CoverTeller {
     outbox: Arc<Outbox>,
     owner: String,
+    /// The key every page works out for the account, beside the one a client named: that one hashes its own
+    /// saved account, which another device may have saved a little differently (TEAL-1563).
+    own: Option<String>,
     by: u64,
     said: Option<Saying>,
     /// What it asks about: a page that places these is left to it.
@@ -195,10 +198,17 @@ impl CoverTeller {
         Self {
             outbox,
             owner: owner.to_owned(),
+            own: None,
             by: NEXT.fetch_add(1, Ordering::Relaxed),
             said: None,
             asked: StopCover::AutoStop,
         }
+    }
+
+    /// Says everything under `own` too.
+    pub(crate) fn also_under(mut self, own: Option<String>) -> Self {
+        self.own = own;
+        self
     }
 
     /// Says which stops the resident places for the account its pages know as `lease`. True when
@@ -230,17 +240,29 @@ impl CoverTeller {
         let Some(said) = &self.said else {
             return Page::Unheard;
         };
-        let key = (self.owner.clone(), said.lease.clone());
-        self.outbox
-            .writers
-            .page(self.by, &key, kind, Instant::now())
+        let now = Instant::now();
+        let pages = said.leases.iter().map(|lease| {
+            let key = (self.owner.clone(), lease.clone());
+            self.outbox.writers.page(self.by, &key, kind, now)
+        });
+        pages
+            .reduce(|one, other| match (one, other) {
+                (Page::Places(a), Page::Places(b)) => Page::Places(a.max(b)),
+                (Page::Places(left), _) | (_, Page::Places(left)) => Page::Places(left),
+                (Page::Free, Page::Free) => Page::Free,
+                _ => Page::Unheard,
+            })
+            .unwrap_or(Page::Unheard)
     }
 
     fn tell(&mut self, lease: Option<&str>, covers: &[StopCover], asks: bool) -> bool {
-        let says = lease.map(|lease| Saying {
-            lease: lease.to_owned(),
-            covers: covers.to_vec(),
-            asks,
+        let says = lease.map(|lease| {
+            let own = self.own.iter().filter(|own| own.as_str() != lease).cloned();
+            Saying {
+                leases: std::iter::once(lease.to_owned()).chain(own).collect(),
+                covers: covers.to_vec(),
+                asks,
+            }
         });
         if says == self.said {
             return false;
@@ -253,13 +275,17 @@ impl CoverTeller {
         let before = named(&self.said);
         let was = std::mem::replace(&mut self.said, says.clone());
         let key = |lease: String| (self.owner.clone(), lease);
-        let moved = |lease: &String| says.as_ref().is_none_or(|now| now.lease != *lease);
-        if let Some(was) = was.filter(|was| moved(&was.lease)) {
-            self.outbox.writers.say(self.by, key(was.lease), None);
+        let kept = |lease: &String| says.as_ref().is_some_and(|now| now.leases.contains(lease));
+        for lease in was.into_iter().flat_map(|was| was.leases) {
+            if !kept(&lease) {
+                self.outbox.writers.say(self.by, key(lease), None);
+            }
         }
         if let Some(says) = says {
-            let covers = Some((says.covers, says.asks));
-            self.outbox.writers.say(self.by, key(says.lease), covers);
+            for lease in says.leases {
+                let covers = Some((says.covers.clone(), says.asks));
+                self.outbox.writers.say(self.by, key(lease), covers);
+            }
         }
         self.outbox.wake.notify_one();
         named(&self.said).iter().any(|kind| !before.contains(kind))
@@ -455,6 +481,42 @@ mod tests {
             told(&outbox, t0),
             [named("one", &[]), named("two", &[AutoStop])]
         );
+    }
+
+    /// TEAL-1563: a page on another device may know the account by the key it works out alone.
+    #[test]
+    fn everything_is_said_and_asked_under_the_accounts_own_key_too() {
+        let outbox = Outbox::new("box-1");
+        let t0 = Instant::now();
+        let teller = CoverTeller::new(outbox.clone(), OWNER);
+        let mut teller = teller.also_under(Some("own".to_owned()));
+        assert!(teller.says(Some("own"), &[FilledPart]));
+        assert_eq!(told(&outbox, t0), [named("own", &[FilledPart])]);
+        // a client names another: a page may still know only the first
+        assert!(!teller.says(Some("named"), &[FilledPart]));
+        let both = [named("named", &[FilledPart]), named("own", &[FilledPart])];
+        assert_eq!(told(&outbox, t0), both);
+
+        teller.asks(Some("named"), AutoStop, &[FilledPart]);
+        let page = |lease: &str, covers: &[StopCover]| {
+            let page = StopPage {
+                owner: OWNER.to_owned(),
+                lease: lease.to_owned(),
+                covers: covers.to_vec(),
+                expires_in_ms: 8_000,
+            };
+            outbox.hear_pages(vec![page], Instant::now());
+        };
+        page("named", &[]);
+        assert_eq!(teller.page(), Page::Unheard, "the other is not answered");
+        page("own", &[]);
+        assert_eq!(teller.page(), Page::Free);
+        page("own", &[AutoStop]);
+        assert!(matches!(teller.page(), Page::Places(_)));
+
+        told(&outbox, t0);
+        drop(teller);
+        assert_eq!(told(&outbox, t0), [named("named", &[]), named("own", &[])]);
     }
 
     #[test]

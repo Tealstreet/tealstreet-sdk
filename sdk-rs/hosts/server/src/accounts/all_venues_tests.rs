@@ -45,7 +45,14 @@ fn an_accounts_key_is_the_one_its_pages_work_out() {
     });
     let mut number = other.clone();
     number["apiKeyIndex"] = json!(4);
+    // neither side trims
+    let mut spaces = json!({ "accountName": "main", "exchangeName": "bitunix" });
+    spaces["key"] = json!(" 123 ");
+    spaces["subaccount"] = json!(" ");
+    let digits = json!({ "accountName": "main", "exchangeName": "bitunix", "key": 123 });
     for (init, key) in [
+        (spaces, "asl:e5907ad241fd510c61910e6d1b37e5b9204cfa89"),
+        (digits, "asl:819bff2afbd148d36b134e994498bb1ae7841518"),
         (empty, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
         (number, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
         (main, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),

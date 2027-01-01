@@ -1884,7 +1884,8 @@ impl Resident {
     }
 
     pub(crate) fn telling(mut self, cover: Option<CoverTeller>) -> Self {
-        self.cover = cover;
+        let own = self.gate.lease.clone();
+        self.cover = cover.map(|cover| cover.also_under(own));
         self
     }
 

@@ -11079,6 +11079,29 @@ async fn a_page_elsewhere_hears_who_covers_filled_parts_before_the_first_goes_ou
     }
 }
 
+// A client names the key of its own saved account. A page on another device that saved it a little
+// differently knows only the one every page works out, and hears it under that.
+#[tokio::test]
+async fn a_page_hears_who_covers_filled_parts_under_the_accounts_own_key_too() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = world();
+    world.resident.gate.lease = Some("asl:own".to_owned());
+    world.resident.lease = Some("asl:own".to_owned());
+    let mut world = telling(world, &outbox);
+    part_due(&world, false, None);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:named", 1, false));
+    world.round(true).await;
+    let said = |lease: &str| (lease.to_owned(), vec![StopCover::FilledPart]);
+    assert_eq!(outbox.said_covers(), [said("asl:named"), said("asl:own")]);
+    assert_eq!(covers(&world), 0, "it says so first");
+    clock.set(1_000_100.0 + TAKEOVER_SETTLE.as_millis() as f64);
+    world.round(true).await;
+    assert_eq!(covers(&world), 1);
+}
+
 // No hub to tell: the page places as it does today, and so does the server, after the same wait.
 #[tokio::test]
 async fn with_nobody_to_tell_the_first_stop_for_a_filled_part_waits_too() {

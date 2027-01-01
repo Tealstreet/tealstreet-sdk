@@ -2043,7 +2043,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   too large to send. It goes out under `Gate::cover`: the
   account is the registry's current one, not disposed, and the resident key signs. It always says so first
   (`filledPart` in `say_cover`), also before any settings came: then under the key it works out from the init
-  (`Gate::lease`, `identity::page_lease`), since a phone names none. Whenever it starts saying so, the first stop waits
+  (`Gate::lease`, `identity::page_lease`), since a phone names none. Once a client names another, everything is said and
+  asked under both (`CoverTeller::also_under`): a client's key hashes its own saved account, every page asks under this one. Whenever it starts saying so, the first stop waits
   `TAKEOVER_SETTLE`. A page with Auto SL off holds no lease and is never named by the hub, so this wait always applies. Such a page
   asks the hub before it places (`lease.read`, tealstreet-next `order/CLAUDE.md`); with no answer it places, since two stops beat
   none. While the resident cannot place Auto SL's stops it still says `filledPart`, beside `asks`. Only lists out of date for
