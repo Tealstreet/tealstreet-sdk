@@ -8475,9 +8475,9 @@ impl<V: Venue> Engine<V> {
         {
             let splits = &mut self.io.core.cancel_splits;
             splits.expire_lists(now);
-            return (splits.lists_asked())
+            (splits.lists_asked())
                 .map(|(.., until)| until)
-                .min_by(f64::total_cmp);
+                .min_by(f64::total_cmp)
         }
         #[cfg(not(feature = "cancel-split"))]
         {
