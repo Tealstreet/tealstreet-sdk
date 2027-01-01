@@ -99,6 +99,7 @@ export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boole
 
 /** The entry still waiting in `orders` that the stop or take profit `order` is attached to, by either rule above. */
 export const waitingEntryOf = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
+  if (!LEG_TYPES.has(order.type)) return undefined;
   const waiting = orders.filter((row) => WAITING_ENTRY_STATUSES.has(row.status));
   return (
     attachedLegEntry(order, waiting) ??
@@ -147,8 +148,8 @@ export const ordersCancelledBySide = <T extends Order>(
     const entry = waitingEntryOf(order, orders);
     return entry !== undefined && !ids.has(entry.id);
   };
-  const kept = matching.filter(stays);
-  return { cancelled: matching.filter((order) => !kept.includes(order)), kept };
+  const kept = new Set(matching.filter(stays));
+  return { cancelled: matching.filter((order) => !kept.has(order)), kept: [...kept] };
 };
 
 /**

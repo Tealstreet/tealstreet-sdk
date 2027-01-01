@@ -287,6 +287,14 @@ export class CancelCommand extends TradingBaseCommand {
             return this.success();
           }
           await cancel(sideStops);
+          if (kept.length > 0) {
+            this.printSuccess(ctx, `Cancelling ${sideStops.length} ${targetSymbol} ${head} stop(s)`);
+            this.printInfo(
+              ctx,
+              `${kept.length} not cancelled: part of orders that are still waiting, and cancelling them would cancel those orders`,
+            );
+            return this.success();
+          }
           this.printSuccess(ctx, `Cancelling all ${targetSymbol} ${head} stops`);
           return this.success();
         }
