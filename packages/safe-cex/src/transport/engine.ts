@@ -62,6 +62,7 @@ import { payloadSignedViaPublicProxy, refuseSignedPublicProxy } from './publicPr
 import { getTransport } from './registry';
 import { proxyFleetForwards } from './tealstreet/proxyFleetAllowlist';
 import {
+  DIRECT_PUBLIC_READS,
   KEYLESS_DIRECT_READ_HOSTS,
   PUBLIC_CORS_HOSTS,
   PUBLIC_PROXY_READ_HOSTS,
@@ -555,10 +556,6 @@ const EDGE_REFUSALS: Readonly<Record<number, string>> = {
   401: 'Authorization header is missing',
   403: 'Invalid JWT',
 };
-
-// Hyperliquid's public API is CORS-open. Its account traffic takes the tunnel,
-// but market data must not wait on it: the TS adapter read it from a public-only instance.
-const DIRECT_PUBLIC_READS: ReadonlySet<ExchangeName> = new Set(['hyperliquid', 'hyperliquidspot']);
 
 /** Venues whose public reads may take a bypassed read key's egress; the rest keep their own route. */
 /** Binance and AsterDEX public reads keep their own route, never a read key's egress. */

@@ -135,6 +135,12 @@ export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly stri
 };
 
 /**
+ * Venues whose public reads always leave the browser directly, with or without a key: Hyperliquid's public API answers
+ * any origin. Its account traffic takes the tunnel, but market data must not wait on it.
+ */
+export const DIRECT_PUBLIC_READS: ReadonlySet<ExchangeName> = new Set(['hyperliquid', 'hyperliquidspot']);
+
+/**
  * Venues whose public REST host the public proxy does not carry but which answers any browser
  * (`access-control-allow-origin`). Only an engine without a key reads them directly: an account
  * with a key keeps its proxy, and a signed-out page has no token for the exchange proxy (TEAL-1483).
