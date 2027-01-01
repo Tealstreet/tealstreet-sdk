@@ -33,7 +33,7 @@ Keep signing synchronous; put the lookup in the async endpoint. Missing rows,
 invalid values or lookup errors omit `chatHandle` and still issue the normal
 token. Do not create/repair chat profiles in the authentication path. The CLI
 issuers `apps/web/src/app/api/cli/login/route.ts` and
-`apps/web/src/app/api/cli/token/route.ts` currently sign their own payloads;
+`apps/web/src/app/api/cli/refresh/route.ts` sign the CLI's tokens;
 apply the same lookup and optional claim there for CLI sessions too. Existing
 cached tokens remain tag-only until refreshed; a rename is reflected by a
 newly minted token.

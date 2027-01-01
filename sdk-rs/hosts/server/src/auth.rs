@@ -5,7 +5,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const TOKEN_EXPIRED: &str = "Tealstreet proxy token expired";
 pub(crate) const TOKEN_REFUSED: &str = "Access token refused";
@@ -159,8 +159,8 @@ fn chat_handle<'de, D: serde::Deserializer<'de>>(
     Ok(value.as_str().and_then(ChatHandle::parse))
 }
 
-/// One configured key and its `kid`, refusing what could not tell the issuers apart.
-fn flowstack_key(jwk: &Jwk) -> Result<(String, DecodingKey), &'static str> {
+/// One configured key with its `kid` and modulus.
+fn configured_key(jwk: &Jwk) -> Result<(String, Vec<u8>, DecodingKey), &'static str> {
     let kid = jwk.common.key_id.clone().unwrap_or_default();
     if kid.is_empty() {
         return Err("a key has no kid");
@@ -171,15 +171,12 @@ fn flowstack_key(jwk: &Jwk) -> Result<(String, DecodingKey), &'static str> {
     let n = URL_SAFE_NO_PAD
         .decode(&rsa.n)
         .map_err(|_| "a modulus is not base64url")?;
-    let n = &n[n.iter().take_while(|byte| **byte == 0).count()..];
+    let n = n[n.iter().take_while(|byte| **byte == 0).count()..].to_vec();
     if n.len() < 256 {
         return Err("a key is shorter than 2048 bits");
     }
-    if proxy_key_der().windows(n.len()).any(|window| window == n) {
-        return Err("a key is Tealstreet's own");
-    }
     let key = DecodingKey::from_jwk(jwk).map_err(|_| "a key is not a valid RSA public key")?;
-    Ok((kid, key))
+    Ok((kid, n, key))
 }
 
 fn proxy_key_der() -> Vec<u8> {
@@ -191,7 +188,10 @@ fn proxy_key_der() -> Vec<u8> {
 }
 
 pub struct Verifier {
-    key: DecodingKey,
+    /// Tealstreet's own keys, tried in turn: its tokens carry no `kid`.
+    keys: Vec<DecodingKey>,
+    /// The moduli of the configured ones ([`Verifier::with_tealstreet`]).
+    moduli: Vec<Vec<u8>>,
     /// A second issuer's keys by `kid`, none unless configured ([`Verifier::with_flowstack`]).
     flowstack: HashMap<String, DecodingKey>,
     #[cfg(feature = "test-support")]
@@ -214,11 +214,45 @@ impl Verifier {
 
     pub fn new(public_key_pem: &str) -> Result<Self, jsonwebtoken::errors::Error> {
         Ok(Self {
-            key: DecodingKey::from_rsa_pem(public_key_pem.as_bytes())?,
+            keys: vec![DecodingKey::from_rsa_pem(public_key_pem.as_bytes())?],
+            moduli: Vec::new(),
             flowstack: HashMap::new(),
             #[cfg(feature = "test-support")]
             unsigned: false,
         })
+    }
+
+    /// Replaces the built-in key with the keys of `TEALSTREET_TOKEN_JWKS`, in the format of
+    /// `FLOWSTACK_JWKS`: a list, so a change of key accepts both for a while. Absent changes
+    /// nothing. Present but blank, empty or broken is an error: it must never fall back in
+    /// silence, nor refuse every token in silence. Call it before [`Verifier::with_flowstack`],
+    /// which refuses these keys.
+    pub fn with_tealstreet(mut self, jwks: Option<&str>) -> Result<Self, String> {
+        let Some(jwks) = jwks else {
+            return Ok(self);
+        };
+        let set: JwkSet = serde_json::from_str(jwks)
+            .map_err(|error| format!("TEALSTREET_TOKEN_JWKS: {error}"))?;
+        let mut kids = HashSet::new();
+        self.keys.clear();
+        for jwk in &set.keys {
+            let (kid, n, key) =
+                configured_key(jwk).map_err(|reason| format!("TEALSTREET_TOKEN_JWKS: {reason}"))?;
+            if !kids.insert(kid) || self.moduli.contains(&n) {
+                return Err("TEALSTREET_TOKEN_JWKS: a key or kid is repeated".into());
+            }
+            self.moduli.push(n);
+            self.keys.push(key);
+        }
+        if self.keys.is_empty() {
+            return Err("TEALSTREET_TOKEN_JWKS: no keys".into());
+        }
+        Ok(self)
+    }
+
+    /// How many of Tealstreet's own keys are accepted.
+    pub fn tealstreet_keys(&self) -> usize {
+        self.keys.len()
     }
 
     /// Also accepts tokens signed by the keys of `FLOWSTACK_JWKS`,
@@ -232,8 +266,12 @@ impl Verifier {
         let set: JwkSet =
             serde_json::from_str(jwks).map_err(|error| format!("FLOWSTACK_JWKS: {error}"))?;
         for jwk in &set.keys {
-            let (kid, key) =
-                flowstack_key(jwk).map_err(|reason| format!("FLOWSTACK_JWKS: {reason}"))?;
+            let (kid, n, key) =
+                configured_key(jwk).map_err(|reason| format!("FLOWSTACK_JWKS: {reason}"))?;
+            let built_in = proxy_key_der();
+            if self.moduli.contains(&n) || built_in.windows(n.len()).any(|window| window == n) {
+                return Err("FLOWSTACK_JWKS: a key is Tealstreet's own".into());
+            }
             if self.flowstack.insert(kid, key).is_some() {
                 return Err("FLOWSTACK_JWKS: a kid is repeated".into());
             }
@@ -259,7 +297,8 @@ impl Verifier {
             Self::check_expiry(Some(expires_at_ms), now_ms).ok()?;
             Some(expires_at_ms)
         };
-        if let Some(claims) = self.claims::<Claims>(&self.key, token) {
+        let own = |key| self.claims::<Claims>(key, token);
+        if let Some(claims) = self.keys.iter().find_map(own) {
             return (!claims.user_id.is_empty() && !is_flowstack_user(&claims.user_id)).then_some(
                 Verified {
                     user_id: claims.user_id,
@@ -524,6 +563,83 @@ mod tests {
             let token = tealstreet.token_as(claims(USER), kid);
             assert_eq!(user(&[&old], &token).as_deref(), Some(USER));
         }
+    }
+
+    #[test]
+    fn a_tealstreet_token_passes_under_any_listed_key_and_no_other() {
+        let [old, next, unknown, flowstack] = [(); 4].map(|()| Issuer::generate());
+        let user = |verifier: &Verifier, token: &str| {
+            let verified = verifier.verify(token, NOW);
+            verified.map(|verified| verified.user_id)
+        };
+        // `old` is the built-in key here, as the bundled one is in production.
+        let verifier = |listed: Option<&[&Issuer]>| {
+            Verifier::new(&old.public_pem)
+                .unwrap()
+                .with_tealstreet(listed.map(jwks).as_deref())
+                .unwrap()
+                .with_flowstack(Some(&jwks(&[&flowstack])))
+                .unwrap()
+        };
+        let fs = format!("fs:{USER}");
+        let cases: [(Option<&[&Issuer]>, [bool; 3]); 4] = [
+            (None, [true, false, false]),
+            (Some(&[&old]), [true, false, false]),
+            (Some(&[&old, &next]), [true, true, false]),
+            (Some(&[&next]), [false, true, false]),
+        ];
+        for (listed, accepted) in cases {
+            let verifier = verifier(listed);
+            for (issuer, accepted) in [&old, &next, &unknown].into_iter().zip(accepted) {
+                // As the web app signs them, without a kid, or naming Flowstack's.
+                for kid in [None, Some(flowstack.kid())] {
+                    let token = issuer.token_as(claims("auth0|1"), kid);
+                    let expected = accepted.then(|| "auth0|1".to_owned());
+                    assert_eq!(user(&verifier, &token), expected);
+                    for claimed in [&fs, "fs:", " fs:u1"] {
+                        let token = issuer.token_as(claims(claimed), kid);
+                        assert_eq!(user(&verifier, &token), None, "{claimed:?}");
+                    }
+                }
+            }
+            let token = flowstack.token(claims(USER));
+            assert_eq!(user(&verifier, &token).as_ref(), Some(&fs));
+        }
+    }
+
+    #[test]
+    fn a_broken_tealstreet_list_is_refused_and_no_key_is_in_both_lists() {
+        let (own, flowstack) = (Issuer::generate(), Issuer::generate());
+        let configured = |jwks: &str| {
+            let verifier = Verifier::new(PROXY_PUBLIC_KEY).unwrap();
+            verifier.with_tealstreet(Some(jwks))
+        };
+        let edited = |field: &str, value: Value| {
+            let mut jwk = own.jwk.clone();
+            jwk[field] = value;
+            jwk
+        };
+        let list = |keys: &[Value]| json!({ "keys": keys }).to_string();
+        for refused in [
+            String::new(),
+            " ".to_owned(),
+            "not json".to_owned(),
+            "{}".to_owned(),
+            list(&[]),
+            own.public_pem.clone(),
+            jwks(&[&own, &own]),
+            list(&[own.jwk.clone(), edited("kid", json!("again"))]),
+            list(&[edited("kid", Value::Null)]),
+            list(&[edited("n", json!("AQAB"))]),
+        ] {
+            let error = configured(&refused).err();
+            let error = error.unwrap_or_else(|| panic!("accepted {refused:?}"));
+            assert!(error.starts_with("TEALSTREET_TOKEN_JWKS: "), "{error}");
+        }
+        let verifier = configured(&jwks(&[&own])).unwrap();
+        assert_eq!(verifier.tealstreet_keys(), 1);
+        let both = jwks(&[&flowstack, &own]);
+        assert!(verifier.with_flowstack(Some(&both)).is_err());
     }
 
     #[test]
