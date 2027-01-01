@@ -1844,7 +1844,7 @@ impl ApexOmni {
         if (terminal || closed)
             && let Some(moving) = (self.trading.active.as_mut()).and_then(|j| j.moving.as_mut())
         {
-            moving.note_ended(id);
+            moving.note_ended(id, filled);
         }
         if let Some(amendment) = self.trading.amendment.as_mut()
             && amendment.id == id

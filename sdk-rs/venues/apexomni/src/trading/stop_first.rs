@@ -26,7 +26,7 @@ pub(super) struct StopMove {
     since: f64,
     /// ApeX refused the cancel, which can mean that the order just ended: it is read before this is told.
     refused: bool,
-    /// The account stream said that the new stop has ended.
+    /// The account stream said that the new stop has ended without filling whole.
     new_ended: bool,
 }
 impl StopMove {
@@ -47,8 +47,9 @@ impl StopMove {
             _ => &self.new,
         }
     }
-    pub(super) fn note_ended(&mut self, id: &str) {
-        self.new_ended |= self.new == id;
+    /// As the read judges it: one that filled whole did its work, and the old one goes.
+    pub(super) fn note_ended(&mut self, id: &str, filled: f64) {
+        self.new_ended |= self.new == id && filled < self.old.order.amount;
     }
     /// The last check before a write leaves.
     pub(super) fn veto(
@@ -94,14 +95,20 @@ impl StopMove {
             ),
         }
     }
-    fn not_moved(&self, reason: &str) -> VenueError {
+    fn not_moved(&self, store: &safe_cex_engine::Store, reason: &str) -> VenueError {
         let (symbol, from) = (&self.old.order.symbol, self.old.order.price);
+        let open = (store.order(&self.old.order.id))
+            .is_some_and(|order| order.status == OrderStatus::Open);
+        let old = match open {
+            true => "is still in place",
+            false => "is no longer listed",
+        };
         let text = format!(
-            "Your {symbol} stop was not moved, and the old stop at {from} is still in place"
+            "Your {symbol} stop was not moved, and the old stop at {from} {old} ({reason})"
         );
-        told(match reason {
-            "" => format!("{text}."),
-            reason => format!("{text} ({reason})"),
+        told(match open {
+            true => text,
+            false => format!("{text}. Check your position and your open orders."),
         })
     }
 }
@@ -188,7 +195,7 @@ impl ApexOmni {
             if unknown {
                 error.message = moving.unconfirmed();
             } else if moving.stage == Stage::Placing && !unsent {
-                error.message = moving.not_moved(&error.message).message;
+                error.message = moving.not_moved(cx.store, &error.message).message;
             } else if moving.stage != Stage::Placing && !moving.new_ended {
                 // Only a cancel that never left comes here: a refused one is read.
                 error.message = moving.unconfirmed();
@@ -237,9 +244,14 @@ impl ApexOmni {
             }
             // Without a whole fill the old stop still has something to protect.
             (Stage::Placing, Some(End::Fired { closed })) if closed.unwrap_or(0.0) > 0.0 => {
-                Err(moving.not_moved("the new one was reached at once and closed only part of it"))
+                Err(moving.not_moved(
+                    cx.store,
+                    "the new one was reached at once and closed only part of it",
+                ))
             }
-            (Stage::Placing, Some(_)) => Err(moving.not_moved("ApeX removed the new one")),
+            (Stage::Placing, Some(_)) => {
+                Err(moving.not_moved(cx.store, "ApeX removed the new one"))
+            }
             // The new one stays for what is left of the position; ApeX ends it once that is closed.
             (Stage::Clearing, Some(_)) if whole => Err(told(format!(
                 "Your {symbol} stop at {from} was reached while it was moving. The new one at {to} stays for what is left of the position."

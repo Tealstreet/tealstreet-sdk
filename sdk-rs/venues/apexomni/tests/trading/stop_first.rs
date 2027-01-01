@@ -273,3 +273,51 @@ fn a_new_stop_that_reached_its_price_at_once_still_replaces_the_old_one() {
     read(&mut e, NEW, "FILLED", "10");
     cancel_of(&mut e, "stop");
 }
+
+/// The account stream can say how the new stop ended before the old one's cancel leaves.
+#[test]
+fn the_stream_and_the_read_judge_the_new_stop_alike() {
+    for (status, filled, cancels) in [("FILLED", "10", true), ("CANCELED", "3", false)] {
+        let (mut e, socket) = ready_with_socket();
+        let place = moving(&mut e, socket);
+        response(&mut e, &place, NOW + 20.0, REAL_PLACE);
+        let (timer, at) = (actions(&mut e).into_iter())
+            .filter_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        e.handle(at, Event::TimerFired { timer });
+        let waits = without_reconcile_read(requests(&mut e)).remove(0);
+        let row = format!(
+            r#"{{"topic":"ws_zk_accounts_v3","type":"delta","contents":{{"orders":[{{"id":"{NEW}","symbol":"BTC-USDT","side":"SELL","type":"STOP_LIMIT","status":"{status}","size":"10","price":"55720","triggerPrice":"56000","triggerPriceType":"INDEX","reduceOnly":true,"cumSuccessFillSize":"{filled}","updatedAt":{at}}}]}}}}"#
+        );
+        ws(&mut e, socket, at, &row);
+        // The read was answered before the stop ended.
+        response(&mut e, &waits, at, &order_answer(NEW, "UNTRIGGERED"));
+        let out = actions(&mut e);
+        let sent = http(out.clone())
+            .iter()
+            .any(|r| r.url.ends_with("/v3/delete-order"));
+        assert_eq!(sent, cancels, "{status}");
+        if !cancels {
+            assert!(
+                failure_of(&out)
+                    .message
+                    .contains("the old one at 55000 was kept")
+            );
+        }
+    }
+}
+
+#[test]
+fn an_old_stop_that_is_gone_is_not_called_in_place() {
+    let (mut e, socket) = ready_with_socket();
+    let place = moving(&mut e, socket);
+    e.store_mut().remove_orders(&["stop"]);
+    response(&mut e, &place, NOW + 20.0, REFUSED);
+    let message = failure_of(&actions(&mut e)).message;
+    assert!(message.contains("55000 is no longer listed"), "{message}");
+    assert!(!message.contains("still in place"), "{message}");
+}
