@@ -370,6 +370,8 @@ device, the one with the newer copy too. No client saves copies yet; the one tha
   (`gone`) or the trader's (`left`). Until the first report is stored the grid is listed as
   `stopped` and has no `grid:complete`, so no device forgets its copy. It holds up nothing meanwhile:
   it is no job, a new grid can start there, and a shutdown doesn't wait.
+- *Kept while the account is gone* (`let_go_of_ended`): ends that the router hasn't taken wait for
+  the account to come back here, 1,000 at most. The oldest without an open stop goes first.
 - *Asked for first*: before the list is here, copies wait (`held`) and no grid starts. If it takes
   long the trader is told once. No answer never counts as "not ended".
 - *Refused*: a copy of a grid in the list, and every copy saved at or before `refuse_until`, as the

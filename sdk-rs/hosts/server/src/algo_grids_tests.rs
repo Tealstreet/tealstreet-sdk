@@ -1079,6 +1079,9 @@ fn an_owed_level_carries_the_side_it_opens_with() {
 struct Router {
     up: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
+    /// In the epochs before this one the user has another owner.
+    over: Arc<AtomicU64>,
+    refused: Arc<AtomicUsize>,
     lists: Arc<AtomicUsize>,
     rows: Arc<Mutex<Vec<Value>>>,
 }
@@ -1089,7 +1092,10 @@ impl Router {
         crate::ended_grids::Link {
             transport: Arc::new(move |body| {
                 let answer = router.answer(&serde_json::from_slice(&body).unwrap());
-                Box::pin(async move { answer.map(|answer| (200, answer.to_string().into_bytes())) })
+                let status = |answer: &Value| if answer["error"].is_null() { 200 } else { 409 };
+                Box::pin(async move {
+                    answer.map(|answer| (status(&answer), answer.to_string().into_bytes()))
+                })
             }),
             user: "u".into(),
             account: "a".into(),
@@ -1101,6 +1107,10 @@ impl Router {
     fn answer(&self, body: &Value) -> Result<Value, ()> {
         if !self.up.load(Ordering::SeqCst) {
             return Err(());
+        }
+        if body["ownerEpoch"].as_u64().unwrap() < self.over.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Ok(json!({"error": "superseded"}));
         }
         let Some(ended) = body["ended"].as_array() else {
             self.lists.fetch_add(1, Ordering::SeqCst);
@@ -1156,6 +1166,41 @@ async fn no_grid_starts_before_the_routers_list_and_its_end_is_reported() {
         assert_eq!((rows.len(), &rows[0]["id"]), (1, &json!("g")));
         assert_eq!(rows[0]["account"], "a");
         assert!(account.pushes().is_empty(), "the trader stopped it");
+    })
+    .await;
+}
+
+/// The router may release an idle user before it has a grid's end, and place them here again.
+#[tokio::test]
+async fn an_end_the_router_missed_arrives_once_when_the_user_is_back() {
+    run(async {
+        let router = Router::default();
+        router.epoch.store(1, Ordering::SeqCst);
+        router.up.store(true, Ordering::SeqCst);
+        let account = Account::with_list(Some(&router)).await;
+        router.asked(1).await;
+        let plan = account.plan().await["plan"].clone();
+        account.op("grid:start", start(plan));
+        account.row("running").await;
+        // Released before the report gets there.
+        router.over.store(2, Ordering::SeqCst);
+        account.op("grid:stop", json!({"id": "g"}));
+        account.row("stopped").await;
+        until("the refusal", || {
+            (router.refused.load(Ordering::SeqCst) == 1).then_some(())
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(router.refused.load(Ordering::SeqCst), 1, "it stays silent");
+        assert!(router.rows.lock().unwrap().is_empty());
+        assert!(!account.text().contains("grid:complete"));
+        router.epoch.store(2, Ordering::SeqCst);
+        router.asked(2).await;
+        account.heard("grid:complete").await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let rows = router.rows.lock().unwrap().clone();
+        assert_eq!((rows.len(), &rows[0]["id"]), (1, &json!("g")));
+        assert_eq!(account.text().matches("grid:complete").count(), 1);
     })
     .await;
 }

@@ -759,7 +759,9 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
   the list before it takes up a saved copy, starts or resumes a grid, and again under a new owner epoch
   (`Keeper::check`, which must stay the last thing before an op). No answer never counts as "none
   ended". Only the word `superseded` stops a report from being repeated; an object on older code
-  answers 409 without it. An unreported end is no running job and delays no shutdown: the device still
+  answers 409 without it. Undelivered reports then wait (1,000 at most), silent for that epoch, and go
+  out under the next one after the list is read: the router may release an idle user and place them
+  here again, and no other server knows of these ends. An unreported end is no running job and delays no shutdown: the device still
   has the copy and says so to the next server. Log no row: it has the trader's prices.
 - **An op that waited through a change of signer is refused** and the trader is asked to send it
   again (`Running::outlived`, by `Account::signing_generation`).
