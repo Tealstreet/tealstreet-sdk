@@ -172,6 +172,10 @@ What the code settles where the contract leaves room:
     2026-12-31): the clocks are apart or the connection is slow, and the position must not be closed
     at market for that. It follows the rules for a stop without an expiry. If it is refused too, that
     counts as any other refusal. Stops have an expiry again once the exchange has accepted one.
+  - *Too late before it even left* (`Placement::NeverLeft`): it waited behind other writes until its own
+    expiry was near. The exchange refused nothing, so it doesn't count as one of the four tries before a
+    close at market. The next has no expiry at once, and waits as long as any other order. That one
+    counts if it doesn't leave either.
   - Tested on mainnet (2026-12-31; `venues/hyperliquid/README.md`): a late stop never becomes an order,
     and one that rests stays after its expiry.
 - **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The

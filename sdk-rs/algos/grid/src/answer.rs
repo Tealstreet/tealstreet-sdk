@@ -52,6 +52,7 @@ pub fn placement(error: &VenueError) -> Placement {
     let retryable = transient(error);
     match error.outcome {
         None | Some(Outcome::Unknown) => Placement::Unknown,
+        Some(Outcome::NotSent) if error.kind == Some(ErrorKind::Timeout) => Placement::NeverLeft,
         Some(Outcome::NotSent) => Placement::NotSent { retryable },
         Some(Outcome::Rejected) if error.cause_code == Some(ErrorCause::PostOnlyWouldTake) => {
             Placement::PostOnlyCross
@@ -357,8 +358,10 @@ mod tests {
             ErrorKind::Timeout,
         ] {
             for outcome in [Outcome::NotSent, Outcome::Rejected] {
-                // Refused by the exchange as too late has its own rule for stops (lead, 2026-12-31).
+                // Too late has its own rules for stops: refused by the exchange (lead, 2026-12-31), or
+                // never sent.
                 let expected = match (outcome, kind) {
+                    (Outcome::NotSent, ErrorKind::Timeout) => Placement::NeverLeft,
                     (Outcome::Rejected, ErrorKind::Timeout) => Placement::Expired,
                     _ => Placement::NotSent { retryable: true },
                 };

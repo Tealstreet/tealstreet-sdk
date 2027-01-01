@@ -5941,6 +5941,38 @@ async fn after_two_expired_stops_the_next_has_no_expiry() {
     .await;
 }
 
+/// It waited behind other writes until its own expiry was near, so the exchange never refused it. The
+/// next has no expiry and waits as long as any order. Only from then on does a try count towards a
+/// close at market.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_its_expiry_kept_from_leaving_does_not_count_as_refused() {
+    let waited = || Fault::Refuse(Outcome::NotSent, Some(ErrorKind::Timeout), None);
+    let expiries = |grid: &Grid| {
+        let sent = grid.sim.sent(Kind::Stop);
+        let expiries = (0..sent).map(|nth| grid.sim.expiry(nth).is_some());
+        expiries.collect::<Vec<_>>()
+    };
+    run(async {
+        let faults = vec![waited(), waited(), waited(), waited()];
+        let grid = with_expiring_stops(0.0, faults).await;
+        wait(3_000).await;
+        assert_eq!(expiries(&grid), [true, false, false, false, false]);
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        assert_eq!(grid.sim.sent(Kind::Market), 0);
+        status(&grid, "running", "");
+    })
+    .await;
+    run(async {
+        let faults = vec![waited(), waited(), waited(), waited(), waited()];
+        let grid = with_expiring_stops(0.0, faults).await;
+        wait(3_000).await;
+        assert_eq!(grid.sim.sent(Kind::Stop), 5);
+        assert_eq!(grid.sim.sent(Kind::Market), 1);
+        status(&grid, "paused", "stopUnconfirmed");
+    })
+    .await;
+}
+
 /// Without the exchange's own time there is no expiry, nor with one that is too old, nor while the
 /// account is out of requests: a write that arrives late costs five of those.
 #[tokio::test(start_paused = true)]

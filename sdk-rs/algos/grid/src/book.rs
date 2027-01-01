@@ -277,7 +277,8 @@ struct Guard {
     stops: Vec<Key>,
     markets: Vec<Key>,
     stop_retries: u32,
-    /// Refused in a row because they came after their expiry.
+    /// Refused in a row because they came after their expiry. At [`EXPIRED_STOPS`] at once if one
+    /// could not even leave before it.
     #[serde(skip)]
     stops_expired: u32,
     /// A stop triggered, or ended without a word on how. Its close can be refused, so the position
@@ -1387,6 +1388,7 @@ impl GridBook {
             return;
         }
         let (role, replaces, amount) = (order.role, order.replaces, order.amount);
+        let expires = order.expires_at.is_some();
         let missing = order.state == State::Missing;
         // Nor does an answer that comes after a stop went missing bring it back: only a list or a
         // look-up does. But it names it, or refuses it, which ends it.
@@ -1444,10 +1446,14 @@ impl GridBook {
                 if late {
                     return;
                 }
+                // Its own expiry cut its wait short. Without one it would have left later.
+                let cut_short = expires && placement == Placement::NeverLeft;
                 if role == Role::Stop {
                     let expired = &mut self.guard.stops_expired;
                     match placement {
                         Placement::Expired => *expired += 1,
+                        // The next one has none, so it waits as long as any other order.
+                        _ if cut_short => *expired = EXPIRED_STOPS,
                         // From two on no stop has an expiry, until the exchange accepts one.
                         _ if *expired < EXPIRED_STOPS => *expired = 0,
                         _ => {}
@@ -1463,6 +1469,10 @@ impl GridBook {
                     }
                     // Its look-ups, and then a list of the open orders, say whether it is there.
                     Role::Stop if placement == Placement::Unknown => {}
+                    // The exchange never refused it, so it doesn't count towards a close at market.
+                    Role::Stop if cut_short && (replaces || !self.other_stop_stands()) => {
+                        self.guard.protect_at = now + PROTECTION_RETRY_MS;
+                    }
                     Role::Stop if replaces => {
                         self.replacement_failed(placement, amount, &reason, now)
                     }

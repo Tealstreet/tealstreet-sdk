@@ -1499,15 +1499,14 @@ impl Hyperliquid {
         check: crate::trading::AmendRead,
     ) {
         // `orderStatus` takes either, and a cancel by client ID has nothing else.
-        let oid = match id.parse::<u64>() {
-            Ok(oid) => Some(serde_json::Value::from(oid)),
-            Err(_) => valid_cloid(id).then(|| id.into()),
-        };
-        let (Some(user), Some(oid)) = (self.user(), oid) else {
+        let body = self.user().and_then(|user| match id.parse::<u64>() {
+            Ok(oid) => Some(order_status_body(user, oid)),
+            Err(_) => valid_cloid(id).then(|| order_status_body(user, id)),
+        });
+        let Some(body) = body else {
             self.cancel_check_read(cx, id, check, Err("the account is not resolved"));
             return;
         };
-        let body = order_status_body(user, oid);
         self.account.fence_read = true;
         self.read_body(
             cx,

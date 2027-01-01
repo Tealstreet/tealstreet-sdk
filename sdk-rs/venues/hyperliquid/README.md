@@ -254,7 +254,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
 - A command joins only if its whole job is of the founder's class (`batch_class`): plain
-  orders, or reduce-only stops of their own size, on the founder's DEX, each
+  orders, or reduce-only stops of their own size without an expiry, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
   edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
@@ -615,7 +615,10 @@ never guessed onto an asset:
   other action is signed and sent as before, byte for byte.
 - **The hash** ends in `0x00` and the expiry as eight big-endian bytes, after the vault part. The
   vectors in `sign.rs` were computed with `harness/hyperliquid-protocol.mjs`.
-- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent.
+- **It always goes alone** (`batch_class`). The expiry is per action, so other stops would expire with
+  it. Stops queued behind it still share an action past it.
+- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent
+  (Timeout/NotSent), and the grid sends the next without an expiry.
 - **`Store::exchange_time`** is the newest `time` of the account's state, and only one within a minute
   of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
 - **A device that signs for the server** checks the same statement. One with an older version refuses a

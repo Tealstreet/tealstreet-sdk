@@ -1204,8 +1204,13 @@ impl Hyperliquid {
     /// The orders that may share an action: plain ones, or reduce-only stops of their own size,
     /// never both, on one DEX: core perps, spot, or one HIP-3 DEX. Without a confirmed
     /// approval a reducing order carries no builder where an opening one must, so the two
-    /// never share an action then (the builder is per action).
+    /// never share an action then (the builder is per action). A stop that expires shares none:
+    /// the expiry is per action too, and the others would expire with it (`Action::expiry`).
     fn batch_class(&self, order: &PlaceOrderOpts) -> Option<u32> {
+        let id = order.client_order_id.as_deref();
+        if (id.and_then(safe_cex_engine::client_order_id::expiry)).is_some() {
+            return None;
+        }
         let plain = matches!(order.kind, OrderType::Limit | OrderType::Market)
             && [order.stop_loss, order.take_profit]
                 .into_iter()
