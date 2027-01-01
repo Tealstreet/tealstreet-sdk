@@ -683,7 +683,7 @@ fn assert_split_refusals(refused: &[usize]) {
         assert_eq!(row.element.client_order_id.as_ref(), Some(&clients[index]));
         if refused.contains(&index) {
             assert!(
-                matches!(&row.result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected) && error.message == format!("Phemex 11001 refused-{index}"))
+                matches!(&row.result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected) && error.kind == Some(safe_cex_engine::ErrorKind::InsufficientBalance) && error.message == format!("Phemex 11001 refused-{index}"))
             );
         } else {
             assert!(
@@ -2914,7 +2914,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
         (
             400,
             r#"{"code":11001,"msg":"insufficient balance","data":null}"#,
-            Some(ErrorKind::Rejected),
+            Some(ErrorKind::InsufficientBalance),
             Some("11001"),
             Some("insufficient balance"),
         ),
@@ -2963,7 +2963,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
         (
             400,
             r#"{"code":11001,"msg":"insufficient balance","data":{"orderID":"unproven-id"}}"#,
-            Some(ErrorKind::Rejected),
+            Some(ErrorKind::InsufficientBalance),
             Some("11001"),
             Some("insufficient balance"),
         ),

@@ -193,8 +193,8 @@ fn serial_call() -> SerialCall {
 const REFUSALS: CodeTable = CodeTable {
     rows: &[
         Row {
-            key: Key::Range(11001, 11001),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
+            key: Key::Int(11001),
+            verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
         Row {
