@@ -37,6 +37,34 @@ export function generateAgentWalletName(): string {
   return `Tealstreet ${suffix}`;
 }
 
+/** What a wallet answers without asking its owner. One that stays silent here is stuck, and nobody should wait for it. */
+const ANSWERED_AT_ONCE = ['eth_chainId', 'eth_accounts'];
+const WALLET_TIMEOUT_MS = 10_000;
+export const WALLET_SILENT =
+  'The wallet did not answer within 10 seconds, so nothing was sent. Unlock it or reload the page, then try again.';
+
+/**
+ * The same wallet, with a time limit on those questions. A connection or a signature may take its owner as long as they need.
+ * It is asked for its chain once before `ethers` gets it: `ethers` does that first too, and repeats it without end.
+ */
+export async function answeringWallet(wallet: EthereumProvider): Promise<EthereumProvider> {
+  const limited: EthereumProvider = {
+    request: async (args) => {
+      if (!ANSWERED_AT_ONCE.includes(args.method)) return wallet.request(args);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const silence = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(WALLET_SILENT)), WALLET_TIMEOUT_MS);
+      });
+      return Promise.race([wallet.request(args), silence]).finally(() => clearTimeout(timer));
+    },
+  };
+  await limited.request({ method: 'eth_chainId' });
+  return limited;
+}
+
+/** `ethers` wraps what a wallet says into an error of its own. */
+export const isWalletSilent = (error: unknown) => error instanceof Error && error.message.includes(WALLET_SILENT);
+
 /**
  * Sign the agent approval message using an ethers Signer
  */
@@ -151,7 +179,8 @@ export async function createAgentWalletWithBrowserWallet(
     const agentPrivateKey = agentWallet.privateKey;
 
     // 2. Connect to browser wallet and get signer
-    const wallet = window!.ethereum!;
+    const wallet = await answeringWallet(window!.ethereum!);
+    assertCurrent();
     // Ethers may defer another account request inside getSigner/signTypedData.
     const guardedWallet: EthereumProvider = {
       request: async (args) => {
@@ -222,6 +251,7 @@ export async function createAgentWalletWithBrowserWallet(
         message: 'Agent wallet creation was rejected by user',
       };
     }
+    if (isWalletSilent(error)) return { success: false, message: WALLET_SILENT };
 
     return {
       success: false,
@@ -251,7 +281,7 @@ export async function connectBrowserWallet(): Promise<{ success: boolean; addres
   }
 
   try {
-    const provider = new ethers.BrowserProvider(window!.ethereum!);
+    const provider = new ethers.BrowserProvider(await answeringWallet(window!.ethereum!));
     await provider.send('eth_requestAccounts', []);
     const signer = await provider.getSigner();
     const address = await signer.getAddress();
@@ -267,6 +297,7 @@ export async function connectBrowserWallet(): Promise<{ success: boolean; addres
         error: 'Wallet connection was rejected',
       };
     }
+    if (isWalletSilent(error)) return { success: false, error: WALLET_SILENT };
 
     return {
       success: false,

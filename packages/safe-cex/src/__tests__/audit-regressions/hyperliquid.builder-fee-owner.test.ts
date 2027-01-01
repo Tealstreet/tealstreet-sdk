@@ -46,8 +46,8 @@ function approval(
     if (fails) throw new Error('wallet request failed');
     return value;
   };
-  // Nothing but the provider may reach the wallet: no request to switch or add a chain.
-  const request = vi.fn(async () => null);
+  // Beside the provider, only this question may reach the wallet: no request to switch or add a chain.
+  const request = vi.fn(async (_question: { method: string }) => '0x2105');
   const signer = {
     getAddress: vi.fn(() => step('address', ADDRESS)),
     signTypedData: vi.fn(() => step('sign', SIGNATURE)),
@@ -125,7 +125,7 @@ describe.each(stages)('builder approval deferred at %s', (stage) => {
     await h.entered.promise;
     h.release.resolve();
     const result = await h.result;
-    expect(h.request).not.toHaveBeenCalled();
+    expect(h.request).toHaveBeenCalledExactlyOnceWith({ method: 'eth_chainId' });
     expect(result).toEqual({ success: true, message: 'Builder fee approved successfully' });
     expect(h.fetch).toHaveBeenCalledExactlyOnceWith('https://api.hyperliquid.xyz/exchange', {
       method: 'POST',
@@ -201,7 +201,7 @@ it('signs and submits for testnet on the chain that the wallet is on', async () 
   await h.entered.promise;
   h.release.resolve();
   expect((await h.result).success).toBe(true);
-  expect(h.request).not.toHaveBeenCalled();
+  expect(h.request).toHaveBeenCalledExactlyOnceWith({ method: 'eth_chainId' });
   expect(h.signer.signTypedData).toHaveBeenCalledWith(
     {
       name: 'HyperliquidSignTransaction',
