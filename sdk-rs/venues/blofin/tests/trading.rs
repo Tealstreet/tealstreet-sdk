@@ -6688,8 +6688,9 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
     h.seed();
     let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000}"#;
     cancel_all_after_placing(&mut h.e, h.now, Vec::new(), order, ID, |r| {
-        if r.url.ends_with("/trade/order") {
+        if r.url.ends_with("/trade/order") || r.url.ends_with("/trade/batch-orders") {
             let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let sent = sent.get(0).unwrap_or(&sent);
             let row = serde_json::json!({"orderId":ID,"clientOrderId":sent["clientOrderId"],"code":"0","msg":""});
             return Some(serde_json::json!({"code":"0","msg":"","data":[row]}).to_string());
         }

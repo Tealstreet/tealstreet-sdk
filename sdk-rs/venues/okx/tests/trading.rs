@@ -3728,8 +3728,9 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
     let (mut e, _) = ready_engine();
     let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000}"#;
     cancel_all_after_placing(&mut e, 5., Vec::new(), order, ID, |r| {
-        if r.method == safe_cex_engine::Method::Post && r.url.ends_with("/trade/order") {
+        if r.url.ends_with("/trade/order") || r.url.ends_with("/trade/batch-orders") {
             let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let sent = sent.get(0).unwrap_or(&sent);
             let row =
                 serde_json::json!({"ordId":ID,"clOrdId":sent["clOrdId"],"sCode":"0","sMsg":""});
             return Some(serde_json::json!({"code":"0","msg":"","data":[row]}).to_string());

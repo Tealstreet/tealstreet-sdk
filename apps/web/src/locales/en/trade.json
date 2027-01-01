@@ -3428,6 +3428,7 @@
     "cancel-order-unconfirmed": "We couldn’t confirm the cancel of your {{symbol}} order, so it may still be open. Check your open orders and fills before trying again.",
     "cancel-orders-unconfirmed": "We couldn’t confirm the cancel of {{count}} of your {{symbol}} orders, so they may still be open. Check your open orders and fills before trying again.",
     "cancel-all-unconfirmed": "An earlier order hasn’t been confirmed and may still be open. Check your open orders.",
+    "cancel-all-unheard": "An order you just sent isn’t confirmed as cancelled and may still be open. Check it on the exchange, or cancel again.",
     "cancel-all-unlisted_one": "{{total}} {{symbol}} order was cancelled, but the exchange didn’t confirm that none is left, so others may still be open. Check your open orders.",
     "cancel-all-unlisted_other": "{{total}} {{symbol}} orders were cancelled, but the exchange didn’t confirm that none is left, so others may still be open. Check your open orders.",
     "cancel-all-unlisted-none": "The exchange didn’t confirm that no {{symbol}} order is left, so some may still be open. Check your open orders.",

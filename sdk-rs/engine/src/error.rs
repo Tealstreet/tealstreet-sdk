@@ -29,6 +29,10 @@ pub const CANCEL_HELD: &str = "cancelling now would leave the filled part withou
 pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
 
+/// The same beside an order that was only just sent: the exchange accepted it, no list shows it yet, and
+/// its cancel has no answer or takes the row it still lacks.
+pub const UNHEARD_AFTER_CANCEL_ALL: &str = "An order you just sent isn’t confirmed as cancelled and may still be open. Check it on the exchange, or cancel again.";
+
 /// How a cancel-all on `symbol` (empty: every symbol) ends that `cancelled` all orders it knew of while
 /// the exchange's own list, which may show others, could not be read whole. It names both.
 pub fn unlisted_after_cancel_all(symbol: &str, cancelled: usize) -> String {

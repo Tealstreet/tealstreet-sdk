@@ -1764,7 +1764,7 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
             .contains("openOrders")
             .then(|| r#"{"code":"0","data":[]}"#.to_owned())
     })
-    .cancels_by_id_first("9001000001");
+    .never_calls_done("9001000001");
 }
 
 /// The reads of the startup are answered, and the timers the engine still waits for.

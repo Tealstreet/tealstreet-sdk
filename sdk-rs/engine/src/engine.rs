@@ -14416,6 +14416,42 @@ mod streaming_tests {
         assert_eq!(asked(&mut engine), (vec![], vec![(5, "done".into())]));
     }
 
+    /// Where that cancel is not answered, or takes the row the order still lacks, a list without the
+    /// order doesn't make it done. Pressed again, it is cancelled once its row is there.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_tries_again_for_an_order_it_could_not_cancel() {
+        for answered in ["refused", "unsent", "unknown"] {
+            let mut engine = with_orders(&[]);
+            engine.venue.needs_list = true;
+            engine.look_beyond_own_orders(true);
+            engine.accept_unlisted("A", "10");
+            cancel_all(&mut engine, 5);
+            answer(&mut engine, 5, "ok");
+            let mut ends = Vec::new();
+            for _ in 0..6 {
+                let (reads, ended) = asked(&mut engine);
+                ends.extend(ended);
+                if reads.is_empty() && !sent(&mut engine).is_empty() {
+                    answer(&mut engine, 5, answered);
+                }
+                for read in reads {
+                    lists(&mut engine, read, &[]);
+                }
+            }
+            let text = crate::error::UNHEARD_AFTER_CANCEL_ALL.to_owned();
+            assert_eq!(ends, [(5, text)], "{answered}");
+            list(&mut engine, "10", r#""type":"limit","side":"buy""#);
+            sent(&mut engine);
+            cancel_all(&mut engine, 6);
+            assert_eq!(sent(&mut engine), ["s6:A"], "{answered}");
+            answer(&mut engine, 6, "ok");
+            let (reads, _) = asked(&mut engine);
+            lists(&mut engine, reads[0], &[]);
+            assert_eq!(asked(&mut engine).1, [(6, "done".into())], "{answered}");
+        }
+    }
+
     /// The exchange's list may lag: while it is not whole it is read again, within the same 5 s.
     #[cfg(feature = "cancel-split")]
     #[test]

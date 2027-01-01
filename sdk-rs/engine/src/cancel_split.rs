@@ -1268,10 +1268,11 @@ impl Splits {
         own.unanswered |= own.stage == Stage::Last && !own.wide && own.unsaid(store);
         // One that began meanwhile and has no answer yet may still open an order.
         let since = |write: &Write| write.edits.is_none() && write.on(&own.symbol);
+        let unheard = own.unheard.iter().any(|id| !own.settled.contains(id));
         let unsure = own.uncertain
             || locks.uncertain(&own.symbol)
             || own.unanswered
-            || own.unheard.iter().any(|id| !own.settled.contains(id))
+            || unheard
             || (own.kept.iter()).any(|id| own.crossing.contains(id) && own.is_open(id, store))
             // Unless the last request reached every order on the symbol.
             || !own.strays.is_empty()
@@ -1288,8 +1289,13 @@ impl Splits {
                         || own.doubted.iter().any(|id| own.is_open(id, store))
                 }
             };
-        let unconfirmed =
-            || VenueError::new(crate::error::UNCERTAIN_AFTER_CANCEL_ALL).outcome(Outcome::Unknown);
+        let unconfirmed = || {
+            let text = match unheard {
+                true => crate::error::UNHEARD_AFTER_CANCEL_ALL,
+                false => crate::error::UNCERTAIN_AFTER_CANCEL_ALL,
+            };
+            VenueError::new(text).outcome(Outcome::Unknown)
+        };
         let result = match result {
             // Some went out before, so the whole was neither refused nor unsent.
             Err(error) if own.begun && (not_done(&error) || stopped_partway(&error)) => {

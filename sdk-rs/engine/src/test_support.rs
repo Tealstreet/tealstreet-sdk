@@ -1386,16 +1386,26 @@ pub fn cancel_all_beside_an_unlisted_order<V: Venue>(
 pub fn cancel_all_after<V: Venue>(
     engine: &mut Engine<V>,
     now: f64,
-    mut timers: Vec<(TimerId, f64)>,
+    timers: Vec<(TimerId, f64)>,
     symbol: &str,
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
-    const COMMAND: crate::CommandId = 90_001;
     engine.store_mut().set_orders(Vec::new());
     let known = engine.store().lost_orders().map(|o| o.id.clone());
     let known: Vec<String> = known.collect();
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     engine.store_mut().forget_lost_orders(&known);
+    run_cancel_all(engine, now, timers, symbol, answer)
+}
+
+fn run_cancel_all<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    mut timers: Vec<(TimerId, f64)>,
+    symbol: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
+    const COMMAND: crate::CommandId = 90_001;
     assert!(engine.store().loaded().orders, "the list must be loaded");
     assert!(engine.store().market(symbol).is_some(), "unknown {symbol}");
     engine.look_beyond_own_orders(true);
@@ -1485,11 +1495,12 @@ pub fn cancel_all_after_placing<V: Venue>(
         orders: vec![order],
     };
     engine.handle(now, Event::Command(place));
-    let mut placed = false;
+    let (mut placed, mut asked, mut now) = (false, Vec::new(), now);
     for _ in 0..40 {
         for action in prepared_actions(engine, now) {
             match action {
                 Action::Http(request) => {
+                    asked.push(request.url.clone());
                     let Some(body) = answer(&request) else {
                         continue;
                     };
@@ -1512,12 +1523,18 @@ pub fn cancel_all_after_placing<V: Venue>(
                 _ => {}
             }
         }
+        // A placement may wait for its turn.
+        timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if !placed && let Some((timer, at)) = timers.pop_if(|(_, at)| *at <= now + 1_000.) {
+            now = now.max(at);
+            engine.handle(now, Event::TimerFired { timer });
+        }
     }
-    assert!(placed, "the order was not accepted");
+    assert!(placed, "the order was not accepted: {asked:?}");
     let names = |r: &HttpRequest| {
         r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
     };
-    cancel_all_after(engine, now, timers, &symbol, |r| {
+    run_cancel_all(engine, now, timers, &symbol, |r| {
         if names(r) { None } else { answer(r) }
     })
 }
