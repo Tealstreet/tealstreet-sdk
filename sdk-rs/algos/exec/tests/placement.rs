@@ -261,7 +261,7 @@ fn a_full_market_close_is_not_cut_by_resting_orders_where_measured() {
         ("bitget", &absent, "hedged", "close", 0.006),
         ("bitunix", &classic, "hedged", "close", 0.01),
         ("bitunix", &classic, "hedged", "close 80%", 0.006),
-        ("bitunix", &classic, "oneway", "close", 0.006),
+        ("bitunix", &classic, "oneway", "close", 0.01),
         ("weex", &unified, "hedged", "close", 0.006),
     ] {
         p.store["venue"] = json!(venue);
