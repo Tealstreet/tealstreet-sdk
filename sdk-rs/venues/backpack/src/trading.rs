@@ -1821,7 +1821,7 @@ impl Backpack {
             if let Step::Read { link } = request.step {
                 return self.cascade_read(cx, request, link, response);
             }
-            if matches!(request.step, Step::Attachments { .. }) {
+            if let Step::Attachments { .. } = request.step {
                 return self.attachments_answer(cx, &request, response);
             }
             if let Step::Pair(orders) = &request.step
@@ -2660,7 +2660,7 @@ impl Backpack {
             error.outcome = Some(Outcome::Unknown);
         }
         error = with_unknown_guidance(error);
-        if matches!(request.step, Step::Attachments { .. }) {
+        if let Step::Attachments { .. } = request.step {
             return self.end_amend(cx, &request, not_sent(ATTACHMENTS_UNREAD));
         }
         let managed = request.managed.as_ref().expect("foreground delivery");
