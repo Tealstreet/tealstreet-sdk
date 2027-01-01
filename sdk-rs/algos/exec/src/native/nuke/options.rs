@@ -38,7 +38,7 @@ impl Adapter {
                 if self.cx.scope.is_disposed() {
                     return Err(round.ids);
                 }
-                let command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol});
+                let command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol,"known":true});
                 let Ok(command) = decode_command(&command.to_string()) else {
                     uncancelled.push(symbol);
                     continue;

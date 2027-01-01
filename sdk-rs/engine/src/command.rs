@@ -125,6 +125,7 @@ enum CommandIn {
     CancelSymbolOrders {
         command: u32,
         symbol: String,
+        known: bool,
     },
     SetLeverage {
         command: u32,
@@ -525,6 +526,9 @@ struct AmendOrderWithSymbolIn {
 struct CancelSymbolOrdersIn {
     command: u32,
     symbol: String,
+    /// Only the orders our list shows (`VenueAction::CancelKnownOrders`).
+    #[serde(default)]
+    known: bool,
 }
 
 #[derive(Deserialize)]
@@ -954,8 +958,16 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             }
         }
         Op::CancelSymbolOrders => {
-            let CancelSymbolOrdersIn { command, symbol } = payload(json)?;
-            CommandIn::CancelSymbolOrders { command, symbol }
+            let CancelSymbolOrdersIn {
+                command,
+                symbol,
+                known,
+            } = payload(json)?;
+            CommandIn::CancelSymbolOrders {
+                command,
+                symbol,
+                known,
+            }
         }
         Op::SetLeverage => {
             let SetLeverageIn {
@@ -1513,9 +1525,17 @@ impl From<CommandIn> for Command {
             CommandIn::CancelVisibleOrder { command, order } => {
                 Self::CancelVisibleOrder { command, order }
             }
-            CommandIn::CancelSymbolOrders { command, symbol } => {
-                Self::CancelSymbolOrders { command, symbol }
-            }
+            CommandIn::CancelSymbolOrders {
+                command,
+                symbol,
+                known: true,
+            } => Self::Venue {
+                command,
+                action: crate::VenueAction::CancelKnownOrders { symbol },
+            },
+            CommandIn::CancelSymbolOrders {
+                command, symbol, ..
+            } => Self::CancelSymbolOrders { command, symbol },
             CommandIn::SetLeverage {
                 command,
                 symbol,

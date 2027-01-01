@@ -107,10 +107,13 @@ impl Adapter {
             }
             return Ok(stopped);
         }
+        let closes = !matches!(mode, "orders" | "ord");
+        let traded = self.held_symbols();
         // Before any close: a market close otherwise fills against a resting order.
         // Every traded symbol is cancelled, whether or not the store shows its order.
         if !matches!(mode, "positions" | "pos") {
-            for (target, command) in self.traded_symbol_cancels() {
+            // While positions are still to be closed, these take no look at the exchange's own list.
+            for (target, command) in self.traded_symbol_cancels(closes) {
                 if self.cx.scope.is_disposed() {
                     return Err(
                         json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
@@ -143,7 +146,7 @@ impl Adapter {
                 }
             }
         }
-        if !matches!(mode, "orders" | "ord") {
+        if closes {
             // Options first, apart: each closes once and is reported, never retried.
             #[cfg(feature = "options")]
             let option_attempts = match self.close_options_once(mode, uncancelled).await {
@@ -355,9 +358,13 @@ impl Adapter {
                 failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {} on no listed market", skipped.join(", "))}));
             }
         }
-        // The venue's cancel-all reaches orders the store does not track, as in the browser.
+        // Last, every symbol once more with the look at the exchange's list, for what it alone shows or
+        // what appeared meanwhile. Without a close, only the symbols not cancelled yet.
         if !matches!(mode, "positions" | "pos") {
-            let sweeps = self.sweep_commands(&cancelled_symbols);
+            let sweeps = match closes {
+                true => self.cancels_for(traded, &[], false),
+                false => self.cancels_for(Vec::new(), &cancelled_symbols, false),
+            };
             for (target, command) in sweeps {
                 if self.cx.scope.is_disposed() {
                     return Err(
@@ -531,24 +538,26 @@ impl Adapter {
     }
     /// The traded symbols, each with its cancel: open orders, open positions and
     /// the host's attempted placements; on a venue-wide cancel, that cancel alone.
-    fn traded_symbol_cancels(&self) -> Vec<(String, safe_cex_engine::engine::Command)> {
+    fn traded_symbol_cancels(
+        &self,
+        known: bool,
+    ) -> Vec<(String, safe_cex_engine::engine::Command)> {
+        self.cancels_for(self.held_symbols(), &[], known)
+    }
+    /// The symbols with an open position.
+    fn held_symbols(&self) -> Vec<String> {
         let store = self.snapshot();
         let positions = open_positions(&store);
         let held = positions.iter().filter_map(|p| p["symbol"].as_str());
-        self.cancels_for(held.map(str::to_owned).collect(), &[])
+        held.map(str::to_owned).collect()
     }
-    /// The final cancel-all, catching what appeared during the nuke: the same scope
-    /// less the symbols this nuke has already cancelled.
-    fn sweep_commands(
-        &self,
-        cancelled: &[String],
-    ) -> Vec<(String, safe_cex_engine::engine::Command)> {
-        self.cancels_for(Vec::new(), cancelled)
-    }
+    /// The cancels of every traded symbol and of `also`, less `done`. `known`: only the orders our
+    /// own list shows.
     fn cancels_for(
         &self,
         also: Vec<String>,
         done: &[String],
+        known: bool,
     ) -> Vec<(String, safe_cex_engine::engine::Command)> {
         let scope = self
             .cancel_all
@@ -575,7 +584,10 @@ impl Adapter {
         let mut cancels: Vec<_> = symbols
             .into_iter()
             .filter_map(|symbol| {
-                let command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol});
+                let mut command = json!({"op":"cancelSymbolOrders","command":self.cx.port.next_command_id(),"symbol":symbol});
+                if known {
+                    command["known"] = true.into();
+                }
                 let command = decode_command(&command.to_string()).ok()?;
                 let target = if symbol.is_empty() { ALL_SYMBOLS.into() } else { symbol };
                 Some((target, command))

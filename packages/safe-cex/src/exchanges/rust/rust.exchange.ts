@@ -4602,7 +4602,10 @@ export class RustEngineExchange extends BaseExchange {
     await this.command({ op: 'coverFilledPart', id }, { report: false, assertCurrent });
   };
 
-  cancelSymbolOrders = async (symbol: string) => {
+  cancelSymbolOrders = async (symbol: string) => this.cancelOrdersOn(symbol);
+
+  /** `known`: only the orders our own list shows, for a nuke that still has positions to close (TEAL-1215). */
+  private cancelOrdersOn = async (symbol: string, known = false) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelSymbolOrders', [symbol]);
     const visible =
       this.frameFed &&
@@ -4611,7 +4614,11 @@ export class RustEngineExchange extends BaseExchange {
         ? this.store.orders.filter((order) => order.symbol === symbol)
         : [];
     try {
-      await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), { op: 'cancelSymbolOrders', symbol });
+      await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), {
+        op: 'cancelSymbolOrders',
+        symbol,
+        ...(known && { known }),
+      });
     } finally {
       // The outer bulk operation drains these only after every main nuke leg settles.
       for (const order of visible) this.visibleCancels.set(order.id, { order, assertCurrent });
@@ -4633,7 +4640,7 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       warning = unseenOrdersWarning(await this.capabilitiesFor('nuke'));
       assertCurrent();
-      await this.cancelNukeOrders(assertCurrent, placedSymbols);
+      await this.cancelNukeOrders(assertCurrent, await this.nukeCancelSymbols(placedSymbols));
       return warning ? { ...stopped, warning } : stopped;
     } catch (error) {
       throw withWarning(error, warning);
@@ -4646,11 +4653,12 @@ export class RustEngineExchange extends BaseExchange {
    * Every traded symbol's cancel, then, where the venue has one, its account-wide cancel:
    * nuke means everything. Each runs whatever the other did; failures are named together.
    */
-  private cancelNukeOrders = async (assertCurrent: () => void, placedSymbols?: string[]): Promise<void> => {
+  private cancelNukeOrders = async (assertCurrent: () => void, symbols: string[], known = false): Promise<void> => {
     const failures: unknown[] = [];
-    const symbols = await this.nukeCancelSymbols(placedSymbols);
     assertCurrent();
-    await this.cancelAllOrders(symbols).catch((error) => failures.push(error));
+    await (known ? this.cancelEveryOrder(symbols, known) : this.cancelAllOrders(symbols)).catch((error) =>
+      failures.push(error),
+    );
     assertCurrent();
     const capabilities = await this.capabilitiesFor('nuke');
     assertCurrent();
@@ -4707,9 +4715,15 @@ export class RustEngineExchange extends BaseExchange {
         }
       };
       // Orders first: a market close otherwise fills against the user's own resting bid.
-      if (cancelOrders) await leg(() => this.cancelNukeOrders(assertCurrent, placedSymbols));
+      const symbols = cancelOrders ? await this.nukeCancelSymbols(placedSymbols) : [];
+      if (cancelOrders) await leg(() => this.cancelNukeOrders(assertCurrent, symbols, true));
       assertCurrent();
       await leg(() => this.closeUntilFlat(assertCurrent));
+      // The look at the exchange's own list comes last, so no close waits for it (TEAL-1215).
+      if (cancelOrders) {
+        assertCurrent();
+        await leg(() => this.cancelAllOrders(symbols));
+      }
       const warning = cancelOrders ? unseenOrdersWarning(await this.capabilitiesFor('nuke')) : undefined;
       if (failed) {
         this.logNukeRemainder();
@@ -4963,14 +4977,17 @@ export class RustEngineExchange extends BaseExchange {
    * `alsoSymbols` reach a nuke's traded symbols the store cannot show. A venue-wide cancel
    * covers them; otherwise each is cancelled with the native orders and attempted placements.
    */
-  cancelAllOrders = async (alsoSymbols: string[] = []) => {
+  cancelAllOrders = async (alsoSymbols: string[] = []) => this.cancelEveryOrder(alsoSymbols);
+
+  /** `known` as in `cancelOrdersOn`. */
+  private cancelEveryOrder = async (alsoSymbols: string[], known = false) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelAllOrders', [alsoSymbols]);
     this.refuseWriteBeforeEngine();
     const ready = this.writeCapabilitiesFor('cancelAllOrders');
     const capabilities = ready instanceof Promise ? await ready : ready;
     assertCurrent();
     if (capabilities.cancelAll === 'native') {
-      await this.command({ op: 'cancelSymbolOrders', symbol: '' });
+      await this.command({ op: 'cancelSymbolOrders', symbol: '', ...(known && { known }) });
       return;
     }
     // Native current orders, not a JS store that can lag the engine's flush; frames can
@@ -4988,6 +5005,7 @@ export class RustEngineExchange extends BaseExchange {
         ...held.filter((coin) => coin !== WHOLE_ACCOUNT),
         ...alsoSymbols,
       ]),
+      known,
     );
     if (!held.includes(WHOLE_ACCOUNT)) return;
     // The held order's coin is unknown, so no cancel above could speak for it.
@@ -5057,13 +5075,13 @@ export class RustEngineExchange extends BaseExchange {
     }
   };
 
-  private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>) => {
+  private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>, known: boolean) => {
     const failures: Array<{ symbol: string; error: unknown }> = [];
     for (const symbol of symbols) {
       assertCurrent();
       if (this.isDisposed) continue;
       try {
-        await this.cancelSymbolOrders(symbol);
+        await (known ? this.cancelOrdersOn(symbol, known) : this.cancelSymbolOrders(symbol));
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
         failures.push({ symbol, error });

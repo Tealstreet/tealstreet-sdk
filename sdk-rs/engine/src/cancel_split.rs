@@ -514,6 +514,8 @@ pub(crate) struct Splits {
     renamed: Vec<String>,
     /// When the engine's current event came.
     pub(crate) now: f64,
+    /// The last cancel-all that takes no look at the exchange's list (`VenueAction::CancelKnownOrders`).
+    pub(crate) known_only: Option<CommandId>,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
