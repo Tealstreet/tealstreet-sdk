@@ -432,6 +432,9 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   position has not shown yet (`unprovenCliFills`, cli-core's `ledger.ts`), and a read that proves them schedules a round.
 - **`pause` and `readOrders` steps send nothing**: a pause answers `done` after its wait, and an orders read only once
   the store holds a read asked for after the step. Of the crate's recheck times for a side, the earliest wins.
+- **A stop that was sent and is not listed yet is looked for before another is placed** (TEAL-1288, the page's rule): after
+  10 s the crate asks for an orders read every 3 s, places at once when a read does not list the stop, and places
+  anyway 20 s after the send. Only this binding opts in (`reading_for_unseen_stops`): a host must answer `readOrders`.
 - **What Auto SL waits on is the crate's answer too** (`AutoStopMaintainer.waits`: an unread balance, a side not judged
   since the turn-on, an out-of-date list, unread data, a stop not shown yet). `waits.ts` only dates and words it, for
   `autosl status` and one `warn` per wait after 15 s (web's `BALANCE_WAIT_NOTICE_MS`), with all accounts in one line because

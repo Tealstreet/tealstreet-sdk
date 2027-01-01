@@ -578,7 +578,7 @@ impl Maintainer {
         state.set_auto_stop_owned_reader(false);
         Ok(Maintainer {
             state,
-            maintainer: MaintainerState::default(),
+            maintainer: MaintainerState::default().reading_for_unseen_stops(),
             run: None,
         })
     }

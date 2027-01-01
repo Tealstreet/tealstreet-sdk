@@ -6720,3 +6720,120 @@ fn an_out_of_date_positions_list_covers_a_grown_coinbase_position_and_shrinks_no
         assert!(wrote(&shrunk).is_empty(), "{:?}", shrunk.sent);
     }
 }
+
+// --- A sent stop the list is slow to show (TEAL-1288) -----------------------------------------------
+
+/// A host that can read the orders, on an open long with no stop, whose first stop was just accepted as `stop`.
+fn sent_and_not_shown(read: fn() -> SendResult) -> World {
+    let mut world = world_on("okx", 1.0, Vec::new());
+    world.maintainer = MaintainerState::default().reading_for_unseen_stops();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::ReadOrders { .. } => read(),
+        _ => ok_venue(action, orders),
+    });
+    world.pass();
+    assert_eq!(
+        world.placed().len(),
+        1,
+        "a side with no stop gets one at once"
+    );
+    assert_eq!(world.sent.len(), 1, "and no read comes before it");
+    world.clear();
+    world
+}
+
+fn not_answered() -> SendResult {
+    SendResult::Failed {
+        message: "the open orders could not be read again".into(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    }
+}
+
+fn answered() -> SendResult {
+    SendResult::Done { ids: Vec::new() }
+}
+
+#[test]
+fn a_sent_stop_slow_to_show_gets_no_second_one_beside_it() {
+    let mut world = sent_and_not_shown(not_answered);
+    for _ in 0..18 {
+        world.advance(1_000.0);
+        world.pass();
+    }
+    assert!(world.placed().is_empty(), "{:?}", world.sent);
+    let asked = |world: &World| {
+        let sent = world.sent.iter();
+        sent.filter(|a| matches!(a, Action::ReadOrders { .. }))
+            .count()
+    };
+    assert_eq!(asked(&world), 3, "from 10 s on, every 3 s");
+    world.set_orders(vec![on("okx", "stop", 58_000.0)]);
+    world.clear();
+    for _ in 0..30 {
+        world.advance(1_000.0);
+        world.pass();
+    }
+    assert!(world.sent.is_empty(), "it is ours: {:?}", world.sent);
+}
+
+#[test]
+fn a_read_that_does_not_list_the_sent_stop_has_another_placed_at_once() {
+    let mut world = sent_and_not_shown(answered);
+    world.advance(WHOLE_PENDING_MS);
+    world.pass();
+    assert!(world.placed().is_empty(), "the read comes first");
+    world.pass();
+    assert_eq!(world.placed().len(), 1, "no time has passed since");
+}
+
+#[test]
+fn a_read_that_lists_the_sent_stop_places_nothing() {
+    let mut world = sent_and_not_shown(answered);
+    world.venue = Box::new(|action, orders| {
+        if matches!(action, Action::ReadOrders { .. }) {
+            orders.push(Rc::new(on("okx", "stop", 58_000.0)));
+        }
+        ok_venue(action, orders)
+    });
+    world.advance(WHOLE_PENDING_MS);
+    for _ in 0..30 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert!(world.placed().is_empty(), "{:?}", world.sent);
+}
+
+#[test]
+fn with_no_proof_either_way_another_is_placed_after_20_s() {
+    let mut world = sent_and_not_shown(not_answered);
+    world.advance(UNSEEN_STOP_MS - 1.0);
+    world.pass();
+    assert!(world.placed().is_empty());
+    world.advance(1.0);
+    world.pass();
+    assert_eq!(world.placed().len(), 1, "two stops beat none");
+}
+
+#[test]
+fn a_position_that_outgrew_the_unseen_stop_is_not_left_bare() {
+    let mut world = world_on("woo", 0.001, vec![whole_take_profit()]);
+    world.maintainer = MaintainerState::default().reading_for_unseen_stops();
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+    world.clear();
+    world.positions = vec![long(0.002)];
+    world.advance(WHOLE_PENDING_MS);
+    world.pass();
+    assert_eq!(world.placed().len(), 1, "{:?}", world.sent);
+}
+
+#[test]
+fn a_host_that_cannot_read_places_again_as_before() {
+    let mut world = world_on("okx", 1.0, Vec::new());
+    world.pass();
+    world.clear();
+    world.advance(WHOLE_PENDING_MS);
+    world.pass();
+    assert_eq!(world.placed().len(), 1);
+}
