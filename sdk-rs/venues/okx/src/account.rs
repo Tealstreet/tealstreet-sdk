@@ -374,10 +374,11 @@ pub struct AccountState {
     amend_confirm: Option<TimerId>,
 }
 impl AccountState {
-    pub(crate) fn second_rows(&self) -> Vec<safe_cex_engine::store::SecondPosition> {
+    pub(crate) fn second_rows(&self) -> Vec<safe_cex_engine::model::SecondPosition> {
         let second = self.second.values().map(|(p, _)| p);
         let mut rows: Vec<_> = second
-            .map(|p| safe_cex_engine::store::SecondPosition {
+            .map(|p| safe_cex_engine::model::SecondPosition {
+                id: p.id.clone(),
                 symbol: p.symbol.clone(),
                 side: p.side,
                 margin_type: p.margin_type.unwrap_or(MarginType::Cross),
@@ -2999,7 +3000,7 @@ impl Okx {
         }
         // Two known positions never trade places while both are open.
         let takes_over = !self.account.second.contains_key(&id)
-            && row.0.margin_type == Some(self.mode_to_list(cx.store, &row.0));
+            && row.0.margin_type == Some(self.mode_to_list(cx.store, &row.0, &listed));
         let (second, lists) = if takes_over {
             let risk = self.account.risk.get(&id).cloned().unwrap_or_default();
             ((listed, risk), Some(row))
@@ -3037,7 +3038,7 @@ impl Okx {
             let mode = held
                 .filter(|_| known.contains(&id))
                 .and_then(|held| held.margin_type)
-                .unwrap_or_else(|| self.mode_to_list(cx.store, &row.0));
+                .unwrap_or_else(|| self.mode_to_list(cx.store, &row.0, &twin.0));
             if row.0.margin_type == Some(mode) {
                 std::mem::swap(twin, &mut row);
             }
@@ -3048,14 +3049,20 @@ impl Okx {
         listed
     }
 
-    /// Which of two positions on one market and side to list: the one a resting order of ours closes,
-    /// else cross, the only mode this engine opens. It comes from OKX's own rows, so a reload agrees.
-    fn mode_to_list(&self, store: &safe_cex_engine::Store, position: &Position) -> MarginType {
-        let closes = match position.side {
-            PositionSide::Long => OrderSide::Sell,
-            PositionSide::Short => OrderSide::Buy,
-        };
-        let names = |mode: MarginType| {
+    /// Which of two positions with one ID to list: the one a resting order of ours closes, else cross,
+    /// the only mode this engine opens. It comes from OKX's own rows, so a reload agrees.
+    fn mode_to_list(
+        &self,
+        store: &safe_cex_engine::Store,
+        one: &Position,
+        other: &Position,
+    ) -> MarginType {
+        // In one-way mode the two can be on opposite sides.
+        let ours = |position: &Position| {
+            let closes = match position.side {
+                PositionSide::Long => OrderSide::Sell,
+                PositionSide::Short => OrderSide::Buy,
+            };
             store.orders().iter().any(|order| {
                 let leg = order.extra.as_ref().and_then(|extra| extra.position_side);
                 order.symbol == position.symbol
@@ -3063,10 +3070,15 @@ impl Okx {
                     && order.status == OrderStatus::Open
                     && leg.is_none_or(|leg| leg == position.side)
                     && (self.account.order_leverage.get(&order.id))
-                        .is_some_and(|(.., named)| *named == Some(mode))
+                        .is_some_and(|(.., mode)| mode.is_some() && *mode == position.margin_type)
             })
         };
-        if names(MarginType::Isolated) && !names(MarginType::Cross) {
+        let (isolated, cross) = if one.margin_type == Some(MarginType::Isolated) {
+            (one, other)
+        } else {
+            (other, one)
+        };
+        if ours(isolated) && !ours(cross) {
             MarginType::Isolated
         } else {
             MarginType::Cross
@@ -3083,7 +3095,7 @@ impl Okx {
             let Some(listed) = other_mode(cx.store, second).cloned() else {
                 continue;
             };
-            if second.margin_type != Some(self.mode_to_list(cx.store, second)) {
+            if second.margin_type != Some(self.mode_to_list(cx.store, second, &listed)) {
                 continue;
             }
             let risk = self.account.risk.remove(&id).unwrap_or_default();

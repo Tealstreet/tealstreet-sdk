@@ -6,7 +6,13 @@ import { MarginType, PositionSide } from '../types';
 import { FrameStore } from './frameStore';
 import { secondPositionOf } from './secondPosition';
 
-const ROW = { symbol: 'BTCUSDT', side: PositionSide.Long, marginType: MarginType.Isolated, contracts: 0.5 };
+const ROW = {
+  id: 'BTCUSDT',
+  symbol: 'BTCUSDT',
+  side: PositionSide.Long,
+  marginType: MarginType.Isolated,
+  contracts: 0.5,
+};
 const bytes = (rows?: unknown[]) => [1, 2, ...(rows ? new TextEncoder().encode(JSON.stringify(rows)) : [])];
 
 /** One frame carrying these VENUE_STATE bytes, or no section at all. */
@@ -56,8 +62,8 @@ it.each([
   expect(Reflect.get(RustEngineExchange.prototype, 'secondPositions', { name, store })).toEqual(rows);
 });
 
-it('finds the one behind a listed position by market and side', () => {
-  expect(secondPositionOf([ROW], { symbol: 'BTCUSDT', side: PositionSide.Long })).toBe(ROW);
-  expect(secondPositionOf([ROW], { symbol: 'BTCUSDT', side: PositionSide.Short })).toBeUndefined();
+it('finds the one behind a listed position by the ID they share', () => {
+  expect(secondPositionOf([ROW], { id: 'BTCUSDT' })).toBe(ROW);
+  expect(secondPositionOf([ROW], { id: 'BTCUSDT:short' })).toBeUndefined();
   expect(secondPositionOf(undefined, ROW)).toBeUndefined();
 });

@@ -1,7 +1,9 @@
 import type { MarginType, PositionSide } from '../types';
 
-/** An open position behind a listed one: same market and side, the other margin mode. */
+/** An open position behind a listed one: same ID, the other margin mode, in one-way mode maybe the other side. */
 export type SecondPosition = {
+  /** The listed position's too. */
+  readonly id: string;
   readonly symbol: string;
   readonly side: PositionSide;
   readonly marginType: MarginType;
@@ -12,5 +14,5 @@ export type SecondPosition = {
 /** The position behind `listed`, if there is one. */
 export const secondPositionOf = (
   seconds: readonly SecondPosition[] | undefined,
-  listed: { readonly symbol: string; readonly side: PositionSide },
-): SecondPosition | undefined => seconds?.find(({ symbol, side }) => symbol === listed.symbol && side === listed.side);
+  listed: { readonly id: string },
+): SecondPosition | undefined => seconds?.find(({ id }) => id === listed.id);

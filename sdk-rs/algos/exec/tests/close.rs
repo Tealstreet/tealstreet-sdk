@@ -492,7 +492,7 @@ async fn a_cut_is_always_shown() {
 /// closed the other takes its place, which is not a close that failed.
 #[tokio::test(start_paused = true)]
 async fn closing_one_of_two_positions_on_a_side_says_the_other_is_still_open() {
-    use safe_cex_engine::{model::MarginType, store::SecondPosition};
+    use safe_cex_engine::model::{MarginType, SecondPosition};
     for (command, closed) in [
         ("close", "Positions closed"),
         ("close all", "Closed 1 open position(s)"),
@@ -505,6 +505,7 @@ async fn closing_one_of_two_positions_on_a_side_says_the_other_is_still_open() {
                     let mut store = venue.store.borrow_mut();
                     store.positions[0].margin_type = Some(MarginType::Cross);
                     store.second_positions = vec![SecondPosition {
+                        id: "XLMUSDT".into(),
                         symbol: "XLMUSDT".into(),
                         side: PositionSide::Long,
                         margin_type: MarginType::Isolated,

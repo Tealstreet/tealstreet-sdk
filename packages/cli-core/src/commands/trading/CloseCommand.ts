@@ -16,7 +16,7 @@ import { serializeCommandError, type SerializedCommandError } from '@tealstreet/
 import { closeSelectorOf, isSizeToken, parseOrderSize } from '../../order/orderTokens';
 import { closeNeedsRead, positionsStale, provePositions, readPositionsNow } from '../../order/positionProof';
 import { otherStillOpenText } from '../../order/secondPositionText';
-import { secondPositionOf } from '@tealstreet/safe-cex/src/store/secondPosition';
+import { secondPositionOf, type SecondPosition } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type { PositionList } from '../../types';
 
 type Exchange = NonNullable<CommandContext['exchange']>;
@@ -29,8 +29,8 @@ interface Closes {
   readonly refused: SerializedCommandError[];
   /** Orders the exchange accepted, also those of partial closes. */
   readonly orderIds: string[];
-  /** The positions these closes did not touch: each has the market and side of a closed one. */
-  readonly others: string[];
+  /** The positions these closes did not touch, each behind a closed one. */
+  others: SecondPosition[];
   placed: number;
 }
 
@@ -251,7 +251,9 @@ export class CloseCommand extends TradingBaseCommand {
     closes.attempted.add(legOf(position));
     // Before the send: the other position is listed once this one is gone.
     const other = secondPositionOf(exchange.secondPositions, position);
-    if (other) closes.others.push(otherStillOpenText(exchange, other));
+    // In one-way mode it can be on the other side, which a sweep closes next.
+    closes.others = closes.others.filter((p) => legOf(p) !== legOf(position) || p.marginType !== position.marginType);
+    if (other) closes.others.push(other);
     let sending = false;
     try {
       const { order, full } = this.closeOrder(exchange, position, sizeArg);
@@ -339,7 +341,8 @@ export class CloseCommand extends TradingBaseCommand {
   ): CommandResult | undefined {
     const failure = combineCloseFailures(closes.refused, stillOpen, closes);
     if (!failure) this.printSuccess(ctx, said());
-    closes.others.forEach((other) => this.printWarning(ctx, other));
+    const { exchange } = ctx;
+    if (exchange) closes.others.forEach((other) => this.printWarning(ctx, otherStillOpenText(exchange, other)));
     return failure || unsure ? this.failed(failure, unsure) : undefined;
   }
 

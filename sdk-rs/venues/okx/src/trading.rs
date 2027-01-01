@@ -2211,7 +2211,7 @@ impl Okx {
                 .store
                 .second_positions()
                 .iter()
-                .any(|second| second.symbol == position.symbol && second.side == position.side)
+                .any(|second| second.id == position.id)
             && self
                 .trading
                 .unmatched_stops

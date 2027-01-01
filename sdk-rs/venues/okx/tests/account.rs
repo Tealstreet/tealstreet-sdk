@@ -4,7 +4,7 @@ mod hedge_closer;
 mod support;
 use crate::support::FixtureOptions as Options;
 use crate::support::*;
-use safe_cex_engine::model::MarginType;
+use safe_cex_engine::model::{MarginType, PositionSide};
 use safe_cex_engine::{Action, Engine, Event, Level, Notice};
 use safe_cex_venue_okx::Okx;
 
@@ -452,7 +452,7 @@ fn both(e: &Engine<Okx>) -> (Option<MarginType>, f64, Option<(MarginType, f64)>)
     let second = e.store().second_positions();
     assert!(second.len() < 2, "{second:?}");
     let second = second.first().map(|p| {
-        assert_eq!((&p.symbol, p.side), (&listed.symbol, listed.side));
+        assert_eq!((&p.id, &p.symbol), (&listed.id, &listed.symbol));
         (p.margin_type, p.contracts)
     });
     (listed.margin_type, listed.contracts, second)
@@ -494,6 +494,19 @@ fn of_a_cross_and_an_isolated_position_the_cross_one_stays_listed() {
             assert!(e.store().positions().is_empty(), "{case}");
         }
     }
+}
+
+/// One-way mode has one ID per market, so a cross long and an isolated short share it too.
+#[test]
+fn a_second_position_on_the_other_side_is_kept_and_listed_when_its_turn_comes() {
+    let (mut e, private) = holding(false, "cross");
+    push_position(&mut e, private, false, "isolated", "-3");
+    assert_eq!(both(&e), (Some(CROSS), 0.05, Some((ISOLATED, 0.03))));
+    assert_eq!(e.store().positions()[0].side, PositionSide::Long);
+    assert_eq!(e.store().second_positions()[0].side, PositionSide::Short);
+    push_position(&mut e, private, false, "cross", "0");
+    assert_eq!(both(&e), (Some(ISOLATED), 0.03, None));
+    assert_eq!(e.store().positions()[0].side, PositionSide::Short);
 }
 
 #[test]

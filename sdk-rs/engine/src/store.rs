@@ -6,7 +6,7 @@ use crate::fence::{Epoch, Stamp};
 use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
-    Position, PositionSide, StopTriggerType, Ticker,
+    Position, SecondPosition, StopTriggerType, Ticker,
 };
 #[cfg(any(test, feature = "product-semantics"))]
 use crate::model::{DerivativeProduct, InstrumentClassification, PositionGreeks, ProductKind};
@@ -166,18 +166,6 @@ impl PositionsGap {
             .iter()
             .any(|part| !self.listed.iter().any(|known| **known == **part))
     }
-}
-
-/// An open position `positions` does not list, because the listed one on its market and side has the same
-/// ID: OKX holds cross and isolated apart (TEAL-1317). Nothing here manages or protects it.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SecondPosition {
-    pub symbol: String,
-    pub side: PositionSide,
-    pub margin_type: MarginType,
-    /// In the coin, like `Position::contracts`.
-    pub contracts: f64,
 }
 
 #[derive(Default)]
@@ -2481,7 +2469,7 @@ impl Store {
         self.unified_account = unified;
     }
 
-    /// Open positions the venue holds beside a listed one on the same market and side.
+    /// Open positions the venue holds behind a listed one with the same ID.
     pub fn second_positions(&self) -> &[SecondPosition] {
         &self.second_positions
     }

@@ -883,7 +883,7 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   /**
-   * Open positions `store.positions` does not list, because the listed one on the same market and side has their ID:
+   * Open positions `store.positions` does not list, because the listed one has their ID (`secondPositionOf`):
    * OKX holds cross and isolated apart (TEAL-1317). No stop, close or Auto SL of ours acts on them.
    */
   get secondPositions(): readonly SecondPosition[] {

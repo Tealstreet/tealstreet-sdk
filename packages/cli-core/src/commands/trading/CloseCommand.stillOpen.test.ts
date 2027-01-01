@@ -1,3 +1,4 @@
+import type { SecondPosition } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type { ExchangeLike } from '../../types';
 
 import {
@@ -13,7 +14,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { executeCommand } from '../CommandExecutor';
 
-type LongRow = Pick<Position, 'symbol' | 'side' | 'contracts' | 'positionMode' | 'marginType'>;
+type LongRow = Pick<Position, 'id' | 'symbol' | 'side' | 'contracts' | 'positionMode' | 'marginType'>;
 const market = (symbol: string) => ({
   reduceOnlyMarket: true,
   symbol,
@@ -24,6 +25,7 @@ const market = (symbol: string) => ({
   limits: { amount: { min: 1, max: 1e9 } },
 });
 const long = (symbol: string, contracts = 100): LongRow => ({
+  id: `${symbol}:long`,
   symbol,
   side: PositionSide.Long,
   contracts,
@@ -57,8 +59,8 @@ const fixture = ({
   lag = false,
   /** Its markets take no reduce-only order, so a close is a plain one. */
   plain = false,
-  /** OKX positions the list leaves out; each is listed once the one with its market and side is gone. */
-  second = [] as { symbol: string; side: PositionSide; marginType: MarginType; contracts: number }[],
+  /** OKX positions the list leaves out; each is listed once the one with its ID is gone. */
+  second = [] as SecondPosition[],
 } = {}) => {
   const store = {
     markets: ['XLMUSDT', 'ADAUSDT'].map((symbol) => ({ ...market(symbol), reduceOnlyMarket: !plain })),
@@ -144,6 +146,7 @@ describe('close claims success only when the position is gone', () => {
     ['close all', 'Closed 1 open position(s)', undefined],
   ])('%s beside a second position closes the listed one and names the other', async (command, said, read) => {
     const other = {
+      id: 'XLMUSDT:long',
       symbol: 'XLMUSDT',
       side: PositionSide.Long,
       marginType: MarginType.Isolated,

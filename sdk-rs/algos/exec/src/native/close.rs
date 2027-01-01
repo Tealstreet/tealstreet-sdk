@@ -3,7 +3,7 @@
 use super::{Adapter, Host, nuke::FreshRead};
 use crate::{message_of, outcome::call_outcome, placement::nearest, protection, rows};
 use safe_cex_algos::executor::{Instant, sleep_ms};
-use safe_cex_engine::model::{MarginType, PositionSide};
+use safe_cex_engine::model::{MarginType, PositionSide, SecondPosition};
 use serde_json::{Value, json};
 use std::{future::Future, pin::pin, task::Poll};
 
@@ -63,6 +63,12 @@ fn side_text(side: PositionSide) -> &'static str {
         PositionSide::Short => "short",
     }
 }
+fn margin_text(mode: MarginType) -> &'static str {
+    match mode {
+        MarginType::Cross => "cross",
+        MarginType::Isolated => "isolated",
+    }
+}
 /// What is left can be smaller than one step: never call it 0.
 fn amount(value: f64, step: f64) -> String {
     let rounded = if step > 0. {
@@ -85,8 +91,8 @@ struct Closes {
     placed: usize,
     ids: Vec<Value>,
     cuts: Vec<String>,
-    /// The positions the closes did not touch: each has the market and side of a closed one.
-    others: Vec<String>,
+    /// The positions the closes did not touch, each behind a closed one.
+    others: Vec<SecondPosition>,
     failures: Vec<(String, Value)>,
 }
 impl Closes {
@@ -349,9 +355,16 @@ impl Adapter {
                 continue;
             }
             // Before the send: the other position is listed once this one is gone.
-            let other = self.other_position(symbol, side);
-            let margin = other.as_ref().and_then(|(margin, _)| *margin);
-            closes.others.extend(other.map(|(_, text)| text));
+            let other = self.other_position(position);
+            let named = |mode| position["marginType"] == margin_text(mode);
+            let margin = [MarginType::Cross, MarginType::Isolated]
+                .into_iter()
+                .find(|mode| other.is_some() && named(*mode));
+            // In one-way mode it can be on the other side, which a sweep closes next.
+            closes.others.retain(|p| {
+                p.symbol != symbol || side_text(p.side) != side || !named(p.margin_type)
+            });
+            closes.others.extend(other);
             let leg = protection::prepare_close(position, scope["size"].as_str(), &self.snapshot())
                 .map_err(|message| json!({"message":message,"outcome":"notSent"}));
             let placement = match leg {
@@ -412,7 +425,7 @@ impl Adapter {
                 (false, true) => format!("Closed {placed} listed position(s)"),
             });
         }
-        said.extend(others);
+        said.extend(others.iter().map(|other| self.still_open_text(other)));
         if !none.is_empty() {
             said.push(none);
         }
@@ -597,22 +610,23 @@ impl Adapter {
         read
     }
 
-    /// With a second position on this market and side: the listed one's margin mode, and what to say
-    /// of the other.
-    fn other_position(&self, symbol: &str, side: &str) -> Option<(Option<MarginType>, String)> {
+    /// The second position behind this row, which has its ID.
+    fn other_position(&self, position: &Value) -> Option<SecondPosition> {
         let store = self.cx.port.store();
-        let mut listed = store.positions.iter();
-        let listed = listed.find(|p| p.symbol == symbol && side_text(p.side) == side);
         let mut second = store.second_positions.iter();
-        let other = second.find(|p| p.symbol == symbol && side_text(p.side) == side)?;
-        let mode = match other.margin_type {
-            MarginType::Isolated => "isolated",
-            MarginType::Cross => "cross",
-        };
-        let market = store.markets.get(symbol);
-        let size = amount(other.contracts, market.map_or(0., |m| m.precision.amount));
-        let text = format!("Your other {symbol} {side} position ({mode}, {size}) is still open.");
-        Some((listed.and_then(|p| p.margin_type), text))
+        second.find(|p| position["id"] == *p.id).cloned()
+    }
+
+    fn still_open_text(&self, other: &SecondPosition) -> String {
+        let store = self.cx.port.store();
+        let market = store.markets.get(&other.symbol);
+        format!(
+            "Your other {} {} position ({}, {}) is still open.",
+            other.symbol,
+            side_text(other.side),
+            margin_text(other.margin_type),
+            amount(other.contracts, market.map_or(0., |m| m.precision.amount))
+        )
     }
 
     /// The closed position is gone and the second one on its market and side has taken its place.

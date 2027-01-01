@@ -23,7 +23,7 @@ pub struct Snapshot {
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub unified_account: bool,
-    pub second_positions: Vec<safe_cex_engine::store::SecondPosition>,
+    pub second_positions: Vec<safe_cex_engine::model::SecondPosition>,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]

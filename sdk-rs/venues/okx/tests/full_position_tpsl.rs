@@ -543,7 +543,8 @@ fn a_close_or_stop_beside_a_second_position_acts_on_the_listed_one() {
     ] {
         let mut e = trading_engine();
         hold(&mut e, PositionSide::Long, listed, false);
-        let second = safe_cex_engine::store::SecondPosition {
+        let second = safe_cex_engine::model::SecondPosition {
+            id: e.store().positions()[0].id.clone(),
             symbol: "BTCUSDT".into(),
             side: PositionSide::Long,
             margin_type: other,
