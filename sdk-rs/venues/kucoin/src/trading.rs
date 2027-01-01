@@ -1,5 +1,6 @@
 //! Preflighted write plans; a lost response never resends a mutation.
 pub(crate) mod protective;
+pub(crate) mod side_stop;
 use crate::wire::{
     Envelope, FUTURES_RATE_CODES, Number, UNCONFIRMED_WRITE, dispatched_write_failure, not_sent,
     write_failure,
@@ -201,6 +202,7 @@ pub struct Trading {
     #[cfg(not(target_arch = "wasm32"))]
     metadata_refusals: bool,
     pub(crate) protective: protective::State,
+    side_stops: side_stop::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
     active: bool,
@@ -367,6 +369,10 @@ fn mark_whole(store: &safe_cex_engine::Store, orders: &mut [PlaceOrderOpts]) {
     for order in orders.iter_mut().filter(|order| advanced(order.kind)) {
         // A stop is sent reduce-only unless it was told otherwise.
         order.reduce_only.get_or_insert(true);
+    }
+    // A position that may be gone makes no stop a whole one: without a size it could close another.
+    if store.loaded().positions_stale {
+        return;
     }
     whole_stop::mark_whole(store, orders, &|_| false);
 }
@@ -649,6 +655,9 @@ impl Kucoin {
                 reduce_only: reduce,
                 post_only: payload.post_only == Some(true),
             });
+        }
+        if close {
+            self.side_stop_sent(cx.store, order, &payload.client_oid);
         }
         let mut step = post(
             if has_attached {

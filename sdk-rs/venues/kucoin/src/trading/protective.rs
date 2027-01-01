@@ -86,6 +86,11 @@ pub(crate) struct State {
     runs: HashMap<CommandId, Run>,
     references: HashMap<String, [Option<(f64, f64)>; 3]>,
 }
+impl State {
+    pub(super) fn busy(&self) -> bool {
+        !self.runs.is_empty()
+    }
+}
 struct Run {
     preflight: Preflight,
     plan: Option<Plan>,

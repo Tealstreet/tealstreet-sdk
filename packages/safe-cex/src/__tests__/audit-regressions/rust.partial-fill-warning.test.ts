@@ -60,7 +60,7 @@ it('shows a resting stop that is too small as a user warning, text alone', () =>
   expect(receive(false, ...small).log).toHaveBeenCalledOnce();
 });
 
-it.each(['order.without_stop', 'account.updates_missing'])('shows %s as a user warning, text alone', (code) => {
+it.each(['order.without_stop', 'order.stop_without_position', 'account.updates_missing'])('shows %s as a user warning, text alone', (code) => {
   const { warning, log } = receive(true, { since: 1 }, code);
   expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
   expect(log).not.toHaveBeenCalled();
@@ -70,6 +70,6 @@ it('shows exactly the warnings the engine lists', () => {
   const codes = readFileSync(path.resolve(__dirname, '../../../../../sdk-rs/engine/src/log.rs'), 'utf8');
   const list = /SHOWN: \[&str; \d+\] = \[([^\]]*)\]/.exec(codes)![1]!;
   const shown = [...list.matchAll(/\w+/g)].map(([name]) => new RegExp(`${name}: &str = "([^"]+)"`).exec(codes)![1]!);
-  expect(shown).toHaveLength(4);
+  expect(shown).toHaveLength(5);
   for (const code of shown) expect(receive(true, {}, code).warning, code).toHaveBeenCalledOnce();
 });

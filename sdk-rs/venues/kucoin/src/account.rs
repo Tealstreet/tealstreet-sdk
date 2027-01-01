@@ -1205,6 +1205,7 @@ impl Kucoin {
                     request.revision == self.account.revision,
                     &request.missing,
                 );
+                self.side_stops_check(cx);
             }
             Read::Orders(stop) => {
                 let page = envelope
