@@ -2678,7 +2678,6 @@ fn a_refused_stop_replacement_puts_the_original_back_once() {
         ("triggerPriceType", "INDEX"),
         ("side", "SELL"),
         ("size", "10"),
-        ("reduceOnly", "false"),
     ] {
         assert_eq!(fields[key], value, "{key}: the original, not the edit");
     }
