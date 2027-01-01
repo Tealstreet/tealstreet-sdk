@@ -310,6 +310,10 @@ pub struct OrderSnapshotToken(
 const LOST_ORDERS_KEPT: usize = 64;
 const LOST_ORDER_KEPT_MS: f64 = 24. * 3600. * 1000.;
 
+/// A price repeated unchanged is dated anew at most this often.
+#[cfg(not(target_arch = "wasm32"))]
+const REPEATED_QUOTE_MS: f64 = 250.0;
+
 /// Packed ticker delta field order; matches `TICKER_FIELDS` in
 /// `sdk-rs/hosts/wasm/js/wire.mjs`.
 pub const TICKER_FIELDS: [&str; 12] = [
@@ -818,11 +822,10 @@ impl Store {
     // but not for each of many repeats in a row.
     #[cfg(not(target_arch = "wasm32"))]
     fn mark_quoted(&mut self, index: u32, mask: u16, unchanged: bool) {
-        const REPEAT_MS: f64 = 250.0;
         let Some(at) = self.ticker_quoted_at.get_mut(index as usize) else {
             return;
         };
-        if mask & 0b111 == 0 || unchanged && self.clock - *at < REPEAT_MS {
+        if mask & 0b111 == 0 || unchanged && self.clock - *at < REPEATED_QUOTE_MS {
             return;
         }
         *at = self.clock;
@@ -918,7 +921,8 @@ impl Store {
             .ticker_index(&ticker.symbol)
             .and_then(|index| self.ticker_observed_at.get(index as usize))
             .copied();
-        self.update_ticker(&ticker.symbol, |target| ticker.apply(target));
+        // Every row is written again on each feed update, whatever it brought.
+        self.carry_ticker(&ticker.symbol, |target| ticker.apply(target));
         if let (Some(source), Some(index)) = (ticker.observed_at, self.ticker_index(&ticker.symbol))
         {
             let mut times = before.unwrap_or([f64::NEG_INFINITY; 3]);
@@ -1001,10 +1005,27 @@ impl Store {
     }
 
     /// Mutate ticker values, keeping its symbol identity; changed fields go out as deltas.
-    pub fn update_ticker(&mut self, symbol: &str, update: impl FnOnce(&mut Ticker)) {
+    /// `update` writes only what the exchange has just reported: a bid, ask or last it writes
+    /// unchanged counts as reported now ([`Self::quoted_at`]). It may run again on a scratch row.
+    pub fn update_ticker(&mut self, symbol: &str, update: impl FnMut(&mut Ticker)) {
+        if let Some(index) = self.live_ticker_index(symbol) {
+            self.update_ticker_at(index, update);
+        }
+    }
+
+    /// [`Self::update_ticker`] with values that may be older than this call, such as a row that
+    /// keeps earlier live prices: only what changes counts as reported now.
+    pub fn carry_ticker(&mut self, symbol: &str, update: impl FnOnce(&mut Ticker)) {
+        if let Some(index) = self.live_ticker_index(symbol) {
+            self.write_ticker(index, 0, update);
+        }
+    }
+
+    /// The row a live price of `symbol` goes to, if it has or may still get one.
+    fn live_ticker_index(&mut self, symbol: &str) -> Option<u32> {
         // An existing row is the hot path: live feeds update every tick.
-        let index = match self.ticker_index(symbol) {
-            Some(index) => index,
+        match self.ticker_index(symbol) {
+            Some(index) => Some(index),
             None => {
                 // Before the seed, live data may recover a catalogue row;
                 // afterwards the seed decides which markets have tickers (as TS
@@ -1014,13 +1035,9 @@ impl Store {
                         && self
                             .market(symbol)
                             .is_some_and(|market| self.wanted_ticker_bases.contains(&market.base)));
-                match recover.then(|| self.ensure_ticker(symbol)).flatten() {
-                    Some(index) => index,
-                    None => return,
-                }
+                recover.then(|| self.ensure_ticker(symbol)).flatten()
             }
-        };
-        self.update_ticker_at(index, update);
+        }
     }
 
     /// The host time rows are dated by, for ages against `reference_seen_at`.
@@ -1034,7 +1051,7 @@ impl Store {
         const REFERENCES: u16 = 0b11100;
         if let Some(index) = self.ticker_index(&ticker.symbol) {
             self.without_receipt(&ticker.symbol.clone(), |store| {
-                store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+                store.update_ticker_at_observed(index, REFERENCES, |row| row.clone_from(&ticker));
             });
         }
     }
@@ -1044,7 +1061,7 @@ impl Store {
     pub fn show_ticker(&mut self, ticker: Ticker) {
         let symbol = ticker.symbol.clone();
         self.without_receipt(&symbol, |store| {
-            store.update_ticker(&symbol, |row| *row = ticker);
+            store.carry_ticker(&symbol, |row| *row = ticker);
         });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
@@ -1101,7 +1118,7 @@ impl Store {
     }
 
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
-    pub fn update_ticker_at(&mut self, index: u32, update: impl FnOnce(&mut Ticker)) {
+    pub fn update_ticker_at(&mut self, index: u32, update: impl FnMut(&mut Ticker)) {
         self.update_ticker_at_observed(index, 0, update);
     }
 
@@ -1111,8 +1128,43 @@ impl Store {
         &mut self,
         index: u32,
         observed: u16,
-        update: impl FnOnce(&mut Ticker),
+        mut update: impl FnMut(&mut Ticker),
     ) {
+        self.write_ticker(index, observed, &mut update);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.note_repeated_quote(index, update);
+    }
+
+    /// An adapter need not say which prices a message repeated: run on a scratch row whose quote
+    /// differs, `update` shows which ones it writes. The stored row is not touched, and nothing
+    /// goes to the page. Only hosts that trade on a price's age need it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_repeated_quote(&mut self, index: u32, mut update: impl FnMut(&mut Ticker)) {
+        let (Some(row), Some(at)) = (
+            self.tickers.get(index as usize),
+            self.ticker_quoted_at.get(index as usize),
+        ) else {
+            return;
+        };
+        if self.clock - at < REPEATED_QUOTE_MS {
+            return;
+        }
+        let other = |value: f64| if value.is_finite() { value + 1.0 } else { 1.0 };
+        let mut scratch = row.clone();
+        scratch.bid = other(row.bid);
+        scratch.ask = other(row.ask);
+        scratch.last = other(row.last);
+        let quote = |row: &Ticker| [row.bid, row.ask, row.last].map(f64::to_bits);
+        let before = quote(&scratch);
+        update(&mut scratch);
+        let mut written = 0;
+        for (bit, (before, after)) in before.iter().zip(quote(&scratch)).enumerate() {
+            written |= u16::from(*before != after) << bit;
+        }
+        self.mark_quoted(index, written, true);
+    }
+
+    fn write_ticker(&mut self, index: u32, observed: u16, update: impl FnOnce(&mut Ticker)) {
         let Some(ticker) = self.tickers.get_mut(index as usize) else {
             return;
         };
@@ -5038,6 +5090,19 @@ mod tests {
         store.observe_ticker_fields("BTC", 1 << 2);
         assert_eq!(store.quoted_at("BTC"), Some(20_000.));
         assert_eq!(store.tickers_since(Some(mark)).1.len(), 1, "told though unchanged");
+
+        // TEAL-1578: an adapter that only writes what it heard needs no other word for it.
+        let row = store.ticker("BTC").unwrap().clone();
+        store.set_clock(30_000.);
+        store.update_ticker("BTC", |ticker| ticker.mark = row.mark);
+        store.update_ticker("BTC", |ticker| ticker.bid = ticker.bid.max(0.));
+        store.carry_ticker("BTC", |ticker| ticker.last = row.last);
+        assert_eq!(store.quoted_at("BTC"), Some(20_000.), "no price was heard");
+        store.take_pending();
+        store.update_ticker("BTC", |ticker| ticker.last = row.last);
+        assert_eq!(store.quoted_at("BTC"), Some(30_000.));
+        assert!(store.take_pending().ticker_deltas.is_empty(), "nothing for the page");
+
         store.show_ticker(priced("BTC", 98., 100.));
         assert_eq!(store.quoted_at("BTC"), Some(f64::NEG_INFINITY));
         assert_eq!(store.quoted_at("ETH"), None);

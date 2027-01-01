@@ -1164,9 +1164,11 @@ the symbol's bid, ask or last (`Store::quoted_at`). A symbol has no current pric
   has brought that symbol's price, not on any message.**
 
 Never judge by age alone: on a connection that stays up, a quiet coin does not have an old price. Date
-a price by the engine's receipt, never by when a host read or copied it. A venue must report a price
-its snapshot repeats unchanged (`observe_ticker_fields`, `update_ticker_at_observed`), or a quiet coin
-waits after a reconnect until it moves.
+a price by the engine's receipt, never by when a host read or copied it. A price the exchange repeats
+unchanged counts as heard: `Store::update_ticker` finds out itself which ones a message wrote, without
+telling the page (TEAL-1578). So an adapter writes only what the message brought, and uses
+`Store::carry_ticker` for a row that may hold earlier values. `hosts/native/tests/repeated_prices.rs`
+proves it on every exchange's recorded session; add a new exchange there.
 
 An opening chase, and a TWAP whose parts are priced from the quote (limit or chaser parts), wait and
 go on by themselves; the trader is told after 30 s with the texts of TEAL-1517. A closing one goes on.
