@@ -3258,8 +3258,8 @@ impl Session {
         }
         let unlisted = method == "cancelAllOrders"
             && account.handle.capabilities().cancel_all != CancelAll::Native
-            && !account.handle.cancel_all_reads_account()
-            && account.placed.incomplete();
+            && account.placed.incomplete()
+            && !account.handle.cancel_all_reads_account().await;
         let group = if unlisted {
             Some(Group::unconfirmed(plans.len()))
         } else {

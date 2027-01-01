@@ -440,7 +440,6 @@ pub struct AccountHandle {
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
     reports_unreadable_orders: bool,
-    lists_whole_account: bool,
     /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
     fences_command_writes: bool,
     /// `Venue::added_fee_rate`.
@@ -505,7 +504,6 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     }
     let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
-    let lists_whole_account = host.engine.lists_whole_account();
     let added_fee_rate = host.engine.added_fee_rate();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
@@ -533,7 +531,6 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         config,
         capabilities,
         reports_unreadable_orders,
-        lists_whole_account,
         fences_command_writes: V::fences_command_writes(),
         added_fee_rate,
         events,
@@ -899,9 +896,12 @@ impl AccountHandle {
     }
 
     /// Whether the last step of a cancel-all reads every open order of the account. Elsewhere it
-    /// reaches only the symbols it names.
-    pub fn cancel_all_reads_account(&self) -> bool {
-        self.capabilities.nuke_account_cancel && self.lists_whole_account
+    /// reaches only the symbols it names. Asked each time: Coinbase knows only once it has started.
+    pub async fn cancel_all_reads_account(&self) -> bool {
+        let (reply, result) = oneshot::channel();
+        self.capabilities.nuke_account_cancel
+            && (self.commands.send(Control::ListsWholeAccount(reply)).await).is_ok()
+            && result.await == Ok(true)
     }
 
     /// Confirms what the resident's order view could establish at the time of this read.
@@ -1048,6 +1048,7 @@ enum Control {
     Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Unconfirmed(oneshot::Sender<Option<UnconfirmedCoins>>),
+    ListsWholeAccount(oneshot::Sender<bool>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
 
@@ -1337,6 +1338,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         let told = (held_commands.is_empty())
                             .then(|| self.host.engine.unconfirmed_orders());
                         let _ = reply.send(told.flatten());
+                    }
+                    Some(Control::ListsWholeAccount(reply)) => {
+                        // Commands are held until the account has loaded, and that may change the answer.
+                        let lists = self.host.engine.lists_whole_account();
+                        let _ = reply.send(held_commands.is_empty() && lists);
                     }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols

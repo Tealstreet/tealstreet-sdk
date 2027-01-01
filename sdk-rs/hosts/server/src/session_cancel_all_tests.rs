@@ -10,7 +10,9 @@ use std::sync::Arc;
 /// Cancels each placed symbol and then the account, whose whole order list it can or cannot read.
 struct ByPlacedSymbol {
     inner: testing::HeldLoad,
+    /// What it answers once it has loaded. Before that it says that it can, as Coinbase does.
     lists: bool,
+    loaded: bool,
 }
 
 /// Answers each read at once.
@@ -39,7 +41,7 @@ impl Venue for ByPlacedSymbol {
         }
     }
     fn lists_whole_account(&self) -> bool {
-        self.lists
+        self.lists || !self.loaded
     }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, ()>, _: Option<&[String]>) {
         let url = "https://venue.test/orders".into();
@@ -59,6 +61,7 @@ impl Venue for ByPlacedSymbol {
         self.inner.on_command(cx, command)
     }
     fn on_timer(&mut self, cx: &mut Cx<'_, ()>, timer: TimerId) {
+        self.loaded = true;
         self.inner.on_timer(cx, timer)
     }
     fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
@@ -79,6 +82,7 @@ async fn cancel_all(lists: bool, left_out: bool) -> Value {
             ticker: true,
         },
         lists,
+        loaded: false,
     };
     let (account, _inbox) = testing::account_over(
         Answers,
@@ -100,6 +104,10 @@ async fn cancel_all(lists: bool, left_out: bool) -> Value {
     account.placed.sync_markets(symbols[..3].iter());
     assert_eq!(account.placed.symbols().len(), 3);
     assert_eq!(account.placed.incomplete(), left_out);
+    let loaded = async || account.handle.read(|store| store.loaded().orders).await;
+    while loaded().await != Some(true) {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let registry = crate::accounts::tests::registry();
     let (mut session, mut sent) = joined_without_runtime_opt_in(registry, "u", account).await;
     call(&mut session, "all", "cancelAllOrders", json!([])).await;
