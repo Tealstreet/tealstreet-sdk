@@ -338,6 +338,51 @@ fn malformed_candle_never_enters_frame() {
     }
 }
 
+/// Levels and order from Backpack's own answer for SOL_USDC_PERP on 1 January 2027, shortened.
+const ASCENDING_SNAP: &str = r#"{"asks":[["60.59","3842.94"],["60.6","2142.73"],["60.61","3192.48"],["251.35","0.1"]],"bids":[["14","2.3"],["22","2.3"],["60.57","1654.54"],["60.58","14.84"]],"lastUpdateId":"7363940185","timestamp":1798817265831412}"#;
+#[test]
+fn snapshot_with_ascending_bids_starts_at_the_best_price() {
+    let (mut e, socket) = seed();
+    let r = subscribe(&mut e);
+    reply(&mut e, &r, ASCENDING_SNAP);
+    let book = e.venue().book("SOL_USDC_PERP").unwrap();
+    assert_eq!(
+        book.bids(),
+        [(60.58, 14.84), (60.57, 1654.54), (22.0, 2.3), (14.0, 2.3)]
+    );
+    assert_eq!(
+        book.asks(),
+        [
+            (60.59, 3842.94),
+            (60.6, 2142.73),
+            (60.61, 3192.48),
+            (251.35, 0.1)
+        ]
+    );
+    let text = r#"{"stream":"depth.SOL_USDC_PERP","data":{"s":"SOL_USDC_PERP","U":"7363940186","u":"7363940186","b":[["60.58","0"],["60.57","900"],["60.56","2285.12"]],"a":[["60.59","0"]]}}"#;
+    e.handle(1.0, Event::WsMessage { socket, text });
+    let book = e.venue().book("SOL_USDC_PERP").unwrap();
+    assert_eq!(
+        book.bids(),
+        [(60.57, 900.0), (60.56, 2285.12), (22.0, 2.3), (14.0, 2.3)]
+    );
+    assert_eq!(book.best_ask(), Some(60.6));
+}
+
+#[test]
+fn snapshot_order_does_not_change_the_book() {
+    let (mut e, _) = seed();
+    let r = subscribe(&mut e);
+    reply(
+        &mut e,
+        &r,
+        r#"{"lastUpdateId":10,"bids":[["139","2"],["140","1"],["138","3"]],"asks":[["143","2"],["142","1"],["144","3"]]}"#,
+    );
+    let book = e.venue().book("SOL_USDC_PERP").unwrap();
+    assert_eq!(book.bids(), [(140.0, 1.0), (139.0, 2.0), (138.0, 3.0)]);
+    assert_eq!(book.asks(), [(142.0, 1.0), (143.0, 2.0), (144.0, 3.0)]);
+}
+
 #[test]
 fn string_depth_sequences_preserve_integer_precision() {
     let (mut e, socket) = seed();
