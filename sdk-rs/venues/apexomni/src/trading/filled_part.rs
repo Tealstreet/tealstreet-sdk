@@ -158,6 +158,54 @@ impl FilledPart {
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         self.plan.note_cancelled(order);
     }
+    fn read_orders(&mut self, cx: &Cx<'_, Pending>, body: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Listed<'a> {
+            #[serde(borrow)]
+            data: Rows<OrderRow<'a>>,
+        }
+        let Ok(list) = serde_json::from_str::<Listed<'_>>(body) else {
+            return false;
+        };
+        let mut whole = list.data.skipped.is_empty();
+        for row in list.data.iter() {
+            self.note_own(row);
+            match crate::account::map_order(cx.store, row, cx.now) {
+                Ok(rows) => self.listed.extend(rows),
+                Err(_) => whole = false,
+            }
+        }
+        self.plan.list = Looked::list(self.asked, !whole);
+        // An order can be missing for a moment: only its own row says that it has ended.
+        for entry in &self.plan.entries {
+            if !self.listed.iter().any(|order| order.id == entry.id) {
+                self.reads.push_back(Call::Entry(entry.id.clone()));
+            }
+        }
+        true
+    }
+    fn read_entry(&mut self, cx: &Cx<'_, Pending>, id: &str, body: &str) -> bool {
+        let Some(row) = one(body).filter(|row| row.id == id) else {
+            return false;
+        };
+        let Ok(mut rows) = crate::account::map_order(cx.store, &row, cx.now) else {
+            return false;
+        };
+        if rows.is_empty() {
+            return false;
+        }
+        self.note_own(&row);
+        let whole = row.status == "FILLED";
+        if whole || matches!(row.status.as_ref(), "CANCELED" | "EXPIRED") {
+            self.over.push((rows.swap_remove(0), whole));
+            if let Some(client) = self.own_ids.get(id).filter(|_| whole && self.plan.keeps()) {
+                (self.reads).push_back(Call::Own(id.to_owned(), client.clone()));
+            }
+        } else {
+            self.listed.extend(rows);
+        }
+        true
+    }
     fn note_own(&mut self, row: &OrderRow<'_>) {
         if let [Some(client), _] = crate::account::row_leg_clients(row) {
             self.own_ids.insert(row.id.clone(), client);
@@ -561,7 +609,10 @@ impl ApexOmni {
             None => Ok(false),
         };
         let (went, again) = match read {
-            Ok(true) => (Ok(()), None),
+            Ok(true) => {
+                job.part.iter_mut().for_each(|part| part.tries = 0);
+                (Ok(()), None)
+            }
             Ok(false) if !last => {
                 job.steps.push_front(call.clone().step());
                 (Ok(()), Some(pause))
@@ -589,8 +640,8 @@ impl ApexOmni {
         };
         let judging = part.plan.stage == Stage::Judging;
         let settled = match call {
-            Call::Orders => self.read_orders(cx, part, body),
-            Call::Entry(id) => self.read_entry(cx, part, id, body),
+            Call::Orders => part.read_orders(cx, body),
+            Call::Entry(id) => part.read_entry(cx, id, body),
             Call::Own(entry, _) if judging => {
                 part.own.extend(own_guard(entry, body));
                 true
@@ -685,60 +736,6 @@ impl ApexOmni {
         Ok(())
     }
 
-    fn read_orders(&mut self, cx: &Cx<'_, Pending>, part: &mut FilledPart, body: &str) -> bool {
-        #[derive(Deserialize)]
-        struct Listed<'a> {
-            #[serde(borrow)]
-            data: Rows<OrderRow<'a>>,
-        }
-        let Ok(list) = serde_json::from_str::<Listed<'_>>(body) else {
-            return false;
-        };
-        let mut whole = list.data.skipped.is_empty();
-        for row in list.data.iter() {
-            part.note_own(row);
-            match crate::account::map_order(cx.store, row, cx.now) {
-                Ok(rows) => part.listed.extend(rows),
-                Err(_) => whole = false,
-            }
-        }
-        part.plan.list = Looked::list(part.asked, !whole);
-        // An order can be missing for a moment: only its own row says that it has ended.
-        for entry in &part.plan.entries {
-            if !part.listed.iter().any(|order| order.id == entry.id) {
-                part.reads.push_back(Call::Entry(entry.id.clone()));
-            }
-        }
-        true
-    }
-    fn read_entry(
-        &mut self,
-        cx: &Cx<'_, Pending>,
-        part: &mut FilledPart,
-        id: &str,
-        body: &str,
-    ) -> bool {
-        let Some(row) = one(body).filter(|row| row.id == id) else {
-            return false;
-        };
-        let Ok(mut rows) = crate::account::map_order(cx.store, &row, cx.now) else {
-            return false;
-        };
-        if rows.is_empty() {
-            return false;
-        }
-        part.note_own(&row);
-        let whole = row.status == "FILLED";
-        if whole || matches!(row.status.as_ref(), "CANCELED" | "EXPIRED") {
-            part.over.push((rows.swap_remove(0), whole));
-            if let Some(client) = part.own_ids.get(id).filter(|_| whole && part.plan.keeps()) {
-                (part.reads).push_back(Call::Own(id.to_owned(), client.clone()));
-            }
-        } else {
-            part.listed.extend(rows);
-        }
-        true
-    }
     /// How one of ours that is gone ended, so none the trader took back is put back.
     fn read_history(&mut self, cx: &Cx<'_, Pending>, part: &mut FilledPart, body: &str) -> bool {
         #[derive(Deserialize)]
@@ -789,7 +786,7 @@ impl ApexOmni {
             let shown = cx.store.positions().iter();
             let shown = shown
                 .filter(|p| p.symbol == entry.symbol && p.side == opens)
-                .fold(0.0, |sum, p| sum + p.contracts);
+                .fold(0.0, |sum, p| sum + p.contracts.abs());
             let behind = read.max(shown) < judged.filled;
             if behind && !last && self.account.changed_lately(&entry.id, cx.now) {
                 return false;
