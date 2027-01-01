@@ -923,6 +923,7 @@ mod tests {
                 access: None,
                 router_lease: Default::default(),
                 box_lease: Default::default(),
+                postgres_lease: None,
                 idle_release_ttl: TTL,
             },
             started: std::time::Instant::now(),

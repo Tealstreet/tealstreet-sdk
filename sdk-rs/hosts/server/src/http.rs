@@ -119,11 +119,15 @@ fn router_with_access(app: Arc<App>, access: Arc<crate::access::Verifier>) -> Ro
             proof.verifier.clone(),
         )
     });
-    let served = routes(app, proof);
-    match box_lease {
-        Some(box_lease) => served.merge(box_lease),
-        None => served,
-    }
+    let postgres_lease = app
+        .config
+        .postgres_lease
+        .clone()
+        .map(|database| crate::postgres_lease::routes(database, &app.registry));
+    [box_lease, postgres_lease]
+        .into_iter()
+        .flatten()
+        .fold(routes(app, proof), Router::merge)
 }
 
 fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
@@ -1520,6 +1524,7 @@ mod tests {
                 access: None,
                 router_lease: Default::default(),
                 box_lease: Default::default(),
+                postgres_lease: None,
                 idle_release_ttl: Duration::from_millis(
                     crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                 ),
@@ -1841,6 +1846,7 @@ mod tests {
                         access: None,
                         router_lease: Default::default(),
                         box_lease: Default::default(),
+                        postgres_lease: None,
                         idle_release_ttl: Duration::from_millis(
                             crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
                         ),
@@ -2484,6 +2490,7 @@ mod tests {
                 ),
                 router_lease: Default::default(),
                 box_lease,
+                postgres_lease: None,
             },
             started: Instant::now(),
             public_per_ip: Mutex::default(),
@@ -3197,6 +3204,7 @@ mod tests {
                     account_flush: Duration::from_millis(60),
                     access: None,
         router_lease: Default::default(), box_lease: Default::default(),
+        postgres_lease: None,
                     idle_release_ttl: Duration::from_millis(crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS),
                 };
                 let app = Arc::new(App {

@@ -77,6 +77,9 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_FARTHEST_BRACKET_URL`, `TEALSTREET_FARTHEST_BRACKET_TOKEN`          | unset          | The web app's box fold route and this box's bearer (TEAL-837). Unset or invalid refuses every governed automated order opening with `bracketUnacknowledged`; checked at the first one, not at startup. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md` |
 | `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                                                                                        |
 | `TEALSTREET_BOX_LEASE`                                                          | `off`          | `shadow` records what one lease for the whole box would have done, and decides nothing                                                                                                                                                                                  |
+| `TEALSTREET_POSTGRES_LEASE` | `off` | `shadow` keeps this box's lease in Postgres and decides nothing ("Box lease in Postgres" below); needs `TEALSTREET_ROUTER_BOX_ID` and the login below |
+| `TEALSTREET_LEASE_DATABASE_URL` | unset | The Postgres address and the `exchange_box` login. Connect to Postgres itself, not to a pooler |
+| `TEALSTREET_LEASE_DATABASE_CA` | unset | The bundle of the authority that signed the server's certificate, in a mounted directory. Required unless the server is on this machine; read again at each connect |
 | `CONNECT_REGION`                                                                | unset          | Region label. Routing uses it for `proxyRegion` defaults; it also appears in `/health` and logs                                                                                                                                                                         |
 | `TEALSTREET_RELEASE`                                                            | unset          | Image revision shown in `/health` and as the Sentry `release`; whitespace and placeholder values (`undefined`, `null`, `unknown`) are omitted                                                                                                                           |
 | `TEALSTREET_BOX`                                                                | unset          | Stable Sentry `server_name` and `box` tag (for example `exchange-01`); no hostname fallback                                                                                                                                                                             |
@@ -653,6 +656,67 @@ heartbeats can be replaced later on measured gaps.
   lapses and the last 32, each with the private accounts and running algos it would have
   stopped; and the hosted users without a placement. Counts and times only. Each lapse also
   logs one warning. All of it is in memory and starts again with the process.
+
+### Box lease in Postgres
+
+Replaces the router's per-user heartbeats, so that what a user costs no longer depends on a
+Cloudflare object. `TEALSTREET_POSTGRES_LEASE=shadow` runs the lease beside the router's and
+**decides nothing**: no account, order or algo reads it. Code: `src/postgres_lease.rs` and
+`sql/hosting.sql`.
+
+- **Two tables.** `hosting.box_lease` has one row per box: process, epoch, expiry.
+  `hosting.user_residency` has one row per user: their box and that box's epoch when they were
+  placed. A user whose epoch is older than their box's is nowhere.
+- **One write per box every 5 seconds**, however many users it has. It is the heartbeat and the
+  lease in one. Each lasts **60 seconds**.
+- **Who may act.** A box acts for its users only while its lease runs, and needs no database
+  call to know that. It counts on its own steady clock from **before** it sent the renewal, so
+  a slow answer shortens the lease and no two machines' clocks are ever compared. The clock
+  goes on while the machine is suspended (`src/steady_clock.rs`); `Instant` doesn't on Linux.
+- **Who may take over.** Another box, once the lease has run out on the database's clock and
+  another **10 seconds** have passed. The same transaction raises the old box's epoch, which
+  fences all of its users at once.
+- **Run out means pause, fenced means drop.** A box whose lease ran out stops sending and keeps
+  its users and keys. If its next renewal finds the same epoch, it goes on. Only a raised epoch
+  ends its users there. So an outage of the database, of any length, moves nobody.
+- **After an outage nobody may take over for one window.** Every lease has run out by then, and
+  the first box back would fence one that is about to renew. So a box may only take over when
+  it has held its own lease for a whole window without a gap (`held_since`).
+- **A new process** takes its box's lease at once with a new epoch. That is safe because a box
+  runs one container with a fixed name, and the unit removes the old one first. Never run two
+  servers with one `TEALSTREET_ROUTER_BOX_ID`.
+
+**Why 60 and 10 seconds.** A restart of the database has to fit in the window. Measured on the
+production server (eight restarts in December 2026): at most 4.7 seconds from the stop request
+to accepting connections. Its operating system starts in 18.7 seconds. A whole reboot has not
+been measured; the two add up to 23.4 seconds without the firmware. A renewal can be up to
+5 seconds old when the database stops, and a box that gets no answer needs up to 4 seconds to
+ask again, which leaves about 50 seconds. A longer window would let an outage of that length
+pass unnoticed, but a dead box's users wait for it: 60 + 10 seconds.
+
+**What the margin is for.** The two clocks are not compared, only how fast they run: 60 seconds
+at 0.1% difference are 0.06. The rest covers what no check can see: a process frozen between
+the check and the send, and a virtual machine that its host pauses without the guest's clock
+noticing. **Assumption:** neither lasts 10 seconds.
+
+**An earlier design was unsafe:** a box cut off from the database kept its users as long as it
+held the epoch in memory, while the other box could take them over after a grace time. The
+fence was a database write with the old epoch in it. But an order goes to the exchange, not to
+the database, so nothing would have stopped the cut-off box, and both would have traded for one
+user. Hence the rule that a box stops by its own clock, before anyone else may start.
+
+**After a restore of the database from a backup** epochs can be lower than ones already used.
+Stop every box first, and raise all epochs in `box_lease` well above the old ones before they
+start.
+
+`POST /admin/postgres-lease/summary` (on-box only): renewals, failures and the last cause, the
+slowest answer, the least that was ever left of the lease, and the pauses with the accounts and
+running algos they would have stopped. In memory, so read it before a roll.
+
+`tests/postgres_lease.rs` runs the SQL on a real Postgres with each box as its own process, and
+counts every send: database gone for less and for longer than the window, a box cut off, a
+frozen process that wakes, late answers, a restart, the login's rights, and TLS. It needs
+Postgres 16's programs (`PG_BIN` if they are somewhere unusual).
 
 ### Rollout and recovery
 

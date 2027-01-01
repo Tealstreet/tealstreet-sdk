@@ -218,6 +218,7 @@ pub struct Config {
     pub access: Option<crate::access::Config>,
     pub router_lease: crate::router_lease::Config,
     pub box_lease: crate::box_lease::Mode,
+    pub postgres_lease: Option<crate::postgres_lease::Database>,
     pub idle_release_ttl: Duration,
 }
 
@@ -266,6 +267,12 @@ impl Config {
             var("TEALSTREET_BOX_LEASE").as_deref(),
             router_lease.box_id.as_deref(),
         )?;
+        let postgres_lease = crate::postgres_lease::config(
+            var("TEALSTREET_POSTGRES_LEASE").as_deref(),
+            var("TEALSTREET_LEASE_DATABASE_URL").as_deref(),
+            var("TEALSTREET_LEASE_DATABASE_CA").as_deref(),
+            router_lease.box_id.as_deref(),
+        )?;
         Ok(Self {
             port: u16::try_from(number("TEALSTREET_PORT", 23456)?)
                 .map_err(|_| "TEALSTREET_PORT is out of range".to_owned())?,
@@ -279,6 +286,7 @@ impl Config {
             account_flush: Duration::from_millis(60),
             router_lease,
             box_lease,
+            postgres_lease,
             idle_release_ttl,
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),
