@@ -38,6 +38,7 @@ import type {
 import type {
   AccountInfo,
   CancelFilter,
+  CancelOrdersResult,
   ClosePositionOpts,
   ClosePositionResult,
   CombinedBalance,
@@ -100,7 +101,7 @@ export interface CoreAdapter {
   placeOrder(opts: Omit<PlaceOrderOptions, 'account'>, account: string): MaybePromise<PlaceOrderResult>;
   placeOrders(opts: ReadonlyArray<Omit<PlaceOrderOptions, 'account'>>, account: string): MaybePromise<PlaceOrdersResult>;
   cancelOrder(orderId: string, opts: { account: string; symbol?: string }): MaybePromise<void>;
-  cancelOrders(filter: CancelFilter, account: string): MaybePromise<{ canceled: number }>;
+  cancelOrders(filter: CancelFilter, account: string): MaybePromise<CancelOrdersResult>;
   updateOrder(orderId: string, patch: UpdateOrderPatch, account: string): MaybePromise<UpdateOrderResult>;
   amendEntryStop(entryOrderId: string, stopPrice: number, account: string): MaybePromise<void>;
   closePosition(opts: Omit<ClosePositionOpts, 'account'>, account: string): MaybePromise<ClosePositionResult>;

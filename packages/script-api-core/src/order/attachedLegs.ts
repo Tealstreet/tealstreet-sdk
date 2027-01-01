@@ -96,6 +96,28 @@ export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boole
 export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
   order.extra?.stopScope !== OrderStopScope.Standalone && isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
 
+/** The entry still waiting in `orders` that the stop or take profit `order` is attached to, by either rule above. */
+export const waitingEntryOf = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
+  const waiting = orders.filter((row) => WAITING_ENTRY_STATUSES.has(row.status));
+  return (
+    attachedLegEntry(order, waiting) ??
+    (isWaitingEntryLeg(order, waiting) ? waiting.find((row) => row.id === entryIdOf(order)) : undefined)
+  );
+};
+
+/**
+ * What a cancel chosen by side or by reduce-only takes: `chosen` without the stops and take profits attached to an entry
+ * that stays. A waiting short's stop is a buy row of its own, so "cancel buys" would take it and leave the short
+ * (TEAL-1576). Never for a list of ids, which means exactly those orders, nor for a cancel of everything.
+ */
+export const withoutLegsOfKeptEntries = <T extends Order>(chosen: readonly T[], orders: readonly Order[]): T[] => {
+  const ids = new Set(chosen.map(({ id }) => id));
+  return chosen.filter((order) => {
+    const entry = waitingEntryOf(order, orders);
+    return !entry || ids.has(entry.id);
+  });
+};
+
 /**
  * Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its own (its id is made from
  * the entry's, which it names as its parent), so a new size of the entry is the stop's too. Only while nothing of the

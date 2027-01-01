@@ -1978,6 +1978,13 @@ Bitget lists a stop that shares one order with a take profit as `<order>__stop_l
 that take profit is cancelled. `updateOrder`, `cancelOrder` and `cancelOrders({ ids })` match with `namesOrder`
 (`order/attachedLegs.ts`), never by comparing ids. The engine does the same for its own commands (`row_now`).
 
+### A cancel by side leaves a waiting entry's stop and take profit (TEAL-1576)
+
+A waiting short's attached stop is a buy row of its own, so a cancel by side or by reduce-only would take it and leave
+the short. `withoutLegsOfKeptEntries` (`order/attachedLegs.ts`) drops such rows unless their entry goes in the same call.
+Every caller that picks orders by side uses it, never a match of its own. Ids, a whole symbol and a whole account are not
+filtered. `keptAttached` says how many stayed, so a caller that cancelled nothing can say why.
+
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 
 `toSafeCexPlaceOrder` and `clampReduceOnly` used to live inside

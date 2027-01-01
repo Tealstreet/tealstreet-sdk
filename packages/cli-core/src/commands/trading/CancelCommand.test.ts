@@ -662,6 +662,34 @@ describe('CancelCommand', () => {
     });
   });
 
+  // TEAL-1576: a waiting short's stop is a buy order of its own
+  describe.each([
+    { word: 'buy', side: OrderSide.Sell, legSide: OrderSide.Buy },
+    { word: 'sell', side: OrderSide.Buy, legSide: OrderSide.Sell },
+  ])('cancel $word stops beside a waiting $side entry', ({ word, side, legSide }) => {
+    const entry = createMockOrder('entry', 'BTCUSDT', side, OrderType.Limit);
+    const attached = {
+      ...createMockOrder('entry__stop_loss', 'BTCUSDT', legSide, OrderType.StopLoss),
+      parentId: 'entry',
+    } as Order;
+    const own = createMockOrder('own', 'BTCUSDT', legSide, OrderType.StopLoss);
+
+    it('leaves the stop attached to it', async () => {
+      const exchange = createMockExchange([entry, attached, own]);
+      await command.execute(createMockContext(['cancel', word, 'stops'], exchange));
+      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([own]);
+    });
+
+    it('sends nothing and says so when it is the only one', async () => {
+      const exchange = createMockExchange([entry, attached]);
+      const ctx = createMockContext(['cancel', word, 'stops'], exchange);
+      await command.execute(ctx);
+      expect(exchange.cancelOrders).not.toHaveBeenCalled();
+      expect(ctx.adapter.printInfo).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('Nothing was cancelled'));
+      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
+    });
+  });
+
   // ─── New ichibot-style filters ─────────────────────────────────────
 
   function limitOrderRO(

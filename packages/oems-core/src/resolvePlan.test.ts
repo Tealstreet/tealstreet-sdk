@@ -329,6 +329,59 @@ describe('cancel_orders', () => {
   });
 });
 
+describe.each([
+  { side: 'sell', legSide: 'buy' },
+  { side: 'buy', legSide: 'sell' },
+] as const)('cancel_orders by side beside a waiting $side entry (TEAL-1576)', ({ side, legSide }) => {
+  const row = (id: string, over: object = {}) => ({
+    account: 'binance-main',
+    id,
+    symbol: 'BTCUSDT',
+    side: legSide,
+    type: 'limit' as const,
+    amount: 1,
+    filled: 0,
+    remaining: 1,
+    nativeRemaining: 1,
+    price: 1,
+    reduceOnly: false,
+    ...over,
+  });
+  const entry = row('entry', { side });
+  const legs = [
+    row('stop', { type: 'stop_market', attachedTo: 'entry' }),
+    row('target', { type: 'take_profit_market', attachedTo: 'entry' }),
+  ];
+  const cancel = (scope: object, orders: ReturnType<typeof row>[]) =>
+    resolve(plan({ kind: 'cancel_orders', scope }), { orders });
+
+  it('takes the plain order and leaves the stop and take profit', () => {
+    const { commands, rejections } = cancel({ side: legSide }, [entry, ...legs, row('plain')]);
+    expect(commands.map(({ args }) => args[0])).toEqual(['plain']);
+    expect(rejections).toEqual([]);
+  });
+
+  it('offers no cancel and says why when only they match', () => {
+    const { commands, rejections } = cancel({ side: legSide }, [entry, ...legs]);
+    expect(commands).toEqual([]);
+    expect(rejections).toMatchObject([
+      { kind: 'cancel_orders', reason: expect.stringContaining('stays with that order') },
+    ]);
+  });
+
+  it('takes them with their entry, and when everything goes', () => {
+    const every = [{ ids: ['entry', 'stop', 'target'] }, 'binance-main'];
+    expect(cancel({ reduceOnly: false }, [entry, ...legs]).commands[0].args).toEqual(every);
+    expect(cancel({ symbols: ['BTCUSDT'] }, [entry, ...legs]).commands[0].args).toEqual(every);
+  });
+
+  it('reads the same id on another account as another order', () => {
+    const elsewhere = { ...entry, account: 'other', side: legSide };
+    const { commands } = cancel({ side: legSide }, [entry, elsewhere, ...legs]);
+    expect(JSON.stringify(commands)).not.toMatch(/stop|target/);
+  });
+});
+
 describe('place_order', () => {
   it('puts symbol first and keeps symbol/side out of the options bag', () => {
     const result = resolve(

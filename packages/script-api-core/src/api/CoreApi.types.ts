@@ -197,6 +197,16 @@ export interface PlaceOrderOptions {
   readonly account?: string;
 }
 
+export interface CancelOrdersResult {
+  readonly canceled: number;
+  /** How many matching stops and take profits stayed because their entry is still waiting. Absent when none did. */
+  readonly keptAttached?: number;
+}
+
+/**
+ * With `side` or `reduceOnly`, the stop and take profit attached to an entry that is still waiting stay, unless that entry
+ * is cancelled by the same call: a waiting short's stop is a buy order of its own.
+ */
 export interface CancelFilter {
   readonly symbol?: string;
   readonly side?: OrderSide;
@@ -435,7 +445,7 @@ export interface CoreExchange {
    *  Part of a cancelled order may have filled first, so read its fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
   /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
-  cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
+  cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<CancelOrdersResult>;
   /** A new size on an order that opens rounds down to the market's step, on one that only closes to the nearest;
    *  `sentSize` is what went out. */
   updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<UpdateOrderResult>;

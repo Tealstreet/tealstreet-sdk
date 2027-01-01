@@ -59,7 +59,7 @@ import {
   sendableOrderSize,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
-import { attachedStopLegOf, namesOrder } from '../order/attachedLegs';
+import { attachedStopLegOf, namesOrder, withoutLegsOfKeptEntries } from '../order/attachedLegs';
 import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
@@ -746,7 +746,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       guardWrites();
       const exchange = requireExchange(account);
       const cancelOrders = requireMethod(exchange, 'cancelOrders', account);
-      let candidates = (host.getStore(account)?.orders ?? []).filter(isNotTerminal);
+      const listed = (host.getStore(account)?.orders ?? []).filter(isNotTerminal);
+      let candidates = listed;
+      let keptAttached = 0;
       // An id list answers the question the other fields exist to ask, so it
       // REPLACES them — a caller that enumerated 25 of 40 resting orders must
       // not have symbol/side widen that back to 40.
@@ -760,13 +762,19 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           const want = Boolean(filter.reduceOnly);
           candidates = candidates.filter((o) => Boolean(o.reduceOnly) === want);
         }
+        if (filter.side !== undefined || filter.reduceOnly !== undefined) {
+          const matched = candidates.length;
+          candidates = withoutLegsOfKeptEntries(candidates, listed);
+          keptAttached = matched - candidates.length;
+        }
       }
+      const kept = keptAttached > 0 ? { keptAttached } : {};
       const summary = `cancelOrders ${candidates.length}x ${filter.symbol ?? ''}`.trim();
-      if (candidates.length === 0) return { canceled: 0 };
+      if (candidates.length === 0) return { canceled: 0, ...kept };
       try {
         await cancelOrders(candidates);
         observe('cancelOrders', account, summary, true);
-        return { canceled: candidates.length };
+        return { canceled: candidates.length, ...kept };
       } catch (error) {
         observe('cancelOrders', account, summary, false, { error: messageOf(error) });
         throw error;

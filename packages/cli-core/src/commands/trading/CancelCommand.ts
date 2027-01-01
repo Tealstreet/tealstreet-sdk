@@ -2,6 +2,7 @@ import { parseSubstitutedNumber } from '../../order/orderNumber';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
+import { withoutLegsOfKeptEntries } from '@tealstreet/script-api-core/src/order/attachedLegs';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
 import { marketRefusal } from '../../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../../types';
@@ -272,9 +273,17 @@ export class CancelCommand extends TradingBaseCommand {
       case 'sell': {
         if (sub === 'stops') {
           const wantSide = head === 'buy' ? OrderSide.Buy : OrderSide.Sell;
-          const sideStops = orders.filter(
+          const matched = orders.filter(
             (o) => o.symbol === targetSymbol && o.side === wantSide && isStop(o),
           );
+          const sideStops = withoutLegsOfKeptEntries(matched, orders);
+          if (sideStops.length === 0 && matched.length > 0) {
+            this.printInfo(
+              ctx,
+              `Nothing was cancelled: the only ${targetSymbol} ${head} stops belong to orders that are still waiting, and stay with them`,
+            );
+            return this.success();
+          }
           await cancel(sideStops);
           this.printSuccess(ctx, `Cancelling all ${targetSymbol} ${head} stops`);
           return this.success();
