@@ -4340,7 +4340,7 @@ impl<P> Cx<'_, P> {
     /// `unproven`. What the commit of the same answer could not prove is left out too.
     #[cfg(feature = "cancel-split")]
     fn cancel_all_list_read(&mut self, symbol: Option<&str>, unproven: &[String], at: u64) {
-        let core = &mut *self.io.core;
+        let core = &mut self.io.core;
         let short = || unproven.iter().chain(&core.orders_read_short);
         let whole = |own: &str| match own {
             "" => symbol.is_none() && short().next().is_none(),
