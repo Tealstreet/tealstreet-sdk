@@ -6099,7 +6099,13 @@ pub trait Venue {
     fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
         None
     }
-    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// Whether this order's family is an entry and its stops. False for orders that only end
+    /// together: none of them waits for an entry to be cancelled first.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family_has_entry(&self, _order: &crate::model::Order) -> bool {
+        true
+    }
+    /// `cancel_family` for an order whose placement the venue accepted but whose row has not arrived,
     /// when it can be cancelled by this ID. `None` for any other ID.
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
@@ -9110,7 +9116,11 @@ impl<V: Venue> Engine<V> {
                     };
                     let begun = match all {
                         Begun::Waits => Begun::Waits,
-                        _ => splits.begin(&command, cx.store, shape, busy, group, family),
+                        _ => {
+                            splits.begin(&command, cx.store, shape, busy, group, family, |order| {
+                                venue.cancel_family_has_entry(order)
+                            })
+                        }
                     };
                     let shared = command.completion_id().map(|id| splits.shared(id));
                     // Known to wait for them first: the venue may end one at once.
