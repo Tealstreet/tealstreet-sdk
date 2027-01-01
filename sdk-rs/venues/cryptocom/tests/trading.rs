@@ -775,7 +775,7 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     h.load();
     cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
         let sweep = r.url.ends_with("private/cancel-all-orders");
-        sweep.then_some(r#"{"code":0}"#)
+        sweep.then(|| r#"{"code":0}"#.to_owned())
     })
-    .is_not_done_unasked();
+    .asks_the_exchange("advanced/get-open-orders");
 }

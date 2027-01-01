@@ -1280,12 +1280,18 @@ pub struct CancelAllRun {
 }
 
 impl CancelAllRun {
-    /// It may not end well while nobody asked the exchange what is open: a read is not answered here.
-    pub fn is_not_done_unasked(&self) {
+    /// It must ask the exchange: one of its requests names `asks` in its method and address or its body, either the
+    /// list of open orders or a cancel of them all. Until one is answered it may not end well.
+    pub fn asks_the_exchange(&self, asks: &str) {
+        let names = |r: &HttpRequest| {
+            format!("{:?} {}", r.method, r.url).contains(asks)
+                || r.body.as_deref().is_some_and(|body| body.contains(asks))
+        };
         let asked: Vec<_> = self.asked.iter().map(|r| r.url.as_str()).collect();
         assert!(
-            !matches!(self.ended, Some(Ok(_))),
-            "done, though an order the list lacks may be open: {asked:?}"
+            !matches!(self.ended, Some(Ok(_))) && self.asked.iter().any(names),
+            "an order the list lacks may be open: {:?} after {asked:?}",
+            self.ended
         );
     }
 }
@@ -1296,7 +1302,7 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     engine: &mut Engine<V>,
     now: f64,
     symbol: &str,
-    answer: impl Fn(&HttpRequest) -> Option<&'static str>,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
     const COMMAND: crate::CommandId = 90_001;
     let known: Vec<String> = engine
@@ -1331,7 +1337,7 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
                         let response = crate::Response {
                             status: 200,
                             headers: "",
-                            body,
+                            body: &body,
                         };
                         let request = request.id;
                         engine.handle(at, Event::HttpResponse { request, response });

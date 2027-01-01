@@ -1492,7 +1492,7 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     let mut h = Harness::new();
     cancel_all_with_an_empty_list(&mut h.e, NOW, "ETHUSDC", |r| {
         let sweep = r.url.ends_with("/private/cancel_by_instrument");
-        sweep.then_some(r#"{"result":0}"#)
+        sweep.then(|| r#"{"result":0}"#.to_owned())
     })
-    .is_not_done_unasked();
+    .asks_the_exchange("get_trigger_orders");
 }
