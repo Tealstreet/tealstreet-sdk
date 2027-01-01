@@ -881,7 +881,7 @@ and OKX have it.
 An adapter that sends one command at a time keeps the order of an account's writes, but a close, a
 stop, a target or a cancel never waits there for an opening that nobody answered. `engine/src/beside.rs`
 is the one copy of that rule: the adapter describes each command as a `Work` and asks `next` which one
-may go. Hyperliquid and Bitget use it. What an adapter keeps itself is how it finds the command an answer
+may go. Hyperliquid, Bitget and BloFin use it. What an adapter keeps itself is how it finds the command an answer
 belongs to, and its own pacing and nonces.
 
 - **Another market**: closing orders, moves of closing-only stops and cancels pass.
