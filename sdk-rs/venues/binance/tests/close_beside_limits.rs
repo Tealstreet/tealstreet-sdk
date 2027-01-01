@@ -283,14 +283,14 @@ fn a_partial_close_is_refused_naming_the_limits() {
     for (orders, says) in [
         (
             reserving(),
-            "Your open sell limit (0.01 BTC at 99000) already reserves your BTCUSDT position, so this order was refused. Cancel that limit first, or close the whole position.",
+            "Your open sell limit (0.01 BTC at 99000) and this order are together larger than your BTCUSDT position, so Binance refused this order. Cancel that limit first, or close the whole position.",
         ),
         (
             vec![
                 limit(71, "SELL", "0.004", "99000", true),
                 limit(72, "SELL", "0.006", "99500", true),
             ],
-            "Your open sell limits (0.004 BTC at 99000, 0.006 BTC at 99500) already reserve your BTCUSDT position, so this order was refused. Cancel them first, or close the whole position.",
+            "Your open sell limits (0.004 BTC at 99000, 0.006 BTC at 99500) and this order are together larger than your BTCUSDT position, so Binance refused this order. Cancel them first, or close the whole position.",
         ),
     ] {
         let mut h = ready(&orders);
@@ -319,7 +319,30 @@ fn a_closing_limit_for_the_whole_size_is_refused_and_cancels_nothing() {
     assert!(
         failure(&h)
             .message
-            .contains("already reserves your BTCUSDT position")
+            .contains("together larger than your BTCUSDT position")
+    );
+    nothing_more(&h);
+}
+
+/// It may be there to open a short, so it is named and never cancelled.
+#[test]
+fn a_limit_that_is_not_reduce_only_is_named_and_stays() {
+    let plain = || limit(74, "SELL", "0.020", "99900", false);
+    let says = "Your open sell limit (0.02 BTC at 99900) and this order are together larger than your BTCUSDT position, so Binance refused this order. Cancel that limit first.";
+    let (h, _) = refused(&[plain()]);
+    assert_eq!(failure(&h).message, says);
+    nothing_more(&h);
+
+    // Beside a closing limit: that one goes, and the second refusal names what is left.
+    let (mut h, _) = refused(&[limit(71, "SELL", "0.010", "99000", true), plain()]);
+    let cancel = take_cancel(&mut h, 71);
+    h.reply(cancel.id, 200, "", &cancelled(71));
+    let (again, _) = sent(&mut h, "0.01");
+    h.reply(again.id, 400, "", RESERVED);
+    let message = &failure(&h).message;
+    assert!(
+        message.contains("the close was refused again") && message.contains(says),
+        "{message}"
     );
     nothing_more(&h);
 }

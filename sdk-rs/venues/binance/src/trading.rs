@@ -112,7 +112,7 @@ const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
 /// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
 const REDUCE_ONLY_REJECT: i64 = -2022;
-/// The closing limits already resting reserve the position, so nothing is left for this close.
+/// With an open order on its side this reduce-only order would be larger than the position.
 const REDUCE_ONLY_CONFLICT: i64 = -4118;
 /// A closePosition stop or take profit already rests in this direction.
 const WHOLE_STOP_EXISTS: i64 = -4130;
@@ -3160,7 +3160,13 @@ impl BinanceFutures {
                     .get(&command)
                     .and_then(|job| job.still_open_text(Some(&reporting_call), refused))
                 {
-                    let told = safe_cex_engine::error::with_detail(&open, &detail);
+                    let named = conflict
+                        .then(|| self.reserved_text(cx.store, command))
+                        .flatten();
+                    let told = safe_cex_engine::error::with_detail(
+                        &open,
+                        named.as_ref().unwrap_or(&detail),
+                    );
                     // Shown instead of the first refusal, which the journal holds too.
                     let mut shown = VenueError::new(told.clone()).outcome(if refused {
                         Outcome::Rejected
@@ -5545,8 +5551,9 @@ impl BinanceFutures {
         })
     }
 
-    /// The resting limits that reserve the position for themselves. Never a stop or take profit.
-    fn reserving_limits(store: &Store, closing: &Closing) -> Vec<Order> {
+    /// The open limits on the close's side, which count against the position with it. Never a
+    /// stop or take profit. One that is not reduce-only may be there to open the other side.
+    fn limits_beside(store: &Store, closing: &Closing) -> Vec<Order> {
         store
             .orders()
             .iter()
@@ -5555,7 +5562,6 @@ impl BinanceFutures {
                     && o.side == closing.side
                     && o.kind == OrderType::Limit
                     && o.status == OrderStatus::Open
-                    && o.reduce_only
             })
             .cloned()
             .collect()
@@ -5571,7 +5577,8 @@ impl BinanceFutures {
         if !closing.whole || closing.again {
             return None;
         }
-        let limits = Self::reserving_limits(store, closing);
+        let mut limits = Self::limits_beside(store, closing);
+        limits.retain(|o| o.reduce_only);
         let job = self.plan_cancel(&limits);
         if limits.is_empty()
             || job.planning_error.is_some()
@@ -5587,10 +5594,10 @@ impl BinanceFutures {
         Some((job.steps, notice))
     }
 
-    /// Names the limits that leave nothing for the refused order.
+    /// Names the limits that leave too little for the refused order.
     fn reserved_text(&self, store: &Store, command: CommandId) -> Option<String> {
         let closing = self.trading.jobs.get(&command)?.closing.as_ref()?;
-        let limits = Self::reserving_limits(store, closing);
+        let limits = Self::limits_beside(store, closing);
         let named: Vec<String> = limits
             .iter()
             .map(|o| {
@@ -5611,16 +5618,20 @@ impl BinanceFutures {
             OrderSide::Buy => "buy",
         };
         let symbol = &closing.symbol;
-        Some(match named.as_slice() {
+        let (those, them) = match named.as_slice() {
             [] => return None,
-            [one] => format!(
-                "Your open {side} limit ({one}) already reserves your {symbol} position, so this order was refused. Cancel that limit first, or close the whole position."
-            ),
-            _ => format!(
-                "Your open {side} limits ({}) already reserve your {symbol} position, so this order was refused. Cancel them first, or close the whole position.",
-                named.join_with(", ")
-            ),
-        })
+            [one] => (format!("limit ({one})"), "that limit"),
+            _ => (format!("limits ({})", named.join_with(", ")), "them"),
+        };
+        // A close of the whole position cancels closing limits only.
+        let or = if !closing.whole && limits.iter().all(|o| o.reduce_only) {
+            ", or close the whole position"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Your open {side} {those} and this order are together larger than your {symbol} position, so Binance refused this order. Cancel {them} first{or}."
+        ))
     }
 
     /// Gives a single-lot entry and its legs one unsealed link stem; the write
