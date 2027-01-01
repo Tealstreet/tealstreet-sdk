@@ -3,7 +3,13 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './publicCorsAllowlist';
+import { proxyFleetForwards } from './proxyFleetAllowlist';
+import {
+  KEYLESS_DIRECT_READ_HOSTS,
+  PUBLIC_CORS_HOSTS,
+  PUBLIC_PROXY_READ_HOSTS,
+  readsViaPublicProxy,
+} from './publicCorsAllowlist';
 
 const PUBLIC_CORS_CONFIG = resolve(__dirname, '../../../../../terraform/exchange-proxy-haproxy-tokyo.cfg');
 const VENUES = resolve(__dirname, '../../../../../sdk-rs/venues');
@@ -17,11 +23,15 @@ const CRATE: Record<string, string> = {
   bybitinverse: 'bybit',
   bybitspot: 'bybit',
   coinbasespot: 'coinbase',
+  krakenspot: 'kraken',
   kucoinspot: 'kucoin',
   okxdemo: 'okx',
+  okxdemospot: 'okx',
   okxeu: 'okx',
   okxeudemo: 'okx',
 };
+
+const KEYLESS_READ_HOSTS = [...Object.entries(PUBLIC_PROXY_READ_HOSTS), ...Object.entries(KEYLESS_DIRECT_READ_HOSTS)];
 
 const crateSource = (crate: string): string => {
   const dir = resolve(VENUES, crate, 'src');
@@ -45,7 +55,17 @@ describe('public CORS proxy allowlist', () => {
     for (const host of hosts!) expect(PUBLIC_CORS_HOSTS, host).toContain(host);
   });
 
-  it.skipIf(!existsSync(VENUES)).each(Object.entries(PUBLIC_PROXY_READ_HOSTS))(
+  it.each(Object.entries(KEYLESS_DIRECT_READ_HOSTS))(
+    '%s is read directly only from hosts the public proxy lacks and the exchange proxy can take over',
+    (_venue, hosts) => {
+      for (const host of hosts!) {
+        expect(PUBLIC_CORS_HOSTS, host).not.toContain(host);
+        expect(proxyFleetForwards(`https://${host}/`), host).toBe(true);
+      }
+    },
+  );
+
+  it.skipIf(!existsSync(VENUES)).each(KEYLESS_READ_HOSTS)(
     "%s's hosts are ones its venue crate reads",
     (venue, hosts) => {
       const source = crateSource(CRATE[venue] ?? venue);

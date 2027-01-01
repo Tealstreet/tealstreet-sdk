@@ -2376,8 +2376,10 @@ plus the two routing snapshots.
 **An engine without a key reads public data without the exchange proxy (TEAL-1483).** A signed-out page has no
 proxy token, so any read sent to `/api/exchange_proxy` waits 15 s and fails. A keyless `publicDataOnly` engine whose
 venue forces the proxy or tunnel therefore reads through `/api/public_proxy` for a host in `PUBLIC_PROXY_READ_HOSTS`,
-and straight from the browser for a host in `KEYLESS_DIRECT_READ_HOSTS` (Crypto.com and Kraken spot: not on the
-public proxy, but they answer any origin), with the plain direct account's failover below. A new venue that forces
+and straight from the browser for a host in `KEYLESS_DIRECT_READ_HOSTS` (Kraken spot and OKX demo: not on the
+public proxy, but they answer any origin), with the plain direct account's failover below. Binance spot takes the
+public proxy whatever its flags, because its other route there waits for a token. Crypto.com is in neither list on
+purpose: work on it is paused. A new venue that forces
 the proxy or tunnel needs an entry in one of the two lists, or a signed-out shared chart shows nothing for it. An
 account with a key keeps its own route in every case.
 

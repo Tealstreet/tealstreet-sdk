@@ -1766,12 +1766,14 @@ export const createEngineTransport = (
         infoFacts,
       )
     : undefined;
+  // Binance spot's public reads take the public proxy whatever the flags, but by a route that
+  // waits for a proxy token, which that proxy does not ask for and a signed-out page never gets.
   const keylessOffDirect =
     options.publicDataOnly === true &&
     !options.key &&
     !options.secret &&
     !options.passphrase &&
-    (options.tealstreetProxy === true || tunnelFlagOn(exchange, options));
+    (options.tealstreetProxy === true || tunnelFlagOn(exchange, options) || exchange === 'binancespot');
   // A keyless public-data engine (a mirror's chart source) on an opted-in venue holds no
   // credential, so its reads to allowlisted hosts leave through the public CORS proxy, off the
   // trading fleet's IPs, unless the account is plain direct; the signed-packet guard still

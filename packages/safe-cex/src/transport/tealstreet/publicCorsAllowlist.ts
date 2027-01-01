@@ -127,7 +127,6 @@ export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly stri
   kucoin: ['api-futures.kucoin.com'],
   kucoinspot: ['api.kucoin.com'],
   mexc: ['api.mexc.com'],
-  okxdemo: ['www.okx.com'],
   okxeu: ['eea.okx.com'],
   okxeudemo: ['eea.okx.com'],
   paradex: ['api.prod.paradex.trade', 'api.testnet.paradex.trade'],
@@ -140,8 +139,10 @@ export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly stri
  * with a key keeps its proxy, and a signed-out page has no token for the exchange proxy (TEAL-1483).
  */
 export const KEYLESS_DIRECT_READ_HOSTS: Partial<Record<ExchangeName, readonly string[]>> = {
-  cryptocom: ['api.crypto.com'],
   krakenspot: ['api.kraken.com'],
+  // The engine reads OKX's demo markets on this host, not on www.okx.com.
+  okxdemo: ['openapi.okx.com'],
+  okxdemospot: ['openapi.okx.com'],
 };
 
 const hostOf = (url: string): string | undefined => {

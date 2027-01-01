@@ -77,22 +77,24 @@ describe('a keyless public-data engine reads through the public CORS proxy, off 
     expect(request.url.startsWith(`${getPublicCorsProxy()}/`)).toBe(false);
   });
 
-  // /api/public_proxy is a host allowlist: BloFin demo is not on it (403). Crypto.com is not either, but it
-  // answers browsers, so it moved to the keyless direct test below (TEAL-1483).
+  // /api/public_proxy is a host allowlist: Crypto.com and BloFin demo are not on it (403).
   it('keeps a venue or host the public proxy refuses on the exchange proxy', async () => {
     const exchangeProxy = getPrivateProxyHost('asia');
-    const demo = 'https://demo-trading-openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT';
-    expect((await sent('blofin', chartSource({ tealstreetTunnel: false }), 'GET', demo)).url).toBe(
-      `${exchangeProxy}/${demo}`,
-    );
+    for (const [exchange, url] of [
+      ['cryptocom', 'https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=BTCUSD-PERP'],
+      ['blofin', 'https://demo-trading-openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT'],
+    ] as const) {
+      const request = await sent(exchange, chartSource({ tealstreetTunnel: false }), 'GET', url);
+      expect(request.url, exchange).toBe(`${exchangeProxy}/${url}`);
+    }
     const mainnet = 'https://openapi.blofin.com/api/v1/market/candles?instId=BTC-USDT';
     expect((await sent('blofin', chartSource(), 'GET', mainnet)).url).toBe(`${getPublicCorsProxy()}/${mainnet}`);
   });
 
   // A signed-out page has no token for the exchange proxy, and the public proxy does not carry these hosts.
   describe.each([
-    ['cryptocom', 'https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=BTCUSD-PERP'],
     ['krakenspot', 'https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=5'],
+    ['okxdemo', 'https://openapi.okx.com/api/v5/market/candles?instId=BTC-USDT-SWAP&bar=5m'],
   ] as const)('%s, which answers browsers', (exchange, url) => {
     it('is read directly, without the proxy token, only while the engine has no key', async () => {
       for (const tealstreetTunnel of [true, false]) {
@@ -129,6 +131,15 @@ describe('a keyless public-data engine reads through the public CORS proxy, off 
         routed.dispose?.();
       }
     });
+  });
+
+  it('reads Binance spot through the public proxy without waiting for a proxy token, whatever the flags', async () => {
+    const url = 'https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=5m&limit=500';
+    for (const tealstreetProxy of [true, false]) {
+      const request = await sent('binancespot', chartSource({ tealstreetProxy, tealstreetTunnel: false }), 'GET', url);
+      expect(request.url).toBe(`${getPublicCorsProxy()}/${url}`);
+    }
+    expect(mocks.token).not.toHaveBeenCalled();
   });
 
   // A tunnel-only account's chart source has no tunnel on MEXC or BingX (public data only), so
