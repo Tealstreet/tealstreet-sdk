@@ -239,6 +239,40 @@ fn a_placement_is_one_request_and_reads_the_ingested_position_mode() {
     );
 }
 
+/// TEAL-1409: with another order unconfirmed, only a stop OKX itself says closes may move. In
+/// hedge mode that is the side the row names, since OKX ignores `reduceOnly` there.
+#[test]
+fn a_held_symbol_moves_only_a_stop_that_okx_says_closes() {
+    use safe_cex_engine::model::{OrderExtra, PositionSide};
+    for (hedged, side, moves) in [
+        (false, None, true),
+        (true, Some(PositionSide::Long), true),
+        (true, Some(PositionSide::Short), false),
+        (true, None, false),
+    ] {
+        let mut engine = loaded();
+        let mut stop = stored("102", OrderType::StopLoss);
+        stop.reduce_only = true;
+        stop.extra = Some(OrderExtra {
+            position_side: side,
+            ..OrderExtra::default()
+        });
+        ingested(&mut engine, vec![stop], hedged);
+        engine.hold_orders(3.0, "BTCUSDT", 3.0, 600_000.0, "102");
+        let amend = Command::AmendOrder {
+            command: 6,
+            id: "102".into(),
+            price: Some(40500.),
+            amount: None,
+        };
+        let actions = command(&mut engine, amend, 4.0);
+        let case = format!("hedged {hedged}, {side:?}: {actions:?}");
+        assert_eq!(failure(&actions, 6).is_none(), moves, "{case}");
+        // It first reads the stop's own parameters, as every frame-fed edit does.
+        assert_eq!(http(&actions).len(), usize::from(moves), "{case}");
+    }
+}
+
 #[test]
 fn cancel_amend_and_leverage_are_each_one_request_from_the_ingested_store() {
     let mut engine = loaded();

@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use safe_cex_num::{js_number_string, js_to_precision, number_from_string};
+use safe_cex_num::js_number_string;
 use serde::Serialize;
 
-use crate::types::PositionSide;
+use crate::native_size_text::native_size_text;
+use crate::types::{Market, PositionSide};
 
 /// A runtime message: TS `riskText(key, defaultValue, values)`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -45,8 +46,16 @@ impl Param {
         }
     }
 
-    /// TS `message ? ` (${message})` : ''`.
+    /// TS inBrackets: ` (reason)`, a venue's text without its final full stop, or nothing. The web also cleans that
+    /// text for a toast; hosts of this crate scrub their own.
     pub fn reason(inner: Param) -> Param {
+        let inner = match inner {
+            Param::Text(text) => {
+                let text = text.trim().trim_end_matches(['.', '。', '．', '｡']);
+                Param::Text(text.to_owned())
+            }
+            other => other,
+        };
         if inner.text().is_empty() {
             Param::Text(String::new())
         } else {
@@ -131,7 +140,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 51] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 56] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -142,10 +151,18 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 51] = [
     (AUTO_UNSTOPPED_ENTRIES.0, AUTO_UNSTOPPED_ENTRIES.1),
     (AUTO_DATA.0, AUTO_DATA.1),
     (AUTO_PAST_MAX_LOSS.0, AUTO_PAST_MAX_LOSS.1),
+    (
+        AUTO_PAST_MAX_LOSS_NO_POSITION.0,
+        AUTO_PAST_MAX_LOSS_NO_POSITION.1,
+    ),
     (AUTO_NO_FIT.0, AUTO_NO_FIT.1),
     (
         AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
         AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+    ),
+    (
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY_NO_POSITION.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY_NO_POSITION.1,
     ),
     (AUTO_NO_FIT_AT_MARKET.0, AUTO_NO_FIT_AT_MARKET.1),
     (AUTO_NO_FIT_PAST_ENTRY.0, AUTO_NO_FIT_PAST_ENTRY.1),
@@ -167,7 +184,10 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 51] = [
     (SIDE_MESSAGE.0, SIDE_MESSAGE.1),
     (AUTO_NEAR_LIQUIDATION.0, AUTO_NEAR_LIQUIDATION.1),
     (AUTO_CANCEL_FAILED.0, AUTO_CANCEL_FAILED.1),
+    (AUTO_EXTRA_STOPS_KEPT.0, AUTO_EXTRA_STOPS_KEPT.1),
+    (AUTO_PLACE_UNCONFIRMED.0, AUTO_PLACE_UNCONFIRMED.1),
     (AUTO_MOVE_FAILED.0, AUTO_MOVE_FAILED.1),
+    (AUTO_PLACE_REFUSED.0, AUTO_PLACE_REFUSED.1),
     (AUTO_MOVE_UNANSWERED.0, AUTO_MOVE_UNANSWERED.1),
     (AUTO_PART_UNCOVERED.0, AUTO_PART_UNCOVERED.1),
     (AUTO_STOP_TOO_LARGE.0, AUTO_STOP_TOO_LARGE.1),
@@ -235,6 +255,10 @@ const AUTO_PAST_MAX_LOSS: Entry = (
     "trade.enforced-risk-runtime-auto-past-max-loss",
     "Not sent. This trade already uses all of its max loss, so no new size fits. Reducing or closing still works.",
 );
+const AUTO_PAST_MAX_LOSS_NO_POSITION: Entry = (
+    "trade.enforced-risk-runtime-auto-past-max-loss-no-position",
+    "Not sent. This trade already uses all of its max loss, so no new size fits.",
+);
 const AUTO_NO_FIT: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit",
     "Not sent. No stop loss keeps this trade within its max loss with even the smallest size of this order.",
@@ -242,6 +266,10 @@ const AUTO_NO_FIT: Entry = (
 const AUTO_PAST_MAX_LOSS_PAST_ENTRY: Entry = (
     "trade.enforced-risk-runtime-auto-past-max-loss-entry",
     "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room, and reducing or closing still works.",
+);
+const AUTO_PAST_MAX_LOSS_PAST_ENTRY_NO_POSITION: Entry = (
+    "trade.enforced-risk-runtime-auto-past-max-loss-entry-no-position",
+    "Not sent. This trade already uses all of its max loss: the stop can’t sit nearer than the resting entry at {{price}}. Cancelling or reducing that entry makes room.",
 );
 const AUTO_NO_FIT_AT_MARKET: Entry = (
     "trade.enforced-risk-runtime-auto-no-fit-market",
@@ -307,9 +335,21 @@ const AUTO_CANCEL_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-cancel-failed",
     "{{symbol}} {{side}}: auto stop loss placed the new stop at {{price}} but could not cancel the old one{{reason}}. Both stops rest for now, both reduce-only; it retries the cancel on the next update.",
 );
+const AUTO_EXTRA_STOPS_KEPT: Entry = (
+    "trade.enforced-risk-runtime-auto-extra-stops-kept",
+    "{{symbol}} {{side}}: auto stop loss could not cancel its extra stops{{reason}}. Some may still be open, all reduce-only; it retries the cancel on the next update.",
+);
+const AUTO_PLACE_UNCONFIRMED: Entry = (
+    "trade.enforced-risk-runtime-auto-place-unconfirmed",
+    "auto stop loss could not confirm a new stop at {{price}}{{reason}}.",
+);
 const AUTO_MOVE_FAILED: Entry = (
     "trade.enforced-risk-runtime-auto-move-failed",
     "{{symbol}} {{side}}: auto stop loss could not move the stop to {{price}}{{reason}}. The current stop is kept; it retries on the next update.",
+);
+const AUTO_PLACE_REFUSED: Entry = (
+    "trade.enforced-risk-runtime-auto-place-refused",
+    "{{symbol}} {{side}}: auto stop loss could not place a new stop at {{price}}{{reason}}. The existing stop is still listed; it retries on the next update.",
 );
 const AUTO_PART_UNCOVERED: Entry = (
     "trade.enforced-risk-runtime-auto-part-uncovered",
@@ -443,6 +483,11 @@ pub fn auto_past_max_loss() -> RuntimeMessage {
     entry(AUTO_PAST_MAX_LOSS)
 }
 
+/// TS: riskMessages.autoPastMaxLossNoPosition. No position on the side, so nothing can be reduced (TEAL-626).
+pub fn auto_past_max_loss_no_position() -> RuntimeMessage {
+    entry(AUTO_PAST_MAX_LOSS_NO_POSITION)
+}
+
 /// TS: riskMessages.autoNoFit.
 pub fn auto_no_fit() -> RuntimeMessage {
     entry(AUTO_NO_FIT)
@@ -453,6 +498,15 @@ pub fn auto_past_max_loss_past_entry(price: f64) -> RuntimeMessage {
     runtime(
         AUTO_PAST_MAX_LOSS_PAST_ENTRY.0,
         AUTO_PAST_MAX_LOSS_PAST_ENTRY.1,
+        [("price", Param::Number(price))],
+    )
+}
+
+/// TS: riskMessages.autoPastMaxLossPastEntryNoPosition.
+pub fn auto_past_max_loss_past_entry_no_position(price: f64) -> RuntimeMessage {
+    runtime(
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY_NO_POSITION.0,
+        AUTO_PAST_MAX_LOSS_PAST_ENTRY_NO_POSITION.1,
         [("price", Param::Number(price))],
     )
 }
@@ -588,6 +642,47 @@ pub fn auto_cancel_failed(
     )
 }
 
+/// TS: riskMessages.autoExtraStopsKept. Extras beside the one stop kept were not cancelled (TEAL-626).
+pub fn auto_extra_stops_kept(symbol: &str, side: PositionSide, reason: Param) -> RuntimeMessage {
+    runtime(
+        AUTO_EXTRA_STOPS_KEPT.0,
+        AUTO_EXTRA_STOPS_KEPT.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("reason", reason),
+        ],
+    )
+}
+
+/// TS: riskMessages.autoPlaceUnconfirmed. A stop of unknown outcome where none is listed; goes in [`side_message`].
+pub fn auto_place_unconfirmed(price: f64, reason: Param) -> RuntimeMessage {
+    runtime(
+        AUTO_PLACE_UNCONFIRMED.0,
+        AUTO_PLACE_UNCONFIRMED.1,
+        [("price", Param::Number(price)), ("reason", reason)],
+    )
+}
+
+/// TS: riskMessages.autoPlaceRefused. `reason` is [`Param::reason`] of the failure.
+pub fn auto_place_refused(
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    reason: Param,
+) -> RuntimeMessage {
+    runtime(
+        AUTO_PLACE_REFUSED.0,
+        AUTO_PLACE_REFUSED.1,
+        [
+            ("symbol", text(symbol)),
+            ("side", risk_side(side).into()),
+            ("price", Param::Number(price)),
+            ("reason", reason),
+        ],
+    )
+}
+
 /// TS: riskMessages.autoMoveFailed. `reason` is [`Param::reason`] of the failure.
 pub fn auto_move_failed(
     symbol: &str,
@@ -607,18 +702,13 @@ pub fn auto_move_failed(
     )
 }
 
-/// TS sizeText. A native size as text, without binary float noise.
-fn size_text(size: f64) -> Param {
-    let digits = js_to_precision(size, 12.0).expect("precision is in 1..=100");
-    Param::Text(js_number_string(number_from_string(&digits)))
-}
-
 /// TS: riskMessages.autoPartUncovered.
 pub fn auto_part_uncovered(
     symbol: &str,
     side: PositionSide,
     uncovered: f64,
     size: f64,
+    market: &Market,
     reason: Param,
 ) -> RuntimeMessage {
     runtime(
@@ -627,8 +717,11 @@ pub fn auto_part_uncovered(
         [
             ("symbol", text(symbol)),
             ("side", risk_side(side).into()),
-            ("uncovered", size_text(uncovered)),
-            ("size", size_text(size)),
+            (
+                "uncovered",
+                Param::Text(native_size_text(uncovered, market)),
+            ),
+            ("size", Param::Text(native_size_text(size, market))),
             ("reason", reason),
         ],
     )
@@ -892,8 +985,10 @@ mod tests {
             auto_unstopped_entries("e"),
             auto_data(),
             auto_past_max_loss(),
+            auto_past_max_loss_no_position(),
             auto_no_fit(),
             auto_past_max_loss_past_entry(1.0),
+            auto_past_max_loss_past_entry_no_position(1.0),
             auto_no_fit_at_market(1.0),
             auto_no_fit_past_entry(1.0),
             auto_no_fit_distance(0.5),
@@ -911,9 +1006,20 @@ mod tests {
             side_message("S", side, auto_no_stop()),
             auto_near_liquidation("S", side, "1 USDT"),
             auto_cancel_failed("S", side, 1.0, reason()),
+            auto_extra_stops_kept("S", side, reason()),
+            side_message("S", side, auto_place_unconfirmed(1.0, reason())),
+            auto_place_unconfirmed(1.0, reason()),
             auto_move_failed("S", side, 1.0, reason()),
+            auto_place_refused("S", side, 1.0, reason()),
             auto_move_unanswered(),
-            auto_part_uncovered("S", side, 0.1, 0.3, reason()),
+            auto_part_uncovered(
+                "S",
+                side,
+                0.1,
+                0.3,
+                &super::super::fixtures::market(),
+                reason(),
+            ),
             auto_stop_too_large("S", side, reason()),
             auto_leftover_stop("S", side, 1.0, reason()),
             auto_unneeded_stop("S", side, 1.0, reason()),

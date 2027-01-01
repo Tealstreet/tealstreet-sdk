@@ -96,6 +96,8 @@ pub(super) struct Run {
     error: Option<VenueError>,
     journal: WritePlan,
     total: usize,
+    /// An accepted write still owes the account read that follows the last one.
+    unread: bool,
 }
 impl Run {
     fn attach(&self, error: VenueError, index: usize) -> VenueError {
@@ -238,21 +240,14 @@ impl BingxSpot {
             })?),
             _ => None,
         };
-        let mut quantities = vec![amount];
-        if amount > m.limits.amount.max {
-            let lots = (amount / m.limits.amount.max).ceil();
-            let count = lots
-                .to_string()
-                .parse::<usize>()
-                .map_err(|_| not_sent("Spot lot count exceeds addressable storage"))?;
-            let rest =
-                safe_cex_engine::num::adjust(amount % m.limits.amount.max, m.precision.amount);
-            let lot = safe_cex_engine::num::adjust((amount - rest) / lots, m.precision.amount);
-            quantities = vec![lot; count];
-            if rest != 0. {
-                quantities.push(rest);
-            }
-        }
+        let quantities = safe_cex_engine::num::split_lots(
+            amount,
+            m.limits.amount.max,
+            m.limits.amount.min,
+            m.precision.amount,
+            10_000,
+        )
+        .ok_or_else(|| not_sent("Spot order requires too many lots"))?;
         if o.client_order_id.is_some() && quantities.len() != 1 {
             return Err(not_sent(
                 "Spot caller clientOrderId requires one native order",
@@ -482,6 +477,7 @@ impl BingxSpot {
                         error: None,
                         journal,
                         total,
+                        unread: false,
                     },
                 );
                 self.advance(cx, command);
@@ -610,7 +606,15 @@ impl BingxSpot {
             let _ = run.journal.record(r.index, result);
             error = run.attach(error, r.index);
         }
+        let owed = self.jobs.get(&r.command).is_some_and(|run| run.unread);
         let _ = cx.fail_plan(&r.plan, error);
+        if owed {
+            self.read_account(cx);
+        }
+    }
+    fn read_account(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.orders(cx, true);
+        self.balances(cx);
     }
     fn finish_step(&mut self, cx: &mut Cx<'_, Pending>, r: &Request) -> bool {
         if let Some(run) = self.jobs.get_mut(&r.command) {
@@ -687,11 +691,15 @@ impl BingxSpot {
                 run.ids.extend(ids);
             }
             self.balance_revision = self.balance_revision.saturating_add(1);
-            if !self.finish_step(cx, &r) {
-                return;
+            // Reading after every leg would pass BingX's read limit mid-ladder (TEAL-1219), so the
+            // account is read once, after the last.
+            let more = (self.jobs.get_mut(&r.command)).is_some_and(|run| {
+                run.unread = !run.steps.is_empty();
+                run.unread
+            });
+            if self.finish_step(cx, &r) && !more {
+                self.read_account(cx);
             }
-            self.orders(cx, true);
-            self.balances(cx);
         } else {
             let native = envelope.as_ref().map(|e| Native {
                 code: NativeCode::Int(e.code),
@@ -738,7 +746,12 @@ impl BingxSpot {
                     );
                     run.error.get_or_insert(error);
                 }
+                let owed = (self.jobs.get(&r.command))
+                    .is_some_and(|run| run.unread && run.steps.is_empty());
                 self.finish_step(cx, &r);
+                if owed {
+                    self.read_account(cx);
+                }
             } else {
                 self.write_failed(cx, r, error, true);
             }

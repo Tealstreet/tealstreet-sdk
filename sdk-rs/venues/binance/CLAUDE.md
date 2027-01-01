@@ -27,3 +27,10 @@ A refused Spot user-data subscription names Binance's code and message, with any
 `request ip` suffix cut (TEALSTREET-NEXT-EFC). A -1021 reads `/api/v3/time` once per socket
 and resubscribes on that socket; a second -1021 or an unreadable time retires it. Other
 refusals, such as -2015, retire straight away as before.
+
+Every Spot ticker connection also carries `btcusdt@ticker` (one of its 1,024 streams), and the
+engine's data-silence limit watches only that stream: BTC sends about once a second, while a
+quiet market sends nothing for minutes. Without it a connection that answers probes but sends
+no prices was never replaced (TEAL-1312). Do not watch the other tickers, or a connection of
+quiet markets is redialled over and over. A borrowed copy never writes BTC's price, and probe
+replies are `Control::Unwatched`.

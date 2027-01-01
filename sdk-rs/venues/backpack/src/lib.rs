@@ -282,7 +282,11 @@ impl Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }
@@ -795,6 +799,9 @@ impl Venue for Backpack {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::AsTyped
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Backpack")
     }
@@ -806,6 +813,10 @@ impl Venue for Backpack {
         true
     }
     fn cancel_needs_stored_order(&self) -> bool {
+        true
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
 
@@ -1099,7 +1110,11 @@ impl Venue for Backpack {
                         symbol,
                         generation,
                     },
-                    &format!("Backpack HTTP {}: {}", response.status, response.body),
+                    &format!(
+                        "Backpack HTTP {}: {}",
+                        response.status,
+                        trading::refusal_text(response.body)
+                    ),
                 );
                 return;
             }
@@ -1153,7 +1168,11 @@ impl Venue for Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }

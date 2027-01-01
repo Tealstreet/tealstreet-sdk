@@ -71,11 +71,6 @@ export const assertBetaVenue: (name: string) => asserts name is (typeof BETA_VEN
   }
 };
 
-/** Families whose server signing is enabled but whose TS remote-signer adapter cannot sign
- * yet: a `remoteSigner` would be admitted and fail at its first request (TEAL-492). */
-const REMOTE_SIGNER_PENDING: ReadonlySet<ExchangeName> = new Set<ExchangeName>(['derive']);
-export const remoteSignerPending = (name: ExchangeName): boolean => REMOTE_SIGNER_PENDING.has(name);
-
 /** Unsupported signing modes cannot fall through to a TypeScript venue. */
 export const assertBetaAccount = (name: ExchangeName, options: Partial<ExchangeOptions>): void => {
   assertBetaVenue(name);
@@ -94,7 +89,7 @@ export const assertBetaAccount = (name: ExchangeName, options: Partial<ExchangeO
     const message = 'Invalid delegated signer setup';
     throw new ExchangeError(message, { message, kind: 'invalidInput', outcome: 'notSent' });
   }
-  if (delegated && (disabled || (options.remoteSigner !== undefined && remoteSignerPending(name)))) {
+  if (delegated && disabled) {
     const prettyName = exchangeMetadata[name].prettyName;
     const message =
       options.remoteSigner !== undefined

@@ -164,14 +164,31 @@ const switchToAsterSignatureChain = async (): Promise<AsterBuilderApprovalResult
   }
 };
 
-export const buildAsterApproveBuilderTypedData = (params: {
+type AsterApproveBuilderParams = {
   builderAddress: string;
   builderName?: string;
   maxFeeRate: string;
   nonce: string;
   testnet?: boolean;
   userAddress: string;
-}) => ({
+};
+
+/** Changes the cap of a builder the wallet already approved: Aster's own shape, without a name. */
+export const buildAsterUpdateBuilderTypedData = (params: Omit<AsterApproveBuilderParams, 'builderName'>) => {
+  const approve = buildAsterApproveBuilderTypedData(params);
+  const { BuilderName: _name, ...message } = approve.message;
+  return {
+    domain: approve.domain,
+    types: {
+      EIP712Domain: approve.types.EIP712Domain,
+      UpdateBuilder: approve.types.ApproveBuilder.filter((field) => field.name !== 'BuilderName'),
+    },
+    primaryType: 'UpdateBuilder' as const,
+    message,
+  };
+};
+
+export const buildAsterApproveBuilderTypedData = (params: AsterApproveBuilderParams) => ({
   domain: {
     name: 'AsterSignTransaction',
     version: '1',
@@ -330,6 +347,8 @@ export const checkAsterBuilderApproved = async (params: {
 };
 
 export const approveAsterBuilderFeeWithBrowserWallet = async (params: {
+  /** The wallet approved this builder before at another cap, which a new approval cannot change. */
+  alreadyApproved?: boolean;
   baseUrl?: string;
   builderAddress: string;
   builderName?: string;
@@ -357,7 +376,8 @@ export const approveAsterBuilderFeeWithBrowserWallet = async (params: {
   }
 
   const nonce = buildAsterDEXV3Nonce(`${userAddress}:approve-builder`);
-  const typedData = buildAsterApproveBuilderTypedData({
+  const buildTypedData = params.alreadyApproved ? buildAsterUpdateBuilderTypedData : buildAsterApproveBuilderTypedData;
+  const typedData = buildTypedData({
     builderAddress,
     builderName: params.builderName,
     maxFeeRate: params.maxFeeRate,
@@ -403,7 +423,7 @@ export const approveAsterBuilderFeeWithBrowserWallet = async (params: {
     const body = new URLSearchParams({
       builder: builderAddress,
       maxFeeRate: params.maxFeeRate,
-      builderName: params.builderName ?? '',
+      ...(params.alreadyApproved ? {} : { builderName: params.builderName ?? '' }),
       asterChain: getAsterDEXAsterChain(params.testnet),
       user: userAddress,
       nonce,
@@ -411,7 +431,7 @@ export const approveAsterBuilderFeeWithBrowserWallet = async (params: {
       signatureChainId: String(ASTER_EVM_SIGNATURE_CHAIN_ID),
     });
     const request = await buildAsterApprovalRequest(
-      `${getBaseUrl(params.testnet, params.baseUrl)}/fapi/v3/approveBuilder`,
+      `${getBaseUrl(params.testnet, params.baseUrl)}/fapi/v3/${params.alreadyApproved ? 'updateBuilder' : 'approveBuilder'}`,
       params.baseUrl,
     );
     const response = await fetch(request.url, {

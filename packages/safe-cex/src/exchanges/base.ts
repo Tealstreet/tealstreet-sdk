@@ -1,4 +1,5 @@
 import type { EngineEvent } from '@tealstreet/safe-cex-wasm/host';
+import type { UnconfirmedOrders } from '../unconfirmedOrders';
 import type { EngineCapabilities } from '@tealstreet/safe-cex-wasm/wire';
 import type { Axios, AxiosInstance } from 'axios';
 import type { TinyEmitter } from 'tiny-emitter';
@@ -6,6 +7,7 @@ import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
 import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
+import type { CancelOrdersOptions } from '../cancelHeld';
 import type { CancelTelemetry } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
@@ -33,6 +35,8 @@ import { classifiedError, deserializeCommandError, exchangeErrorTags, markErrorR
 import { createApiWithSecondaryKey } from '../createApiWithSecondaryKey';
 import { exchangeMetadata, getExchangeMetadata } from '../exchangeMetadata';
 import { withHistoryCompleteness } from '../historyCompleteness';
+import { withRoundedSizes } from '../roundedSizes';
+import { withSentSizes } from '../sentSizes';
 import { buildFoldedPositionRecords } from '../journal/buildRecords';
 import { FrameApplyError } from '../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../store/workerFrameRecoveryScopes';
@@ -78,6 +82,7 @@ import {
   ValidateAccountResult,
 } from '../types';
 import { formatErrorForSentry } from '../utils/axiosErrorEnhancer';
+import { withBookSizes } from '../utils/bookSizes';
 import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { readHttpFailureContext, recordHttpFailure } from '../utils/httpFailureContext';
 import { adjust } from '../utils/safe-math';
@@ -330,10 +335,35 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
 
 /**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
- * (TEAL-1181). Send it without one and place the stop after the fill. Unknown and older engines read false.
+ * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
+ * Send it without one and place the stop after the fill. Unknown and older engines read false.
  */
 export const refusesRestingEntryLegs = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.refusesRestingEntryLegs === true;
+
+/**
+ * Whether an entry's attached stop works only once the entry has filled whole (TEAL-1267). Until then
+ * a filled part has no working stop. Unknown and older engines read false.
+ */
+export const attachedStopStartsWhenWhole = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.attachedStopStartsWhenWhole === true;
+
+/**
+ * Whether one `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`,
+ * is placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285). Unknown
+ * and older engines read false. The engine refuses the pair unsent there, so never send two orders instead.
+ */
+export const linkedSellExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linkedSellExits === true;
+
+/**
+ * Whether that linked pair may name a resting stop-loss or take-profit in `replacesOrderId`, which then
+ * becomes one side of the pair (TEAL-1285). The pair repeats its price and size. The engine may have to cancel the
+ * resting order first: it puts it back if the pair is refused, and sends nothing more if an answer is unknown.
+ * Unknown and older engines read false, and an older one would leave the resting order beside the pair: never send it there.
+ */
+export const linksRestingExits = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.linksRestingExits === true;
 
 /** Unknown and older market metadata never grants closing credit. */
 export const reduceOnlyMarket = (market: Partial<Market> | undefined): boolean => market?.reduceOnlyMarket === true;
@@ -343,6 +373,13 @@ export type OHLCVFrameRejection = { stream: 'ohlcv'; symbol: string; interval: s
 
 export type EngineSnapshot = {
   frame: ArrayBuffer;
+};
+
+/** `filledPartsDue`'s answer: what to send now, and when to ask again if no order changes before (epoch ms). */
+export type FilledPartsDue = {
+  /** `again`: it failed before, and the trader was told. */
+  readonly due: readonly { readonly id: string; readonly again: boolean }[];
+  readonly next: number | null;
 };
 
 /** Methods a main-thread Rust mirror forwards whole to its worker's engine. */
@@ -398,6 +435,8 @@ export const WORKER_OPTIONAL_METHODS = [
   // Rust-only engine methods a mirror forwards whole.
   'fetchStpMode',
   'changeStpMode',
+  'filledPartsDue',
+  'coverFilledPart',
   'fetchOrderBook',
   // A mirror answers these from its frame-fed rails and asks the worker only for a venue read.
   'fetchSymbolMaxLeverage',
@@ -408,6 +447,8 @@ export const WORKER_OPTIONAL_METHODS = [
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Which coins have an order the exchange has not confirmed; an older worker or server refuses it.
+  'fetchUnconfirmedOrders',
   // Account shutdown closes order admission on the engine that sends the writes.
   'stopAcceptingNewOrders',
 ] as const;
@@ -417,6 +458,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   // Refresh RPCs re-read venue state; reconciliation does not authorize a venue write.
   'refreshAccountSettings',
   'refreshAccountOrders',
+  'fetchUnconfirmedOrders',
   'fetchPositions',
   'readPositions',
   'fetchBalance',
@@ -557,9 +599,14 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
+  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
+  /**
+   * Rust engines only. Asks after a cancel; it cancels nothing and never rejects. It covers this page and its worker
+   * or server, not other open tabs: never read an empty answer as nothing anywhere.
+   */
+  fetchUnconfirmedOrders?: () => Promise<UnconfirmedOrders>;
   scheduleCancel: (time?: number | null) => Promise<void>;
   fetchOHLCV: (opts: OHLCVOptions) => Promise<Candle[]>;
   fetchHistoricalFills: (opts: ExecutionsOptions) => Promise<Execution[]>;
@@ -588,6 +635,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
+  setBuilderFeeBps?: (bps: number | null) => void;
+  /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */
+  setTickerReceipts?: (symbols: readonly string[]) => void;
   listenOHLCV: (
     o: OHLCVOptions,
     c: (c: Candle) => void,
@@ -1288,7 +1339,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry) => {
+  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry | null, _options?: CancelOrdersOptions) => {
     await Promise.reject(new Error('Not implemented'));
   };
 
@@ -1790,7 +1841,10 @@ export class BaseExchange implements Exchange {
   }
 
   /** Engine-backed venues take the record a snapshot frame carries; others have none. */
-  protected adoptEngineCapabilities(_capabilities: EngineCapabilities): void {}
+  protected adoptEngineCapabilities(
+    _capabilities: EngineCapabilities,
+    _unknown?: ReadonlyArray<{ field: string; value: number }>,
+  ): void {}
   private workerFrameRecoveryPending = false;
   private workerFrameRecoveryQueued = false;
   private workerFrameRecoveryTimer?: ReturnType<typeof setTimeout>;
@@ -1918,7 +1972,7 @@ export class BaseExchange implements Exchange {
       const decoded = (frame = new Frame(buffer));
       this.noteWorkerFrameTime(decoded.time);
       const capabilities = this.validateSourceFrameMetadata(decoded);
-      if (display && capabilities) this.adoptEngineCapabilities(capabilities);
+      if (display && capabilities) this.adoptEngineCapabilities(capabilities, decoded.unknownCapabilities());
       sourceAccepted = true;
     } catch (error) {
       this.invalidateFrameMarketIdentity();
@@ -2071,7 +2125,8 @@ export class BaseExchange implements Exchange {
     let active = true;
     const handler = (event: { symbol: string; orderbook: OrderBook }) => {
       if (event.symbol === s) {
-        c(event.orderbook);
+        // A server that sends JSON books, or changed levels only, leaves the coin and dollar sizes out.
+        c(withBookSizes(event.orderbook, this.store.marketsBySymbol?.[s]));
       }
     };
     const stopRejections = this.observeOrderBookFrameRejections(s, onRejection);
@@ -2181,7 +2236,11 @@ export class BaseExchange implements Exchange {
             emitWriteTiming(this, timing, event.success ? 'ok' : 'error');
           }
           if (event.success) {
-            const result = withHistoryCompleteness(event.result, event.completeness);
+            const result = withRoundedSizes(
+              withHistoryCompleteness(event.result, event.completeness),
+              event.roundedSizes,
+            );
+            withSentSizes(result, event.sentSizes);
             resolve(result);
             this.afterMethodCalledInWorker(result, method, ...args);
           } else {
@@ -2192,7 +2251,8 @@ export class BaseExchange implements Exchange {
       this.emitter.on('callMethod:done', handleDone);
       try {
         // Cancel telemetry belongs to the page request, never the worker's command.
-        const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+        const workerArgs =
+          method === 'cancelOrders' ? (args[2] ? [args[0], null, args[2]] : args.slice(0, 1)) : args;
         this.emitter.dispatch('callMethod', {
           method,
           args: workerArgs,
@@ -2792,6 +2852,9 @@ export class BaseExchange implements Exchange {
       case 'orderly-ed25519':
       case 'grvt-order':
       case 'grvt-address':
+      case 'derive-address':
+      case 'derive-login':
+      case 'derive-order':
       case 'kucoin-batch':
       case 'hyperliquid-l1':
       case 'hyperliquid-address':

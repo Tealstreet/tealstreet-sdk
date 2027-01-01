@@ -152,7 +152,7 @@ fn book_waits_for_route_binding_and_final_claim_without_signing() {
     assert_eq!(
         rows,
         serde_json::json!({"lastUpdateId":"9007199254740993",
-            "bids":[{"price":60000.0,"amount":0.001,"total":0.001}],
+            "bids":[{"price":60000.0,"amount":10.0,"total":10.0}],
             "asks":[{"price":60001.0,"amount":0.0,"total":0.0}]})
     );
     assert!(reply(&mut e, 1_504., &bound).is_empty());

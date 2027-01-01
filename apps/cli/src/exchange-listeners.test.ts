@@ -110,6 +110,29 @@ describe('setupExchangeListeners', () => {
     }
   });
 
+  it('prints a fill amount without binary noise', () => {
+    const emitter = new EventEmitter();
+    const context = listenerContext();
+    setupExchangeListeners({ emitter }, context, 'account-a');
+    emitter.emit('fill', { id: 'f', side: OrderSide.Buy, amount: 0.3 - 0.2, symbol: 'BTCUSDT', price: 100 });
+    expect(context.recordFill).toHaveBeenCalledExactlyOnceWith('f', 'Bought 0.1 BTCUSDT @ $100');
+  });
+
+  it.each([
+    ['at its market step', 50124.5333333333, 0.1, '$50,124.533'],
+    ['with no market', 50124.5, undefined, '$50,124.5'],
+    ['of a cheap coin', 0.00001234, 0.00000001, '$0.00001234'],
+    ['of a cheap coin with no market', 0.00001234, undefined, '$0.00001234'],
+    ['the venue did not send', 0, undefined, 'market'],
+  ])('prints a fill price %s', (_case, price, step, shown) => {
+    const markets = step ? [{ symbol: 'XUSDT', precision: { price: step, amount: 1 } }] : [];
+    const emitter = new EventEmitter();
+    const context = listenerContext();
+    setupExchangeListeners({ emitter, store: { markets } } as never, context, 'account-a');
+    emitter.emit('fill', { id: 'f', side: OrderSide.Sell, amount: 2, symbol: 'XUSDT', price });
+    expect(context.recordFill).toHaveBeenCalledExactlyOnceWith('f', `Sold 2 XUSDT @ ${shown}`);
+  });
+
   it('prints each fill once after switching A → B → A', () => {
     const exchangeA = { emitter: new EventEmitter() };
     const exchangeB = { emitter: new EventEmitter() };

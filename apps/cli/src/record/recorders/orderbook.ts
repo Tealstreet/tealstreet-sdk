@@ -15,6 +15,7 @@ import { isStorageSessionCurrent, assertStorageSession } from '../../storage-con
 import { createExchange } from '../../../../../packages/safe-cex/src/index';
 import type { Exchange } from '../../../../../packages/safe-cex/src/exchanges/base';
 import type { ExchangeName, OrderBook } from '../../../../../packages/safe-cex/src/types';
+import { scriptBookUnit, toScriptBook } from '../../../../../packages/safe-cex/src/utils/scriptBook';
 import { BaseRecorder } from './base-recorder';
 import type { DataType, RecordingOptions } from '../types';
 import { insertOrderbookSnapshot, countOrderbookSnapshots } from '../database';
@@ -131,12 +132,13 @@ export class OrderbookRecorder extends BaseRecorder {
 
     try {
       // Trim orderbook to configured number of levels
-      const bids = this.trimLevels(orderbook.bids);
-      const asks = this.trimLevels(orderbook.asks);
+      const book = toScriptBook(this.exchange, orderbook);
+      const bids = this.trimLevels(book.bids);
+      const asks = this.trimLevels(book.asks);
 
       // Insert snapshot
       const timestamp = Date.now();
-      insertOrderbookSnapshot(this.exchange, this.symbol, timestamp, bids, asks);
+      insertOrderbookSnapshot(this.exchange, this.symbol, timestamp, bids, asks, scriptBookUnit(this.exchange));
 
       this.snapshotCount++;
 

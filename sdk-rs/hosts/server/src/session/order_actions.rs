@@ -148,6 +148,7 @@ impl Session {
                 origin: format!("socket:{}", self.socket),
                 twap_owner: self.joined[&name].account.twap_owner.snapshot(),
                 action: Some(Box::new(receipt)),
+                signing: Some(self.joined[&name].account.signing_generation()),
             }) && let crate::algos::AlgoInput::Op {
                 action: Some(receipt),
                 ..

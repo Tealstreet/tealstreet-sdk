@@ -106,6 +106,38 @@ pub fn reply(engine: &mut Engine<Okx>, action: &Action, body: &str, now: f64) {
         },
     );
 }
+/// Answers the status read of every order a cancel found gone with `state` (TEAL-1262),
+/// keeping the actions seen on the way.
+pub fn gone_reads(
+    engine: &mut Engine<Okx>,
+    mut out: Vec<Action>,
+    now: f64,
+    state: &str,
+) -> Vec<Action> {
+    let mut next = 0;
+    while let Some(at) = out[next..].iter().position(|action| {
+        matches!(action, Action::Http(r) if r.method == Method::Get
+            && (r.url.contains("/trade/order?") || r.url.contains("/trade/order-algo?")))
+    }) {
+        next += at + 1;
+        let read = out[next - 1].clone();
+        let Action::Http(r) = &read else {
+            unreachable!()
+        };
+        let field = if r.url.contains("algoId=") {
+            "algoId"
+        } else {
+            "ordId"
+        };
+        let id = r.url.rsplit(&format!("{field}=")).next().unwrap();
+        let row = envelope(&format!(
+            r#"{{"instId":"BTC-USDT-SWAP","{field}":"{id}","state":"{state}","accFillSz":"1","sz":"1","side":"buy","ordType":"limit"}}"#
+        ));
+        reply(engine, &read, &row, now);
+        out.extend(prepared(engine, now));
+    }
+    out
+}
 pub fn envelope(row: &str) -> String {
     format!(r#"{{"code":"0","msg":"","data":[{row}]}}"#)
 }
@@ -230,6 +262,16 @@ pub fn trading_engine_at_level_with_instrument(
     level: &str,
     instrument: &str,
 ) -> Engine<Okx> {
+    trading_engine_and_startup(options, configure, level, instrument).0
+}
+
+/// The same account, with what its startup sent, e.g. to find a socket.
+pub fn trading_engine_and_startup(
+    options: FixtureOptions,
+    configure: impl FnOnce(&mut Engine<Okx>),
+    level: &str,
+    instrument: &str,
+) -> (Engine<Okx>, Vec<Action>) {
     let instrument_types: &[&str] = if options.eea {
         &["SWAP", "FUTURES"]
     } else {
@@ -302,7 +344,7 @@ pub fn trading_engine_at_level_with_instrument(
                 .filter(|a| matches!(a, Action::Http(_))),
         );
     }
-    e
+    (e, out)
 }
 
 /// Raw test inputs enter the same trusted local-provider setup as the registry.

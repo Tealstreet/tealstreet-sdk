@@ -13,7 +13,7 @@ use crate::types::{Market, OrderSide, Position, PositionMode, PositionSide};
 /// What planning reads: the account's markets (every one: `configure` refuses a rule whose symbol
 /// none lists), its positions, locks, hedge mode and the labels Auto SL is maintained under.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountView {
     /// The exchange id. Required: MEXC's lot step reads in other units than its order sizes.
     pub venue: String,
@@ -34,7 +34,7 @@ pub struct AccountView {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LockedLeg {
     pub symbol: String,
     pub side: PositionSide,

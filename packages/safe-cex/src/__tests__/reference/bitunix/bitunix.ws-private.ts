@@ -18,7 +18,7 @@ import {
   Writable,
 } from '../../../types';
 import { v } from '../../../utils/get-key';
-import { cleanFloat, createIncrementalFills } from '../../../utils/incrementalFills';
+import { cleanFloat, createIncrementalFills, derivedPrice } from '../../../utils/incrementalFills';
 import { subtract } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
@@ -699,18 +699,12 @@ export class BitunixPrivateWebsocket extends BaseWebSocket<BitunixExchange> {
   private emitExecution(previous: Order, data: Record<string, any>) {
     const cumulative = Number(v(data, 'dealAmount'));
     if (!Number.isFinite(cumulative)) return;
-    // REST open orders carry tradeQty without an average; like Rust, value the
-    // known fill at the order price so the next frame's value delta is right.
+    // REST open orders carry tradeQty without an average. Like Rust, never value the known fill at the order's limit
+    // price: fills may have beaten it, and the next one would be mispriced by the whole difference.
     const previousAverage = Number(previous.info?.averagePrice ?? previous.info?.avgPrice);
-    const previousPrice = previousAverage > 0 ? previousAverage : previous.price;
-    const previousValue = previousPrice > 0 ? previous.filled * previousPrice : undefined;
+    const previousValue = previousAverage > 0 ? previous.filled * previousAverage : undefined;
     const average = Number(data.averagePrice);
-    const value =
-      average > 0
-        ? cumulative * average
-        : previousValue !== undefined
-          ? previousValue + (cumulative - previous.filled) * Number(data.price)
-          : undefined;
+    const value = average > 0 ? cumulative * average : undefined;
     // Seed once with the fill known before this stream, so a REST snapshot is
     // not re-emitted; later REST refreshes must not swallow streamed deltas.
     if (!this.seededFills.has(previous.id)) {
@@ -720,7 +714,12 @@ export class BitunixPrivateWebsocket extends BaseWebSocket<BitunixExchange> {
     }
     const execution = this.incrementalFills(previous.id, cumulative, value);
     if (!(execution.qty > 0)) return;
-    const price = execution.value !== undefined ? execution.value / execution.qty : Number(data.price);
+    const price =
+      execution.value !== undefined
+        ? derivedPrice(execution.value, execution.qty, execution.relativeError)
+        : average > 0
+          ? average
+          : Number(data.price);
     if (!(price > 0)) return;
     this.parent.emitter.emit('fill', {
       id: previous.id,

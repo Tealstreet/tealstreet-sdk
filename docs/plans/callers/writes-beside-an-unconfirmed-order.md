@@ -1,0 +1,87 @@
+# Writes beside an unconfirmed order
+
+An order or edit whose answer was lost fences its symbol until a fresh order read. New orders that
+could open a position, and edits, are refused `notSent` with `ORDER_FENCED` meanwhile. Two writes go
+out anyway (TEAL-1409). Earlier plans that say otherwise describe the state before it.
+
+## Cancel-all always goes out
+
+`fence_uncertain_cancel_all` is gone. A cancel-all cannot reach an order that has not arrived yet, so
+one sent beside an unconfirmed order never ends as done: it fails with outcome `unknown` and "An earlier
+order hasn’t been confirmed and may still be open", even when the exchange answers success. The orders
+it did cancel leave the book as usual. One that meets a command without an answer yet waits for it first
+(`sdk-rs/README.md`, "A cancel beside other commands on the same orders"). This is the engine's own
+answer, so web, scripts, the CLI and
+Delegated all get it, as does a nuke's account-wide cancel. The fence stays. Phemex alone still cancels
+an order that lands afterwards.
+
+A caller that cancels coin by coin must also ask for coins whose order is listed nowhere. The server
+and `cancelAllOrders` add every coin they placed on, and a page adds the coins it still holds. When a page
+holds the whole account, that order's coin is unknown: the coins it does know are cancelled, and
+`cancelAllOrders` still fails with the same words and outcome.
+
+### A cancel by id asks instead
+
+Cancelling listed orders by id cannot say anything about an order in no list. Such a caller cancels first,
+then asks `fetchUnconfirmedOrders`, which cancels nothing:
+
+- `{ kind: 'coins', coins: [{ symbol, side? }] }`: every coin with a placement or edit that is still without
+  an answer, or whose answer was lost and that no fresh order read has settled. `side` is there only where
+  all of the coin's unconfirmed orders are known to have it; an entry with its own stop or take profit names none.
+- `{ kind: 'account' }`: there is one, on a coin nobody knows.
+- `{ kind: 'cannotTell' }`: proves nothing. An engine, worker or server from before this answers so (a server
+  refuses the method by name), and so does every venue that does not track lost answers
+  (`fence_uncertain_placements` is false).
+
+A page that sends its own manual orders asks two engines, since its worker or server sends the account's chases and
+TWAPs: `account` from either wins. Where one cannot tell (it refuses, or gives no answer within 5 s) and the other knows of a
+coin, the answer is `account`: something is not confirmed, and nobody knows how much more. It is `cannotTell` only when
+neither knows of any. Otherwise it is the coins of both, a side only where they agree. After a reload it waits for
+the page engine, which first takes over what earlier ones left unanswered. The server answers within the account's read
+permits, refusing past them, which reads as `cannotTell`.
+
+**It lists what the engine's own cancel-all is unsure of, from the same record.** Besides writes without an
+answer, that is a coin with an accepted order that has no row yet, and a coin whose cancel-all ended `Unknown`.
+The first goes once the exchange shows the order, says it ended, or answers a newer complete order list; the
+second once such a list arrives. Both come without a side. A cancel-all that ends `Unknown` stays `Unknown`
+whatever this answer says: an empty list never overrules it.
+
+**The answer covers one page and its worker or server, not other open tabs.** Each tab's engine knows only the orders it
+sent. Never show an empty answer as "nothing unconfirmed anywhere".
+
+It is a new method and adds no field to a frame or to the capability record, so a released client never sees it.
+`mayHoldUnconfirmedOrder` in `packages/safe-cex/src/unconfirmedOrders.ts` compares an answer with a cancel's coins and side.
+
+## A stop that only closes may move
+
+The engine lets an edit through when all of this holds:
+
+- the order is an open, unfilled stop or take profit of its own, not a leg of an entry;
+- the exchange itself says it is reduce-only, on a market that is not spot. OKX ignores that flag in
+  hedge mode, so there the row must name the position side it closes;
+- its size does not grow;
+- it is known to be another order than every unconfirmed one. When a write is admitted, the engine
+  lists the stops already open then, without the one that write edits (`Mark::apart` in
+  `sdk-rs/engine/src/order_locks.rs`). A stop that is not listed may be the unconfirmed order. A
+  write that places a whole-position stop lists none, because it may change the one already there;
+- the venue declares the edit in place (`Venue::moves_stop_in_place`). An edit that cancels first
+  could lose the stop with its answer.
+
+A move that loses its own answer fences the symbol again and is off the list. A page engine hands the
+list on with its hold ([`RUST_FRAME_FED_READ_COVER.md`](../RUST_FRAME_FED_READ_COVER.md)).
+
+| Venue | Moves while fenced |
+| --- | --- |
+| Bybit | all but a Partial position stop, which may fall back to cancel-then-place |
+| OKX, Kraken Futures, Crypto.com | stops and take profits |
+| Bitunix | an order of its TP/SL lists that names the position it closes |
+| Phemex | the trigger, not the size, in one-way mode. Its hedge-mode rows do not say reduce-only, so those stops stay held |
+| Paradex | `STOP_LOSS_MARKET`, `TAKE_PROFIT_MARKET` |
+| Lighter | while the stop waits on the mark price |
+| Hyperliquid | a whole-position stop, whose new one is listed before the old one goes. One check decides whether it can move in place |
+| Binance, AsterDEX, ApeX, BingX | none: they cancel first |
+| BloFin, Bitget | none: their rows call every stop reduce-only without the exchange's word |
+| Kraken Spot | none: a spot stop carries no reduce-only flag |
+
+A refused move says the old stop is still active. It adds that a new one can be placed only where the
+fence lets a reduce-only order through (`enforcesReduceOnly`).

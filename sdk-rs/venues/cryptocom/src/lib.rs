@@ -523,6 +523,10 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
     /// Every command write is a managed request its command owns (TEAL-872).
     fn fences_command_writes() -> bool {
         true
@@ -601,6 +605,15 @@ impl Venue for Cryptocom {
     }
     // reconcile_uncertain starts a fresh Orders+AdvancedOrders read at once.
     fn fence_uncertain_placements(&self) -> bool {
+        true
+    }
+    /// Every edit is one `advanced/amend-order`.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
         true
     }
     /// The engine asks once per uncertain seal and re-asks while fenced; the fresh

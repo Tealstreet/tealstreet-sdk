@@ -169,6 +169,16 @@ fn a_tpsl_blofin_says_is_already_gone_is_a_done_cancel() {
     );
     h.collect();
     h.reply("cancel-tpsl", r#"{"code":"0","msg":"success","data":[{"tpslId":"1009","clientOrderId":null,"code":"500","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist."}]}"#);
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "held until the TP/SL history says how it ended"
+    );
+    h.reply(
+        "orders-tpsl-history",
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"1009","state":"canceled"}]}"#,
+    );
     let e = failure(&h);
     assert!(e.is_none(), "{:?}", e.map(|e| e.message));
 }

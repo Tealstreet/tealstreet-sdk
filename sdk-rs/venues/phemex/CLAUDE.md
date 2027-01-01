@@ -5,6 +5,11 @@ pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
 sources. The SDK candle caller logs those refusals as warnings and owns retry
 backoff; it still receives a rejection rather than a successful empty history.
 
+Kline `to` is exclusive: a candle opening exactly at `to` is left out (live 2026-12-29). Callers and the
+candle cache count it as included, so `kline_window` asks for one second more. Without it, each page read
+beside stored candles lost its newest candle, and no reload brought it back (TEAL-1389). Phemex also
+refuses, with code 30000, a `to` past min(resolution, 5 min) ahead of its clock and a `from` below 1.
+
 Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
 the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
 private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
@@ -27,6 +32,14 @@ the source's frames show it or end the order. However reads fail or are outrun, 
 unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile
 entry opened only for its census stops reading. An amended order
 the census does not list stays in view (TEAL-226 model).
+
+A standalone stop's or take profit's trigger moves the same way, with `stopPxRp` (TEAL-1158, live
+2026-12-24, DOGEUSDT hedged): the id, size (0, whole position, included) and an omitted trigger source are
+kept, and no cancel leaves the position bare. Its accepted answer is a blank template (`orderID` "",
+`UNSPECIFIED`, `Created`/`Init`), so only the census or the `Untriggered`/`Registered` frame proves the
+trigger. A crossed trigger answers `11044` and changes nothing. A refused replace, limit or stop, also sends
+a frame with the same id `Rejected`/`ReplaceRejected` and no `ordType`: it never ends the order. A resize, an
+attached leg and a stop that has begun filling keep the older path.
 
 An entry's attached `stopLossRp`/`takeProfitRp` is position-scoped, and Phemex documents no
 per-order mode (TEAL-478). On mainnet (2026-12-09, DOGEUSDT hedged Long) a 150 entry with SL
@@ -54,13 +67,16 @@ place call, so each leg is one `/g-orders/create`. Creates, cancels, `activeList
 `accountPositions` share one budget of 500 requests a minute per user. Live (2026-12-26) it is a
 fixed window that refills whole at the minute, not a rolling one, and a create past it answers HTTP
 429 / `39995`. The browser proxy does not expose the `x-ratelimit-*` headers, so pace without them:
-61 legs go at once, later ones 200 ms apart across all ladders (`legs_paced_to`), at most 361 a minute
+61 legs go at once, later ones 200 ms apart across all ladders (`order_limit`, `sdk-rs/README.md`
+"Order spacing"), at most 361 a minute
 beside the 2 s account poll. Where the header is readable and shows 100 or fewer left, legs go 3 s
 apart until it refills. Do not read the account after each leg: two reads a leg is what spent the
 budget (341 legs: 313 creates and 388 reads, then a 429 at 76 s). It is read after the last leg.
 A leg due during a 429 pause waits for it. No leg starts that could not be answered 5 s before the
-caller's deadline; the command then ends with every leg's own result, the rest never sent.
-The TS reference paces the same way (`waitForLegTurn`).
+caller's deadline, counting any wait for its turn; the command then ends with every leg's own result,
+the rest never sent. One order split into many lots is paced the same way but keeps the flat 120 s wait,
+so about 536 lots fit; past that it ends "Placed N of M orders" (TEAL-1227).
+The TS reference paces the same way (`LadderPace`).
 
 A 429 on a leg stays Unknown and is never resent, but it is an answer: its symbol is read back when
 the pause ends. An unanswered leg waits for its signed expiry plus 5 s, unless its clOrdID is already
@@ -70,7 +86,8 @@ one answer, so its 20-row cut (`RESTING_LIST_MAX_ROWS`) is more careful than Phe
 An error code outside the documented refusals (`listed` in `trade_response_inner`, and `REFUSALS`) stays
 Unknown, but its number is kept as `venueCode`: the shown text replaces Phemex's, and without the code
 nobody could tell which answer ended a ladder (TEALSTREET-NEXT-FGQ). 11031 and 11032, the account's
-conditional and active order limits, are refusals.
+conditional and active order limits, are refusals. Their sentences are the app's
+`exchange-conditional-order-limit` and `exchange-open-order-limit`, so change both together.
 
 The 32-job trading cap refuses new writes before any position-mode read or mutation is admitted.
 It returns `rateLimited` / `notSent` with `PHEMEX_TRADING_CAPACITY`. A chaser stops on this
@@ -85,6 +102,13 @@ orders. Chaser completion waits for shutdown's outstanding cancels and reports
 the orders whose cancellation is still unconfirmed.
 DELEGATED receipts preserve the classification on a proven whole-command refusal.
 The Rust chaser's capacity handling links into the Phemex WASM family.
+
+**A moved stop answers its command only once the move shows (TEAL-1158).** Phemex accepts the replace
+with a blank template, then sends one order row under the same id: `Untriggered`/`Registered`,
+`tradeType: Replace`, the new `stopPxRp`, and no ending row for the old version (live 2026-12-24, sized,
+whole-position and take-profit stops). Repeating the same move is accepted again, not refused. So the
+command waits (`Job::stop_move`) for that row, the order's end, or an open-order read asked for after the
+answer; answering earlier would let a caller see the old trigger and send the move twice.
 
 A refused private `user.auth` (id 999) keeps Phemex's numeric error code as `venueCode` and claims no
 auth kind, so it stays an unclassified `error` (TEAL-806, TEALSTREET-NEXT-ETN). Phemex documents no auth
@@ -108,9 +132,43 @@ Reconnect with backoff for a new account snapshot once trading is settled, excep
 is stale only because unreadable working orders still rest: a new snapshot would list them again, so
 the stream is kept until they end or read, then refreshed once; a 15-minute backstop also
 refreshes it once in case their end is never delivered. Each such order is told once through
-the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935; per-symbol
-coverage is TEAL-992).
-Keep the stream open while a stop replacement still needs it for the cancel.
+the engine's `orders.unreadable` notice and cleared by `orders.readable` (TEAL-935). It holds its
+own symbol only (TEAL-992): a snapshot whose one gap is such orders is taken as current for every
+other symbol. It names every working order, so a stored row it leaves out is gone on a held symbol
+too; only the orders it names but can't read keep their last known rows. An order on a
+market it does not know, or any other gap, holds the account.
+Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
+A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
+live list stale. A snapshot showing only that row for a live order cannot cover it.
+
+A stop with a limit price goes out as `StopLimit` (stop-loss) or `LimitIfTouched` (take-profit): fires
+at `stopPxRp`, rests at `priceRp`. Phemex documents both on `/g-orders/create` (TEAL-1178).
 
 An untriggered trigger order's `leavesQtyRq` is `0`, not its size; `OrderRow::orders` ignores it
 until the order fires, so `remaining` comes from the order size.
+
+`10002` (`OM_ORDER_NOT_FOUND`) on a cancel covers a fill and a cancel alike, whole reply or batch row. A plain
+cancel then ends as the order's own row says (TEAL-1262, `src/gone_order.rs`): `orders/by-order-id`, one read at
+a time, none while a 429 pause runs. An accepted cancel whose row says `Filled` is "already filled" with no read.
+A leg attached to an entry follows one cancelled with a zero `cumQtyRq`; any fill arms it, so the leg stays Unknown. See
+"A cancel that finds its order already gone" in `sdk-rs/README.md`.
+
+**The balance is loaded only once USDT and USDC are both settled (TEAL-1133).** Each is its own
+`accountPositions` read. A currency is listed in `currency_balances` from its first read or `accounts_p`
+row; until both are settled, the account total and `loaded.balance` wait, because a USDC position judged on
+an unread balance of 0 gets a stop far too tight. A position push alone reads no balance. Once read, a
+currency keeps its last value through failed refreshes and reconnects. A currency never read is settled by:
+- **Code 11097 (`TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY`):** no wallet, so it is read and left out. While a
+  position in that currency is stored the answer is not believed. Phemex documents the code but not that this
+  endpoint sends it for an account with no USDC wallet, and no capture shows what it does send. For
+  `positionsStale` the answer lists its own currency only, like any other read.
+- **Three misses in a row** (any other error, rate limit or 20 s deadline), once the other currency is read:
+  it is listed as NaN, "no reading", never 0, and the total is the other currency's. NX's `balanceUnread`
+  and the Rust Auto SL resident (`BalanceReads`, TEAL-1091) then hold back that currency's markets alone.
+  Leaving the row out would not do: both read a missing dollar row as the account's total.
+Each miss is still the `Phemex <currency> account read: …` warning and is retried with backoff. With neither
+currency read, nothing loads and the startup watch names the missing balance after 60 s.
+Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`): it waits for both reads,
+but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
+No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
+has no entry.

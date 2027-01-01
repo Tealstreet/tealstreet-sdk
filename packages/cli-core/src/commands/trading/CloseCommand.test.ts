@@ -394,7 +394,7 @@ describe('CloseCommand', () => {
       it.each([
         [['close'], [], 'No position is listed on BTCUSDT'],
         [['close', 'long'], short, 'No long position is listed on BTCUSDT'],
-        [['close', 'all'], [], 'No open positions are listed'],
+        [['close', 'all'], [], 'No positions are listed'],
         [['close', 'longs'], short, 'No long positions are listed'],
       ])('%j does not call it closed', async (args, positions, says) => {
         const exchange = incomplete(positions);

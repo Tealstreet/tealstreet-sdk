@@ -139,6 +139,7 @@ impl<const TESTNET: bool> Venue for Blofin<TESTNET> {
         if !public {
             assert!(
                 [
+                    "/account/config",
                     "/account/margin-mode",
                     "/account/position-mode",
                     "/account/positions",

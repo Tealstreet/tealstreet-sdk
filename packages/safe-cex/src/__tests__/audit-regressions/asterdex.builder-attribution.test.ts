@@ -634,6 +634,48 @@ describe('audit regression: Aster builder attribution', () => {
     expect(init.headers['X-MBX-APIKEY']).toBe(signerAddress);
   });
 
+  it('raises an approved cap through updateBuilder, whose signed shape has no name', async () => {
+    vi.spyOn(asterDEXVirtualClock, 'getCurrentTimeMs').mockReturnValue(1_700_000_000_000);
+    setProxyToken('eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig');
+    let signed: any;
+    const request = vi.fn(async ({ method, params }: { method: string; params?: unknown[] }) => {
+      if (method === 'eth_requestAccounts') return [userAddress];
+      if (method === 'eth_signTypedData_v4') {
+        signed = JSON.parse(String(params?.[1]));
+        return '0xsignature';
+      }
+      return null;
+    });
+    (window as any).ethereum = { request };
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ code: 200 }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      approveAsterBuilderFeeWithBrowserWallet({
+        alreadyApproved: true,
+        builderAddress,
+        maxFeeRate: '0.00025',
+        userAddress,
+      }),
+    ).resolves.toMatchObject({ success: true });
+
+    expect(signed.primaryType).toBe('UpdateBuilder');
+    expect(signed.types.UpdateBuilder.map((field: { name: string }) => field.name)).toEqual([
+      'Builder',
+      'MaxFeeRate',
+      'AsterChain',
+      'User',
+      'Nonce',
+    ]);
+    expect(signed.types).not.toHaveProperty('ApproveBuilder');
+    expect(signed.message).toMatchObject({ Builder: builderAddress, MaxFeeRate: '0.00025', User: userAddress });
+    expect(signed.message).not.toHaveProperty('BuilderName');
+    const [url, init] = fetchMock.mock.calls[0] as [string, { body: URLSearchParams }];
+    expect(url).toMatch(/\/fapi\/v3\/updateBuilder$/);
+    expect(init.body.get('maxFeeRate')).toBe('0.00025');
+    expect(init.body.has('builderName')).toBe(false);
+  });
+
   it('signs Aster approveBuilder with EVM signatureChainId and submits through the proxy', async () => {
     vi.spyOn(asterDEXVirtualClock, 'getCurrentTimeMs').mockReturnValue(1_700_000_000_000);
     const proxyToken = 'eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig';

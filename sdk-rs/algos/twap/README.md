@@ -241,10 +241,10 @@ A hosted nuke (`stop_for_hosted_nuke`, TEAL-1034) differs: its cancels go throug
 another only when the last provably did nothing. A slice landing late therefore still gets
 its cancel and answer. A later disposal closes that window with its own.
 
-No refusal proves an order gone. A venue's own not-found or already-filled answer
-makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`
-in their code tables, Hyperliquid treats "never placed, already canceled, or
-filled" as success, and Binance marks an ordinary order cancelled on -2011. Every
+No refusal proves an order gone except `ORDER_GONE`, the venue's own proof that it filled
+(TEAL-1262): that slice is not told as left open. A venue's bare not-found answer is settled
+before the cancel ends (`sdk-rs/README.md`, "A cancel that finds its order already gone"):
+success only when proven cancelled, unconfirmed when nothing says. Every
 order a failed cancel left uncancelled and not seen ending is toasted, naming it,
 per element: refused, or with the standard check-your-orders wording when
 unconfirmed. A lost row's refusal is always unconfirmed. Never resent.

@@ -92,7 +92,7 @@ impl Trade {
             let trades = TradesView {
                 positions: view.positions,
                 positions_loaded: view.positions_loaded,
-                positions_complete: view.positions_complete,
+                positions_cover: view.positions_cover,
                 positions_stale: view.positions_stale,
                 balance_loaded: view.balance_loaded,
                 live: lists_live(view.private_live, view.orders_stale, view.positions_stale),
@@ -119,6 +119,13 @@ impl Trade {
         let moves = self.scene.round_now();
         self.scene.now += 300.0;
         moves
+    }
+
+    /// The position closed: a complete and current list no longer has its row.
+    fn closed(&mut self) {
+        self.scene.positions_complete = true;
+        self.frame(vec![], vec![]);
+        self.scene.positions_complete = false;
     }
 
     fn wait(&mut self, ms: f64) {
@@ -181,7 +188,7 @@ fn the_next_trade_opens_at_its_own_balance() {
         (20_000.0, 58_000.0, 200.0),
     ] {
         let mut trade = Trade::open(percent(1.0));
-        trade.frame(vec![], vec![]);
+        trade.closed();
         assert_eq!(trade.frozen(), None);
         trade.scene.balance = balance;
         near(trade.next_stop(0.1), stop);
@@ -190,6 +197,60 @@ fn the_next_trade_opens_at_its_own_balance() {
         trade.wait(30_000.0);
         assert_eq!(trade.frozen(), Some(budget));
     }
+}
+
+// TEAL-1258: a list that is not complete may only lack the row, so the trade is held until something proves it closed
+#[test]
+fn a_position_missing_from_an_incomplete_list_ends_no_trade() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.scene.balance = 5_000.0;
+    trade.frame(vec![], vec![]);
+    trade.wait(600_000.0);
+    assert_eq!(trade.frozen(), Some(100.0));
+    let unsettled = |trade: &Trade| {
+        let state = &trade.scene.state;
+        state.closed_trade_unsettled(ACCOUNT, SYMBOL, PositionSide::Long)
+    };
+    assert!(unsettled(&trade));
+    near(trade.next_stop(0.1), 59_500.0);
+    // the row that shows next may be another trade's: its stop is not moved away
+    let moves = trade.frame(vec![long(0.1)], trade_stop(59_500.0));
+    assert!(moves.is_empty() && !unsettled(&trade), "moved to {moves:?}");
+    assert_eq!(trade.frozen(), Some(100.0));
+    trade.closed();
+    assert_eq!(trade.frozen(), None);
+}
+
+#[test]
+fn the_exchange_is_asked_at_once_when_a_position_leaves_an_incomplete_list() {
+    for (answer, left) in [
+        (SidePosition::Flat, None),
+        (SidePosition::Open, Some(100.0)),
+        (SidePosition::Unlisted, Some(100.0)),
+    ] {
+        let mut trade = Trade::open(percent(1.0));
+        trade.answer = Some(answer);
+        trade.frame(vec![], vec![]);
+        assert_eq!((trade.reads, trade.frozen()), (1, left), "{answer:?}");
+    }
+}
+
+#[test]
+fn a_wait_from_before_the_row_showed_never_delays_the_ask_when_it_leaves() {
+    let mut trade = Trade::open(percent(1.0));
+    trade.answer = Some(SidePosition::Open);
+    trade.frame(vec![], vec![]);
+    trade.wait(100_000.0);
+    let due = trade.scene.state.closed_trades_due(ACCOUNT);
+    assert!(
+        due.is_some_and(|due| due > trade.scene.now + 1_000.0),
+        "a wait runs"
+    );
+    trade.frame(vec![long(0.1)], trade_stop(59_000.0));
+    let before = trade.reads;
+    trade.answer = Some(SidePosition::Flat);
+    trade.frame(vec![], vec![]);
+    assert_eq!((trade.reads, trade.frozen()), (before + 1, None));
 }
 
 // TS: "keeps an open trade at the max loss it was opened with through every balance move"
@@ -207,15 +268,11 @@ fn an_open_trade_keeps_its_max_loss_through_every_balance_move() {
 // TS: "ends with the position while the order list is $list, for a next one opened elsewhere"
 #[test]
 fn it_ends_with_the_position_whatever_the_order_list_says() {
-    for (loaded, stale, proven) in [
-        (true, true, false),
-        (false, false, false),
-        (true, true, true),
-    ] {
+    for (loaded, stale) in [(true, true), (false, false)] {
         let mut trade = Trade::open(percent(1.0));
         trade.scene.orders_loaded = loaded;
         trade.scene.orders_stale = stale;
-        trade.scene.positions_complete = proven;
+        trade.scene.positions_complete = true;
         trade.scene.positions = vec![];
         trade.tick(0.0);
         trade.scene.balance = 5_000.0;
@@ -224,7 +281,7 @@ fn it_ends_with_the_position_whatever_the_order_list_says() {
         (trade.scene.orders_loaded, trade.scene.orders_stale) = (true, false);
         trade.scene.positions_complete = false;
         trade.frame(vec![long(0.1)], vec![]);
-        assert_eq!(trade.frozen(), Some(50.0), "{loaded} {stale} {proven}");
+        assert_eq!(trade.frozen(), Some(50.0), "{loaded} {stale}");
     }
 }
 
@@ -913,7 +970,7 @@ fn no_hold_to_an_unnamed_stop(exchange: &str, tag: &str) {
 #[test]
 fn the_hold_ends_with_the_record() {
     let mut trade = next_trade_on_an_unproven_record(None);
-    trade.frame(vec![], vec![]);
+    trade.closed();
     assert_eq!(trade.frozen(), None);
     let moves = trade.frame(vec![long(0.1)], trade_stop(59_800.0));
     assert_eq!(trade.frozen(), Some(50.0));
@@ -1070,6 +1127,7 @@ fn a_hedged_long_ends_without_its_short() {
         "USD",
     );
     trade.frame(vec![long(0.1), short.clone()], trade_stop(59_000.0));
+    trade.scene.positions_complete = true;
     trade.frame(vec![short], vec![]);
     trade.wait(30_000.0);
     let left = trade
@@ -1183,7 +1241,7 @@ fn a_fixed_max_loss_is_the_one_set_now() {
         trade.scene.balance = 5_000.0;
         trade.frame(vec![long(0.1)], trade_stop(59_000.0));
         assert_eq!(trade.frozen(), Some(100.0));
-        trade.frame(vec![], vec![]);
+        trade.closed();
         assert_eq!(trade.frozen(), None);
         trade.scene.max_loss = MaxLoss::Amount { value };
         trade.scene.state.mode.max_loss = MaxLoss::Amount { value };
@@ -1208,7 +1266,7 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     trade.restart(true, trade_stop(59_000.0));
     trade.scene.state = trade.scene.state.clone().resident();
     trade.frame(vec![long(0.1)], trade_stop(59_000.0));
-    trade.frame(vec![], vec![]);
+    trade.closed();
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), None);
     // nor once its own next trade is open, or over again
@@ -1217,7 +1275,7 @@ fn a_delivery_never_brings_back_a_trade_the_resident_saw_end() {
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), Some(50.0));
     trade.tick(0.0);
-    trade.frame(vec![], vec![]);
+    trade.closed();
     trade.scene.state.set_frozen_max_loss(&settings);
     assert_eq!(trade.frozen(), None);
     // nor on an engine built again, whose settings are the page's

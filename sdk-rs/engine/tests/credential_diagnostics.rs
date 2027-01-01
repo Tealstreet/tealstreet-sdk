@@ -29,6 +29,47 @@ fn credential_fields_never_reach_error_formatting() {
 }
 
 #[test]
+fn a_signature_header_loses_its_value() {
+    let said = "refused ACCESS-SIGN=made/up+value= for this order";
+    assert_eq!(
+        safe_cex_engine::diagnostic::scrub_text(said),
+        "refused ACCESS-SIGN=[redacted] for this order"
+    );
+}
+
+#[test]
+fn a_venue_reason_is_one_short_clean_line() {
+    let page =
+        "<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>made-up</body>\r\n</html>";
+    for (said, shown) in [
+        ("Request IP mismatch", "Request IP mismatch"),
+        ("  bad key,\r\n\ttry\nagain \n", "bad key, try again"),
+        (page, "an HTML page"),
+        ("<!DOCTYPE html>\n<title>403</title>", "an HTML page"),
+        ("502 <HTML><body>made-up</body>", "an HTML page"),
+        (
+            "refused ACCESS-SIGN=made-up",
+            "refused ACCESS-SIGN=[redacted]",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(safe_cex_engine::diagnostic::venue_reason(said), shown);
+    }
+    let long = "a word ".repeat(100);
+    assert_eq!(
+        safe_cex_engine::diagnostic::venue_reason(&long)
+            .chars()
+            .count(),
+        200
+    );
+    assert_eq!(
+        safe_cex_engine::diagnostic::bracketed("bad key"),
+        " (bad key)"
+    );
+    assert_eq!(safe_cex_engine::diagnostic::bracketed(""), "");
+}
+
+#[test]
 fn credential_fields_with_quotes_or_nested_values_are_redacted() {
     let secret = concat!("fixture-", "quoted afterspace");
     for message in [

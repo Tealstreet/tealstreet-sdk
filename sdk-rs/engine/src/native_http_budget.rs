@@ -60,10 +60,10 @@ impl<V: Venue> Engine<V> {
         reason: crate::request_context::Error,
         error: VenueError,
     ) {
-        self.assert_live();
-        if let Some(preparation) = self.withdraw_release(request) {
-            self.http_preparation_failed(now, preparation, reason, error);
-        } else if self.io.core.managed_http.contains_key(&request)
+        if self.released_write_not_sent(now, request, reason, error.clone()) {
+            return;
+        }
+        if self.io.core.managed_http.contains_key(&request)
             || self.http_write_commands(request).is_empty()
         {
             let error = &error.message;

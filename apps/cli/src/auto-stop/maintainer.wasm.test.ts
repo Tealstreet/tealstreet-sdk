@@ -205,4 +205,71 @@ describe('Auto SL driver on the real crate', () => {
       leases.dispose();
     }
   });
+
+  it('names an inverse position whose coin has no balance row, places nothing, then places once it is listed', async () => {
+    vi.useFakeTimers();
+    setEnforcedRiskPolicy((op, input) => wasm.enforcedRiskCall(op, input));
+    const settings = withEnforcedRiskDefaults({
+      enabled: true,
+      autoStopLoss: true,
+      maxLoss: { kind: 'percentOfAdjustedBalance', value: 5 },
+    });
+    const venue = fakeExchange();
+    const { store } = venue.exchange as unknown as { store: Record<string, unknown> };
+    store.markets = [{ ...market, symbol: 'BTCUSD', quote: 'USD', isInverse: true }];
+    store.tickers = [{ symbol: 'BTCUSD', last: 60_000, bid: 59_999, ask: 60_001 }];
+    store.positions = [{ ...(store.positions as object[])[0], symbol: 'BTCUSD', contracts: 60_000 }];
+    const row = { total: 1, free: 1, used: 0, upnl: 0 };
+    store.balance = { total: 10_000, free: 10_000, used: 0, upnl: 0, currencies: { ETH: row } };
+    const leases = createAutoStopLeases({ gateway: fakeGateway().socket, deviceId: () => CLI });
+    const warn = vi.fn();
+    const info = vi.fn();
+    const driver = createAutoStopDriver({
+      leases,
+      createCore: (coreSettings) => wrapWasmMaintainer(wasm.AutoStopMaintainer, coreSettings),
+      accounts: () => [{ name: 'main', exchange: venue.exchange, accountConfig }],
+      readSettings: () => ({ settings, excluded: {}, owned: { fresh: true }, frozen: {}, plannedStops: {} }),
+      settingsReadSeq: () => Number.MAX_SAFE_INTEGER,
+      requestSettingsRead: () => 0,
+      persistFrozen: async () => ({ conflicts: [], frozenRevision: 1, seq: 1 }),
+      persistOwned: async () => {},
+      persistExcludedForget: async (sides) => ({ forgotten: sides }),
+      settingsCurrent: () => true,
+      owner: () => 'user-1',
+      lifetime: () => 1,
+      sessionCurrent: () => true,
+      warn,
+      info,
+    });
+    const run = async (ms: number) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 500) {
+        venue.emit();
+        await vi.advanceTimersByTimeAsync(500);
+      }
+    };
+    try {
+      driver.start();
+      await run(90_000);
+      expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+      expect(warn.mock.calls).toEqual([
+        [expect.stringContaining('No stop on BTCUSD long (main): the BTC balance has not loaded.')],
+      ]);
+      // a position an incomplete list drops still waits, by the crate's own answer
+      const { positions } = store;
+      const loaded = store.loaded as Record<string, boolean>;
+      [store.positions, loaded.positionsComplete] = [[], false];
+      expect(driver.status().accounts[0]).toMatchObject({
+        waits: [{ symbol: 'BTCUSD', reason: 'balanceUnread', stop: 'none', currency: 'BTC' }],
+        unknown: 'positions',
+      });
+      [store.positions, loaded.positionsComplete] = [positions, true];
+      store.balance = { total: 10_000, free: 10_000, used: 0, upnl: 0, currencies: { ETH: row, BTC: row } };
+      expect(driver.status().accounts[0].waits).toMatchObject([{ symbol: 'BTCUSD', reason: 'placing' }]);
+      await run(31_000);
+      expect(venue.exchange.placeOrder).toHaveBeenCalled();
+    } finally {
+      driver.stop();
+      leases.dispose();
+    }
+  });
 });

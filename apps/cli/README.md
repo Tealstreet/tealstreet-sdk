@@ -96,6 +96,8 @@ High-level entry points:
 - `src/enforced-risk-settings.ts` + `src/auto-stop/` — the synced enforced-risk settings and the REPL's Auto SL
   host (`risk`, `autosl` commands). Web/mobile prepare activation. The CLI reads the synced preparation and hosts
   the enforced-risk crate through the combined wasm engine.
+- `src/spike-triggers/` — the REPL's spike rule host and the `spike` command. The Rust engine decides, the server
+  claims each firing.
 
 Account add/import surfaces must use
 `@tealstreet/safe-cex/src/accounts/buildExchangeAccountConfig`; do not add

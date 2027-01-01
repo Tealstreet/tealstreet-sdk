@@ -410,3 +410,31 @@ fn a_failed_option_catalogue_still_publishes_the_public_account_state() {
     assert!(loaded.balance && loaded.orders && loaded.positions);
     assert_eq!(h.e.store().markets().len(), 1);
 }
+
+/// `[row, flags]` of every ticker receipt in the next frame.
+fn receipts(e: &mut Engine<Derive>) -> Vec<(u32, u32)> {
+    let Some(frame) = e.take_frame(NOW) else {
+        return Vec::new();
+    };
+    safe_cex_engine::wire::sections(frame)
+        .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
+        .map(|row| {
+            let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        })
+        .collect()
+}
+
+#[test]
+fn the_mark_shown_as_last_is_never_receipted_as_a_trade() {
+    let mut h = Harness::new();
+    let socket = h.seed();
+    h.command(Command::SetTickerReceipts {
+        symbols: vec!["ETHUSDC".into()],
+    });
+    receipts(&mut h.e);
+    h.ws(socket, r#"{"method":"subscription","params":{"channel":"ticker_slim.ETH-PERP.1000","data":{"instrument_ticker":{"M":"1700"}}}}"#);
+    assert_eq!(h.e.store().ticker("ETHUSDC").unwrap().last, 1700.);
+    assert_eq!(receipts(&mut h.e), [(0, 2)]);
+}

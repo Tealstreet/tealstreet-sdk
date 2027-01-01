@@ -528,6 +528,7 @@ impl BybitLinear {
             unlisted_landed: None,
             unlisted_scopes: Vec::new(),
             clears: Vec::new(),
+            close: None,
             ids: Vec::new(),
             error: None,
         }));

@@ -138,4 +138,29 @@ describe('original-owner admission proof transport', () => {
     );
     expect(send).toHaveBeenCalledExactlyOnceWith({ id: request.id, error: 'Join proof refused' });
   });
+
+  it.each(['DEVICE_CLOCK', 'SIGNING_KEY_UNREADABLE'])(
+    'tells the page why %s refused, and the server nothing new',
+    async (causeCode) => {
+      const failure = Object.assign(new Error('plain reason'), { causeCode });
+      const signJoinProof = vi.fn(async () => Promise.reject(failure));
+      const send = vi.fn();
+      const onRefused = vi.fn();
+      await respondToJoinProof(raw, target, { signJoinProof }, () => true, send, onRefused);
+      expect(onRefused).toHaveBeenCalledExactlyOnceWith('plain reason');
+      expect(send).toHaveBeenCalledExactlyOnceWith({ id: request.id, error: 'Join proof refused' });
+    },
+  );
+
+  it('never passes on the text of an unrecognised failure, nor one from a retired registration', async () => {
+    const onRefused = vi.fn();
+    const failing = (error: Error) => ({ signJoinProof: async () => Promise.reject(error) });
+    await respondToJoinProof(raw, target, failing(new Error('FAKE_SECRET')), () => true, vi.fn(), onRefused);
+    const clock = Object.assign(new Error('plain reason'), { causeCode: 'DEVICE_CLOCK' });
+    let current = true;
+    const retired = respondToJoinProof(raw, target, failing(clock), () => current, vi.fn(), onRefused);
+    current = false;
+    await retired;
+    expect(onRefused).not.toHaveBeenCalled();
+  });
 });

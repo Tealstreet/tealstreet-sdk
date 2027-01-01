@@ -1,5 +1,8 @@
 # Handover test vectors
 
+`idle-release-requests.json` holds the exact idle-release bodies the router sends. Change it
+only together with the router code its `source` names.
+
 All inputs here are synthetic or published RFC test data. They are unsuitable
 for real accounts.
 

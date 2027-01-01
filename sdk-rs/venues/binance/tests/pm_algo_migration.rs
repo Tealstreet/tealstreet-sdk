@@ -48,7 +48,7 @@ fn ready_with(deferred: bool) -> Harness {
     }
     let socket = h.socket("/pm/ws").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -503,7 +503,7 @@ fn verification_cannot_start_when_its_window_would_expire_with_the_mutation_root
     );
     let socket = h.socket("/pm/ws").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h.event(Event::Command(Command::CancelOrders {
         command: 7,

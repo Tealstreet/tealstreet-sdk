@@ -30,6 +30,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// How long an unreadable-only hold keeps the stream before one refresh (TEAL-935 B4).
 const UNREADABLE_BACKSTOP_MS: f64 = 15. * 60_000.;
 const CURRENCIES: [&str; 2] = ["USDT", "USDC"];
+/// Missed reads before a currency stops holding back the others: a slow one still does.
+const UNREAD_MISSES: u32 = 3;
+/// Phemex TE_CANNOT_FIND_WALLET_OF_THIS_CURRENCY.
+const NO_WALLET: i64 = 11097;
 const RETAINED_EVENTS: usize = 20_000;
 const SNAPSHOT_DEADLINE_MS: f64 = 20_000.;
 const SOCKET: Config = Config {
@@ -44,7 +48,14 @@ const SOCKET: Config = Config {
 #[derive(Default)]
 struct Slice {
     positions_clean: bool,
-    balance: Balance,
+    /// While clean, what its list could not show, by `RowAdmission::unproven`.
+    positions_missing: Vec<String>,
+    /// `None` until a read or an account push carries this currency.
+    balance: Option<Balance>,
+    /// The venue's last answer: the account has no wallet in this currency.
+    no_wallet: bool,
+    /// Reads failed or unanswered in a row without ever giving a balance.
+    misses: u32,
     revision: u64,
     last_timestamp: u64,
 }
@@ -69,6 +80,7 @@ impl Request {
         logged: &mut RowReports<String>,
         symbol: &str,
         size: f64,
+        missing: &str,
         message: String,
     ) {
         let stored = cx.store.positions().iter().any(|p| p.symbol == symbol);
@@ -84,7 +96,7 @@ impl Request {
             format!("{symbol}:long"),
             format!("{symbol}:short"),
         ] {
-            self.positions.reject(Some(id));
+            self.positions.reject_in(Some(id), missing);
         }
     }
 }
@@ -171,7 +183,9 @@ const AMEND_CONFIRM_MS: f64 = 2_000.;
 const AMEND_UNPROVEN_READS: u32 = 4;
 /// How long an accepted amend may stay unproven, across failed and outrun reads or
 /// frame-fed silence, before it is reported unconfirmed and its wait retires.
-const AMEND_DEADLINE_MS: f64 = 30_000.;
+pub(crate) const AMEND_DEADLINE_MS: f64 = 30_000.;
+/// An open-order read with the rows it listed for amended orders.
+pub(crate) type AmendRead<'a> = (&'a OrdersRead, &'a HashMap<String, (Order, u64)>);
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -195,10 +209,23 @@ struct OrdersPage<'a> {
 pub(crate) fn read_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
     key_refusal(response).or_else(|| {
         (response.status == 429).then(|| {
-            safe_cex_engine::VenueError::new(format!("Phemex HTTP 429: {}", response.body))
-                .kind(safe_cex_engine::ErrorKind::RateLimited)
+            safe_cex_engine::VenueError::new(format!(
+                "Phemex HTTP 429: {}",
+                safe_cex_engine::diagnostic::venue_reason(response.body)
+            ))
+            .kind(safe_cex_engine::ErrorKind::RateLimited)
         })
     })
+}
+/// Phemex's definite answer that the account has no wallet in the currency asked for.
+pub(crate) fn no_wallet(response: &Response<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Evidence {
+        code: i64,
+    }
+    response.status < 500
+        && !matches!(response.status, 401 | 403 | 429)
+        && serde_json::from_str::<Evidence>(response.body).is_ok_and(|e| e.code == NO_WALLET)
 }
 pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::VenueError> {
     #[derive(Deserialize)]
@@ -215,13 +242,16 @@ pub(crate) fn key_refusal(response: &Response<'_>) -> Option<safe_cex_engine::Ve
         return None;
     }
     // Phemex answers a key bound to another IP in plain text: 401 Request IP mismatch.
-    let detail = evidence
-        .as_ref()
-        .map_or_else(|| response.body.to_owned(), |e| e.msg.to_string());
-    let error = safe_cex_engine::VenueError::new(format!("Phemex refused the API key: {detail}"))
-        .kind(safe_cex_engine::ErrorKind::AuthInvalid)
-        .venue_message(detail.clone());
-    Some(if detail.contains("IP mismatch") {
+    let detail = safe_cex_engine::diagnostic::venue_reason(
+        evidence.as_ref().map_or(response.body, |e| &*e.msg),
+    );
+    let error = safe_cex_engine::VenueError::new(format!(
+        "Phemex refused the API key{}",
+        safe_cex_engine::diagnostic::bracketed(&detail)
+    ))
+    .kind(safe_cex_engine::ErrorKind::AuthInvalid)
+    .venue_message(detail);
+    Some(if response.body.contains("IP mismatch") {
         error.ip_whitelist_refused()
     } else {
         error
@@ -897,6 +927,73 @@ impl PhemexPerpetuals {
             self.account_failed(cx, read.native, error);
         }
     }
+    /// No wallet is a read with nothing in it: neither listed nor waited for. While a position
+    /// in that currency is stored the answer contradicts it, so the read counts as failed.
+    pub(crate) fn account_read_no_wallet(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: Background<Request>,
+    ) {
+        let currency = read.native.currency;
+        if holds_position(cx, currency) {
+            self.account_read_failed(cx, read, "no wallet, but a position is open");
+            return;
+        }
+        let current = self.currency_read_current(&read);
+        let _ = cx.finish_http_context(read.read.context());
+        if !current {
+            return;
+        }
+        self.account.reads[currency] = None;
+        self.account.read_error = None;
+        let request = read.native;
+        let slice = &mut self.account.slices[currency];
+        if request.write_revision == self.account.write_revision
+            && request.slice_revision == slice.revision
+        {
+            slice.balance = None;
+            slice.no_wallet = true;
+            slice.misses = 0;
+            slice.revision += 1;
+            cx.store.set_positions(cx.store.positions().to_vec());
+            self.reconcile_slice(cx, currency, request.position_observation, Vec::new());
+            self.account_publish_balance(cx);
+            let (key, cycle) = (currency as u8, request.cycle as u32);
+            self.account.fresh_positions.committed(cx, key, cycle, &[]);
+        }
+        self.account_finish(cx, currency, false);
+    }
+    /// `currency`'s list landed, asked for at `observation` and showing all but `missing`.
+    fn reconcile_slice(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        currency: usize,
+        observation: u64,
+        missing: Vec<String>,
+    ) {
+        let slice = &mut self.account.slices[currency];
+        slice.positions_missing = missing;
+        slice.positions_clean = observation == self.account.position_observation;
+        let slices = &self.account.slices;
+        let missing: Vec<String> = slices
+            .iter()
+            .flat_map(|slice| slice.positions_missing.iter().cloned())
+            .collect();
+        cx.store.reconcile_positions_part(
+            slices.iter().all(|slice| slice.positions_clean),
+            &missing,
+            CURRENCIES[currency],
+            &CURRENCIES,
+        );
+    }
+    /// A read of `currency` failed or went unanswered; one read before keeps its last value.
+    fn account_missed(&mut self, cx: &mut Cx<'_, Pending>, currency: usize) {
+        let slice = &mut self.account.slices[currency];
+        if slice.balance.is_none() {
+            slice.misses = slice.misses.saturating_add(1);
+            self.account_publish_balance(cx);
+        }
+    }
     fn orders_read_current(&self, read: &Background<OrdersRead>) -> bool {
         self.account
             .reconcile
@@ -988,6 +1085,7 @@ impl PhemexPerpetuals {
                     &mut self.account.skip_logged,
                     &symbol,
                     row.size,
+                    &symbol,
                     message,
                 );
             } else if row.size != 0.0 {
@@ -1009,6 +1107,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1025,6 +1124,7 @@ impl PhemexPerpetuals {
                 &mut self.account.skip_logged,
                 &symbol,
                 row.size,
+                "",
                 message,
             );
             return;
@@ -1170,37 +1270,31 @@ impl PhemexPerpetuals {
                     .filter(|p| request.positions.allows_absence(&p.id))
                     .map(|p| p.symbol.as_str()),
             );
+            let missing = request.positions.unproven().to_vec();
             positions.extend(request.positions.commit(slice, |p| p.id.clone()));
             cx.store.set_positions(positions);
-            self.account.slices[currency].positions_clean =
-                !rejected && request.position_observation == self.account.position_observation;
-            cx.store.reconcile_positions_part(
-                self.account
-                    .slices
-                    .iter()
-                    .all(|slice| slice.positions_clean),
-                CURRENCIES[currency],
-                &CURRENCIES,
-            );
+            self.reconcile_slice(cx, currency, request.position_observation, missing);
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);
             }
             // Derived over the committed slice, retained copies included, as WS pushes do.
             let upnl = currency_upnl(cx, currency);
-            self.account.slices[currency].balance = Balance {
+            self.account.slices[currency].no_wallet = false;
+            self.account.slices[currency].misses = 0;
+            self.account.slices[currency].balance = Some(Balance {
                 // Account pushes use the same raw field and subtract this currency's UPnL.
                 total: envelope.data.account.total - upnl,
                 used: envelope.data.account.used,
                 free: envelope.data.account.total - envelope.data.account.used,
                 upnl,
-            };
+            });
             self.account.slices[currency].revision += 1;
             self.account_publish_balance(cx);
             let key = currency as u8;
             if rejected {
                 let error =
                     safe_cex_engine::VenueError::new("Phemex positions: a row could not be mapped");
-                self.account.fresh_positions.failed(cx, key, read, &error);
+                self.account.fresh_positions.unmapped(cx, key, read, &error);
             } else {
                 self.account.fresh_positions.committed(cx, key, read, &[]);
             }
@@ -1228,27 +1322,53 @@ impl PhemexPerpetuals {
         });
         let (key, read) = (request.currency as u8, request.cycle as u32);
         self.account.fresh_positions.failed(cx, key, read, &fresh);
+        self.account_missed(cx, request.currency);
         self.account_finish(cx, request.currency, true);
     }
+    /// Lists each currency once it is read; the total, which marks the balance loaded, waits for
+    /// all of them. An unread currency is never a zero (TEAL-1133): once its reads keep failing it
+    /// is listed as NaN, no reading, so only its own markets wait. One with no wallet is left out.
     fn account_publish_balance(&self, cx: &mut Cx<'_, Pending>) {
-        let mut balance = Balance::default();
-        for slice in &self.account.slices {
-            balance.total += slice.balance.total;
-            balance.used += slice.balance.used;
-            balance.free += slice.balance.free;
-            balance.upnl += slice.balance.upnl;
+        let mut total = Balance::default();
+        let mut currencies = Vec::with_capacity(CURRENCIES.len());
+        let read = cx.store.loaded().balance
+            || self
+                .account
+                .slices
+                .iter()
+                .any(|slice| slice.balance.is_some());
+        let mut waiting = false;
+        for (index, slice) in self.account.slices.iter().enumerate() {
+            let balance = if let Some(balance) = &slice.balance {
+                total.total += balance.total;
+                total.used += balance.used;
+                total.free += balance.free;
+                total.upnl += balance.upnl;
+                balance.clone()
+            } else if slice.no_wallet && !holds_position(cx, index) {
+                continue;
+            } else if read && (slice.no_wallet || slice.misses >= UNREAD_MISSES) {
+                Balance {
+                    total: f64::NAN,
+                    used: f64::NAN,
+                    free: f64::NAN,
+                    upnl: f64::NAN,
+                }
+            } else {
+                waiting = true;
+                continue;
+            };
+            currencies.push(CurrencyBalance {
+                currency: CURRENCIES[index].to_owned(),
+                balance,
+            });
         }
-        balance.upnl = (balance.upnl * 100.).round() / 100.;
-        cx.store.set_balance(balance);
-        // Unread slices publish as zeros, matching TS failing closed per currency.
-        let mut currencies: Vec<CurrencyBalance> = CURRENCIES
-            .iter()
-            .zip(&self.account.slices)
-            .map(|(currency, slice)| CurrencyBalance {
-                currency: (*currency).to_owned(),
-                balance: slice.balance.clone(),
-            })
-            .collect();
+        if !waiting {
+            total.upnl = (total.upnl * 100.).round() / 100.;
+            cx.store.set_balance(total);
+        } else if currencies.is_empty() {
+            return;
+        }
         currencies.sort_by(|a, b| a.currency.cmp(&b.currency));
         cx.store.set_currency_balances(currencies);
     }
@@ -1428,7 +1548,7 @@ impl PhemexPerpetuals {
         let handled = self.account_private_frame(cx, socket, text);
         // Replacement evidence holds coverage even when its frame was refused before its orders landed.
         if !self.account.order_replacements.is_empty() {
-            if !cx.store.loaded().orders_stale {
+            if !cx.store.orders_stale_everywhere() {
                 cx.hold_order_coverage();
             }
             self.account.unreadable_hold = false;
@@ -1586,6 +1706,14 @@ impl PhemexPerpetuals {
         let mut unreadable = Vec::<(String, String)>::new();
         let mut covered_versions = HashMap::<&str, bool>::new();
         for (index, row) in orders.iter().flatten().enumerate() {
+            // A refused replace leaves its order resting: alone, it cannot cover it.
+            if snapshot
+                && row.replace_refused()
+                && !(orders.iter().flatten())
+                    .any(|other| other.order_id == row.order_id && !other.replace_refused())
+            {
+                covered_versions.entry(row.order_id.as_ref()).or_default();
+            }
             if replacement_rows.skipped.contains(&index) {
                 continue;
             }
@@ -1804,7 +1932,16 @@ impl PhemexPerpetuals {
             // Unsafe for any reason but its rows: a write, or a change since the login.
             let settled_list = self.account.snapshot_revision == Some(self.account.order_revision)
                 && self.trading.settled();
-            let safe_snapshot = snapshot && !unproven_orders && settled_list;
+            // Working orders it cannot read hold their own symbols; it covers every other (TEAL-992).
+            let held: Vec<String> = if snapshot && only_unreadable && settled_list {
+                unreadable
+                    .iter()
+                    .map(|(_, symbol)| symbol.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let safe_snapshot = snapshot && settled_list && (!unproven_orders || !held.is_empty());
             let mut staged = Vec::new();
             for (index, row) in rows.iter().enumerate() {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
@@ -1835,7 +1972,7 @@ impl PhemexPerpetuals {
                         if was_current {
                             self.account.unreadable_hold = true;
                         }
-                        cx.hold_order_coverage();
+                        cx.hold_order_coverage_on(&row.symbol.to_ascii_uppercase());
                         if self.account.unreadable_hold {
                             self.arm_unreadable_backstop(cx);
                         } else {
@@ -1861,10 +1998,9 @@ impl PhemexPerpetuals {
                         self.account.uncertain_fills.remove(row.order_id.as_ref());
                     }
                 }
-                if self.account.terminals.contains_key(row.order_id.as_ref())
-                    || !safe_snapshot
-                        && version <= self.account.terminal_floor
-                        && self.account.terminal_floor > 0
+                if !safe_snapshot
+                    && version <= self.account.terminal_floor
+                    && self.account.terminal_floor > 0
                 {
                     continue;
                 }
@@ -1877,14 +2013,51 @@ impl PhemexPerpetuals {
                 {
                     continue;
                 }
+                if self.account.terminals.contains_key(row.order_id.as_ref()) {
+                    // A status-only cancel ack may precede the terminal frame
+                    // that reports its cumulative fill.
+                    let primary = &mapped[0];
+                    if !snapshot
+                        && version > 0
+                        && let Some(qty) = primary
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.filled_in_placement_units)
+                        && let Some(mut order) = cx.store.order(&primary.id).cloned()
+                        && matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        && order.symbol == primary.symbol
+                        && order.amount == primary.amount
+                        && primary
+                            .client_order_id
+                            .as_ref()
+                            .is_none_or(|id| order.client_order_id.as_ref() == Some(id))
+                        && (order.status != primary.status
+                            || order
+                                .extra
+                                .as_ref()
+                                .and_then(|e| e.filled_in_placement_units)
+                                != Some(qty))
+                        && crate::account_wire::record_final_limit_fill(
+                            &mut order,
+                            primary.status,
+                            qty,
+                        )
+                    {
+                        if native_version > 0 {
+                            self.account
+                                .order_versions
+                                .insert(primary.id.clone(), native_version);
+                        }
+                        cx.store.upsert_order(order);
+                    }
+                    continue;
+                }
                 if !snapshot {
                     self.account
                         .order_replacements
                         .remove(row.order_id.as_ref());
                 }
-                if !snapshot {
-                    cx.order_readable(&row.order_id);
-                }
+                let was_unreadable = !snapshot && cx.order_readable(&row.order_id);
                 if native_version > 0 {
                     self.account
                         .order_versions
@@ -1902,13 +2075,18 @@ impl PhemexPerpetuals {
                 if safe_snapshot {
                     staged.extend(mapped.into_iter().filter(|o| o.status == OrderStatus::Open));
                 } else {
+                    let named: Vec<String> = mapped.iter().map(|o| o.id.clone()).collect();
                     for order in mapped {
                         cx.store.upsert_order(order);
                     }
                     // A terminal row may not repeat its TP/SL; the legs do not outlive it anyway.
-                    if row.terminal() {
+                    // Nor does a leg kept while its order was unreadable, once a row leaves it out.
+                    if row.terminal() || was_unreadable {
                         for suffix in ["__stop_loss", "__take_profit"] {
                             let leg = format!("{}{suffix}", row.order_id);
+                            if !row.terminal() && named.contains(&leg) {
+                                continue;
+                            }
                             if cx
                                 .store
                                 .order(&leg)
@@ -1931,6 +2109,25 @@ impl PhemexPerpetuals {
                 });
                 staged.reverse();
                 self.note_unconfirmed_snapshot_rows(cx, &staged);
+                // It names every working order, so a stored one it leaves out is gone, on a held
+                // symbol too. Only the orders it names but cannot read keep their last known rows.
+                let unread = |id: &str| {
+                    let native = id.split("__").next().unwrap_or(id);
+                    !self.account.terminals.contains_key(native)
+                        && unreadable.iter().any(|(unread, _)| unread == native)
+                };
+                let kept: Vec<Order> = cx
+                    .store
+                    .orders()
+                    .iter()
+                    .filter(|order| {
+                        !matches!(order.status, OrderStatus::Canceled | OrderStatus::Closed)
+                            && unread(&order.id)
+                            && !staged.iter().any(|row| row.id == order.id)
+                    })
+                    .cloned()
+                    .collect();
+                staged.extend(kept);
                 let active: HashSet<_> = staged.iter().map(|o| o.id.as_str()).collect();
                 self.account.order_versions.retain(|id, _| {
                     active.contains(id.as_str()) || self.account.terminals.contains_key(id)
@@ -1944,8 +2141,10 @@ impl PhemexPerpetuals {
                     cx.clear_timer(timer);
                 }
                 self.account.snapshot_retry_attempt = 0;
-                self.account.uncertain_fills.clear();
-                self.account.uncertainty_overflow = false;
+                self.account
+                    .uncertain_fills
+                    .retain(|id, _| unreadable.iter().any(|(unread, _)| unread == id));
+                self.account.uncertainty_overflow &= !held.is_empty();
             }
             // An order the frame reports finished, a snapshot then dropping it, is not lost.
             forget_finished(cx, &rows, &self.account, &replacement_rows, snapshot);
@@ -1955,15 +2154,15 @@ impl PhemexPerpetuals {
                 // A snapshot lists every working order: one it shows readable or not at all is gone.
                 let still: Vec<&str> = unreadable.iter().map(|(id, _)| id.as_str()).collect();
                 cx.unreadable_orders_listed(&still);
-                self.account.unreadable_hold = !safe_snapshot && only_unreadable && settled_list;
+                self.account.unreadable_hold = !held.is_empty();
                 if !safe_snapshot {
                     cx.store.set_orders_part(cx.store.orders().to_vec(), None);
                     cx.hold_order_coverage();
-                    if self.account.unreadable_hold {
-                        self.arm_unreadable_backstop(cx);
-                    } else {
-                        self.arm_order_snapshot_retry(cx);
-                    }
+                    self.arm_order_snapshot_retry(cx);
+                } else if !held.is_empty() {
+                    held.iter()
+                        .for_each(|symbol| cx.hold_order_coverage_on(symbol));
+                    self.arm_unreadable_backstop(cx);
                 }
                 self.account.snapshot = true;
                 self.orders_reconcile(cx);
@@ -1975,6 +2174,8 @@ impl PhemexPerpetuals {
                 // The orders that held the list stale have ended: a new snapshot now covers it.
                 self.account.unreadable_hold = false;
                 self.arm_order_snapshot_retry(cx);
+            } else if self.account.unreadable_hold {
+                cx.release_readable_symbols();
             }
             let owed: Vec<_> = self
                 .account
@@ -2028,7 +2229,9 @@ impl PhemexPerpetuals {
                     cx.store.set_positions(keep);
                 }
                 self.account.slices[currency].revision += 1;
-                self.account.slices[currency].balance.upnl = currency_upnl(cx, currency);
+                if let Some(balance) = &mut self.account.slices[currency].balance {
+                    balance.upnl = currency_upnl(cx, currency);
+                }
             }
             self.account_publish_balance(cx);
         }
@@ -2046,12 +2249,14 @@ impl PhemexPerpetuals {
                 }
                 self.account.slices[currency].last_timestamp = message.timestamp;
                 let upnl = currency_upnl(cx, currency);
-                self.account.slices[currency].balance = Balance {
+                self.account.slices[currency].no_wallet = false;
+                self.account.slices[currency].misses = 0;
+                self.account.slices[currency].balance = Some(Balance {
                     used: row.used,
                     free: row.total - row.used,
                     total: row.total - upnl,
                     upnl,
-                };
+                });
                 self.account.slices[currency].revision += 1;
             }
             self.account_publish_balance(cx);
@@ -2429,7 +2634,7 @@ impl PhemexPerpetuals {
                 foreign = true;
                 continue;
             }
-            if row.terminal() || row.replaced_out() {
+            if row.terminal() || row.replaced_out() || row.replace_refused() {
                 continue;
             }
             listed.insert(row.order_id.to_string());
@@ -2510,6 +2715,7 @@ impl PhemexPerpetuals {
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
             self.apply_amend_census(cx, &read, &amended_prices);
+            self.wake_moved_stops(cx, Some((&read, &amended_prices)));
         } else {
             self.amend_census_outran(cx, &read);
         }
@@ -2529,6 +2735,7 @@ impl PhemexPerpetuals {
             entry.abandoned = true;
             let owed = std::mem::take(&mut entry.amended);
             Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
+            self.wake_moved_stops(cx, None);
             cx.notice(Level::Error, code::CHILD_LEG_FAILED,
                 format!(
                     "Phemex {symbol} open orders include rows this engine cannot read; \
@@ -2777,6 +2984,27 @@ impl PhemexPerpetuals {
             Self::amend_unconfirmed(cx, &symbol, std::iter::once(id));
         }
         true
+    }
+    /// Whether a moved stop's command still waits: its row shows neither the new trigger
+    /// nor an end, and no open-order read asked for after the answer has listed it.
+    pub(crate) fn stop_move_unproven(
+        &self,
+        cx: &Cx<'_, Pending>,
+        id: &str,
+        read: Option<AmendRead<'_>>,
+    ) -> bool {
+        let answered = read.is_some_and(|(read, listed)| {
+            listed.contains_key(id)
+                && (self.account.amend_census.get(&read.symbol))
+                    .is_none_or(|burst| burst.census.is_none())
+                && (self.account.reconcile.get(&read.symbol)).is_none_or(|entry| {
+                    !(entry.amended.iter())
+                        .any(|(owed, generation)| owed == id && *generation > read.generation)
+                })
+        });
+        !answered
+            && !Self::amend_ended(cx, id)
+            && (cx.store.order(id)).is_some_and(|order| self.amend_price_unproven(order))
     }
     fn amend_owed(&self, id: &str) -> bool {
         self.account
@@ -3191,6 +3419,7 @@ impl PhemexPerpetuals {
             return true;
         }
         if self.amend_census_due(cx, timer) || self.amend_deadline(cx, timer) {
+            self.wake_moved_stops(cx, None);
             return true;
         }
         if self.account.refresh == Some(timer) {
@@ -3216,6 +3445,11 @@ impl PhemexPerpetuals {
             for key in 0..CURRENCIES.len() as u8 {
                 let read = self.account.cycle as u32;
                 self.account.fresh_positions.failed(cx, key, read, &lost);
+            }
+            for currency in 0..CURRENCIES.len() {
+                if self.account.pending & (1 << currency) != 0 {
+                    self.account_missed(cx, currency);
+                }
             }
             self.account.cycle += 1;
             self.account.pending = 0;
@@ -3265,6 +3499,13 @@ impl State {
         }
         cx.store.set_hedged(self.any_hedged());
     }
+}
+fn holds_position(cx: &Cx<'_, Pending>, currency: usize) -> bool {
+    cx.store.positions().iter().any(|p| {
+        cx.store
+            .market(&p.symbol)
+            .is_some_and(|m| m.quote == CURRENCIES[currency])
+    })
 }
 fn currency_upnl(cx: &Cx<'_, Pending>, currency: usize) -> f64 {
     let upnl: f64 = cx
@@ -3354,6 +3595,8 @@ fn select_replacement_rows(
     now: f64,
 ) -> ReplacementRows {
     let mut selection = ReplacementRows::default();
+    // A refused replace changed nothing, so no successor row follows it.
+    (selection.skipped).extend((0..rows.len()).filter(|&index| rows[index].replace_refused()));
     for (index, row) in rows
         .iter()
         .enumerate()
@@ -3376,7 +3619,7 @@ fn select_replacement_rows(
     }
     let mut groups = HashMap::<&str, Vec<usize>>::new();
     for (index, row) in rows.iter().enumerate() {
-        if replacements.contains_key(row.order_id.as_ref()) {
+        if !row.replace_refused() && replacements.contains_key(row.order_id.as_ref()) {
             groups.entry(row.order_id.as_ref()).or_default().push(index);
         }
     }

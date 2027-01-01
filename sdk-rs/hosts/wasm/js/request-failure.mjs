@@ -13,6 +13,8 @@ export function transportFailureMessage(error) {
     if (name === undefined && error instanceof TypeError) name = 'TypeError';
     if (name === undefined && typeof DOMException === 'function' && error instanceof DOMException)
       name = Object.getOwnPropertyDescriptor(DOMException.prototype, 'name').get.call(error);
+    // The SDK engine transport's deadline aborts a sent request with `HttpPreparationError('timedOut')`.
+    if (name === undefined && own('code') === 'HTTP_PREPARATION_TIMED_OUT') name = 'TimeoutError';
     switch (name) {
       case 'TradeTunnelTimeoutError': case 'TradeTunnelReadinessError': case 'TimeoutError': cause = 'timeout'; break;
       case 'TradeTunnelCanceledError': case 'AbortError': cause = 'aborted'; break;
@@ -34,6 +36,12 @@ export function transportFailureMessage(error) {
     }
   } catch { /* Hostile descriptors and foreign errors disclose no caller text. */ }
   return `HTTP transport request failed (cause: ${cause})`;
+}
+
+/** Only the SDK transport's own mark, set on the proxy edge's exact refusal: nothing was forwarded. */
+export function proxyRefusedBeforeForwarding(error) {
+  try { return Object.getOwnPropertyDescriptor(error, 'code')?.value === 'PROXY_AUTHORIZATION_REFUSED'; }
+  catch { return false; }
 }
 
 

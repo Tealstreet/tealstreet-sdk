@@ -31,6 +31,8 @@ their stored asset; only an algo's rowless reference supplies its named asset.
 The venue's unknown-order response is Rejected only before any batch effect.
 Cancels split at 200 IDs per write; if an earlier write succeeded, a later
 rejection clears the command outcome to None, so the whole batch is not Rejected.
+A cancel by symbol names every row but those its own cancels already ended (`Trading::cancelled`), since
+a late row may still list them.
 
 ## Public topic receipts
 

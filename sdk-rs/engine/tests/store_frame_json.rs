@@ -1,12 +1,15 @@
 //! The app-side decoder (hosts/scxf-native) reads what store_frame_wire writes, and
 //! its section range is the encoder's.
 use safe_cex_engine::store_frame_wire::{Section, append, empty, encode};
-use safe_cex_scxf_native::{FIRST_KIND, LAST_KIND, Session, Status};
+use safe_cex_scxf_native::{ACTIVE_GRIDS, FIRST_KIND, LAST_KIND, Session, Status, kinds};
 
 #[test]
 fn the_decoder_covers_every_encoded_section() {
     assert_eq!(FIRST_KIND, Section::SocketHealth as u16);
     assert_eq!(LAST_KIND, Section::ManagedOrders as u16);
+    assert_eq!(ACTIVE_GRIDS, Section::ActiveGrids as u16);
+    let native = (0..=u16::from(u8::MAX)).filter(|kind| Section::is_native(*kind));
+    assert!(native.eq(kinds()));
 }
 
 #[test]

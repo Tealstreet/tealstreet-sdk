@@ -48,6 +48,10 @@ pub enum Pending {
     Signing(Box<Pending>, Context),
     Account(account::Request),
     Trade(trading::Request),
+    GoneOrder {
+        token: u64,
+        id: String,
+    },
     History(Box<history::Request>),
     PublicTrades(Box<public_trades::Request>, Context),
     Markets {
@@ -143,6 +147,8 @@ pub struct Kraken {
     ticker_symbols: Vec<String>,
     ticker_revision: u64,
     ticker_sources: HashMap<String, u64>,
+    /// Symbols whose `last` is a trade print: the REST read fills a missing one with the mark.
+    traded_last: HashSet<String>,
     ticker_received: HashMap<String, f64>,
     ticker_in_flight: bool,
     markets_in_flight: bool,
@@ -184,6 +190,7 @@ impl Kraken {
             ticker_symbols: vec![],
             ticker_revision: 0,
             ticker_sources: HashMap::new(),
+            traded_last: HashSet::new(),
             ticker_received: HashMap::new(),
             ticker_in_flight: false,
             markets_in_flight: false,
@@ -322,11 +329,6 @@ impl Kraken {
                 return;
             }
         }
-        let scale = cx
-            .store
-            .market(symbol)
-            .and_then(|m| m.contract_size)
-            .unwrap_or(1.0);
         if snapshot {
             if state.sequence.is_some_and(|seq| row.seq <= seq) {
                 return;
@@ -344,7 +346,7 @@ impl Kraken {
             state.book.clear();
             for (side, levels) in [(BookSide::Bids, bids), (BookSide::Asks, asks)] {
                 for level in levels {
-                    state.book.apply(side, level.price, level.qty * scale);
+                    state.book.apply(side, level.price, level.qty);
                 }
             }
         } else {
@@ -356,7 +358,7 @@ impl Kraken {
             if row.price <= 0.0 || row.qty < 0.0 {
                 return;
             }
-            state.book.apply(side, row.price, row.qty * scale);
+            state.book.apply(side, row.price, row.qty);
         }
         state.sequence = Some(row.seq);
         state.last_received = cx.now;
@@ -658,6 +660,15 @@ impl Venue for Kraken {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// Every edit is one `editorder`.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        _order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        true
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.reconcile_orders(cx);
     }
@@ -676,7 +687,6 @@ impl Venue for Kraken {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Signing(pending, _) => self.http_write_command(pending),
@@ -730,6 +740,9 @@ impl Venue for Kraken {
         }
     }
 
+    fn last_is_trade(&self, _: &safe_cex_engine::Store, symbol: &str) -> bool {
+        self.traded_last.contains(symbol)
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -896,6 +909,11 @@ impl Venue for Kraken {
                 self.ticker_revision += 1;
                 self.ticker_sources
                     .insert(msg.product_id.to_string(), self.ticker_revision);
+                if row.last.is_some_and(|last| last > 0.)
+                    && !self.traded_last.contains(msg.product_id.as_ref())
+                {
+                    self.traded_last.insert(msg.product_id.to_string());
+                }
                 cx.store.update_ticker(&msg.product_id, |t| {
                     if let Some(v) = row.bid {
                         t.bid = v
@@ -952,6 +970,7 @@ impl Venue for Kraken {
         self.public.socket = None;
         self.public.open = false;
         self.ticker_received.clear();
+        self.traded_last.clear();
         self.invalidate_books(cx);
     }
     fn on_item(&mut self, cx: &mut Cx<'_, Pending>, pending: &mut Pending, item: &str) {
@@ -974,7 +993,7 @@ impl Venue for Kraken {
             Pending::Account(r) => self.account_item(cx, r, item),
             Pending::History(r) => self.history_item(cx, r, item),
             Pending::PublicTrades(r, child) => self.public_trades_item(cx, r, child, item),
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder { .. } => {}
             Pending::Markets { rows, .. } => match serde_json::from_str::<Instrument<'_>>(item) {
                 Ok(m) => {
                     if !m.symbol.starts_with("PF_") || m.tradeable == Some(false) {
@@ -1119,6 +1138,14 @@ impl Venue for Kraken {
                 self.trading_http(cx, r, response);
                 return;
             }
+            Pending::GoneOrder { token, id } => {
+                let end = (200..300)
+                    .contains(&response.status)
+                    .then(|| trading::order_end(response.body, &id))
+                    .flatten();
+                cx.gone_order_read(token, end);
+                return;
+            }
             Pending::History(r) => {
                 self.history_http(cx, *r, response);
                 return;
@@ -1220,13 +1247,25 @@ impl Venue for Kraken {
                     return;
                 }
                 self.discovery.succeeded(cx, &true);
+                // A filled-in last equals its mark exactly; read before live fields replace either.
+                let printed: HashSet<String> = rows
+                    .iter()
+                    .filter(|row| row.last.to_bits() != row.mark.to_bits())
+                    .map(|row| row.symbol.clone())
+                    .collect();
                 self.live_tickers.finish(cx.store, &mut rows);
                 if !cx.store.loaded().tickers {
+                    self.traded_last.extend(printed);
                     cx.store.set_tickers(rows);
                 } else {
                     for row in rows {
                         if self.ticker_sources.get(&row.symbol).copied().unwrap_or(0) <= revision {
                             let symbol = row.symbol.clone();
+                            if printed.contains(&symbol) {
+                                self.traded_last.insert(symbol.clone());
+                            } else {
+                                self.traded_last.remove(&symbol);
+                            }
                             cx.store.update_ticker(&symbol, |t| *t = row);
                         }
                     }
@@ -1491,6 +1530,22 @@ impl Venue for Kraken {
             }
         }
     }
+    /// Futures only: spot's own cancel answers never say an order was already gone.
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        let token = read.token;
+        let form = sign::form(&[("orderIds", read.id.clone())]);
+        let pending = Pending::GoneOrder { token, id: read.id };
+        if self
+            .signed_request(cx, Method::Post, trading::ORDER_STATUS, form, pending)
+            .is_err()
+        {
+            cx.gone_order_read(token, None);
+        }
+    }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
             Pending::Signing(pending, context) => {
@@ -1499,6 +1554,7 @@ impl Venue for Kraken {
             }
             Pending::Account(r) => self.account_failed(cx, r, error),
             Pending::Trade(r) => self.trading_failed(cx, r, error),
+            Pending::GoneOrder { token, .. } => cx.gone_order_read(token, None),
             Pending::History(r) => self.history_failed(cx, *r, error),
             Pending::PublicTrades(r, child) => {
                 if r.delivery(cx, &child) {

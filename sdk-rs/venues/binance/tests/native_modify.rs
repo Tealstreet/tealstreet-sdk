@@ -118,7 +118,7 @@ fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, side: &str, algo:
         let socket = h.socket("/private/ws").unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }
@@ -413,12 +413,12 @@ fn answer_on(
         symbol(variant)
     )
 }
-/// Answer the open-orders refresh startup schedules, so a later one is the amend's own.
+/// Gives the store the order as a list read shows it, so a later read is the amend's own.
 fn settle_startup_refresh(h: &mut Harness, variant: Variant) {
     settle_startup_refresh_on(h, variant, "BUY");
 }
 fn settle_startup_refresh_on(h: &mut Harness, variant: Variant, side: &str) {
-    h.advance(10_001.0);
+    h.order_read_due();
     let root = if variant == Variant::CoinM {
         "/dapi/v1"
     } else {
@@ -986,13 +986,15 @@ fn a_size_at_or_below_the_filled_amount_is_refused_before_sending() {
                 Some(Outcome::NotSent),
                 "{variant:?} {amount}"
             );
-            assert_eq!(
-                error.message,
+            let of = symbol(variant);
+            let expected = if amount == 0.0 {
+                format!("Order size 0 for {of} is not a valid size.")
+            } else {
                 format!(
-                    "Your {} order was not changed: its size must exceed the 2 already filled",
-                    symbol(variant)
+                    "Your {of} order was not changed: its size must exceed the 2 already filled"
                 )
-            );
+            };
+            assert_eq!(error.message, expected);
             assert_eq!(row(&h).status, OrderStatus::Open);
         }
     }
@@ -1653,7 +1655,7 @@ fn ready_hedged_close() -> Harness {
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
     let socket = h.socket("/private/ws").unwrap();
     h.event(Event::WsOpened { socket });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h.requests.clear();
     h
 }

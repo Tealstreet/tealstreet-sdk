@@ -6,9 +6,9 @@ use std::collections::VecDeque;
 
 use crate::Cx;
 use crate::engine::CoreCx;
-use crate::error::VenueError;
+use crate::error::{ErrorCause, VenueError};
 use crate::log::{Level, LogEvent, Value, code};
-use crate::model::{Order, OrderIdentityReceipt, OrderSide, OrderType};
+use crate::model::{Order, OrderIdentityReceipt, OrderSide};
 use crate::{Command, CommandId};
 
 /// The field that marks an `order.rejected` event as an exchange cancel; its value is
@@ -32,11 +32,22 @@ pub enum CancelReason {
     Delisted,
     Liquidated,
     VaultWithdrawal,
+    /// A closing order the venue dropped whole because the position was smaller.
+    LargerThanPosition,
     /// Any other reason: apps show the venue's own text.
     Other,
 }
 
 impl CancelReason {
+    /// The reason a venue's classified error already proves.
+    pub fn of(error: &VenueError) -> Self {
+        match error.cause_code {
+            Some(ErrorCause::PostOnlyWouldTake) => Self::PostOnly,
+            Some(ErrorCause::ReduceOnlyNoPosition) => Self::ReduceOnly,
+            _ => Self::Other,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PostOnly => "postOnly",
@@ -48,6 +59,7 @@ impl CancelReason {
             Self::Delisted => "delisted",
             Self::Liquidated => "liquidated",
             Self::VaultWithdrawal => "vaultWithdrawal",
+            Self::LargerThanPosition => "largerThanPosition",
             Self::Other => "other",
         }
     }
@@ -85,6 +97,15 @@ impl<P> Cx<'_, P> {
     pub fn exchange_cancelled(&mut self, order: &Order, reason: CancelReason, error: &VenueError) {
         self.core().exchange_cancelled(order, reason, error)
     }
+
+    /// [`Self::exchange_cancelled`] for a row that may not map to an order (an unknown market):
+    /// then only the error is told, as a plain `order.rejected`.
+    pub fn exchange_cancelled_row(&mut self, order: Option<&Order>, error: &VenueError) {
+        match order {
+            Some(order) => self.exchange_cancelled(order, CancelReason::of(error), error),
+            None => self.notice_error(Level::Error, code::ORDER_REJECTED, error),
+        }
+    }
 }
 
 impl CoreCx<'_> {
@@ -104,17 +125,7 @@ impl CoreCx<'_> {
                     OrderSide::Sell => "sell",
                 }),
             ),
-            (
-                "orderType",
-                Value::StaticStr(match order.kind {
-                    OrderType::Market => "market",
-                    OrderType::Limit => "limit",
-                    OrderType::Conditional => "conditional",
-                    OrderType::StopLoss => "stop_market",
-                    OrderType::TakeProfit => "take_profit_market",
-                    OrderType::TrailingStopLoss => "trailing_stop_market",
-                }),
-            ),
+            ("orderType", Value::StaticStr(order.kind.as_str())),
         ];
         if let Some(id) = &order.client_order_id {
             fields.push(("clientOrderId", id.as_str().into()));
@@ -130,7 +141,15 @@ impl CoreCx<'_> {
                 },
             ),
             ("amount", order.amount),
-            ("filled", order.filled),
+            // Only when some of it filled: a host waiting on a placement takes its presence for a fill.
+            (
+                "filled",
+                if order.filled > 0. {
+                    order.filled
+                } else {
+                    f64::NAN
+                },
+            ),
             // In the unit of the two above; a venue row's own `remaining` can be in another.
             ("remaining", (order.amount - order.filled).max(0.)),
         ] {
@@ -224,6 +243,18 @@ impl ManagedOrders {
 /// The ids in a placement or amend completion's result: a JSON array of strings, one string, or
 /// Hyperliquid's replacement (`orderIds`, `clientOrderId`). Any other shape names none.
 pub fn result_ids(result: &str) -> Vec<String> {
+    let (mut ids, client) = named_in(result);
+    ids.extend(client);
+    ids
+}
+
+/// `result_ids` without the caller's own ID: what the venue calls the orders now.
+#[cfg(feature = "cancel-split")]
+pub(crate) fn venue_ids(result: &str) -> Vec<String> {
+    named_in(result).0
+}
+
+fn named_in(result: &str) -> (Vec<String>, Option<String>) {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Replacement {
@@ -232,12 +263,10 @@ pub fn result_ids(result: &str) -> Vec<String> {
     }
     serde_json::from_str::<Vec<String>>(result)
         .or_else(|_| serde_json::from_str::<String>(result).map(|id| vec![id]))
+        .map(|ids| (ids, None))
         .or_else(|_| {
-            serde_json::from_str::<Replacement>(result).map(|replacement| {
-                let mut ids = replacement.order_ids;
-                ids.push(replacement.client_order_id);
-                ids
-            })
+            serde_json::from_str::<Replacement>(result)
+                .map(|own| (own.order_ids, Some(own.client_order_id)))
         })
         .unwrap_or_default()
 }

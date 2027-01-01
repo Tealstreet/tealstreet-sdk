@@ -445,6 +445,7 @@ describe('Rust worker engine ownership', () => {
     const oldFrameCallback = original.onFrame!;
     worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
     worker.handlePayload({ op: 'ui:state', data: { tickerInterest: ['BTCUSDT'] } });
+    worker.handlePayload({ op: 'ui:state', data: { tickerReceipts: ['BTCUSDT'] } });
     worker.handlePayload({
       op: 'ui:state',
       data: { optionInterest: { viewId: 'chain-a', symbols: ['BTC-25DEC26-100000-C-USDT'] } },
@@ -499,6 +500,7 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store.balance.total).toBe(10);
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
     expect((worker.exchange as RustEngineExchange).getTickerInterest()).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect((worker.exchange as RustEngineExchange).getTickerReceipts()).toEqual(['BTCUSDT']);
     expect(
       (worker.exchange as RustEngineExchange).getOptionInterest(),
       'every open chain view survives, not only the latest, and a closed one stays closed',
@@ -533,6 +535,30 @@ describe('Rust worker engine ownership', () => {
     expect(
       messages.some((m) => m.op === 'warning' && m.data[0].includes('Trading couldn’t reconnect. Reload the account.')),
     ).toBe(true);
+  });
+
+  it('gives a running engine the rate once it is read, and its replacement the same one (TEAL-758)', async () => {
+    const built: unknown[] = [];
+    setWasmEngineLoader(async () => ({
+      WasmEngine: class extends ControlledEngine {
+        constructor(venue: string, config: string) {
+          super(venue);
+          built.push(JSON.parse(config).builderFeeBps);
+        }
+      },
+    }));
+    const { worker } = createWorker({}, 'same-name', undefined, 'lighter');
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: null } });
+    expect(await start(worker)).toBe(true);
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: 1 } });
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: 1 } });
+    worker.handlePayload({ op: 'ui:state', data: { builderFeeBps: null } });
+    expect(sources[0].commands.filter((command) => command.op === 'setBuilderFee')).toEqual([
+      expect.objectContaining({ op: 'setBuilderFee', bps: 1 }),
+    ]);
+    await panic(sources[0]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(built).toEqual([null, 1]);
   });
 
   it.each(['dispose', 'deactivate'] as const)('%s cancels a queued recovery', async (op) => {

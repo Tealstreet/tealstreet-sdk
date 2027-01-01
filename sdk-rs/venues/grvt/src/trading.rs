@@ -87,7 +87,6 @@ impl Request {
             .as_ref()
             .is_some_and(|edit| edit.restoring)
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn command(&self) -> CommandId {
         self.plan.command
     }

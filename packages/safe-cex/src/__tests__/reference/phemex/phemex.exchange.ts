@@ -9,7 +9,6 @@ import capitalize from 'lodash/capitalize';
 import chunk from 'lodash/chunk';
 import groupBy from 'lodash/groupBy';
 import sumBy from 'lodash/sumBy';
-import times from 'lodash/times';
 import uniqBy from 'lodash/uniqBy';
 import { mapSeries } from 'p-iteration';
 
@@ -60,6 +59,8 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { LadderPace } from '../ladderPace';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1316,24 +1317,16 @@ export class PhemexExchange extends BaseExchange {
     if (orders.some((order) => refusesReduceOnlyLegs(this, order))) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     if (orders.some(phemexDropsStopEntryLegs)) this.rejectPreflight(stopEntryLegsRefusal('Phemex'));
     this.assertCallerClientOrderIds(orders);
-    const orderIds = await mapSeries(orders, async (order) => {
-      if (orders.length > 1) await this.waitForLegTurn();
-      return await this.placeOrder(order);
-    });
+    const orderIds = await mapSeries(orders, (order) => this.placeLots(order, orders.length));
     return orderIds.flat();
   };
 
-  // TEAL-1219: as the Rust engine, 60 legs go at once and later ones 200 ms apart, so a long
-  // ladder stays inside Phemex's 500 contract requests a minute.
-  private legsPacedTo = 0;
-  private waitForLegTurn = async () => {
-    const now = Date.now();
-    this.legsPacedTo = Math.max(now, this.legsPacedTo) + 200;
-    const wait = this.legsPacedTo - 61 * 200 - now;
-    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  };
+  /** 500 contract requests a minute, as the Rust venue's `order_limit`. */
+  private ladderPace = LadderPace.per(500, 60_000);
 
-  placeOrder = async (opts: PlaceOrderOpts) => {
+  placeOrder = (opts: PlaceOrderOpts) => this.placeLots(opts, 1);
+
+  private placeLots = async (opts: PlaceOrderOpts, orders: number) => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
@@ -1342,7 +1335,8 @@ export class PhemexExchange extends BaseExchange {
     const orderIds = [];
     const openOrders: Order[] = [];
     let errMsg = '';
-    for (const payload of payloads) {
+    for (const [sent, payload] of payloads.entries()) {
+      await this.ladderPace.turn(orders, sent);
       const { data } = await this.unlimitedXHR.put(ENDPOINTS.ORDER, undefined, {
         params: payload,
       });
@@ -1428,7 +1422,7 @@ export class PhemexExchange extends BaseExchange {
     const pPrice = market.precision.price;
 
     const pAmount = market.precision.amount;
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
 
     // We use price only for limit orders
     // Market order should not define price
@@ -1481,12 +1475,9 @@ export class PhemexExchange extends BaseExchange {
       }),
     });
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
+    const { lots, rest } = splitLots(amount, maxSize, market.limits.amount.min, pAmount);
 
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const payloads: Array<Record<string, any>> = times(lots, () => ({
+    const payloads: Array<Record<string, any>> = lots.map((lotSize) => ({
       ...req,
       orderQtyRq: lotSize ? `${lotSize}` : undefined,
     }));

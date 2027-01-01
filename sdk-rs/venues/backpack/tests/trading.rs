@@ -906,7 +906,7 @@ fn rest_and_stream_post_only_orders_remain_post_only_when_amended() {
 }
 
 #[test]
-fn concurrent_cancel_is_rejected_until_the_first_command_completes() {
+fn a_concurrent_cancel_shares_the_answer_of_the_first() {
     for status in [200, 503] {
         let (mut e, _) = ready_orders(&format!("[{ORDER}]"));
         e.drain_actions().for_each(drop);
@@ -928,10 +928,23 @@ fn concurrent_cancel_is_rejected_until_the_first_command_completes() {
         let out: Vec<_> = e.drain_actions().collect();
         assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
         assert!(
-            out.iter()
+            !out.iter()
                 .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
         );
         reply(&mut e, &one, status, "{}");
+        let out: Vec<_> = e.drain_actions().collect();
+        for own in [1, 2] {
+            assert!(
+                out.iter().any(|a| match a {
+                    Action::Notice(Notice::CommandDone { command, .. }) =>
+                        *command == own && status == 200,
+                    Action::Notice(Notice::CommandFailed { command, .. }) =>
+                        *command == own && status != 200,
+                    _ => false,
+                }),
+                "{own}, {status}"
+            );
+        }
         assert_eq!(
             e.store().order("123").unwrap().status,
             if status == 200 {
@@ -2396,4 +2409,33 @@ fn lost_guarded_replacement_emits_once() {
             .count(),
         1
     );
+}
+
+/// TEAL-1219: 1,000 orders a minute fit without spacing them.
+#[test]
+fn a_long_scaled_order_is_placed_whole() {
+    for legs in [100, 255, 340] {
+        let (mut e, _) = ready();
+        let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+            r#"{"symbol":"SOL_USDC_PERP","type":"limit","side":"buy","amount":1,"price":140}"#,
+        )
+        .unwrap();
+        let ladder =
+            safe_cex_engine::test_support::ladder(&mut e, 2_000., vec![order; legs], |r, n| {
+                (r.method == Method::Post && r.url.ends_with("/api/v1/order"))
+                    .then(|| format!(r#"{{"id":"{}"}}"#, n + 1))
+            });
+        if legs > safe_cex_engine::MAX_PLANNED_ORDERS {
+            let refused = ladder.result.unwrap_err();
+            assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
+            assert_eq!(
+                refused.message,
+                "Up to 255 Backpack orders can go at once and this needs 340. Use fewer orders."
+            );
+            assert!(ladder.sent.is_empty());
+            continue;
+        }
+        assert_eq!(ladder.placed(), legs);
+        assert_eq!(ladder.sent.len(), legs);
+    }
 }

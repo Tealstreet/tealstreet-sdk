@@ -213,6 +213,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: 'second leg response lost',
+          failure,
           partialOrderIds: ['accepted-1'],
           outcome: 'unknown',
         },
@@ -256,6 +257,7 @@ describe('createCoreAdapter', () => {
           summary: 'placeOrders 2x BTCUSDT',
           ok: false,
           error: failure.message,
+          failure,
         },
       ]);
     });
@@ -274,6 +276,7 @@ describe('createCoreAdapter', () => {
         actualClientOrderIds: ['wire-1'],
         failedOrderIndex: 1,
         orderIdentities: [{ symbol: 'BTCUSDT', kind: 'clientOrderId', identity: 'wire-1' }],
+        sentSizes: [{ index: 0, symbol: 'BTCUSDT', unit: 'base', entered: 1.24, sent: 1.2 }],
       };
       const failure = Object.freeze(
         Object.assign(new Error('native message'), fields, { privateContext: 'not public' }),
@@ -327,6 +330,7 @@ describe('createCoreAdapter', () => {
         expect(partial.partialOrderCount).toBe(2);
         expect(partial.totalOrderCount).toBe(3);
         expect(writes[0]).toMatchObject({ ok: false, partialOrderCount: 2, totalOrderCount: 3 });
+        expect(writes[0].failure).toBe(failure);
         expect(Object.isFrozen(partial.partialOrderIds)).toBe(true);
         ids.push('not-part-of-this-failure');
         expect(partial.partialOrderIds).toEqual(['accepted-1', 'accepted-2']);
@@ -564,10 +568,8 @@ describe('createCoreAdapter', () => {
     ).rejects.toThrow(/below the venue lot step/);
   });
 
-  it('rounds size DOWN on hyperliquid SPOT and to nearest on its perps', async () => {
-    // Rounding a spot buy up can exceed the balance held; the perps on the same
-    // connection must keep rounding to nearest. Venue AND market, never either
-    // alone.
+  it('rounds an opening size DOWN on hyperliquid spot and perps alike', async () => {
+    // TEAL-1400: no opening order goes out larger than entered.
     const spot = fakeHost({ exchangeName: 'hyperliquid', findMarket: () => market({ isSpot: true }) });
     await createCoreAdapter(spot.host).placeOrder(
       { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Limit, amount: 1.29, price: 60_000 } as never,
@@ -580,7 +582,7 @@ describe('createCoreAdapter', () => {
       { symbol: 'BTCUSDT', side: 'buy', type: OrderType.Limit, amount: 1.29, price: 60_000 } as never,
       'main',
     );
-    expect(perp.placeOrder.mock.calls[0][0].amount).toBe(1.3);
+    expect(perp.placeOrder.mock.calls[0][0].amount).toBe(1.2);
   });
 
   it('rounds every price field, not only the order price', async () => {
@@ -691,11 +693,28 @@ describe('createCoreAdapter', () => {
       getStore: () => ({ orders: [order()], markets: [market()] }) as never,
     });
 
-    await createCoreAdapter(host).updateOrder('o1', { update: { price: 60_000.27 } } as never, 'main');
+    const result = await createCoreAdapter(host).updateOrder('o1', { update: { price: 60_000.27 } } as never, 'main');
 
+    expect(result).toEqual({});
     const sent = updateOrder.mock.calls[0][0] as { update: Record<string, unknown> };
     expect(sent.update).toEqual({ price: 60_000.5 });
     expect('amount' in sent.update).toBe(false);
+  });
+
+  // TEAL-1400: an edit may not make an opening order larger than entered; a close or a stop keeps the nearest step.
+  it.each([
+    ['opening limit', {}, 1.2],
+    ['reduce-only limit', { reduceOnly: true }, 1.3],
+    ['stop-loss', { type: OrderType.StopLoss }, 1.3],
+  ])('rounds the new size of an amended %s', async (_, over, sent) => {
+    const updateOrder = vi.fn(async () => undefined);
+    const { host } = fakeHost({
+      getExchange: fixedExchange({ name: 'binance', updateOrder } as never),
+      getStore: () => ({ orders: [order({ reduceOnly: false, ...over })], markets: [market()] }) as never,
+    });
+    const result = await createCoreAdapter(host).updateOrder('o1', { update: { amount: 1.29 } } as never, 'main');
+    expect(updateOrder.mock.calls[0]).toMatchObject([{ update: { amount: sent } }]);
+    expect(result).toEqual({ sentSize: sent });
   });
 
   it('hands a rounded amend to the host lifetime boundary without a raw write', async () => {
@@ -736,7 +755,8 @@ describe('createCoreAdapter', () => {
       async (type, amount) => {
         for (const hosted of [false, true]) {
           const { done, sent } = await resize(type, amount, hosted);
-          await expect(done).rejects.toThrow(`order size ${amount} rounds to `);
+          const why = Number.isFinite(amount) && amount > 0 ? 'below the venue lot step' : 'is not a valid size';
+          await expect(done).rejects.toThrow(why);
           expect(sent).not.toHaveBeenCalled();
         }
       },
@@ -1031,6 +1051,41 @@ describe('position close hook and id-targeted close', () => {
     finish!(['accepted']);
     await expect(result).resolves.toEqual({ orderIds: ['accepted'] });
     expect(f.writes.at(-1)).toMatchObject({ ok: true, orderIds: ['accepted'] });
+  });
+
+  it.each([
+    ['notSent', 'rejected'],
+    ['rejected', 'rejected'],
+    ['unknown', 'unknown'],
+  ])('a later leg that failed as %s never denies the close already sent', async (own, outcome) => {
+    const f = fakeHost({ getStore: book as never });
+    const failure = Object.assign(new Error('no'), { venueCode: '110', outcome: own });
+    f.placeOrder.mockResolvedValueOnce(['accepted']).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toMatchObject({
+      message: 'no (Orders already sent: accepted)',
+      partialOrderIds: ['accepted'],
+      partialOrderCount: 1,
+      venueCode: '110',
+      outcome,
+    });
+    expect(error).toBe(failure);
+  });
+
+  it("keeps a host's own error type and words when the close already sent returned no id", async () => {
+    class HostBindingError extends Error {
+      readonly outcome = 'notSent';
+    }
+    const f = fakeHost({ getStore: book as never });
+    const failure = new HostBindingError('account changed');
+    f.placeOrder.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+    const error = await createCoreAdapter(f.host)
+      .closePosition({ symbol: 'BTCUSDT' }, 'main')
+      .catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(HostBindingError);
+    expect(error).toMatchObject({ message: 'account changed', outcome: 'rejected', partialOrderCount: 1 });
   });
 
   it('propagates an unknown send outcome once, retaining earlier ids in the audit', async () => {

@@ -243,7 +243,7 @@ parity! {
     auto_stop_openings_match: "autoStopOpening";
     auto_stop_opening_floors_match: "autoStopOpeningFloor";
     amends_match: "decideEntryStopAmend", "decideOpeningAmend";
-    stop_edits_match: "decideStopEdit", "decideStopCloser", "decideStopSmaller";
+    stop_edits_match: "decideStopEdit", "decideStopCloser", "decideStopLimitCross", "decideStopSmaller";
     partials_beside_a_full_stop_match: "partialBesideFull";
     reservations_match: "reservationSequence", "withReservations", "reserveRestingEntries", "restingSendId";
     cli_gates_match: "gateCliAlgoStart", "gateCliOrder";

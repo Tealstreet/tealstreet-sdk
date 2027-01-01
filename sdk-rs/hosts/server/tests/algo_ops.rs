@@ -429,6 +429,7 @@ impl Algos {
                 data: data.to_string(),
                 origin: "socket:1".into(),
                 twap_owner: self.owner.snapshot(),
+                signing: None,
                 action: None,
             })
             .unwrap();

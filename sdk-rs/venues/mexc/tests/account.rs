@@ -27,6 +27,7 @@ fn completeness_rejected_first_position_never_proves_flat() {
     assert!(e.store().loaded().positions);
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
+    assert_eq!(e.store().positions_complete_except().join(","), "");
 }
 
 #[test]
@@ -812,6 +813,7 @@ fn owned_position_on_filtered_market_is_skipped_and_the_snapshot_commits() {
     let positions = e.store().positions();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, "BTCUSDT");
+    assert_eq!(e.store().positions_complete_except().join(","), "HIDE_USDT");
     assert!(e.store().order("739113577038255617").is_some());
     assert!(e.drain_actions().any(|action| matches!(action,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { message, .. })) if message.contains("uncatalogued market HIDEUSDT"))));
@@ -1677,6 +1679,18 @@ impl ReporterHarness {
     }
 }
 
+/// The CLI confirms a fill's size by this date: nothing else can on MEXC (TEAL-1450). It is one poll old,
+/// as the balance and orders of the poll before landed after its positions.
+#[test]
+fn every_positions_poll_moves_the_date_on_to_the_poll_before() {
+    let mut h = ReporterHarness::new();
+    for _ in 0..3 {
+        let before = h.now;
+        h.cycle(REPORTER_ASSET, POSITION);
+        assert_eq!(h.engine.store().positions_requested_at(), Some(before));
+    }
+}
+
 #[test]
 fn reporter_clean_coin_namespace_does_not_rearm_position_or_anonymous_keys() {
     let mut h = ReporterHarness::new();
@@ -2142,6 +2156,48 @@ fn startup_key_refusal_notice_carries_the_venue_code_and_kind() {
     }
 }
 
+#[test]
+fn an_order_mexc_cancels_with_an_error_code_is_told_once_with_its_order() {
+    for (code, reason, why) in [
+        (2, "margin", " (not enough balance)"),
+        (3, "reduceOnly", " (there is no position to reduce)"),
+        (4, "largerThanPosition", " (it is larger than the position)"),
+        (7, "other", " (it is over the risk limit)"),
+        (99, "other", ""),
+    ] {
+        let (mut e, socket, _, _) = private_started();
+        let row = ORDER
+            .replace("\"state\":2", &format!("\"state\":4,\"errorCode\":{code}"))
+            .replace("\"dealVol\":10", "\"dealVol\":0");
+        let frame = format!(r#"{{"channel":"push.personal.order","data":{row}}}"#);
+        ws(&mut e, socket, &frame);
+        ws(&mut e, socket, &frame);
+        let told: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code == "order.rejected" =>
+                {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].message,
+            format!("MEXC canceled order 739113577038255617: errorCode {code}{why}")
+        );
+        for field in [
+            ("exchangeCancel", reason.into()),
+            ("orderId", "739113577038255617".into()),
+            ("venueMessage", format!("errorCode {code}").into()),
+        ] {
+            assert!(told[0].fields.contains(&field), "{field:?} {told:?}");
+        }
+    }
+}
+
 /// Each order decision the engine reported: its code, order id and message.
 fn order_decisions(actions: Vec<Action>) -> Vec<(&'static str, String, String)> {
     use safe_cex_engine::log::{Value, code};
@@ -2233,4 +2289,26 @@ fn every_order_decision_names_its_order_and_a_refusal_says_why() {
             "{rows:?}"
         );
     }
+}
+
+/// TEAL-1296: a position message the SDK cannot decode is an update it lost.
+#[test]
+fn an_undecodable_position_push_has_the_list_read_again() {
+    const EMPTY: &str = r#"{"success":true,"code":0,"data":[]}"#;
+    let (mut e, socket, reads, poll) = private_started();
+    for read in &reads {
+        response(&mut e, read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        r#"{"channel":"push.personal.position","success":1,"data":{}}"#,
+    );
+    assert!(!e.store().positions_complete());
+    e.handle(2100.0, Event::TimerFired { timer: poll });
+    for read in requests(&mut e) {
+        response(&mut e, &read, EMPTY);
+    }
+    assert!(e.store().positions_complete());
 }

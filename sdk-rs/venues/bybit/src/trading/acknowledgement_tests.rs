@@ -245,6 +245,68 @@ fn a_peer_resize_needs_an_accepted_caller_row() {
     );
 }
 
+/// Recorded 2026-12-28 with its IDs replaced (TEAL-1350): a close split in four, beside four resting
+/// orders that it resized. Every row lacks the client ID.
+#[test]
+fn unnamed_rows_beside_known_peers_are_ours_in_order_only_when_none_is_left_over() {
+    let sent = [None; 4];
+    let peers = |ids: &[&str]| -> Vec<CreatePeer> {
+        ids.iter()
+            .map(|id| CreatePeer {
+                id: (*id).into(),
+                rows: vec![0, 1, 2, 3],
+            })
+            .collect()
+    };
+    let known = ["p1", "p2", "p3", "p4"];
+    let body = r#"{"retCode":0,"result":{"list":[
+        {"orderId":"p1","orderLinkId":""},{"orderId":"p2","orderLinkId":""},
+        {"orderId":"p3","orderLinkId":""},{"orderId":"p4","orderLinkId":""},
+        {"orderId":"new","orderLinkId":""},{"orderId":"","orderLinkId":""},
+        {"orderId":"","orderLinkId":""},{"orderId":"","orderLinkId":""}]},
+        "retExtInfo":{"list":[{"code":0},{"code":0},{"code":0},{"code":0},{"code":0},
+        {"code":110017,"msg":"zero"},{"code":110017,"msg":"zero"},{"code":110017,"msg":"zero"}]}}"#;
+    let (result, ext) = success(body);
+    let refused = || Row::Refused {
+        code: 110017,
+        message: "zero".into(),
+    };
+    let expected = Ok(vec![
+        Row::Accepted("new".into()),
+        refused(),
+        refused(),
+        refused(),
+    ]);
+    assert_eq!(created_rows(result, ext, &sent, &peers(&known)), expected);
+    let links = [Some("c1"), Some("c2"), Some("c3"), Some("c4")];
+    assert_eq!(
+        created_rows(result, ext, &links, &peers(&known)),
+        expected,
+        "our own client IDs came back empty"
+    );
+    assert_eq!(
+        created_rows(result, ext, &sent, &peers(&known[..3])),
+        Err(Malformed),
+        "a resized order we did not know of could be any of the rows"
+    );
+    assert_eq!(
+        created_rows(result, ext, &[None; 5], &peers(&known)),
+        Err(Malformed),
+        "fewer rows than orders sent"
+    );
+    let named = body.replacen(
+        r#""new","orderLinkId":"""#,
+        r#""new","orderLinkId":"other""#,
+        1,
+    );
+    let (result, ext) = success(&named);
+    assert_eq!(
+        created_rows(result, ext, &sent, &peers(&known)),
+        Err(Malformed),
+        "a client ID we never sent"
+    );
+}
+
 #[test]
 fn created_rows_match_by_count_echo_and_unique_ids() {
     let body = r#"{"retCode":0,"result":{"list":[

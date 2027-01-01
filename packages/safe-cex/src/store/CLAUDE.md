@@ -39,6 +39,8 @@ for actual order/position changes. Equal and empty stream sections retain IDs,
 versions, row identities and UI subscription silence. Separate `observationIds`
 track stream receipts, including complete empty censuses; ACCOUNT_READ and
 recovery snapshots never advance those receipt counters.
+`subscribeTickerReceipts` hears each delivery of a ticker named by `setTickerReceipts`, also without UI
+notifications (`docs/plans/callers/ticker-interest.md`).
 `subscribeAccountObservations` serves equal-census receipts to account logic
 without UI subscription notifications; chaser loss confirmation uses that path.
 Observation callbacks cannot suppress accepted UI updates: snapshots queue before
@@ -145,6 +147,14 @@ later row for the same price in one section wins, as with the Map it replaced.
 Reset discards cached frame ingestion as well as numeric baselines, allowing a
 snapshot to be reused.
 
+**Every level carries its size three ways (TEAL-1400).** `amount` (and its running `total`) is what the exchange sent,
+contracts on many markets, and stays that: baselines, the shared public feed and saved scripts depend on it.
+`amountBase` (coins) and `amountQuote` (quote currency) are for showing and comparing; never multiply by
+`contractSize` again. Code that copies or rebuilds levels keeps all three. They are unrounded, and they come from the
+market row of the same frame, or of the last one that had markets. A book that did not come through a frame (a
+queried one, a server's JSON one) is sized by `withBookSizes` in `utils/bookSizes.ts`. This runs on every book update:
+measure a change to it with `yarn bench:books`, also under `NODE_OPTIONS=--jitless`.
+
 Apply errors request bounded native snapshots. Snapshots contain no executions,
 so valid original FILLS must be delivered once. FrameStore exposes book,
 candle and fill readers; BaseExchange owns worker subscription dispatch and
@@ -206,6 +216,12 @@ Packed delta indexes stay aligned with that table. Midpoint omission preserves
 an existing value, a numeric value replaces it and explicit packed absence
 clears it. TICKER_OBSERVATIONS retains independent last/mark/index receipt times;
 processing or snapshot receipt does not make a cached quote fresh.
+
+TICKER_REFERENCES (section 40) is for a frame-fed engine only, so FrameStore skips it.
+That engine dates a price by the change it receives, and refuses to edit a stop against a
+price older than five seconds. The section tells it, at most once a second and only for
+symbols with an order or a position, that the venue sent the same price again and how long
+ago. A shared price feed is not the venue: its repeats never count. It rides ordinary frames; a stopped stream sends none, so its price still turns stale.
 
 Balance frames merge published fields while retaining omitted coins,
 currencies and info. Explicit empty maps replace them; native balance.info null

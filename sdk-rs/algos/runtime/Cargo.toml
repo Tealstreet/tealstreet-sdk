@@ -21,9 +21,12 @@ product-semantics = ["safe-cex-engine/product-semantics"]
 # Venues that stream tickers by interest (Bybit): an algo reads a price nothing streams
 # before it trades on it (`AlgoCx::fresh_price`).
 ticker-interest = ["safe-cex-engine/command-ticker-interest"]
+# Venues that take or refuse an order after their placement answer (Paradex): algos wait for it.
+late-decisions = ["dep:serde_json"]
 
 [dependencies]
 safe-cex-engine.workspace = true
+serde_json = { workspace = true, optional = true }
 tokio = { version = "1.53.3", features = ["sync"] }
 
 [dev-dependencies]

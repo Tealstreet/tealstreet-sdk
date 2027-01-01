@@ -5,7 +5,7 @@ managed_sockets and register before either connects; no mixed raw lifecycle.
 No engine, signer, registry, host or checker changes. Every merge needs an exact
 8x5tm1 GO on a fresh attempt-1 run containing master3dae492.
 
-Public retains connect 20 s, idle 20 s, ping 5 s and backoff cap 16 s. Private retains
+Public uses connect 10 s (20 s before TEAL-1226), idle 20 s, ping 5 s and backoff cap 16 s. Private retains
 connect 10 s, authentication 10 s, idle 20 s, ping 5 s and default 30 s backoff cap.
 AnyText refreshes liveness; pongs never prove authentication. Public AuthNone,
 private AuthRequired, native controls and Reconnect recovery fit existing APIs.

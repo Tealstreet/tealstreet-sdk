@@ -4,6 +4,7 @@ use safe_cex_engine::classify::{
     self, CodeTable, Intent, Key, Native, NativeCode, Released, Row, Verdict,
 };
 use safe_cex_engine::error::post_only_refused_text;
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::*;
 use safe_cex_engine::num;
 use safe_cex_engine::request_context::Operation;
@@ -19,7 +20,6 @@ pub struct Trading {
     deferred_failures: Vec<(safe_cex_engine::request_context::Context, VenueError)>,
 }
 impl Trading {
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn command(&self) -> Option<CommandId> {
         self.active.as_ref().map(|job| job.command)
     }
@@ -73,7 +73,6 @@ pub struct Request {
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Request {
     pub(super) fn budget_write_owned(&self) -> bool {
         !self.step.is_read()
@@ -1032,7 +1031,8 @@ impl Kraken {
                 let mut error: Option<VenueError> = None;
                 let mut cancelled = false;
                 for mut status in statuses {
-                    // Already gone counts as done; the reconcile settles how it ended.
+                    // Already gone: `filled` says how it ended, `notFound` does not, so
+                    // the command waits for the order's own status (TEAL-1262).
                     let gone = matches!(status.status.as_str(), "notFound" | "filled");
                     // A lone cancel's notFound may omit order_id, as the docs allow.
                     if gone && ids.len() == 1 && status.order_id.is_empty() {
@@ -1044,7 +1044,13 @@ impl Kraken {
                     {
                         cancelled = true;
                         if let Some(job) = self.trading.active.as_mut() {
-                            job.canceled_ids.push(status.order_id.clone());
+                            if gone {
+                                let end =
+                                    (status.status == "filled").then_some(OrderEnd::Filled(None));
+                                cx.cancel_found_gone(job.command, &status.order_id, end);
+                            } else {
+                                job.canceled_ids.push(status.order_id.clone());
+                            }
                         }
                         self.account_order_removed(cx, &status.order_id);
                     } else {
@@ -1622,6 +1628,43 @@ const STATUS_CODES: CodeTable = CodeTable {
     unlisted: Verdict::Unknown(None),
     status: ERROR_CODES.status,
 };
+pub(crate) const ORDER_STATUS: &str = "/derivatives/api/v3/orders/status";
+/// How the order in an `orders/status` reply ended; `None` while it is live, or once Kraken
+/// has dropped it, 5 s after it ended.
+pub(crate) fn order_end(body: &str, id: &str) -> Option<OrderEnd> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Order {
+        order_id: String,
+        #[serde(default)]
+        quantity: Option<f64>,
+        #[serde(default)]
+        filled: Option<f64>,
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        order: Order,
+        status: String,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        result: String,
+        orders: Vec<Row>,
+    }
+    let reply = serde_json::from_str::<Reply>(body).ok()?;
+    let row = reply
+        .orders
+        .iter()
+        .find(|row| reply.result == "success" && row.order.order_id == id)?;
+    match row.status.as_str() {
+        "FULLY_EXECUTED" => Some(OrderEnd::filled(
+            row.order.filled.unwrap_or(f64::NAN),
+            row.order.quantity.unwrap_or(f64::NAN),
+        )),
+        "CANCELLED" | "REJECTED" | "TRIGGER_ACTIVATION_FAILURE" => Some(OrderEnd::Cancelled),
+        _ => None,
+    }
+}
 fn documented_status_refusal(status: &str) -> bool {
     STATUS_CODES
         .rows

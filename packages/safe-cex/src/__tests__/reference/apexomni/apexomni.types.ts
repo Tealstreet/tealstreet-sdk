@@ -34,6 +34,7 @@ export const ENDPOINTS = {
   CANCEL_ORDER: '/v3/delete-order',
   SET_LEVERAGE: '/v3/set-initial-margin-rate',
   CREATE_ORDER: '/v3/order',
+  ORDER_BY_CLIENT_ID: '/v3/order-by-client-order-id',
 };
 
 export const GRAFANA_ENDPOINTS_EVERY = [

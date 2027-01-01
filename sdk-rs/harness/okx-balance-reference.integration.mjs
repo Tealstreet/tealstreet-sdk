@@ -18,7 +18,7 @@ test('real OKX untraded native empty last/open seed clears unavailable scalars w
     const raw = { instId: linear.id, last: '', open24h: '', bidPx: '9', askPx: '11', volCcy24h: '2', vol24h: '20' };
     const [ticker] = exchange.parseTickers([raw]);
     assert.deepEqual({ last: ticker.last, mark: ticker.mark, index: ticker.index, percentage: ticker.percentage }, { last: 0, mark: 0, index: 0, percentage: 0 });
-    assert.deepEqual({ bid: ticker.bid, ask: ticker.ask, volume: ticker.volume, quoteVolume: ticker.quoteVolume }, { bid: 9, ask: 11, volume: 2, quoteVolume: 20 });
+    assert.deepEqual({ bid: ticker.bid, ask: ticker.ask, volume: ticker.volume, quoteVolume: ticker.quoteVolume }, { bid: 9, ask: 11, volume: 2, quoteVolume: 0 });
     assert.equal(raw.last, '', 'native metadata not mutated');
     store.apply(nativeFixture({ tickers: [ticker] }, store.markets.map(row => row.symbol)));
     exchange.publicWebsocket.handleTickerEvents({ data: [raw] });

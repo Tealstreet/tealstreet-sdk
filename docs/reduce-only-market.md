@@ -14,6 +14,8 @@ The per-market field is authored by each native catalogue mapper and carried in
 SCXF market flag bit 7. The capability uses bit 0 of the fourth capability word,
 which used to be zero padding. Older producers therefore decode as false without
 changing frame size. This metadata does not change order admission or NX gates.
+A close or `nuke` reads it: where it is false, a close sized from an out-of-date position list waits for a
+fresh read, on venues that have one (TEAL-1180).
 
 ## Evidence and values
 

@@ -1,4 +1,5 @@
 export {
+  createDiagnosticConsole,
   diagnosticConsole,
   diagnosticText,
   redactDiagnosticData,

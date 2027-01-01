@@ -138,12 +138,10 @@ describe('MEXC native swarm quantities', () => {
     expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
     for (const order of placedOrders(ex)) expect(order).not.toHaveProperty('timeInForce');
   });
-  it('refuses an off-step total before distribution can round it away', async () => {
+  it('floors an off-step total before splitting it', async () => {
     const ex = exchange();
-    await expect(
-      new SwarmCommand().execute(ctx(['swarm', 'sell', '$1304', 'into', '2', 'reduce'], ex, 'DOGEUSDT')),
-    ).rejects.toThrow(/lot step/);
-    expect(ex.placeOrder).not.toHaveBeenCalled();
+    await new SwarmCommand().execute(ctx(['swarm', 'sell', '$1308', 'into', '2', 'reduce'], ex, 'DOGEUSDT'));
+    expect(placedOrders(ex).map((order) => order.amount)).toEqual([65, 65]);
   });
 });
 
@@ -161,6 +159,36 @@ class DeterministicSwarm extends SwarmCommand {
     return w;
   }
 }
+
+// TEAL-1400: the slices together are never more than the entered size.
+describe('SwarmCommand — slices', () => {
+  class Slices extends DeterministicSwarm {
+    of(total: number, count: number, irregular: boolean, precision: number): number[] {
+      return this.distribute(total, count, irregular, precision);
+    }
+  }
+
+  it('adds up to the entered size, rounded down to a step', () => {
+    const wrong: string[] = [];
+    for (const precision of [0.001, 0.1, 1, 10]) {
+      for (const count of [1, 2, 3, 7, 10]) {
+        for (const steps of [10, 10.4, 10.9, 11, 26, 100.5, 999.99]) {
+          for (const irregular of [false, true]) {
+            const slices = new Slices().of(steps * precision, count, irregular, precision);
+            const sum = slices.reduce((a, b) => a + Math.round(b / precision), 0);
+            if (sum !== Math.floor(steps)) wrong.push(`${steps} x ${precision} by ${count}: ${slices.join(' ')}`);
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('spreads the steps left over instead of growing the last slice', () => {
+    expect(new Slices().of(11, 3, false, 1)).toEqual([4, 4, 3]);
+    expect(new Slices().of(11.9, 3, false, 1)).toEqual([4, 4, 3]);
+  });
+});
 
 describe('SwarmCommand — argument parsing', () => {
   let cmd: SwarmCommand;
@@ -584,7 +612,7 @@ describe('SwarmCommand under enforced risk mode (TEAL-471)', () => {
       );
       return encodeWire({ ok: { state: { ...state, sends } } });
     }
-    if (op === 'legPositions') return encodeWire({ ok: { hedged: false, legs: { net: 0, long: 0, short: 0 } } });
+    if (op === 'legPositions') return encodeWire({ ok: { legs: { net: 0, long: 0, short: 0 } } });
     return encodeWire({ error: `unknown op ${op}` });
   };
 

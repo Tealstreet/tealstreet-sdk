@@ -93,6 +93,8 @@ it.each(switches)('does not install an old account after the actual start await:
       preprocessStore: {},
       logger: { info() {} },
       getAdapterContext: () => undefined,
+      typedSymbolRefused: () => false,
+      pickTypedSymbol: () => {},
       refreshEnforcedRiskSettingsIfStale: async () => {},
       recordWriteOp: audit.recordWriteOp,
       setupExchangeListeners() {},

@@ -542,7 +542,7 @@ impl Backpack {
                     &UNKNOWN_CODES,
                     Some(&safe_cex_engine::classify::Native {
                         code: safe_cex_engine::classify::NativeCode::None,
-                        message: response.body,
+                        message: &crate::trading::refusal_text(response.body),
                     }),
                     "Backpack repair HTTP failure",
                     None,

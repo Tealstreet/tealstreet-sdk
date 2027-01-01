@@ -85,25 +85,13 @@ disrupt account exchanges
 ### HyroTrader trial accounts
 
 HyroTrader challenge accounts use the `hyrotrader` exchange adapter, which
-defaults to HyroTrader's browser-safe simulator host. Add the challenge account
+connects to HyroTrader's production challenge host. Add the challenge account
 with the API key and secret HyroTrader provides for that challenge:
 
 ```bash
 disrupt account add -n hyro-trial -e hyrotrader -k <KEY> -s <SECRET> --default
 disrupt interactive --account hyro-trial
 ```
-
-If HyroTrader or Disrupt gives you a different challenge REST origin, set that
-origin first:
-
-```bash
-export NEXT_PUBLIC_HYROTRADER_PROD_REST_URL="https://<hyro-production-origin>"
-```
-
-Use the origin only, not a `/v5/...` path. Public and private WebSocket
-URLs are normally derived from that REST origin. See
-[Config files → Exchange endpoint overrides](./operations/config-files.md#exchange-endpoint-overrides)
-for the optional WebSocket overrides.
 
 ### Restricted regions and Bybit 403s
 

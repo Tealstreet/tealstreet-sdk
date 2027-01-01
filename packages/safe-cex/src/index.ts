@@ -76,6 +76,10 @@ export type {
   OutboxSnapshot,
   OutboxCompaction,
 } from './delegatedOutbox';
+export { roundedSizesOf } from './roundedSizes';
+export type { RoundedSize } from './roundedSizes';
+export { sentSizesOf } from './sentSizes';
+export type { SentSize } from './sentSizes';
 export { historyCompletenessOf, withHistoryCompleteness, copyHistoryCompleteness } from './historyCompleteness';
 export { describeStoppedAlgos, nukeWarning } from './nukeResult';
 export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness';
@@ -83,6 +87,7 @@ export type { HistoryCompleteness, HistoricalRows } from './historyCompleteness'
 export { ExchangeError, builderAuthorizationOf } from '@tealstreet/safe-cex-wasm/host';
 export type { BuilderAuthorizationDetail } from '@tealstreet/safe-cex-wasm/host';
 
+export { forgetRestartState } from './exchanges/rust/restartState';
 export { RustPublicFeedProvider } from './exchanges/rust/publicFeed';
 export type { RustPublicFeedPolicy } from './exchanges/rust/publicFeed';
 
@@ -259,6 +264,8 @@ export const createPublicExchange = async (
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
+export { CANCEL_HELD, isCancelHeld } from './cancelHeld';
+export type { CancelOrdersOptions } from './cancelHeld';
 export { createCancelTelemetry, setTelemetrySink } from './telemetry';
 export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';
 
@@ -276,6 +283,7 @@ export {
   type ExchangeAccountCredentialInput,
   type ExchangeAccountCredentialSchema,
 } from './accounts/buildExchangeAccountConfig';
+export { invalidAccountField, type InvalidAccountField } from './accounts/invalidAccountField';
 export { accountToExchangeOptions, createExchangeFromAccount } from './createExchangeFromAccount';
 export type {
   ExchangeAccountConfig,
@@ -319,11 +327,26 @@ export type {
 } from './exchanges/hyperliquid/hyperliquid.types';
 
 /**
+ * Per-trader builder rates (Lighter and AsterDEX)
+ */
+export {
+  asterBuilderFeeRate,
+  builderFeeRateProtocol,
+  chargeableBuilderFeeBps,
+  isBuilderFeeBps,
+  lighterApprovalFeeCaps,
+  MAX_BUILDER_FEE_BPS,
+  STANDARD_BUILDER_FEE_BPS,
+} from './exchanges/builderFeeRate';
+export type { BuilderFeeRateProtocol } from './exchanges/builderFeeRate';
+
+/**
  * Aster builder attribution and approval utilities
  */
 export {
   approveAsterBuilderFeeWithBrowserWallet,
   buildAsterApproveBuilderTypedData,
+  buildAsterUpdateBuilderTypedData,
   checkAsterBuilderApproved,
   getAsterBuilderApprovalConfig,
 } from './exchanges/asterdex/asterdex.builder-approval';
@@ -449,5 +472,12 @@ export {
 } from './exchanges/txflow/txflow.agent';
 export type { TxflowAgentOptions, TxflowAgentApproval, TxflowAgentAuthorization } from './exchanges/txflow/txflow.agent';
 
-export type { OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
-export { enforcesReduceOnly, reduceOnlyMarket, refusesRestingEntryLegs } from './exchanges/base';
+export type { FilledPartsDue, OHLCVFrameRejection, OrderBookFrameRejection } from './exchanges/base';
+export {
+  attachedStopStartsWhenWhole,
+  enforcesReduceOnly,
+  linkedSellExits,
+  linksRestingExits,
+  reduceOnlyMarket,
+  refusesRestingEntryLegs,
+} from './exchanges/base';

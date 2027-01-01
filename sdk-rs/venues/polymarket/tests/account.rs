@@ -655,6 +655,8 @@ fn resolved_holdings_on_unloaded_markets_do_not_withhold_completeness() {
             complete,
             "redeemable={redeemable}"
         );
+        let missing = if redeemable { "" } else { "77" };
+        assert_eq!(store.positions_complete_except().join(","), missing);
     }
 }
 #[test]

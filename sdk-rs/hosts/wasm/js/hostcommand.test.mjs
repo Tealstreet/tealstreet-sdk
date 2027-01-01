@@ -284,8 +284,13 @@ test('synchronous completions, validation errors and no-reply events allocate no
     setTimeout() { timerCalls++; throw new Error('unnecessary timer'); }, clearTimeout() {} });
   assert.equal(await host.command({ op: 'getAccount' }), 42);
   await assert.rejects(host.command({ op: 'bad' }), /native validation/);
-  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setTickerInterest', 'setPollScale', 'networkRestored', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+  for (const op of ['publicFeedUpdate', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts', 'setPollScale', 'networkRestored', 'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription']) {
+    const sent = [];
+    const { command } = engine;
+    engine.command = (json) => { sent.push(JSON.parse(json)); return command(json); };
     await host.command({ op });
+    engine.command = command;
+    assert.deepEqual(sent, [{ op }], `${op} asks for no reply`);
   }
   assert.equal(timerCalls, 0);
   assert.equal(host.commands.size, 0);
@@ -827,6 +832,70 @@ test('a history.incomplete event naming the command marks its rows incomplete', 
 });
 
 
+test('a rounded opening size rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const logs = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code), onLog: (...line) => logs.push(line) });
+  const cut = r.host.command({ op: 'placeOrders' });
+  const whole = r.host.command({ op: 'placeOrders' });
+  const amend = r.host.command({ op: 'amendOrder' });
+  const rounded = (command, index) => ({ op: 'event', level: 'info', code: 'order.size_rounded', message: 'cut',
+    fields: { command, index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 } });
+  r.host.run(JSON.stringify([
+    rounded(1, 0), rounded(1, 2), rounded(3, 0),
+    { op: 'done', command: 1, result: '["a","b","c"]' },
+    { op: 'done', command: 2, result: '["d"]' },
+    { op: 'done', command: 3, result: '{"orderIds":["e"],"clientOrderId":"x"}' },
+  ]));
+  const size = (index) => ({ index, symbol: 'DOGEUSDT', entered: 1.5, rounded: 1 });
+  const ids = await cut;
+  assert.deepEqual(ids.roundedSizes, [size(0), size(2)]);
+  assert.deepEqual(Object.keys(ids), ['0', '1', '2'], 'still plain order IDs to existing callers');
+  assert.equal((await whole).roundedSizes, undefined);
+  assert.deepEqual((await amend).orderIds.roundedSizes, [size(0)]);
+  assert.ok(!events.includes('order.size_rounded'), 'no listener is told');
+  assert.deepEqual(logs, Array.from({ length: 3 }, () => ['info', 'cut']));
+});
+
+test('what a sized order went out as rides the order IDs of its own command (TEAL-1400)', async () => {
+  const events = [];
+  const r = rig({}, {}, { onEvent: (event) => events.push(event.code) });
+  const placed = r.host.command({ op: 'placeOrders' });
+  const sizes = [
+    { index: 0, symbol: 'DOGEUSDT', unit: 'base', sent: 100, entered: 150 },
+    { index: 1, symbol: 'BTCUSD', unit: 'quote', sent: 500 },
+  ];
+  r.host.run(JSON.stringify([
+    ...sizes.map((size) => ({ op: 'event', level: 'info', code: 'order.size_sent', message: 'sent',
+      fields: { command: 1, ...size } })),
+    { op: 'done', command: 1, result: '["a","b"]' },
+  ]));
+  const ids = await placed;
+  assert.deepEqual(ids.sentSizes, sizes);
+  assert.deepEqual(Object.keys(ids), ['0', '1']);
+  assert.equal(ids.roundedSizes, undefined);
+  assert.deepEqual(events, [], 'no listener is told');
+
+  // A batch that fails after some of it was sent says so on its error.
+  const size = { op: 'event', level: 'info', code: 'order.size_sent', message: 'sent' };
+  const partly = r.host.command({ op: 'placeOrders' });
+  const unsized = r.host.command({ op: 'placeOrders' });
+  r.host.run(
+    JSON.stringify([
+      { ...size, fields: { command: 2, ...sizes[1] } },
+      ...[2, 3].map((command) => ({
+        op: 'done',
+        command,
+        error: 'Too small.',
+        detail: { message: 'Too small.', partial: { orderIds: ['a'], total: 2 } },
+      })),
+    ]),
+  );
+  const failure = await partly.catch((error) => error);
+  assert.deepEqual([failure.message, failure.partialOrderIds, failure.sentSizes], ['Too small.', ['a'], [sizes[1]]]);
+  assert.ok(!('sentSizes' in (await unsized.catch((error) => error))));
+});
+
 test("an incomplete event's closed reason code rides the rows, never its message", async () => {
   const r = rig();
   const reasoned = r.host.command({ op: 'fetchFills' });
@@ -1039,7 +1108,7 @@ test('malformed later-page metadata cannot smuggle values or mark ordinary resul
     assert.equal((await promise).historyFailure, undefined);
   }
 });
-for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
+for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode',
   'setStpMode', 'setAccountTier', 'scheduleCancel']) {
   test(`settled write errors retain only the captured command name: ${op}`, async () => {

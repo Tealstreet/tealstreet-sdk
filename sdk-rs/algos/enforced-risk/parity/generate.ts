@@ -181,10 +181,14 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
       out.push(childOnly ? { ...entry, stopLoss: undefined } : entry);
       if (leg) {
         const drift = rng.chance(0.25);
+        // Bybit clones the entry; BloFin and Bitrue mark the leg reduce-only, KuCoin and Bitunix name no parent, Phemex
+        // lists it at size 0 (TEAL-1404)
+        const shape = rng.pick(['bybit', 'bybit', 'blofin', 'kucoin', 'bitunix', 'phemex']);
+        const named = shape !== 'kucoin' && shape !== 'bitunix';
         out.push(
           order(scene, {
-            id: `${entry.id}__stop_loss`,
-            parentId: entry.id,
+            id: `${entry.id}__${shape === 'bitunix' ? 'sl' : 'stop_loss'}`,
+            ...(named ? { parentId: entry.id } : {}),
             type: rng.chance(0.08) ? OrderType.TakeProfit : OrderType.StopLoss,
             side: exitSide(side),
             price: rng.chance(0.08)
@@ -192,8 +196,8 @@ const genOrders = (rng: Rng, scene: Scene, side: PositionSide, anchor: number): 
               : drift
                 ? priceAt(scene, anchor, rng.range(1, 12), lossSign(side))
                 : entry.stopLoss,
-            amount,
-            reduceOnly: false,
+            amount: shape === 'phemex' ? 0 : amount,
+            reduceOnly: shape !== 'bybit' && shape !== 'phemex',
             status: rng.chance(0.15) ? rng.pick(STATUSES) : OrderStatus.Open,
             ...(rng.chance(0.05) ? { symbol: 'OTHER' } : {}),
           }),
@@ -249,6 +253,15 @@ export const genPolicy = (rng: Rng): EnforcedRiskAccountPolicy => {
     // the setting accepts 0 to 1,000 bps (MAX_ENFORCED_RISK_BUFFER_BPS), fractions included
     bufferBps: rng.chance(0.03) ? rng.pick([NaN, -5]) : rng.pick([0, 5, 10, 50, 0.5, 1, 25, 100, 333, 999, 1000]),
   };
+};
+
+/** A venue's minimum near one row's own value, so some stops fall under it. Drawn from the rows, so no other draw moves. */
+const partialMinimum = (scene: Scene, orders: readonly Order[]): Pick<BookSpec, 'partialStopMinimum'> => {
+  const row = orders.find((order) => order.reduceOnly && order.remaining > 0) ?? orders[0];
+  if (!row || orders.length % 3 === 0) return {};
+  const { market, center } = scene;
+  const value = row.remaining * (market.contractSize ?? 1) * (market.isInverse ? 1 : center);
+  return { partialStopMinimum: { long: value * 1.2, short: value * 0.9 } };
 };
 
 export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
@@ -345,10 +358,12 @@ export const genBook = (rng: Rng, scene: Scene = genScene(rng)): BookSpec => {
     farthestBrackets: sideRecord(0.4, stopFor) ?? {},
     reduceOnlyMarket: rng.chance(0.6),
     attachedStopOnResting: rng.chance(0.5),
+    ...(rng.chance(0.15) ? { entryStopRefused: { resting: rng.chance(0.7), market: rng.chance(0.7) } } : {}),
     ...(extraEntries.length > 0 ? { extraEntries } : {}),
     ...(rng.chance(0.2) ? { frozenMaxLoss: sideRecord(1, () => rng.pick([5, 50, 200, -1])) } : {}),
     ...(rng.chance(0.15) ? { autoStopMaxAdverseMoveBps: sideRecord(1, () => rng.pick([100, 500, 2000, 0])) } : {}),
     ...(rng.chance(0.4) ? { autoStopLoss: true } : {}),
+    ...partialMinimum(scene, orders),
     hooks: hooks as BookSpec['hooks'],
   };
   return rng.chance(0.45) ? tidy(rng, scene, spec) : spec;
@@ -365,7 +380,10 @@ export const genLegs = (rng: Rng, scene: Scene, side: OrderSide, reference: numb
       price,
       nativeSize: rng.chance(0.03) ? rng.pick([0, NaN]) : lots(rng, scene, 80),
       marketFilled: market,
-      ...(rng.chance(0.12) ? { trigger: price } : {}),
+      ...(rng.chance(0.12)
+        ? // some ahead of the market, past a plan or stop on its wrong side (TEAL-1281)
+          { trigger: rng.chance(0.4) ? priceAt(scene, reference, rng.range(1, 6), -lossSign(positionSide)) : price }
+        : {}),
     };
   });
 };
@@ -388,9 +406,26 @@ export const genCandidate = (rng: Rng, book: BookSpec): EnforcedRiskCandidate =>
       ? { positionSide: rng.chance(0.8) ? positionSide : rng.pick([PositionSide.Long, PositionSide.Short]) }
       : {}),
     ...(rng.chance(0.3)
-      ? { attachedStop: priceAt(scene, scene.center, rng.range(0.5, 10), lossSign(positionSide)) }
+      ? {
+          // some at the market or on its wrong side (TEAL-1281)
+          attachedStop: priceAt(
+            scene,
+            scene.center,
+            rng.chance(0.15) ? rng.range(-3, 0) : rng.range(0.5, 10),
+            lossSign(positionSide),
+          ),
+        }
       : {}),
   };
+};
+
+/**
+ * The candidate, half the time marked as carrying the trader's own stop: only where auto stop loss takes no part. Read
+ * off the size, not drawn, so no case after it moves.
+ */
+export const withOwnStopMark = (candidate: EnforcedRiskCandidate, book: BookSpec): EnforcedRiskCandidate => {
+  const lots = Math.round(candidate.legs[0].nativeSize / book.ctx.market.precision.amount);
+  return candidate.attachedStop !== undefined && lots % 2 === 0 ? { ...candidate, ownStop: true } : candidate;
 };
 
 /**
@@ -420,7 +455,8 @@ const tidy = (rng: Rng, scene: Scene, spec: BookSpec): BookSpec => {
       );
     }
   }
-  const planned = (side: PositionSide) => priceAt(scene, scene.center, rng.range(0.5, 4), lossSign(side));
+  const planned = (side: PositionSide) =>
+    priceAt(scene, scene.center, rng.chance(0.15) ? rng.range(-3, 0) : rng.range(0.5, 4), lossSign(side));
   const plannedStops =
     spec.positions.length === 0 && rng.chance(0.8)
       ? { long: planned(PositionSide.Long), short: planned(PositionSide.Short) }

@@ -54,7 +54,7 @@ const buildStubAdapter = (): CoreAdapter => {
     placeOrders: async () => ({ orderIds: [] }),
     cancelOrder: async () => {},
     cancelOrders: async () => ({ canceled: 0 }),
-    updateOrder: async () => {},
+    updateOrder: async () => ({}),
     amendEntryStop: async () => {},
     closePosition: async () => ({ orderIds: [] }),
     setLeverage: async () => {},
@@ -303,6 +303,60 @@ describe('runScriptFromHost — idempotent retry gate (SPEC §4.3 / §7.5)', () 
     );
     expect(result.ok).toBe(true);
     expect(result.returnValue).toBe('ok');
+  });
+});
+
+describe('runScriptFromHost — whether a failed run may be repeated', () => {
+  const place = "await api.exchange.placeOrder({ symbol: 'BTCUSDT', side: 'buy', type: 'market', amount: 1 });";
+  const outcomeOf = async (code: string, failure?: object | 'slow', command?: object) => {
+    const adapter = {
+      ...buildStubAdapter(),
+      placeOrder: async () => {
+        if (failure === 'slow') await new Promise((resolve) => setTimeout(resolve, 20));
+        else if (failure) throw Object.assign(new Error('order failed'), failure);
+        return { orderIds: ['a'] };
+      },
+      runCommand: async () => ({ ok: false, capturedIds: [], output: [], error: 'no', ...command }),
+    } as CoreAdapter;
+    const capabilities = baseCaps({
+      idempotent: true,
+      writes: ['placeOrder', 'runCommand'],
+      runCommand: { enabled: true, allowedVerbs: ['buy'] },
+    });
+    const result = await runScriptFromHostWithAdapter(
+      { adapter, transpile: identityTranspile },
+      { record: buildRecord({ code, capabilities }), rawArgs: '', invokedFrom: 'cli' },
+    );
+    expect(result.ok).toBe(false);
+    return result.outcome;
+  };
+
+  it.each([
+    ['a script that never wrote', "throw new Error('no signal');", undefined, 'notSent'],
+    ['a write proven not sent', place, { outcome: 'notSent' }, 'notSent'],
+    ['a rejected write', place, { outcome: 'rejected' }, 'rejected'],
+    ['a lost write', place, { outcome: 'unknown' }, 'unknown'],
+    ['a write with no outcome', place, {}, 'unknown'],
+    ['a write not sent after some of it was', place, { outcome: 'notSent', partialOrderIds: ['a'] }, 'unknown'],
+    ['a script that failed after an accepted write', `${place} throw new Error('later');`, undefined, 'rejected'],
+    [
+      'a lost write the script swallowed',
+      `try { ${place} } catch {} throw new Error('later');`,
+      { outcome: 'unknown' },
+      'unknown',
+    ],
+    ['a write nobody waited for', `${place.replace('await ', '')} throw new Error('later');`, 'slow', 'unknown'],
+  ] as const)('%s', async (_name, code, failure, expected) => {
+    expect(await outcomeOf(code, failure)).toBe(expected);
+  });
+
+  it.each([
+    [{ outcome: 'notSent' }, 'notSent'],
+    [{ outcome: 'rejected' }, 'rejected'],
+    [{}, 'unknown'],
+  ])('a failed runCommand %o reads %s', async (command, expected) => {
+    const code = "const r = await api.exchange.runCommand('buy $1'); throw new Error(r.error);";
+    expect(await outcomeOf(code, undefined, command)).toBe(expected);
   });
 });
 

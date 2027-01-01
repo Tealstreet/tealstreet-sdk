@@ -21,7 +21,6 @@ describe.each(['network', 'accounts'])('real ethers agent setup deferred at %s',
     let accountReads = 0;
     const request = async ({ method }: { method: string }) => {
       requests.push({ method, owner });
-      if (method === 'wallet_switchEthereumChain') return null;
       if (method === 'eth_chainId') {
         if (stage === 'network') {
           enter();

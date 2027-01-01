@@ -208,11 +208,15 @@ const LEG: &str = "456";
 fn stream(h: &mut Harness) -> safe_cex_engine::SocketId {
     let listen = h.take(Method::Post, "/user_stream/api/v1/listenKey");
     h.reply(listen, r#"{"code":"0","data":{"listenKey":"replay-key"}}"#);
-    h.sockets
+    let socket = h
+        .sockets
         .iter()
         .find(|(_, url)| url.contains("fapiws.bitrue.com"))
         .unwrap()
-        .0
+        .0;
+    h.handle(h.now, Event::WsOpened { socket });
+    h.collect();
+    socket
 }
 
 /// The limit's private NEW frame at `price`.

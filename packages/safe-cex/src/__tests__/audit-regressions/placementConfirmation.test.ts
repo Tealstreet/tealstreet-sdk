@@ -3,6 +3,7 @@ import type { ExchangeName, PlaceOrderOpts } from '../../types';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import sharedCases from '../../../../../sdk-rs/algos/runtime/tests/fixtures/placement-decisions.json';
 import {
   decidesAfterAnswer,
   PLACEMENT_DECISION_WAIT_MS,
@@ -89,6 +90,31 @@ describe('settle', () => {
   });
 });
 
+// The same cases run against the Rust copy of these rules, in `sdk-rs/algos/runtime/src/decisions.rs`.
+it.each(sharedCases)(
+  'shared with Rust: $name',
+  async ({ orders, ids, heard, endsWait, live, refused: gone, undecided }) => {
+    const sent = orders.map((order) => ({ ...market, ...order }) as PlaceOrderOpts);
+    const watch = watchOn('paradex', sent);
+    for (const event of heard as Record<string, string>[]) {
+      if (event.fill) watch.receiveFill({ orderId: event.fill } as Parameters<PlacementWatch['receiveFill']>[0]);
+      else if (event.accepted) watch.receiveEvent(accepted(event.accepted));
+      else {
+        const { fields, ...row } = refused(event.refused, event.refused, event.orderType);
+        watch.receiveEvent({ ...row, fields: { ...fields, filled: event.filled } } as never);
+      }
+    }
+    let done = false;
+    const settled = watch.settle(ids).finally(() => (done = true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(endsWait);
+    await vi.advanceTimersByTimeAsync(PLACEMENT_DECISION_WAIT_MS);
+    const decisions = await settled;
+    expect(decisions).toMatchObject({ live, undecided });
+    expect(decisions.refused.map(({ id }) => id)).toEqual(gone);
+  },
+);
+
 describe('placementFailure', () => {
   it('is nothing when every order was taken', async () => {
     expect(placementFailure('Venue', [market], ['a'], await decide(['a'], [accepted('a')]))).toBeUndefined();
@@ -105,7 +131,7 @@ describe('placementFailure', () => {
     const decisions = await decide(['a', 's'], [accepted('a'), refused('s', 'bad trigger', 'stop_market')]);
     const error = placementFailure('Venue', orders, ['a', 's'], decisions);
     expect(error?.message).toBe(
-      'bad trigger. Your position is open and has no stop loss from this order. Placed: ID a.',
+      'bad trigger. If your position is open, it has no stop loss from this order. Placed: ID a.',
     );
     expect(error?.outcome).toBeUndefined();
     expect(error?.partialOrderIds).toEqual(['a']);
@@ -117,7 +143,7 @@ describe('placementFailure', () => {
     const resting = placementFailure('Venue', orders, ['a', 's'], await decide(['a', 's'], events));
     const filled = placementFailure('Venue', orders, ['a', 's'], await decide(['a', 's'], events, ['a']));
     expect(resting?.message).toContain('Your entry order is open and has no stop loss');
-    expect(filled?.message).toContain('Your position is open and has no stop loss');
+    expect(filled?.message).toContain('If your position is open, it has no stop loss');
   });
 
   it('is unknown with every possible id when an order has no decision', async () => {
@@ -138,5 +164,43 @@ describe('placementFailure', () => {
     const named = refused('a', 'cancelled');
     const partly = await decide(['a'], [{ ...named, fields: { ...named.fields, filled: 1 } }] as never);
     expect(placementFailure('Venue', [market], ['a'], partly)).toBeUndefined();
+  });
+
+  // TEAL-1283: the same shape was once called placed on Lighter.
+  it('never calls a stop placed when the venue closed it after part of it filled', async () => {
+    const stop = refused('s', 'closed by the venue', 'stop_market');
+    const closed = { ...stop, fields: { ...stop.fields, filled: 0.4 } };
+    const bracket = watchOn('paradex', [{ ...market, stopLoss: 90 }]);
+    bracket.receiveEvent(accepted('a'));
+    bracket.receiveFill({ orderId: 's' } as Parameters<PlacementWatch['receiveFill']>[0]);
+    const settled = bracket.settle(['a', 's']);
+    await vi.advanceTimersByTimeAsync(50);
+    bracket.receiveEvent(closed);
+    const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], await settled);
+    expect(error?.message).toBe(
+      'closed by the venue. Part of the stop loss had already filled. If your position is open, it has no stop loss from this order. Placed: ID a.',
+    );
+    expect(error?.outcome).toBeUndefined();
+    expect(error?.partialOrderIds).toEqual(['a', 's']);
+
+    const alone = { ...market, type: OrderType.StopLoss, price: 90 };
+    const watch = watchOn('paradex', [alone]);
+    watch.receiveEvent(closed);
+    const single = placementFailure('Venue', [alone], ['s'], await watch.settle(['s']));
+    expect(single?.message).toContain('closed by the venue');
+    expect(single?.outcome).toBeUndefined();
+    expect(single?.partialOrderIds).toEqual(['s']);
+  });
+
+  it('keeps an entry that filled in part and says its stop was refused', async () => {
+    const entry = refused('a', 'no liquidity');
+    const decisions = await decide(
+      ['a', 's'],
+      [{ ...entry, fields: { ...entry.fields, filled: 1 } } as never, refused('s', 'too large', 'stop_market')],
+    );
+    const error = placementFailure('Venue', [{ ...market, stopLoss: 90 }], ['a', 's'], decisions);
+    expect(error?.message).toBe(
+      'too large. If your position is open, it has no stop loss from this order. Placed: ID a.',
+    );
   });
 });

@@ -263,11 +263,12 @@ fn spot_shards_every_symbol_and_reconnects_only_the_closed_shard() {
     let first = ticker_topics(h.sockets[1].0);
     let second = ticker_topics(h.sockets[2].0);
     let third = ticker_topics(h.sockets[3].0);
-    assert_eq!(first.matches("@ticker").count(), 1024);
-    assert_eq!(second.matches("@ticker").count(), 1024);
-    assert_eq!(third.matches("@ticker").count(), 2);
+    // One of the 1,024 streams per connection is kept for BTC's sign of life (TEAL-1312).
+    assert_eq!(first.matches("@ticker").count(), 1023);
+    assert_eq!(second.matches("@ticker").count(), 1023);
+    assert_eq!(third.matches("@ticker").count(), 4);
     assert!(first.contains("coin0usdt@ticker"));
-    assert!(second.contains("coin1024usdt@ticker"));
+    assert!(second.contains("coin1023usdt@ticker"));
     assert!(third.contains("coin2049usdt@ticker"));
     let socket = h.sockets[2].0;
     h.event(Event::WsClosed { socket, code: 1006 });
@@ -278,7 +279,7 @@ fn spot_shards_every_symbol_and_reconnects_only_the_closed_shard() {
         socket: replacement,
     });
     let subscription = &h.sent.last().unwrap().1;
-    assert!(subscription.contains("coin1024usdt@ticker"));
+    assert!(subscription.contains("coin1023usdt@ticker"));
     assert!(!subscription.contains("coin0usdt@ticker"));
 }
 

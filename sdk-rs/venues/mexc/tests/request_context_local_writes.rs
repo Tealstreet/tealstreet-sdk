@@ -41,7 +41,7 @@ impl Case {
                 let mut orders = vec![good.clone()];
                 if matches!(self, Self::EntropyValidation) {
                     orders.push(PlaceOrderOpts {
-                        amount: -1.,
+                        kind: safe_cex_engine::model::OrderType::TrailingStopLoss,
                         ..good
                     });
                 }
@@ -52,10 +52,10 @@ impl Case {
     fn error(self) -> VenueError {
         match self {
             Self::Validation => VenueError::new("Invalid leverage").outcome(Outcome::NotSent),
-            Self::EntropyValidation => {
-                VenueError::new("MEXC order requires a positive native amount")
-                    .outcome(Outcome::NotSent)
-            }
+            Self::EntropyValidation => VenueError::new(
+                "MEXC opening conditional and trailing-stop placement is not implemented",
+            )
+            .outcome(Outcome::NotSent),
             Self::NoKeyMode | Self::EntropyNoKey => {
                 VenueError::new("MEXC trading needs an API key")
                     .kind(ErrorKind::AuthInvalid)

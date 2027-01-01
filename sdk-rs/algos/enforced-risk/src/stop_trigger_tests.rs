@@ -7,7 +7,7 @@ fn auto_stop_trigger_per_venue() {
         "mexc",
     ] {
         assert_eq!(
-            auto_stop_trigger(venue),
+            auto_stop_trigger(venue, "BTCUSDT"),
             Some(StopTriggerType::MarkPrice),
             "{venue}"
         );
@@ -23,6 +23,19 @@ fn auto_stop_trigger_per_venue() {
         "kucoin",
         "unknown-venue",
     ] {
-        assert_eq!(auto_stop_trigger(venue), None, "{venue}");
+        assert_eq!(auto_stop_trigger(venue, "BTCUSDT"), None, "{venue}");
     }
+}
+
+#[test]
+fn coinbase_triggers_on_mark_on_its_usdc_perpetuals_only() {
+    for symbol in ["BTC_USDC-PERPETUAL", "BTC-PERP-INTX"] {
+        assert_eq!(
+            auto_stop_trigger("coinbase", symbol),
+            Some(StopTriggerType::MarkPrice),
+            "{symbol}"
+        );
+    }
+    // its US futures engine refuses any named source
+    assert_eq!(auto_stop_trigger("coinbase", "BIT-26DEC25-CDE"), None);
 }

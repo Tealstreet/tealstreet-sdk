@@ -70,9 +70,10 @@ describe('executeCommand — exchange-reported order failures', () => {
     expect(placeOrder).toHaveBeenCalledTimes(1);
     // The exchange error listener filters and deduplicates (suppressed categories,
     // once-per-account auth, 10s console dedupe), so the result line always prints.
-    expect(adapter.printError).toHaveBeenCalledWith(`Command failed: ${error.message}`);
+    const shown = `${error.message}. Placed: ID accepted.`;
+    expect(adapter.printError).toHaveBeenCalledWith(`Command failed: ${shown}`);
     expect(adapter.printError).toHaveBeenCalledTimes(mode === 'unreported' ? 1 : 2);
-    expect(result).toMatchObject({ handled: true, success: false, error: error.message, errorReported: true, errorDetails: {
+    expect(result).toMatchObject({ handled: true, success: false, error: shown, errorReported: true, errorDetails: {
       code: 'COMMAND_TIMEOUT', command: 'placeOrders', outcome: 'unknown', clientOrderId: 'requested',
       actualClientOrderIds: ['actual'], partialOrderIds: ['accepted'],
     } });

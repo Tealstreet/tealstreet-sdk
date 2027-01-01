@@ -15,6 +15,8 @@ const SENSITIVE_KEYS: &[&str] = &[
     "signing-key",
     "access-key",
     "access_key",
+    "access-sign",
+    "access_sign",
     "secondary_key",
     "apikey",
     "api_key",
@@ -224,6 +226,26 @@ pub fn scrub_text(text: &str) -> String {
     }
     redact_run(&run, &mut out);
     out
+}
+
+/// A venue's own words for a refusal, as one short line. A gateway can answer
+/// with a page of HTML, which is never quoted.
+pub fn venue_reason(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = line.to_ascii_lowercase();
+    if line.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
+        return "an HTML page".into();
+    }
+    scrub_text(&line).chars().take(MAX_CHARS).collect()
+}
+
+/// A cleaned reason in brackets after a sentence, or nothing when the venue gave none.
+pub fn bracketed(reason: &str) -> String {
+    if reason.is_empty() {
+        return String::new();
+    }
+    format!(" ({reason})")
 }
 
 /// Diagnostic serialization keeps the live error or transport value intact.

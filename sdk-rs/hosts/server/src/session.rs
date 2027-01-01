@@ -2,6 +2,7 @@
 //! Every account op resolves through (this socket's user, accounts it joined).
 use crate::accounts::now_ms;
 use crate::accounts::{Account, Disposal, PUBLIC_ACCOUNT, PUBLIC_EXCHANGE, Registry};
+use crate::algos::event_field;
 use crate::delegated::probe::{ProbeRefusal, RefusalStage};
 use crate::envelope::{self, AccountMsg, Inbound, InitPayload};
 use crate::methods::{self, Plan};
@@ -9,6 +10,8 @@ use crate::out::Out;
 use crate::publication::Preferences;
 use crate::state::{Log, Metrics};
 use safe_cex_algo_twap::{PersistedTwap, TwapStatus};
+use safe_cex_engine::Command;
+use safe_cex_engine::builder_fee::BuilderFee;
 use safe_cex_engine::capabilities::CancelAll;
 use safe_cex_engine::store_frame_wire::delta::SectionDeltas;
 use safe_cex_native::{AccountHandle, ClientLink, Outgoing, SocketSummary};
@@ -19,7 +22,8 @@ use std::sync::{Arc, Mutex};
 use tokio::task::JoinHandle;
 
 pub(crate) mod bounds;
-mod history_completeness;
+pub(crate) mod history_completeness;
+mod late_decisions;
 mod order_actions;
 pub(crate) mod order_frames;
 mod settings;
@@ -27,6 +31,7 @@ mod settings;
 use bounds::EARLY_TOPICS;
 use bounds::{SESSION_LABELS, SESSION_NAME_BYTES};
 use history_completeness::HistoryCompleteness;
+use late_decisions::LateDecisions;
 pub(crate) use order_frames::{delegated_intent_receipt, strip_roles};
 
 #[cfg(test)]
@@ -67,10 +72,16 @@ struct Pending {
     group: Option<Arc<Mutex<Group>>>,
     /// Cold detail is allocated only after an explicit incomplete-read notice.
     incomplete: Option<Box<HistoryCompleteness>>,
+    /// Opening sizes the engine cut to the venue's step, for the answer (TEAL-1400).
+    rounded_sizes: Vec<Value>,
+    /// What orders sized in coins or dollars went out as, for the answer (TEAL-1400).
+    sent_sizes: Vec<Value>,
     /// Order-affecting commands are logged with their result when they settle.
     audit: Option<Audit>,
     /// Tells the account's resident Auto SL how the whole orders this placed ended.
     whole_orders: Option<crate::resident_auto_stop::WholeOrdersWatch>,
+    /// Which orders it places are stops or targets, on a venue that decides after its answer.
+    legs: safe_cex_algos::decisions::Legs,
 }
 
 struct Audit {
@@ -78,11 +89,15 @@ struct Audit {
     origin: String,
     fields: serde_json::Map<String, Value>,
     stages: crate::audit::Stages,
+    /// Held from the hand-off until the reply, on a server-run account only.
+    sent: Option<crate::algos::OrderSent>,
 }
 
 struct Group {
     remaining: usize,
     failures: Vec<String>,
+    /// Some leg was not confirmed.
+    unknown: bool,
     unknown_cause: Result<Option<String>, ()>,
 }
 
@@ -91,7 +106,17 @@ impl Group {
         Self {
             remaining,
             failures: Vec::new(),
+            unknown: false,
             unknown_cause: Ok(None),
+        }
+    }
+
+    /// A cancel-all that reports an order still being confirmed, however its legs end.
+    fn unconfirmed(remaining: usize) -> Self {
+        Self {
+            failures: vec![safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL.to_owned()],
+            unknown: true,
+            ..Self::new(remaining)
         }
     }
 }
@@ -150,6 +175,8 @@ pub struct Session {
     stopping: Vec<Arc<safe_cex_remote_signer::SignerLink>>,
     /// Current fallback reply registration, independent of live account authority.
     registration_outputs: HashMap<String, Out>,
+    /// The builder rate this device named per registered account, given to each client that joins.
+    builder_fees: HashMap<String, BuilderFee>,
     /// A held client's account has loaded: `(account name, client id)`.
     loaded: tokio::sync::mpsc::UnboundedSender<(String, u64)>,
     loaded_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(String, u64)>>,
@@ -240,9 +267,14 @@ const TAKEOVER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
 const NUKE_WAITING: &str = "Nuke is waiting for this account's positions and orders to load. It runs once they are known, and fails if they have not loaded within 30s.";
 
 pub const SNAPSHOT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How often a small stop told on this socket is looked up in its proofs.
+const PROOF_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 const SNAPSHOT_HOLD_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
 /// How long a hold's load check may wait on the engine; a miss is retried next hold tick.
 const HOLD_LOAD_CHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The trader's builder rate for an account's later orders (TEAL-758); never a rebuild.
+const SET_BUILDER_FEE: &str = "set-builder-fee";
 
 /// Connection-local, like `set-publish-interval`: it selects this socket's ticker rows only.
 const SET_ACTIVE_TICKER_SYMBOLS: &str = "set-active-ticker-symbols";
@@ -330,6 +362,7 @@ impl Session {
             joined: HashMap::new(),
             stopping: Vec::new(),
             registration_outputs: HashMap::new(),
+            builder_fees: HashMap::new(),
             loaded,
             loaded_rx: Some(loaded_rx),
             dropped,
@@ -380,17 +413,17 @@ impl Session {
     }
 
     /// Whether a drain moves this socket now: break-glass moves every socket,
-    /// a waiting drain only one whose accounts run no chase or TWAP.
+    /// a waiting drain only one whose accounts run no chase or TWAP and have no server-run
+    /// order out.
     pub fn drain_close(&mut self) -> Option<Close> {
         let user_moves = self.router_fenced() || self.draining_closed();
         let moves = user_moves
             || match self.registry.drain_state() {
                 crate::accounts::Drain::Off => false,
                 crate::accounts::Drain::Now => true,
-                crate::accounts::Drain::Waiting => !self
-                    .joined
-                    .values()
-                    .any(|joined| joined.account.running.any()),
+                crate::accounts::Drain::Waiting => !self.joined.values().any(|joined| {
+                    joined.account.running.any() || joined.account.running.has_sent_orders()
+                }),
             };
         self.moved |= moves;
         moves.then_some(Close::Moved)
@@ -1129,17 +1162,18 @@ impl Session {
     }
 
     /// Called once after the upgrade, for `resumable=1` sockets.
-    pub async fn open(&mut self) {
+    /// The close to send at once, for a token that ended while the socket was opening. No session
+    /// frame goes first: the page would swap the id it can still resume for this empty one.
+    pub async fn open(&mut self) -> Option<Close> {
         if !self.identity.resumable {
-            return;
+            return None;
         }
         if self.identity.user.is_some() && !self.admission_token_valid() {
-            self.send(envelope::session(&self.resume_id, false));
-            return;
+            return Some(Close::Policy(crate::auth::TOKEN_EXPIRED));
         }
         if self.draining_closed() {
             self.send(envelope::session(&self.resume_id, false));
-            return;
+            return None;
         }
         if let Some(user) = &self.identity.user {
             self.taken_over =
@@ -1149,7 +1183,7 @@ impl Session {
         if self.identity.user.is_some() && self.identity.resume_from.is_some() {
             // The resume id rides the URL; resuming waits for the first frame's in-band proof.
             self.resume_pending = true;
-            return;
+            return None;
         }
         self.send(envelope::session_with_delegated(
             &self.resume_id,
@@ -1157,6 +1191,7 @@ impl Session {
             &self.resume_proof,
             &[],
         ));
+        None
     }
 
     /// A presented resume's first frame, as the client sends it: the parking session's proof.
@@ -1660,6 +1695,7 @@ impl Session {
                 self.cancel_verification(&account_name);
                 self.handovers.forget(&account_name);
                 self.registration_outputs.remove(&account_name);
+                self.builder_fees.remove(&account_name);
                 self.out.retire_account(&account_name);
                 if let Some(joined) = self.joined.remove(&account_name) {
                     Log::info(&format!(
@@ -1839,6 +1875,7 @@ impl Session {
         }
         self.registration_outputs
             .insert(init.account_name.clone(), out.clone());
+        self.note_builder_fee(&init);
         Log::info(&format!(
             "init {} ({}) socket {} session {}",
             init.account_name,
@@ -2107,7 +2144,7 @@ impl Session {
         Ok(())
     }
 
-    async fn join(
+    pub(crate) async fn join(
         &mut self,
         account: Arc<Account>,
         out: Out,
@@ -2117,6 +2154,13 @@ impl Session {
         let name = out.account_label(&account.name).to_owned();
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
+                Log::info(&format!(
+                    "attached {name} ({}) {admitted_mode:?} client {} socket {} session {}",
+                    account.venue,
+                    client.id,
+                    self.socket,
+                    self.resume_id_prefix()
+                ));
                 if let Some(algos) = &account.algos {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
@@ -2160,10 +2204,14 @@ impl Session {
         account
             .handle
             .configure_store_frames(&account.name, &account.venue);
-        let link = account.handle.join(id, true).await?;
+        let label = out.account_label(&account.name);
+        let link = join_settled(&account.handle, &out, label, id).await?;
         if self.token_expired() {
             account.handle.leave(id);
             return Err(crate::auth::TOKEN_EXPIRED);
+        }
+        if let Some(fee) = self.builder_fees.get(out.account_label(&account.name)) {
+            Self::send_builder_fee(account, id, *fee);
         }
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let draining = Arc::new(AtomicBool::new(false));
@@ -2184,6 +2232,7 @@ impl Session {
             draining.clone(),
             hold,
             publish_rx,
+            LateDecisions::new(&account.venue),
         ));
         Ok(Client {
             id,
@@ -2432,6 +2481,50 @@ impl Session {
             .send_modify(|preferences| preferences.tickers = tickers);
     }
 
+    /// What a new init says of the rate; one that says nothing leaves a resident's alone.
+    fn note_builder_fee(&mut self, init: &InitPayload) {
+        if init.builder_fee_bps == BuilderFee::Standard {
+            self.builder_fees.remove(&init.account_name);
+        } else {
+            self.builder_fees
+                .insert(init.account_name.clone(), init.builder_fee_bps);
+        }
+    }
+
+    /// Works before the account joins too: `client` hands the noted rate to the engine.
+    fn set_builder_fee(&mut self, msg: AccountMsg) {
+        let Some(name) = msg.account_name else {
+            return;
+        };
+        // A partner's accounts keep the standard fee, as `permitted_settings` does at init.
+        if crate::auth::is_flowstack_user(self.user())
+            || !self.registration_outputs.contains_key(&name)
+        {
+            Log::warn(&format!("{name}: builder rate not applied"));
+            return;
+        }
+        let fee = BuilderFee::from_bps(msg.data["builderFeeBps"].as_f64());
+        self.builder_fees
+            .entry(name.clone())
+            .or_default()
+            .update(fee);
+        if let Some(joined) = self.joined.get(&name)
+            && self.registry.holds(&joined.account, self.socket)
+        {
+            Self::send_builder_fee(&joined.account, joined.client.id, fee);
+        }
+    }
+
+    fn send_builder_fee(account: &Account, client: u64, fee: BuilderFee) {
+        if !account.is_public()
+            && !account
+                .handle
+                .command(client, Command::SetBuilderFee { fee })
+        {
+            Log::warn(&format!("{}: builder rate was not queued", account.name));
+        }
+    }
+
     fn deliver_risk_policy(&self, policy: envelope::RiskPolicy) {
         let name = &policy.account_name;
         let Some(joined) = self.joined.get(name) else {
@@ -2483,6 +2576,10 @@ impl Session {
         }
         if msg.op == SET_ACTIVE_TICKER_SYMBOLS {
             self.set_active_ticker_symbols(msg);
+            return;
+        }
+        if msg.op == SET_BUILDER_FEE {
+            self.set_builder_fee(msg);
             return;
         }
         let Some(name) = msg.account_name.clone() else {
@@ -2621,13 +2718,15 @@ impl Session {
                             | "twap:start"
                             | "twap:amend"
                             | "twap:resume"
-                    ) || op == "twap:state"
-                        && msg.data.as_array().is_some_and(|rows| {
-                            rows.iter().any(|row| {
-                                serde_json::from_value::<PersistedTwap>(row.clone())
-                                    .is_ok_and(|entry| entry.state.status == TwapStatus::Running)
-                            })
-                        })) =>
+                    ) || op.starts_with("grid:") && op != "grid:stop"
+                        || op == "twap:state"
+                            && msg.data.as_array().is_some_and(|rows| {
+                                rows.iter().any(|row| {
+                                    serde_json::from_value::<PersistedTwap>(row.clone()).is_ok_and(
+                                        |entry| entry.state.status == TwapStatus::Running,
+                                    )
+                                })
+                            })) =>
             {
                 let message = format!(
                     "DelegatedActionUnavailable: DELEGATED {op} is unavailable; only place and reduce-only close are enabled"
@@ -2644,6 +2743,9 @@ impl Session {
                 } else {
                     self.send(envelope::error(Some(&name), &message));
                 }
+            }
+            (op, _, _) if let Some(refused) = crate::algos::untyped_grid_refusal(op) => {
+                self.send(envelope::error(Some(&name), refused));
             }
             (op, _, _) if crate::algos::OPS.contains(&op) => {
                 let account = &self.joined[&name].account;
@@ -2667,6 +2769,7 @@ impl Session {
                             origin: format!("socket:{}", self.socket),
                             twap_owner: self.joined[&name].account.twap_owner.snapshot(),
                             action: None,
+                            signing: Some(self.joined[&name].account.signing_generation()),
                         })
                         .is_ok()
                 });
@@ -2707,6 +2810,7 @@ impl Session {
         let result = match serde_json::from_value::<InitPayload>(data["settings"].clone()) {
             Ok(init) if init.account_name == name => {
                 let init = self.permitted_settings(init);
+                self.note_builder_fee(&init);
                 let joined = &self.joined[name];
                 let account = joined.account.clone();
                 let admitted_mode = joined.admitted_mode;
@@ -3152,7 +3256,15 @@ impl Session {
                 }
             }
         }
-        let group = (plans.len() > 1).then(|| Arc::new(Mutex::new(Group::new(plans.len()))));
+        let unlisted = method == "cancelAllOrders"
+            && account.handle.capabilities().cancel_all != CancelAll::Native
+            && account.placed.incomplete();
+        let group = if unlisted {
+            Some(Group::unconfirmed(plans.len()))
+        } else {
+            (plans.len() > 1).then(|| Group::new(plans.len()))
+        }
+        .map(|group| Arc::new(Mutex::new(group)));
         for plan in plans {
             match plan {
                 Plan::Reply(result) => {
@@ -3330,6 +3442,31 @@ impl Session {
                         out.send(envelope::msg(&name, "callMethod:done", data));
                     });
                 }
+                Plan::Unconfirmed => {
+                    // Behind every order command already sent, and as bounded as any other read:
+                    // asks can never fill the queue those commands need.
+                    let Ok(permit) = account.reads.clone().try_acquire_owned() else {
+                        self.reply_failure(
+                            name,
+                            &request_id,
+                            "Error",
+                            "too many account reads in flight; retry shortly",
+                            None,
+                        );
+                        continue;
+                    };
+                    let (handle, out) = (account.handle.clone(), self.account_out(name));
+                    let (name, request_id) = (name.to_owned(), request_id.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let result = methods::unconfirmed_orders(handle.unconfirmed_orders().await);
+                        out.send(envelope::msg(
+                            &name,
+                            "callMethod:done",
+                            json!({"requestId": request_id, "success": true, "result": result}),
+                        ));
+                    });
+                }
                 Plan::AfterLoad { command, reply } => self.send_command(
                     name,
                     &request_id,
@@ -3374,8 +3511,11 @@ impl Session {
             reply,
             group: group.clone(),
             incomplete: None,
+            rounded_sizes: Vec::new(),
+            sent_sizes: Vec::new(),
             audit: None,
             whole_orders: None,
+            legs: Default::default(),
         };
         if !self.joined[name].account.running.io_allowed() {
             self.command_failure(
@@ -3442,11 +3582,15 @@ impl Session {
                 admitted: Some(std::time::Instant::now()),
                 ..Default::default()
             },
+            sent: None,
         });
         completion.audit = audit;
         completion.whole_orders = joined.account.watch_whole_orders(&command);
+        completion.legs = late_decisions::legs(&joined.account.venue, &command);
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
+        let server_run =
+            (joined.account.delegated().is_some()).then(|| joined.account.running.clone());
         let (pending, out, name) = (joined.client.pending.clone(), out, name.to_owned());
         let waiter =
             after_load.then(|| (handle.clone(), pending.clone(), out.clone(), name.clone()));
@@ -3506,6 +3650,7 @@ impl Session {
                 .and_then(|entry| entry.audit.as_mut())
             {
                 audit.stages.queued = Some(std::time::Instant::now());
+                audit.sent = server_run.as_ref().map(crate::algos::OrderSent::new);
             }
             let failure = match handle.input(client, &command.to_string()) {
                 Ok(true) => None,
@@ -3818,9 +3963,11 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             let mut group = group.lock().unwrap();
             group.remaining -= 1;
             if let Err(error) = &outcome {
-                group
-                    .failures
-                    .push(error["message"].as_str().unwrap_or("failed").to_owned());
+                group.unknown |= error["outcome"] == "unknown";
+                let message = error["message"].as_str().unwrap_or("failed").to_owned();
+                if !group.failures.contains(&message) {
+                    group.failures.push(message);
+                }
                 if let Some(code) = crate::order_contract::unknown_cause(error) {
                     match &group.unknown_cause {
                         Ok(None) => group.unknown_cause = Ok(Some(code.to_owned())),
@@ -3834,6 +3981,9 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             }
             if group.failures.is_empty() {
                 Ok(Value::Null)
+            } else if group.failures == [safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL] {
+                // Nothing failed: the one reason why it is not confirmed says it all.
+                Err(failure_detail("Error", &group.failures[0], true))
             } else {
                 let mut detail = failure_detail(
                     "Error",
@@ -3846,7 +3996,7 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
                         },
                         group.failures.join("; ")
                     ),
-                    false,
+                    group.unknown,
                 );
                 if matches!(pending.reply, methods::Reply::Action { .. })
                     && let Ok(Some(code)) = &group.unknown_cause
@@ -3912,9 +4062,22 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             if let Some(completeness) = pending.incomplete {
                 data["completeness"] = json!(completeness);
             }
+            if !pending.rounded_sizes.is_empty() {
+                data["roundedSizes"] = Value::Array(pending.rounded_sizes);
+            }
+            if !pending.sent_sizes.is_empty() {
+                data["sentSizes"] = Value::Array(pending.sent_sizes);
+            }
             data
         }
-        Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
+        Err(mut detail) => {
+            if !pending.sent_sizes.is_empty()
+                && let Some(detail) = detail.as_object_mut()
+            {
+                detail.insert("sentSizes".into(), Value::Array(pending.sent_sizes));
+            }
+            json!({"requestId": pending.request_id, "success": false, "result": detail})
+        }
     };
     out.send(envelope::msg(name, "callMethod:done", data))
 }
@@ -4018,6 +4181,19 @@ fn publish_frames(
     true
 }
 
+/// Joins `account` once what this socket already proved it heard is passed on, so a snapshot
+/// taken right after a notice does not replay it.
+async fn join_settled(
+    handle: &AccountHandle,
+    out: &Out,
+    label: &str,
+    id: u64,
+) -> Result<ClientLink, &'static str> {
+    out.delivery()
+        .settle_told(label, |order| handle.notice_heard(order));
+    handle.join_proving(id).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn pump(
     mut link: ClientLink,
@@ -4031,6 +4207,7 @@ async fn pump(
     draining: Arc<AtomicBool>,
     mut hold: Option<Hold>,
     mut publication: tokio::sync::watch::Receiver<Preferences>,
+    mut late: LateDecisions,
 ) {
     // Set while frames are withheld: when holding began.
     let mut held: Option<std::time::Instant> = None;
@@ -4042,6 +4219,7 @@ async fn pump(
     );
     let mut configuration_open = true;
     let mut hold_tick = tokio::time::interval(SNAPSHOT_HOLD_CHECK);
+    let mut proof_tick = tokio::time::interval(PROOF_CHECK);
     loop {
         // Service cadence after each received item, even with a permanently ready inbox.
         // The preceding item's private sections/notices have already been sent.
@@ -4091,15 +4269,30 @@ async fn pump(
             _ = async { match deadline { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending::<()>().await } }, if !draining.load(Ordering::Relaxed) => {
                 continue;
             }
+            _ = async { match late.deadline() { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                late.settle(&out, &name, &pending);
+                if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
+                    break;
+                }
+                continue;
+            }
             _ = hold_tick.tick(), if held.is_some() && hold.is_some() => {
                 release_hold(&handle, &name, &mut hold, held.expect("holding")).await;
+                continue;
+            }
+            _ = proof_tick.tick(), if out.delivery().awaits_proof(&name) => {
+                out.delivery().settle_told(&name, |order| handle.notice_heard(order));
                 continue;
             }
 
         };
         match item {
             Outgoing::Frame(bytes) => {
+                let heard = late.receive_fills(&out, &name, &bytes, &pending);
                 if draining.load(Ordering::Relaxed) {
+                    if heard && pending.lock().unwrap().is_empty() {
+                        break;
+                    }
                     continue;
                 }
                 // An unloaded private account sends nothing yet: the client keeps
@@ -4128,6 +4321,9 @@ async fn pump(
                         if !publish_frames(&out, &name, &mut seq, &mut deltas, frames) {
                             break;
                         }
+                        if initial && seq > 0 {
+                            Log::info(&format!("first full data sent {name} client {client}"));
+                        }
                     }
                     Err(_) => {
                         Log::warn("public publication baseline invalid; requesting snapshot");
@@ -4140,7 +4336,15 @@ async fn pump(
                 let Ok(notice) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                notice_to_msg(&out, &name, &notice, &pending);
+                let order = (notice["code"] == safe_cex_engine::log::code::STOP_TOO_SMALL)
+                    .then(|| notice["fields"]["orderId"].as_str().map(str::to_owned))
+                    .flatten();
+                match order {
+                    Some(order) => out.delivery().tell_once(&name, &order, || {
+                        late.receive(&out, &name, notice, &pending);
+                    }),
+                    None => late.receive(&out, &name, notice, &pending),
+                }
                 if draining.load(Ordering::Relaxed) && pending.lock().unwrap().is_empty() {
                     break;
                 }
@@ -4163,6 +4367,7 @@ async fn pump(
         );
         settle(&out, &name, pending, Err(detail));
     }
+    late.close(&out, &name);
 }
 
 /// The engine's notices that startup is still waiting or retrying a read, for the journal
@@ -4177,13 +4382,30 @@ fn startup_waiting_line(name: &str, notice: &Value) -> Option<String> {
     })
 }
 
+fn refusal_is_shown(notice: &Value) -> bool {
+    notice["code"] == "order.rejected" && notice["level"] == "error"
+}
+
+/// The text a page shows for an order the exchange refused or cancelled.
+fn relay_refusal(out: &Out, name: &str, notice: &Value) {
+    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
+    // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
+    // out for apps that predate that, marked so an app that reads the event drops it.
+    let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
+    let data = if marked {
+        json!([notice["message"], { EXCHANGE_CANCEL: true }])
+    } else {
+        json!([notice["message"]])
+    };
+    let _ = out.send(envelope::msg(name, "error", data));
+}
+
 fn notice_to_msg(
     out: &Out,
     name: &str,
     notice: &Value,
     pending: &Arc<Mutex<HashMap<u32, Pending>>>,
 ) {
-    use safe_cex_engine::exchange_cancel::EXCHANGE_CANCEL;
     let kind = notice["type"].as_str().unwrap_or("");
     // As the SDK bridge: a partial history read is answered with its rows and a
     // positive `completeness` marker, never as complete.
@@ -4196,6 +4418,27 @@ fn notice_to_msg(
                 &notice["fields"],
             )));
         }
+    }
+    let is_rounded = notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_ROUNDED;
+    if kind == "event"
+        && (is_rounded || notice["code"] == safe_cex_engine::log::code::ORDER_SIZE_SENT)
+    {
+        let mut row = notice["fields"].clone();
+        let owner = row
+            .as_object_mut()
+            .and_then(|row| row.remove("command"))
+            .and_then(|command| history_completeness::command_owner(&command));
+        if let Some(id) = owner
+            && let Some(waiting) = pending.lock().unwrap().get_mut(&id)
+        {
+            if is_rounded {
+                waiting.rounded_sizes.push(row);
+            } else {
+                waiting.sent_sizes.push(row);
+            }
+        }
+        // The answer carries it; the event itself is a log line, in English, and stays here.
+        return;
     }
     let command = notice["command"]
         .as_u64()
@@ -4222,7 +4465,12 @@ fn notice_to_msg(
     match (kind, waiting) {
         ("done", Some(mut pending)) => {
             if let Some(audit) = pending.audit.as_mut() {
-                audit.stages.responded = Some(std::time::Instant::now());
+                let now = Some(std::time::Instant::now());
+                if audit.stages.responded.is_none() {
+                    audit.stages.responded = now;
+                } else {
+                    audit.stages.decided = now;
+                }
             }
             let outcome = match (
                 notice.get("result").and_then(Value::as_str),
@@ -4261,16 +4509,8 @@ fn notice_to_msg(
                 Log::warn(&line);
             }
             let _ = out.send(envelope::msg(name, "engine-event", notice.clone()));
-            if notice["code"] == "order.rejected" && notice["level"] == "error" {
-                // An exchange cancel is on the event with its order (TEAL-1190). The text still goes
-                // out for apps that predate that, marked so an app that reads the event drops it.
-                let marked = notice["fields"].get(EXCHANGE_CANCEL).is_some();
-                let data = if marked {
-                    json!([notice["message"], { EXCHANGE_CANCEL: true }])
-                } else {
-                    json!([notice["message"]])
-                };
-                let _ = out.send(envelope::msg(name, "error", data));
+            if refusal_is_shown(notice) {
+                relay_refusal(out, name, notice);
             } else if notice["code"] == "order.partially_filled" {
                 // Only the fill's own notice has numbers; the others with this code are text alone.
                 let fields = &notice["fields"];
@@ -4279,6 +4519,12 @@ fn notice_to_msg(
                 } else {
                     json!([notice["message"]])
                 };
+                let _ = out.send(envelope::msg(name, "warning", data));
+            } else if notice["code"] == safe_cex_engine::log::code::ORDER_PART_UNPROTECTED
+                || notice["code"] == safe_cex_engine::log::code::STOP_TOO_SMALL
+            {
+                // Text alone: older apps read the code as nothing and still show this.
+                let data = json!([notice["message"]]);
                 let _ = out.send(envelope::msg(name, "warning", data));
             }
         }
@@ -4332,12 +4578,14 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.proxy_region.is_some(),
         init.verbose.is_some(),
         init.hyperliquid_builder.is_some(),
+        init.builder_fee_bps != BuilderFee::Standard,
         init.vault.is_some(),
         init.bybit_site_id.is_some(),
         init.enable_spot_markets.is_some(),
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
         init.okx_broker_id.is_some(),
+        init.extra.is_some(),
     ];
     present
         .contains(&true)
@@ -4364,6 +4612,7 @@ mod tests {
     mod paradex_local_proof;
     mod provider_handover_refusals;
     mod publish_interval;
+    mod resume_after_move;
     mod session_bounds;
     mod signing_diagnostics;
     mod token_expiry;
@@ -4739,6 +4988,7 @@ mod tests {
                 origin: "test".into(),
                 twap_owner: account.twap_owner.snapshot(),
                 action: None,
+                signing: None,
             })
             .unwrap();
     }
@@ -4813,6 +5063,7 @@ mod tests {
                 fee_tenths_bps: 50.0,
             }),
             okx_broker_id: Some("SyntheticSub1".into()),
+            builder_fee_bps: BuilderFee::Rate(50),
             ..acct_init()
         };
         let (flowstack, _sent) = user_session(registry.clone(), "fs:app:u");
@@ -4826,6 +5077,41 @@ mod tests {
             assert!(kept.get(field).is_none(), "{venue}");
             assert_eq!(kept["brokerAttribution"], true);
             assert!(options(&tealstreet).get(field).is_some(), "{venue}");
+        }
+        for (session, expected) in [
+            (&flowstack, BuilderFee::Standard),
+            (&tealstreet, BuilderFee::Rate(50)),
+        ] {
+            let init = session.permitted_settings(chosen("asterdex"));
+            assert_eq!(init.builder_fee_bps, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_names_the_rate_of_its_own_registered_accounts_only() {
+        let registry = crate::accounts::tests::registry();
+        let name = acct_init().account_name;
+        for (user, registered, expected) in [
+            ("u", true, Some(BuilderFee::Rate(100))),
+            ("u", false, None),
+            ("fs:app:u", true, None),
+        ] {
+            let (mut session, _sent) = user_session(registry.clone(), user);
+            if registered {
+                let out = session.out.clone();
+                session.registration_outputs.insert(name.clone(), out);
+            }
+            // A failed re-read keeps the known rate.
+            for bps in [json!(1), Value::Null] {
+                session
+                    .msg(AccountMsg {
+                        op: SET_BUILDER_FEE.into(),
+                        data: json!({ "builderFeeBps": bps }),
+                        account_name: Some(name.clone()),
+                    })
+                    .await;
+            }
+            assert_eq!(session.builder_fees.get(&name).copied(), expected, "{user}");
         }
     }
 
@@ -5225,6 +5511,47 @@ mod tests {
             .await;
     }
 
+    /// Asked over the socket, a server answers from the account's own engine.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_orders_answer_over_the_socket() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = acct_init();
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
+                let (mut session, mut sent) = user_session(registry, "u");
+                session.init(init).await.unwrap();
+                // Past the account's read permits it is refused at once, never queued.
+                let mut held = Some(
+                    (account.reads.clone())
+                        .acquire_many_owned(crate::accounts::MAX_READS as u32)
+                        .await
+                        .unwrap(),
+                );
+                for answer in ["too many account reads in flight", "\"kind\":"] {
+                    let ask =
+                        json!({"requestId": "ask", "method": "fetchUnconfirmedOrders", "args": []});
+                    session.call("acct", ask).await;
+                    let reply = async {
+                        loop {
+                            let text = sent.recv().await.unwrap();
+                            if text.contains("callMethod:done") {
+                                return text;
+                            }
+                        }
+                    };
+                    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+                        .await
+                        .unwrap();
+                    assert!(reply.contains(answer), "{reply}");
+                    let success = format!("\"success\":{}", held.is_none());
+                    assert!(reply.contains(&success), "{reply}");
+                    held = None;
+                }
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deferred_read_reply_drops_replaced_account_owner() {
         tokio::task::LocalSet::new().run_until(async {
@@ -5516,6 +5843,43 @@ mod tests {
         })
         .await
         .expect("control account loads before its first snapshot");
+    }
+
+    #[tokio::test]
+    async fn an_attach_and_its_first_full_data_are_each_logged_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = InitPayload {
+                    key: "synthetic-logged-attach".into(),
+                    ..acct_init()
+                };
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
+                callback_account_loaded(&account).await;
+                let (mut session, mut sent) = user_session(registry, "u");
+                let log = crate::state::log_capture::capture();
+                session.init(init).await.unwrap();
+                assert_eq!(callback_snapshot(&mut sent).await, (1, true));
+                let client = session.joined["acct"].client.id;
+                let attached = format!(
+                    "attached acct ({}) Cosigned client {client} socket {} session {}",
+                    account.venue,
+                    session.socket,
+                    session.resume_id_prefix()
+                );
+                let delivered = format!("first full data sent acct client {client}");
+                session.close();
+                let lines = log.finish();
+                for line in [&attached, &delivered] {
+                    assert_eq!(
+                        lines.iter().filter(|l| l.contains(line.as_str())).count(),
+                        1,
+                        "{line}: {lines:?}"
+                    );
+                }
+                assert!(!lines.iter().any(|l| l.contains("synthetic-logged-attach")));
+            })
+            .await;
     }
 
     async fn queued_callback_keeps_its_original_account(held_load: bool) {
@@ -6355,6 +6719,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -6774,6 +7139,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -6861,6 +7227,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: None,
+                            signing: None,
                         })
                         .unwrap();
                 };
@@ -6950,6 +7317,7 @@ mod tests {
                         origin: "test".into(),
                         twap_owner: account.twap_owner.snapshot(),
                         action: None,
+                        signing: None,
                     })
                     .unwrap();
                 settle().await;
@@ -7344,6 +7712,7 @@ mod tests {
                     Arc::default(),
                     Some(Hold { client: 1, loaded }),
                     tokio::sync::watch::channel(Preferences::default()).1,
+                    LateDecisions::new("testvenue"),
                 ));
                 let mut accepted = 0;
                 for _ in 0..100 {
@@ -7587,9 +7956,18 @@ mod tests {
             client: u64,
         ) -> (crate::out::Receiver, tokio::task::JoinHandle<()>) {
             let (out, sent, _) = Out::channel(256);
+            (sent, spawn_pump_on(handle, link, client, out))
+        }
+
+        fn spawn_pump_on(
+            handle: &safe_cex_native::AccountHandle,
+            link: safe_cex_native::ClientLink,
+            client: u64,
+            out: Out,
+        ) -> tokio::task::JoinHandle<()> {
             let (loaded, _loaded_rx) = tokio::sync::mpsc::unbounded_channel();
             let (dropped, _dropped_rx) = tokio::sync::mpsc::unbounded_channel();
-            let task = tokio::task::spawn_local(pump(
+            tokio::task::spawn_local(pump(
                 link,
                 client,
                 dropped,
@@ -7601,8 +7979,133 @@ mod tests {
                 Arc::default(),
                 Some(Hold { client, loaded }),
                 tokio::sync::watch::channel(Preferences::default()).1,
-            ));
-            (sent, task)
+                LateDecisions::new("testvenue"),
+            ))
+        }
+
+        /// Has told one resting stop too small before anyone joins.
+        struct TellsSmallStop;
+        impl Venue for TellsSmallStop {
+            type Pending = ();
+            fn start(&mut self, cx: &mut Cx<'_, ()>) {
+                let order = safe_cex_engine::model::CancelOrderRef {
+                    id: "stop-1".into(),
+                    symbol: "BTCUSDT".into(),
+                };
+                cx.store.set_orders(vec![order.limit_stand_in()]);
+            }
+            fn standing_notices(&self) -> Vec<safe_cex_engine::LogEvent> {
+                vec![safe_cex_engine::LogEvent {
+                    level: safe_cex_engine::Level::Warn,
+                    code: safe_cex_engine::log::code::STOP_TOO_SMALL,
+                    message: "too small".into(),
+                    fields: vec![("orderId", "stop-1".into())],
+                }]
+            }
+            fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+            fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+            fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+            fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+            fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+            fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+            fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+            fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+                None
+            }
+            fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+                Box::new(std::iter::empty())
+            }
+        }
+
+        async fn warned(sent: &mut crate::out::Receiver) -> bool {
+            let wait = std::time::Duration::from_millis(600);
+            tokio::time::timeout(wait, async {
+                while let Some(text) = sent.recv().await {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    if frame["d"]["op"] == "warning" {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false)
+        }
+
+        /// A new snapshot right after the notice, proved or not yet, on the socket that was told.
+        #[tokio::test]
+        async fn a_snapshot_right_after_a_small_stop_does_not_tell_the_socket_twice() {
+            for is_proved in [true, false] {
+                tokio::task::LocalSet::new()
+                    .run_until(async {
+                        let engine = safe_cex_engine::test_support::seeded_engine(TellsSmallStop);
+                        let (handle, _task) = safe_cex_native::spawn_account(
+                            Host::new(engine, Tape::default()),
+                            ServerConfig::default(),
+                        )
+                        .unwrap();
+                        let (out, mut sent, _) = Out::channel(256);
+                        let link = join_settled(&handle, &out, "acct", 1).await.unwrap();
+                        let pump = spawn_pump_on(&handle, link, 1, out.clone());
+                        assert!(warned(&mut sent).await);
+                        let delivery = sent.delivery().clone();
+                        if is_proved {
+                            delivery.ponged(&delivery.ping());
+                        }
+                        // As `resnapshot`: the new client joins, then the old one goes.
+                        let link = join_settled(&handle, &out, "acct", 2).await.unwrap();
+                        pump.abort();
+                        handle.leave(1);
+                        let _pump = spawn_pump_on(&handle, link, 2, out.clone());
+                        assert!(!warned(&mut sent).await, "proved: {is_proved}");
+                        // The record outlived the first client: its proof still counts.
+                        delivery.ponged(&delivery.ping());
+                        tokio::time::sleep(PROOF_CHECK * 3).await;
+                        assert!(!delivery.awaits_proof("acct"));
+                        let (phone, mut other, _) = Out::channel(256);
+                        let link = join_settled(&handle, &phone, "acct", 3).await.unwrap();
+                        let _other = spawn_pump_on(&handle, link, 3, phone);
+                        assert!(!warned(&mut other).await);
+                    })
+                    .await;
+            }
+        }
+
+        /// TEAL-1424: a phone that never answered is told again; one that answered is the last.
+        #[tokio::test]
+        async fn a_small_stop_is_replayed_until_a_phone_proves_it_got_it() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let engine = safe_cex_engine::test_support::seeded_engine(TellsSmallStop);
+                    let (handle, _task) = safe_cex_native::spawn_account(
+                        Host::new(engine, Tape::default()),
+                        ServerConfig::default(),
+                    )
+                    .unwrap();
+                    let link = handle.join_proving(1).await.unwrap();
+                    let (mut asleep, pump) = spawn_pump(&handle, link, 1);
+                    assert!(warned(&mut asleep).await);
+                    pump.abort();
+                    handle.leave(1);
+
+                    let link = handle.join_proving(2).await.unwrap();
+                    let (mut awake, _pump) = spawn_pump(&handle, link, 2);
+                    assert!(warned(&mut awake).await, "nobody had proved it");
+                    let delivery = awake.delivery().clone();
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        delivery.proof_wanted(),
+                    )
+                    .await
+                    .expect("a ping at once");
+                    delivery.ponged(&delivery.ping());
+                    tokio::time::sleep(PROOF_CHECK * 3).await;
+
+                    let link = handle.join_proving(3).await.unwrap();
+                    let (mut again, _pump) = spawn_pump(&handle, link, 3);
+                    assert!(!warned(&mut again).await, "not at every reconnect");
+                })
+                .await;
         }
 
         #[tokio::test]
@@ -7855,6 +8358,7 @@ mod tests {
                         Arc::default(),
                         Some(Hold { client: 1, loaded }),
                         tokio::sync::watch::channel(Preferences::default()).1,
+                        LateDecisions::new("testvenue"),
                     ));
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     while let Ok(text) = sent.try_recv() {
@@ -7978,6 +8482,16 @@ mod tests {
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
 
+        // So is a resting stop too small to be carried out, as text alone (TEAL-1424).
+        let small = json!({"type":"event","level":"warn","code":"order.stop_too_small","message":"m",
+            "fields":{"orderId":"1","worth":3.2}});
+        notice_to_msg(&out, "acct", &small, &pending);
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["worth"], 3.2);
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
+
         // Its numbers go beside the text, when the engine gave them.
         let fill =
             json!({"orderId":"1","symbol":"BTC-PERP","side":"sell","amount":2.0,"filled":0.5});
@@ -7987,6 +8501,16 @@ mod tests {
         sent.try_recv().unwrap();
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["data"], json!(["m", fill]));
+
+        // A part nothing covers yet is shown as text alone; its order is on `engine-event`.
+        let part = json!({"type":"event","level":"warn","code":"order.part_unprotected","message":"m",
+            "fields":{"orderId":"1","symbol":"APEXUSDT"}});
+        notice_to_msg(&out, "acct", &part, &pending);
+        let event: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(event["d"]["data"]["fields"]["orderId"], "1");
+        let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(warning["d"]["op"], "warning");
+        assert_eq!(warning["d"]["data"], json!(["m"]));
 
         // Any other warning or code stays on `engine-event` only.
         for event in [
@@ -8044,8 +8568,11 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         notice_to_msg(&out, "acct", &json!({"type":"event","command":1}), &pending);
@@ -8071,6 +8598,74 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_answers_with_the_sizes_that_were_rounded_and_sent() {
+        let (out, mut sent, _) = Out::channel(16);
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        pending.lock().unwrap().insert(
+            4,
+            Pending {
+                request_id: "r4".into(),
+                method: "placeOrders".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            },
+        );
+        let event = json!({"type":"event","level":"info","code":"order.size_rounded","message":"cut",
+            "fields":{"command":4,"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}});
+        notice_to_msg(&out, "acct", &event, &pending);
+        let event = json!({"type":"event","level":"info","code":"order.size_sent","message":"sent",
+            "fields":{"command":4,"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}});
+        notice_to_msg(&out, "acct", &event, &pending);
+        assert!(sent.try_recv().is_err(), "neither event is sent to clients");
+        notice_to_msg(
+            &out,
+            "acct",
+            &json!({"type":"done","command":4,"result":"[\"a\",\"b\"]"}),
+            &pending,
+        );
+        let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            reply["d"]["data"],
+            json!({"requestId":"r4","success":true,"result":["a","b"],
+                "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}],
+                "sentSizes":[{"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}]})
+        );
+    }
+
+    #[test]
+    fn a_failed_placement_answers_with_the_sizes_that_were_sent() {
+        let (out, mut sent, _) = Out::channel(16);
+        let size = json!({"index":1,"symbol":"BTCUSD","unit":"quote","sent":500.0});
+        for (sizes, wanted) in [(vec![size.clone()], Some(json!([size]))), (vec![], None)] {
+            let pending = Pending {
+                request_id: "r5".into(),
+                method: "placeOrders".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: sizes,
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            };
+            let detail = json!({"message":"Too small.","partialOrderIds":["a"]});
+            super::reply(&out, "acct", pending, Err(detail));
+            let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let data = &reply["d"]["data"];
+            assert_eq!(data["success"], false);
+            assert_eq!(data["result"]["partialOrderIds"], json!(["a"]));
+            assert_eq!(data["result"].get("sentSizes"), wanted.as_ref());
+        }
+    }
+
+    #[test]
     fn a_partial_history_read_replies_with_its_completeness_marker() {
         let (out, mut sent, _) = Out::channel(16);
         let pending = Arc::new(Mutex::new(HashMap::new()));
@@ -8082,8 +8677,11 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let event = json!({"type":"event","level":"info","code":"history.incomplete","message":"partial","fields":{"command":3}});
@@ -8159,8 +8757,11 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice =
@@ -8187,8 +8788,11 @@ mod tests {
                 reply: methods::Reply::Result,
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
@@ -8253,8 +8857,11 @@ mod tests {
                     reply: methods::Reply::Result,
                     group: None,
                     incomplete: None,
+                    rounded_sizes: Vec::new(),
+                    sent_sizes: Vec::new(),
                     audit: None,
                     whole_orders: watch,
+                    legs: Default::default(),
                 },
             )])));
             assert!(matches!(
@@ -8286,8 +8893,11 @@ mod tests {
                 },
                 group: None,
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             },
         );
         let notice = json!({"type":"done","command":3,"result":"[\"o1\"]"});
@@ -8321,6 +8931,13 @@ fn algo_action_label(op: &str) -> &'static str {
         "twap:resume" => "Resuming the TWAP",
         "twap:pause" => "Pausing the TWAP",
         "twap:stop" => "Stopping the TWAP",
+        "grid:plan" => "Planning the grid",
+        "grid:start" => "Starting the grid",
+        "grid:update" => "Changing the grid",
+        "grid:pause" => "Pausing the grid",
+        "grid:resume" => "Resuming the grid",
+        "grid:stop" => "Stopping the grid",
+        "grid:state" => "Restoring your grids",
         "exec" => "Running this trading request",
         _ => "This automated order request",
     }

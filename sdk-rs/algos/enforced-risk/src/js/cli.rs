@@ -17,6 +17,7 @@ use crate::reservations::{Reservations, no_reservations};
 use crate::types::{Order, OrderSide, PerSide, Position};
 use safe_cex_algos::AlgoStore;
 use safe_cex_engine::model as engine;
+use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
 
 /// Every family this runner answers: each must reach the suite with cases.
 pub const FAMILIES: &[&str] = &["gateCliAlgoStart", "gateCliOrder"];
@@ -37,6 +38,7 @@ struct Base {
     twaps: Vec<RunningTwap>,
     ledger: Option<Reservations>,
     sent_brackets: PerSide,
+    held: Vec<String>,
     at: f64,
 }
 
@@ -55,6 +57,7 @@ fn base_of(input: &Wire) -> Res<Base> {
         twaps: input.maybe("twaps")?.unwrap_or_default(),
         ledger: input.maybe("ledger")?,
         sent_brackets: input.maybe("sentBrackets")?.unwrap_or_default(),
+        held: input.maybe("held")?.unwrap_or_default(),
         at: input.get("at").num()?,
     })
 }
@@ -72,6 +75,7 @@ impl Base {
         CliLedger {
             state: self.ledger.as_ref(),
             sent_brackets: self.sent_brackets,
+            held: &self.held,
         }
     }
 
@@ -236,6 +240,20 @@ fn store_of(name: &str, spec: &Wire) -> Res<(AlgoStore, StoreExtras)> {
         if market.opt("option").is_some() {
             extras.option_symbols.push(listed.symbol.clone());
         }
+        if let Some(amount) = number_at(market, "orderMinimum")? {
+            let minimum = OrderMinimum {
+                amount,
+                ..OrderMinimum::of_market(&listed)
+            };
+            store.order_minimums.insert(
+                listed.symbol.clone(),
+                OrderMinimums {
+                    symbol: listed.symbol.clone(),
+                    limit: minimum,
+                    market: minimum,
+                },
+            );
+        }
         store.markets.insert(listed.symbol.clone(), listed);
     }
     for ticker in spec.get("tickers").arr()? {
@@ -317,6 +335,7 @@ fn store_of(name: &str, spec: &Wire) -> Res<(AlgoStore, StoreExtras)> {
     store.loaded = Some(engine::Loaded {
         positions: spec.get("loaded").get("positions").is_true(),
         positions_complete: spec.get("loaded").get("positionsComplete").is_true(),
+        positions_stale: spec.get("loaded").get("positionsStale").is_true(),
         ..Default::default()
     });
     Ok((store, extras))
@@ -413,8 +432,13 @@ fn order_case(case: &Wire) -> Res<Wire> {
     let (store, extras) = store_of(name, exchange.get("store"))?;
     let order = case.get("order");
     let symbol = order.get("symbol").str()?;
-    let trade =
+    let mut trade =
         read_trade(&store, &extras, symbol).ok_or_else(|| format!("{symbol} is not listed"))?;
+    trade.account_hedged = exchange
+        .get("store")
+        .get("options")
+        .get("isHedged")
+        .is_true();
     let chases = chases_of(case)?;
     let twaps = twaps_of(case)?;
     let host = case.opt("host").filter(|host| !host.is_null());

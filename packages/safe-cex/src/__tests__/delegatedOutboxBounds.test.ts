@@ -22,6 +22,12 @@ describe('DELEGATED outbox windows cover the box limits', () => {
     rust('engine/src/request_context_entry.rs'),
     /pub const DEFAULT_COMMAND_WAIT_MS: u32 = ([\d_]+);/,
   );
+  // The wait grows past this many orders in one command (TEAL-1219).
+  const flatWaitOrders = number(
+    rust('engine/src/request_context_entry.rs'),
+    /pub const COMMAND_WAIT_ORDERS: u32 = ([\d_]+);/,
+  );
+  const actionOrders = number(rust('hosts/server/src/order_actions.rs'), /orders\.len\(\) > ([\d_]+)/);
   const venueWrite = number(
     rust('venues/hyperliquid/src/trading/custody.rs'),
     /fn call\(\) -> SerialCall \{[^}]*timeout_ms: ([\d_]+),/,
@@ -30,6 +36,10 @@ describe('DELEGATED outbox windows cover the box limits', () => {
   it('waits for a receipt as long as the box can still admit the key, plus transit', () => {
     expect([admissionAge, futureTolerance]).toEqual([10_000, 5_000]);
     expect(DELEGATED_RECEIPT_MAX_AGE_MS).toBeGreaterThanOrEqual(admissionAge + futureTolerance + 5_000);
+  });
+
+  it('never admits more orders in one command than the flat command wait covers', () => {
+    expect(actionOrders).toBeLessThanOrEqual(flatWaitOrders);
   });
 
   it('waits for an ACKed outcome as long as the box can still execute it', () => {

@@ -429,12 +429,9 @@ fn a_leg_that_cannot_go_alone_does_not_hold_back_the_other_cancels() {
     let failure = h.failures.last().expect("the legs that stayed are named");
     assert_eq!(failure.outcome, None, "{failure:?}");
     assert!(
-        failure
-            .message
-            .contains("The take-profit and stop-loss on order 1 wasn’t cancelled")
-            && failure
-                .message
-                .ends_with("Your other orders were cancelled."),
+        failure.message.starts_with(
+            "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The take-profit and stop-loss on order 1 wasn’t cancelled"
+        ),
         "{}",
         failure.message
     );
@@ -458,7 +455,11 @@ fn a_refused_cancel_does_not_stop_the_next_and_every_order_that_stayed_is_named(
         h.reply(request, 200, &cancelled("3"));
         let failure = h.failures.last().expect("the cancel failed");
         assert_eq!(failure.outcome, None, "{failure:?}");
-        for part in ["on order 1 wasn’t", "Order 2 wasn’t cancelled", "busy"] {
+        for part in [
+            "on order 1 wasn’t",
+            "The cancel of your BTCUSDT order was refused, so it may still be open: ",
+            "busy",
+        ] {
             assert!(failure.message.contains(part), "{}", failure.message);
         }
         assert!(!failure.message.contains("other orders were cancelled"));
@@ -474,7 +475,9 @@ fn an_unclear_cancel_still_stops_the_rest_and_names_the_legs() {
     let failure = h.failures.last().expect("the cancel failed");
     assert_eq!(failure.outcome, Some(Outcome::Unknown), "{failure:?}");
     assert!(
-        failure.message.contains("on order 1 wasn’t cancelled"),
+        failure.message.contains(
+            "The cancel of 2 of your BTCUSDT orders was not sent, so they may still be open: The exchange didn’t confirm an earlier cancel"
+        ),
         "{}",
         failure.message
     );

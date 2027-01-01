@@ -128,6 +128,17 @@ impl ContextRegistry {
         }
         Ok(())
     }
+
+    /// Whether the bounded work, if any, still has a physical call to give.
+    #[cfg(feature = "http-plans")]
+    pub(in crate::engine) fn independent_credit_left(&self, owner: Owner) -> Result<(), Error> {
+        self.owner_entry(owner)
+            .and_then(|owner| owner.independent.as_ref())
+            .is_none_or(|plan| plan.remaining > 0)
+            .then_some(())
+            .ok_or(Error::Capacity)
+    }
+
     pub(in crate::engine) fn spend_independent(&mut self, context: &Context) {
         if let Some(plan) = self
             .owner_entry_mut(context.owner())
@@ -254,7 +265,9 @@ impl<P> Cx<'_, P> {
 
     /// Retain a finite cancellation cleanup plan on this exact command. Repeated
     /// calls keep the first deadline and credits; they never replenish either.
-    /// Activate only from a successful native delivery after entry fill checks.
+    /// Activate only from a native delivery: an entry proven cancelled unfilled, or one found no
+    /// longer open, whose fill must be read before its stops are touched. End it afterwards
+    /// with `end_independent_writes`.
     pub fn plan_independent_writes(
         &mut self,
         context: &Context,
@@ -263,6 +276,27 @@ impl<P> Cx<'_, P> {
     ) -> Result<(), Error> {
         self.core()
             .plan_independent_writes(context, calls, timeout_ms)
+    }
+
+    /// Let a placement's serial Plan go on after an unconfirmed write, for calls that do not
+    /// depend on that answer. Take it before the write is sent, while nothing is uncertain.
+    /// Bounded and never replenished as above; it grants no resend of the unconfirmed write.
+    #[cfg(feature = "serial-plans")]
+    pub fn plan_independent_placements(
+        &mut self,
+        plan: &crate::request_context::Plan,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<(), Error> {
+        self.core()
+            .plan_independent_placements(plan, calls, timeout_ms)
+    }
+
+    /// Give the bounded work back once its cleanup, or the read it was taken for, has settled:
+    /// the calls after it are the caller's own again, under the command's own bounds. Kept while
+    /// any write is uncertain, because only independent siblings may follow one.
+    pub fn end_independent_writes(&mut self, context: &Context) -> bool {
+        self.core().end_independent_writes(context)
     }
 
     /// Whether this exact engine-issued owner retains bounded independent work.
@@ -371,11 +405,70 @@ impl crate::engine::CoreCx<'_> {
             .plan_from_context(context)
             .map_or(bound, |plan| bound.min(plan.deadline()));
         let deadline = (self.now + f64::from(timeout_ms)).min(bound);
+        self.retain_independent(context.owner(), calls, deadline)
+    }
+
+    fn end_independent_writes(&mut self, context: &Context) -> bool {
+        let contexts = &mut self.io.core.request_contexts;
+        if !context.issued_by(&contexts.issuer) {
+            return false;
+        }
+        let Some(owner) = contexts.owner_entry_mut(context.owner()) else {
+            return false;
+        };
+        if owner.intent != Some(crate::classify::Intent::Cancel)
+            || (owner.independent.as_ref()).is_none_or(|plan| plan.native_requests.is_some())
+            || !(owner.writes.as_mut()).is_some_and(CommandWrites::settle_independent)
+        {
+            return false;
+        }
+        let timer = owner.independent.take().expect("checked above").timer;
+        self.io.core.actions.push(Action::ClearTimer { timer });
+        true
+    }
+
+    #[cfg(feature = "serial-plans")]
+    fn plan_independent_placements(
+        &mut self,
+        plan: &crate::request_context::Plan,
+        calls: usize,
+        timeout_ms: u32,
+    ) -> Result<(), Error> {
+        if !self.io.core.independent_write_plans
+            || calls == 0
+            || calls > 120
+            || timeout_ms == 0
+            || timeout_ms > 120_000
+        {
+            return Err(Error::Invalid);
+        }
+        let contexts = &self.io.core.request_contexts;
+        contexts.validate_plan_owner(plan, self.now)?;
+        let owner = contexts.owner_entry(plan.owner()).ok_or(Error::Revoked)?;
+        if owner.intent != Some(crate::classify::Intent::Place) {
+            return Err(Error::Invalid);
+        }
+        if owner.independent.is_some() {
+            return Ok(());
+        }
+        if let Some(writes) = owner.writes.as_ref() {
+            writes.validate_serial_continuation(None)?;
+        }
+        let deadline = (self.now + f64::from(timeout_ms)).min(plan.deadline());
+        self.retain_independent(plan.owner(), calls, deadline)
+    }
+
+    fn retain_independent(
+        &mut self,
+        owner_id: Owner,
+        calls: usize,
+        deadline: f64,
+    ) -> Result<(), Error> {
         let owner = self
             .io
             .core
             .request_contexts
-            .owner_entry_mut(context.owner())
+            .owner_entry_mut(owner_id)
             .unwrap();
         if let Some(writes) = owner.writes.as_mut() {
             writes.reserve_independent(calls)?;
@@ -385,7 +478,7 @@ impl crate::engine::CoreCx<'_> {
             .io
             .core
             .request_contexts
-            .owner_entry_mut(context.owner())
+            .owner_entry_mut(owner_id)
             .unwrap();
         owner.independent = Some(Box::new(IndependentWrites {
             deadline,

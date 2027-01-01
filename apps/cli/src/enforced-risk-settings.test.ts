@@ -25,6 +25,8 @@ import {
   writeAutoStopExcludedForget,
   writeAutoStopFrozen,
   disableAutoStopLoss,
+  readSpikeSettings,
+  saveSpikeTriggers,
 } from './enforced-risk-settings';
 import { getStoragePath, runInStorageSession, selectStorageOwner } from './storage-context';
 
@@ -484,5 +486,72 @@ describe('enforced risk setting', () => {
     await refreshEnforcedRiskSettings();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(readEnforcedRiskSettings()).toEqual({ status: 'off' });
+  });
+});
+
+describe('spike rules in the synced settings (TEAL-1316)', () => {
+  const rule = (id: string, updatedAt = 1) => ({ id, updatedAt, armed: false });
+  const body = (over: Record<string, unknown> = {}) => ({ ...enabledBody, revision: 9, ...over });
+  const read = async (over: Record<string, unknown> = {}) => {
+    fetchMock.mockResolvedValueOnce(Response.json(body(over)));
+    await refreshEnforcedRiskSettings();
+  };
+
+  it('tells no rules apart from a server that predates them', async () => {
+    await read({ spikeTriggers: null });
+    expect(readSpikeSettings()?.spikeTriggers).toEqual({ rules: [] });
+    await read();
+    expect(readSpikeSettings()?.spikeTriggers).toBeUndefined();
+    await expect(saveSpikeTriggers((stored) => stored)).resolves.toMatchObject({ ok: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads locks only while they are on, and the fat finger limit', async () => {
+    const lock = { account: 'main', symbol: 'BTCUSDT', side: 'long' };
+    await read({ positionLocksEnabled: true, positionLocks: [lock, 'x'], fatFingerProtectionCeiling: 500 });
+    expect(readSpikeSettings()).toMatchObject({ positionLocks: [lock], fatFingerCeiling: 500 });
+    await read({ positionLocksEnabled: false, positionLocks: [lock] });
+    expect(readSpikeSettings()).toMatchObject({ positionLocks: [], fatFingerCeiling: 0 });
+  });
+
+  it('keeps the same rules object when a read changed none', async () => {
+    await read({ spikeTriggers: { rules: [rule('a')] } });
+    const first = readSpikeSettings()?.spikeTriggers;
+    await read({ spikeTriggers: { rules: [rule('a')] }, revision: 10 });
+    expect(readSpikeSettings()?.spikeTriggers).toBe(first);
+  });
+
+  it('saves against the revision it read', async () => {
+    await read({ spikeTriggers: { rules: [rule('a')] } });
+    const next = { rules: [rule('a'), rule('b')] };
+    // the database returns a rule's keys in its own order
+    const reordered = next.rules.map(({ id, updatedAt, armed }) => ({ armed, id, updatedAt }));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: reordered } })));
+    await expect(saveSpikeTriggers(() => next)).resolves.toEqual({ ok: true });
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/api/cli/spike-triggers');
+    expect((init.headers as Record<string, string>)[CRITICAL_BASE_HEADER]).toBe('9');
+    expect(JSON.parse(String(init.body))).toEqual({ spikeTriggers: next });
+    expect(readSpikeSettings()).toMatchObject({ revision: 10, spikeTriggers: { rules: reordered } });
+  });
+
+  it('sends nothing for a refused change, and says when another device was first', async () => {
+    await read({ spikeTriggers: { rules: [] } });
+    await expect(saveSpikeTriggers(() => 'No such rule')).resolves.toEqual({ ok: false, message: 'No such rule' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 11, spikeTriggers: { rules: [rule('z')] } })));
+    await expect(saveSpikeTriggers(() => ({ rules: [rule('a')] }))).resolves.toMatchObject({
+      ok: false,
+      message: expect.stringContaining('another device'),
+    });
+    expect(readSpikeSettings()?.spikeTriggers).toEqual({ rules: [rule('z')] });
+  });
+
+  it('does not report a save the answer does not show', async () => {
+    await read({ spikeTriggers: { rules: [rule('a', 1)] } });
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: [rule('a', 1)] } })));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: [rule('a', 1)] } })));
+    await expect(saveSpikeTriggers(() => ({ rules: [rule('a', 2)] }))).resolves.toMatchObject({ ok: false });
   });
 });

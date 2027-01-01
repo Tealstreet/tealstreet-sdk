@@ -3,21 +3,28 @@
 
 use safe_cex_engine::model::StopTriggerType;
 use safe_cex_types::OrderStopTriggerType;
-use safe_cex_types::exchange_metadata::get_exchange_metadata;
+use safe_cex_types::exchange_metadata::{
+    ExchangeMetadataOptions, get_exchange_metadata_with_options,
+};
 
 /// Listing mark but keeping their default. KuCoin Futures sees mark only under an open book, and a
 /// mark stop's amend needs mark from the last 5 s, so the resident (no client, no book) could
 /// never move or resize its stop.
 const MARK_UNMAINTAINABLE: [&str; 1] = ["kucoin"];
 
-/// Mark where `exchange_name`'s metadata lists it. Otherwise None, which sends no source and so
+/// Mark where `exchange_name`'s metadata lists it for `symbol` (Coinbase only on its USDC perpetuals).
+/// Otherwise None, which sends no source and so
 /// keeps the venue's own default: Apex Omni index, Hyperliquid's fixed mark, Bitget's entry-path
 /// mark. An unknown venue is None too.
-pub fn auto_stop_trigger(exchange_name: &str) -> Option<StopTriggerType> {
+pub fn auto_stop_trigger(exchange_name: &str, symbol: &str) -> Option<StopTriggerType> {
     if MARK_UNMAINTAINABLE.contains(&exchange_name) {
         return None;
     }
-    get_exchange_metadata(exchange_name, false)
+    let options = ExchangeMetadataOptions {
+        symbol: Some(symbol),
+        ..ExchangeMetadataOptions::default()
+    };
+    get_exchange_metadata_with_options(exchange_name, options)
         .ok()?
         .supported_tpsl_trigger_types
         .contains(&OrderStopTriggerType::MarkPrice)

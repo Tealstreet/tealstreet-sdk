@@ -163,7 +163,9 @@ pub(crate) fn write<'a>(
         trigger(tp)
             | (trigger(sl) << word::SL_SHIFT)
             | word::scope_word(order.extra.as_ref().and_then(|extra| extra.stop_scope))
+            | word::position_side_word(order.extra.as_ref().and_then(|extra| extra.position_side))
             | flag(|e| e.native_algo, word::NATIVE_ALGO)
+            | flag(|e| e.taken, word::TAKEN)
             // A stop-loss price or working leg outranks a stale absence claim.
             | if order.stop_loss.is_none() && !stopped.contains(order.id.as_str()) {
                 flag(|e| e.stop_loss_absent, word::STOP_LOSS_ABSENT)

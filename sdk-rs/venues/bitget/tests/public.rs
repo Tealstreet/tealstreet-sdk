@@ -582,5 +582,5 @@ fn the_minimum_order_value_reaches_the_order_minimum() {
     let minimum = h
         .engine
         .order_minimum(market, safe_cex_engine::model::OrderType::Market);
-    assert_eq!(minimum.value, 5.0);
+    assert_eq!(minimum.value, 0.15);
 }

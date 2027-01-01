@@ -65,6 +65,7 @@ it.each(['same', 'B'])('rebinds footer state while its renderer is waiting for a
   const scope = {
     ...storage,
     session: { currentExchange: null, currentAccountName: 'Main', currentSymbol: 'BTCUSDT' },
+    symbolToPick: null,
     connectionStates: new Map(),
     stopMonitorFn: () => replayed(watchMessages.drain()),
     connectionMonitor: null,

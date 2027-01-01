@@ -21,15 +21,51 @@ const REFRESH_MS: f64 = 5_000.0;
 const OPEN_LIST_REFRESH_MS: f64 = 2_000.0;
 /// Failed bulk reads space out up to this.
 const REFRESH_BACKOFF_MS: f64 = 60_000.0;
-/// Bitget closes a socket sent about 30 messages a second; six were fine. Changes inside
-/// this window go out together.
-const TOPIC_GAP_MS: f64 = 250.0;
+/// Topic changes inside this window go out together, as one difference per socket.
+const TOPIC_GAP_MS: f64 = 3_000.0;
+/// Bitget documents 240 subscription requests an hour on one connection, counting messages,
+/// not channels. Tickers stay under it: this many at once, then a steady refill.
+const TOPIC_BURST: f64 = 120.0;
+const TOPICS_PER_MS: f64 = 100.0 / 3_600_000.0;
+/// The last of a socket's allowance is kept for symbols the account holds or works.
+const TOPIC_RESERVE: f64 = 20.0;
 const PRICE_READ_TIMEOUT_MS: u32 = 5_000;
 
 /// One price read in flight for an algo.
 pub struct Read {
     context: Context,
     symbol: String,
+}
+
+/// Ticker messages one connection may still send.
+struct Allowance {
+    left: f64,
+    at: f64,
+}
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self {
+            left: TOPIC_BURST,
+            at: 0.0,
+        }
+    }
+}
+
+impl Allowance {
+    fn left(&self, now: f64) -> f64 {
+        (self.left + (now - self.at).max(0.0) * TOPICS_PER_MS).min(TOPIC_BURST)
+    }
+
+    fn spend(&mut self, messages: usize, now: f64) {
+        self.left = self.left(now) - messages as f64;
+        self.at = now;
+    }
+
+    /// How long until `needed` messages may go out.
+    fn wait(&self, needed: f64, now: f64) -> f64 {
+        ((needed - self.left(now)) / TOPICS_PER_MS).max(1.0)
+    }
 }
 
 #[derive(Default)]
@@ -39,10 +75,13 @@ pub(crate) struct State {
     streamed: StreamedTickers,
     /// Ticker topics sent on each public socket since it opened.
     subscribed: [HashSet<String>; 3],
+    allowance: [Allowance; 3],
     /// Rows this stream has delivered since they were subscribed, by market index.
     heard: Vec<bool>,
     topics_sent_at: Option<f64>,
     topics_timer: Option<TimerId>,
+    /// A change is waiting for its socket's allowance.
+    postponed: bool,
     refresh_timer: Option<TimerId>,
     refresh_sent_at: Option<f64>,
     refreshing: bool,
@@ -93,6 +132,19 @@ impl State {
         }
     }
 
+    /// Socket `index` opened and was sent this many messages.
+    pub(crate) fn opened(&mut self, index: usize, messages: usize, now: f64) {
+        self.allowance[index] = Allowance::default();
+        self.allowance[index].spend(messages, now);
+    }
+
+    /// A refused topic is sent again with the next change, not on its own.
+    pub(crate) fn retry(&mut self, symbol: &str) {
+        for subscribed in &mut self.subscribed {
+            subscribed.remove(symbol);
+        }
+    }
+
     fn refresh_ms(&self) -> f64 {
         let every = if self.all() {
             OPEN_LIST_REFRESH_MS
@@ -104,7 +156,7 @@ impl State {
 }
 
 impl BitgetFutures {
-    fn tickers_narrowed(&self, cx: &Cx<'_, Pending>) -> bool {
+    pub(crate) fn tickers_narrowed(&self, cx: &Cx<'_, Pending>) -> bool {
         self.ticker_interest.interest.is_some() && !cx.frame_fed()
     }
 
@@ -168,21 +220,32 @@ impl BitgetFutures {
             return;
         }
         let wanted = self.wanted_tickers(cx.store);
-        if self.ticker_interest.streamed.follow(cx, wanted).0 {
+        let changed = self.ticker_interest.streamed.follow(cx, wanted).0;
+        // A postponed symbol the account now holds need not wait.
+        if changed || self.ticker_interest.postponed {
             self.sync_ticker_topics(cx);
         }
     }
 
-    /// The tickers socket `index` should carry: every third market, as the catalogue lists them.
+    /// The tickers socket `index` should carry: every third market while all stream. By interest,
+    /// new ones only go on the sockets without books and candles, whose subscribes then never
+    /// wait behind a ticker; one already streaming stays where it is.
     fn socket_tickers(&self, cx: &Cx<'_, Pending>, index: usize) -> HashSet<String> {
         let every = !self.tickers_narrowed(cx);
+        let interest = &self.ticker_interest;
         cx.store
             .markets()
             .iter()
             .enumerate()
             .filter(|(market, row)| {
-                market % 3 == index
-                    && (every || self.ticker_interest.streamed.contains(&row.symbol))
+                if every {
+                    return market % 3 == index;
+                }
+                interest.streamed.contains(&row.symbol)
+                    && match self.ticker_socket(&row.symbol) {
+                        Some(carrier) => carrier == index,
+                        None => 1 + market % 2 == index,
+                    }
             })
             .map(|(_, row)| row.symbol.clone())
             .collect()
@@ -211,10 +274,11 @@ impl BitgetFutures {
         (0..subscribed.len()).find(|index| subscribed[*index].contains(symbol))
     }
 
-    /// Sends each open socket the difference, at most once per `TOPIC_GAP_MS`.
-    fn sync_ticker_topics(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.ticker_interest.topics_timer.is_some() {
-            return;
+    /// Sends each open socket the difference, at most once per `TOPIC_GAP_MS` and within its
+    /// allowance. What has to wait is not `heard`, so it shows the bulk row and counts as old.
+    pub(crate) fn sync_ticker_topics(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(timer) = self.ticker_interest.topics_timer.take() {
+            cx.clear_timer(timer);
         }
         let due = self
             .ticker_interest
@@ -224,28 +288,53 @@ impl BitgetFutures {
             self.ticker_interest.topics_timer = Some(cx.set_timer(due - cx.now));
             return;
         }
+        let mut wait = f64::INFINITY;
         for index in 0..self.ticker_interest.subscribed.len() {
             let connection = &self.sockets[index];
             let Some(socket) = connection.socket.filter(|_| connection.open) else {
                 continue;
             };
             let next = self.socket_tickers(cx, index);
-            let known = std::mem::take(&mut self.ticker_interest.subscribed[index]);
+            let known = &self.ticker_interest.subscribed[index];
             let mut dropped: Vec<_> = known.difference(&next).cloned().collect();
-            let mut added: Vec<_> = next.difference(&known).cloned().collect();
-            self.ticker_interest.subscribed[index] = next;
+            let mut added: Vec<_> = next.difference(known).cloned().collect();
+            if dropped.is_empty() && added.is_empty() {
+                continue;
+            }
+            let allowance = &self.ticker_interest.allowance[index];
+            let left = allowance.left(cx.now);
+            if left < TOPIC_RESERVE + 1.0 {
+                wait = wait.min(allowance.wait(TOPIC_RESERVE + 1.0, cx.now));
+                let account: HashSet<_> = account_symbols(cx.store).collect();
+                added.retain(|symbol| account.contains(symbol.as_str()));
+                dropped.clear();
+                if left < 1.0 && !added.is_empty() {
+                    wait = wait.min(allowance.wait(1.0, cx.now));
+                    added.clear();
+                }
+            }
+            let mut sent = 0;
             for symbol in &dropped {
+                self.ticker_interest.subscribed[index].remove(symbol);
                 self.ticker_interest.forget(cx.store, symbol);
             }
+            self.ticker_interest.subscribed[index].extend(added.iter().cloned());
             for (op, symbols) in [("unsubscribe", &mut dropped), ("subscribe", &mut added)] {
                 if symbols.is_empty() {
                     continue;
                 }
                 symbols.sort_unstable();
                 let topics: Vec<_> = symbols.drain(..).map(ticker_topic).collect();
-                self.send_topics(cx, socket, op, &topics);
+                sent += self.send_topics(cx, socket, op, &topics);
+            }
+            if sent > 0 {
+                self.ticker_interest.allowance[index].spend(sent, cx.now);
                 self.ticker_interest.topics_sent_at = Some(cx.now);
             }
+        }
+        self.ticker_interest.postponed = wait.is_finite();
+        if wait.is_finite() {
+            self.ticker_interest.topics_timer = Some(cx.set_timer(wait));
         }
     }
 

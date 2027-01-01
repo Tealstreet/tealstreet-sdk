@@ -55,18 +55,20 @@ export function readConstructionPolicy(source) {
 // positive integers. Raw duplicates refuse before JSON.parse can pick a winner.
 export function readWasmCaps(source) {
   const caps = readWasmCapsShape(source);
+  if (caps.reserveBytes !== 131_072) throw new Error('wasm caps reserve must stay 128 KiB (rule 17)');
   exactNames(Object.keys(caps.families), census.budgetVenues, 'budget venues');
   return caps;
 }
 
 // A caps file proposed from an older tree (the bot lease) may predate or outlive a
-// census venue; the caller merges only the families the current census still has.
+// census venue, or carry an older reserve; the caller merges only the caps of
+// families the current census still has.
 export function readWasmCapsShape(source) {
   const caps = parseUniqueJson(source);
   if (!caps || typeof caps !== 'object' || Array.isArray(caps)) throw new Error('invalid wasm caps file');
   exactNames(Object.keys(caps), ['schema', 'reserveBytes', 'combined', 'families'], 'wasm caps field');
   if (caps.schema !== 1) throw new Error(`unsupported wasm caps schema: ${caps.schema}`);
-  if (caps.reserveBytes !== 10_240) throw new Error('wasm caps reserve must stay 10 KiB (rule 17)');
+  if (!Number.isSafeInteger(caps.reserveBytes) || caps.reserveBytes <= 0) throw new Error('invalid wasm caps reserve (rule 17)');
   if (!caps.families || typeof caps.families !== 'object' || Array.isArray(caps.families))
     throw new Error('missing wasm caps families');
   for (const [name, cap] of [['combined', caps.combined], ...Object.entries(caps.families)]) {

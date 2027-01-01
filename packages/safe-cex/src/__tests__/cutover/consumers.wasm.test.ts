@@ -2,7 +2,7 @@ import type { ExchangeLike } from '@tealstreet/cli-core/src/types';
 import type { Transport, WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { ActiveTWAP, ExchangeName, ExchangeOptions, StoreData } from '../../types';
 
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { formatAccountMonitorOutput } from '@tealstreet/cli-core/src/commands/trading/MonitorCommand';
 import { OrdersCommand } from '@tealstreet/cli-core/src/commands/trading/OrdersCommand';
@@ -44,16 +44,6 @@ import { TwapStatus } from '../../webworker/twap/TwapStatus';
 import { engineCapabilities, quantityUnitsCode } from '../fixtures/engineCapabilities';
 import { consumerFrame } from './consumerFrame';
 import { nativeFixture, withNativeSections } from './nativeFixture';
-
-const hyroEnvironment = vi.hoisted(() => {
-  const previous = process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL;
-  process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL = 'https://hyro-fixture.invalid';
-  return previous;
-});
-afterAll(() => {
-  if (hyroEnvironment === undefined) delete process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL;
-  else process.env.NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL = hyroEnvironment;
-});
 
 const venues = [...RUST_VENUES];
 const native = ['mexc', 'blofin', 'kucoin', 'coinbase', 'coinbasespot', 'okx', 'okxeu', 'okxdemo', 'okxeudemo'];
@@ -407,9 +397,17 @@ describe.each(venues)('%s consumer conformance', (name) => {
       amount: 0.3,
     });
     expect(workerFills).toHaveBeenCalledOnce();
+    const { contractSize = 1, isInverse } = state(name).markets![0];
+    const level = (price: number, amount: number) => {
+      const size = amount * contractSize;
+      const sizes = isInverse
+        ? { amountBase: size / price, amountQuote: size }
+        : { amountBase: size, amountQuote: size * price };
+      return { price, amount, total: amount, ...sizes };
+    };
     expect(books).toHaveBeenCalledExactlyOnceWith({
       symbol: 'BTCUSDT',
-      orderbook: { bids: [{ price: 99, amount: 2, total: 2 }], asks: [{ price: 101, amount: 3, total: 3 }] },
+      orderbook: { bids: [level(99, 2)], asks: [level(101, 3)] },
     });
     expect(candles).toHaveBeenCalledExactlyOnceWith({
       symbol: 'BTCUSDT',
@@ -562,6 +560,8 @@ describe.each(venues)('%s consumer conformance', (name) => {
           filled: 1,
           remaining: 0,
           ...(native.includes(name) ? { filled: 0.1, extra: { remainingNative: 0, filledInPlacementUnits: 1 } } : {}),
+          // Phemex counts a chase fill only from the terminal cumulative its native rows carry.
+          ...(name === 'phemex' ? { extra: { filledInPlacementUnits: 1 } } : {}),
         },
       ],
     });

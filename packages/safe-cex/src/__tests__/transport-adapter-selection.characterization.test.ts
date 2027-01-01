@@ -27,11 +27,6 @@ vi.mock('./reference/paradex/paradex.sdk', async (original) => ({
   initializeParadexSDK: vi.fn(async () => null),
 }));
 
-vi.hoisted(() => {
-  // HyroTrader builds Bybit REST clients during construction, before the test ever starts I/O.
-  process.env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ??= 'https://hyrotrader-prod.test';
-});
-
 // Tag every adapter built after module load with the region it was asked for. The
 // package's own singletons are created before this wrapper and are matched by identity.
 vi.mock('@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter', async (importOriginal) => {

@@ -901,11 +901,9 @@ impl Cryptocom {
                         .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                         .collect(),
                 );
-                cx.store.reconcile_positions(
-                    !rejected
-                        && !held
-                        && request.unlisted.is_empty()
-                        && request.revision == self.account.revision,
+                cx.store.reconcile_positions_except(
+                    !rejected && !held && request.revision == self.account.revision,
+                    &request.unlisted,
                 );
                 let read = self.account.positions_read;
                 if rejected {

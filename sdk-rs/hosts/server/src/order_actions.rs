@@ -66,6 +66,13 @@ pub enum Action {
     },
     CancelOrders {
         orders: Vec<Target>,
+        /// The trader's own "cancel anyway" after a held cancel; only ever `true` (TEAL-1267).
+        #[serde(
+            default,
+            rename = "withoutStop",
+            skip_serializing_if = "Option::is_none"
+        )]
+        without_stop: Option<bool>,
     },
     CancelSymbol {
         symbol: String,
@@ -219,12 +226,22 @@ impl Action {
                 }
                 Ok(("placeOrder", vec![order.clone()]))
             }
-            Self::CancelOrders { orders } => {
-                if orders.is_empty() || orders.len() > 32 || orders.iter().any(|v| !valid_target(v))
+            Self::CancelOrders {
+                orders,
+                without_stop,
+            } => {
+                if orders.is_empty()
+                    || orders.len() > 32
+                    || orders.iter().any(|v| !valid_target(v))
+                    || *without_stop == Some(false)
                 {
                     return Err("not sent: invalid cancellation batch");
                 }
-                Ok(("cancelOrders", vec![json!(orders)]))
+                let mut args = vec![json!(orders)];
+                if without_stop.is_some() {
+                    args.extend([Value::Null, json!({"withoutStop": true})]);
+                }
+                Ok(("cancelOrders", args))
             }
             Self::CancelSymbol { symbol } => {
                 if !crate::full_writes::text(symbol) {

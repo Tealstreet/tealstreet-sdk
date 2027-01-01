@@ -448,7 +448,7 @@ pub(crate) fn is_order_of(r: &Reservation, ids: OrderIds<'_>) -> bool {
             .is_some_and(|id| r.client_ids.iter().any(|c| c == id))
 }
 
-fn ids_of_order(order: &Order) -> OrderIds<'_> {
+pub(crate) fn ids_of_order(order: &Order) -> OrderIds<'_> {
     OrderIds {
         id: Some(&order.id),
         client_order_id: order.client_order_id.as_deref(),
@@ -1802,7 +1802,7 @@ fn add_credit(credit: &mut Vec<(String, f64)>, send_id: &str, size: f64) {
     }
 }
 
-fn credit_sends(sends: &[Reservation], credit: &[(String, f64)]) -> Vec<Reservation> {
+pub(crate) fn credit_sends(sends: &[Reservation], credit: &[(String, f64)]) -> Vec<Reservation> {
     sends
         .iter()
         .map(|r| match credit.iter().find(|(id, _)| *id == r.send_id) {
@@ -1911,6 +1911,44 @@ pub fn absorb_fills(
     release_absorbed(drop_settled_journals(Reservations { sends, journals }))
 }
 
+/// The journal started over from a `position` that holds every fill heard by `at`: each is credited to its send.
+pub(crate) fn resync_journal(
+    sends: &[Reservation],
+    journal: &ReservationFillJournal,
+    position: Option<f64>,
+    at: f64,
+    credit: &mut Vec<(String, f64)>,
+) -> ReservationFillJournal {
+    let (held, later): (Vec<ReservationFill>, Vec<ReservationFill>) = journal
+        .fills
+        .iter()
+        .cloned()
+        .partition(|fill| fill.heard_at <= at);
+    for fill in &held {
+        if let Some(send_id) = &fill.send_id {
+            add_credit(credit, send_id, fill.signed_native.abs());
+        }
+    }
+    let mut landed_fills = journal.landed_fills.clone();
+    // the position holds these too, but whose they are waits for an answer still to come
+    if leg_awaits_answer(sends, journal) {
+        let unnamed: Vec<ReservationFill> = held
+            .into_iter()
+            .filter(|fill| fill.send_id.is_none() && fill.order_id.is_some())
+            .collect();
+        if !unnamed.is_empty() {
+            landed_fills.get_or_insert_default().extend(unnamed);
+        }
+    }
+    ReservationFillJournal {
+        landed_fills,
+        baseline: position,
+        baseline_at: at,
+        fills: later,
+        ..journal.clone()
+    }
+}
+
 /// TS: applyVenueRead. Rule 4, once the positions read issued after the open-orders read is in the store.
 pub fn apply_venue_read(
     state: &Reservations,
@@ -1959,43 +1997,13 @@ pub fn apply_venue_read(
         if !resynced.contains(&journal.leg) {
             resynced.push(journal.leg);
         }
-        for fill in &journal.fills {
-            if fill.heard_at > read.issued_at {
-                continue;
-            }
-            if let Some(send_id) = &fill.send_id {
-                add_credit(&mut credit, send_id, fill.signed_native.abs());
-            }
-        }
-        let mut landed_fills = journal.landed_fills.clone();
-        // the position holds these too, but whose they are waits for an answer still to come
-        if leg_awaits_answer(&state.sends, journal) {
-            let unnamed: Vec<ReservationFill> = journal
-                .fills
-                .iter()
-                .filter(|fill| {
-                    fill.heard_at <= read.issued_at
-                        && fill.send_id.is_none()
-                        && fill.order_id.is_some()
-                })
-                .cloned()
-                .collect();
-            if !unnamed.is_empty() {
-                landed_fills.get_or_insert_default().extend(unnamed);
-            }
-        }
-        journals.push(ReservationFillJournal {
-            landed_fills,
-            baseline: at,
-            baseline_at: read.issued_at,
-            fills: journal
-                .fills
-                .iter()
-                .filter(|fill| fill.heard_at > read.issued_at)
-                .cloned()
-                .collect(),
-            ..journal.clone()
-        });
+        journals.push(resync_journal(
+            &state.sends,
+            journal,
+            at,
+            read.issued_at,
+            &mut credit,
+        ));
     }
     let mut credited = Reservations {
         journals: journals.clone(),

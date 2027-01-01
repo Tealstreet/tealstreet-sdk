@@ -243,6 +243,31 @@ fn one_suffix_intentionally_cancels_multiple_matches_across_symbols_like_ts() {
 }
 
 #[test]
+fn cancel_anyway_asks_for_no_stop_and_alone_cancels_nothing() {
+    for (text, anyway) in [
+        ("cancel 123 anyway", true),
+        ("cancel buys ANYWAY", true),
+        ("cancel 123", false),
+    ] {
+        let mut e = Exec::default();
+        let mut p = port();
+        e.handle(&request(text), &mut p);
+        assert_eq!(p.calls[0].1, "cancelOrders", "{text}");
+        assert!(!p.calls[0].2[0].as_array().unwrap().is_empty(), "{text}");
+        let option = p.calls[0].2.get(2).cloned();
+        assert_eq!(
+            option,
+            anyway.then(|| json!({"withoutStop": true})),
+            "{text}"
+        );
+    }
+    let mut e = Exec::default();
+    let mut p = port();
+    e.handle(&request("cancel anyway"), &mut p);
+    assert!(p.calls.is_empty(), "never every order");
+}
+
+#[test]
 fn payload_bounds_refuse_everything_before_any_effect_or_dispatch() {
     for text in [
         "echo x;".repeat(safe_cex_exec::MAX_STEPS + 1),

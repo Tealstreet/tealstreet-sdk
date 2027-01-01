@@ -431,6 +431,7 @@ export const signHostedWsAuth = async (
   if (outputFormat === 'txflow-agent' || outputFormat === 'txflow-address' || outputFormat === 'hyperliquid-l1' || outputFormat === 'hyperliquid-address' || outputFormat === 'lighter-tx'
     || outputFormat === 'asterdex-address' || outputFormat === 'asterdex-hmac' || outputFormat === 'asterdex-wallet'
     || outputFormat === 'grvt-order' || outputFormat === 'grvt-address'
+    || outputFormat === 'derive-address' || outputFormat === 'derive-login' || outputFormat === 'derive-order'
     || outputFormat === 'paradex-stark' || outputFormat === 'paradex-public')
     return { id: request.id, wsAuthSignature: host.hostedWalletSigning({ toSign, outputFormat }) };
   if (outputFormat !== 'hex' && outputFormat !== 'base64' && outputFormat !== 'hex-base64'

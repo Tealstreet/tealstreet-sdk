@@ -35,7 +35,7 @@ source = root / 'sdk-rs/safe-cex-num/src/order_policy.rs'
 base[base.index('order_policy')] = 'order_policy_market'
 controls = [
     ('price-identity-swap', 'out.amount = amount;', 'out.amount = amount; std::mem::swap(&mut out.price, &mut out.stop_loss);', 'ORDER market native price bits'),
-    ('infinity-stop-gate', 'venue_supports_infinity_stops(name)? != Some(true)', 'venue_supports_infinity_stops(name)? == Some(true)', 'ORDER prepare unexpected refusal'),
+    ('infinity-stop-gate', 'venue_supports_infinity_stops(name)? != Some(true)', 'venue_supports_infinity_stops(name)? == Some(true)', 'ORDER unexpected native refusal'),
 ]
 for name, before, after, assertion in controls:
     original = source.read_bytes()

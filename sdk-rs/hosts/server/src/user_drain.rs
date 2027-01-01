@@ -24,6 +24,10 @@ pub fn starts_job(op: &str) -> bool {
             | "twap:resume"
             | "twap:state"
             | "exec"
+            | "grid:start"
+            | "grid:update"
+            | "grid:resume"
+            | "grid:state"
     )
 }
 
@@ -169,6 +173,11 @@ impl User {
         Ok(state)
     }
 
+    /// The whole box is going, not only this user.
+    pub(crate) fn box_draining(&self) -> bool {
+        self.box_draining.load(Ordering::Acquire)
+    }
+
     pub fn latched(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         expire_idle(&mut state);
@@ -220,7 +229,11 @@ impl User {
             if let Some(running) = tracked.running.upgrade() {
                 let (rows, waiting) = running.jobs();
                 pending += waiting;
-                for row in rows {
+                // A paused grid never ends by itself: waiting for one would block every release.
+                for row in rows
+                    .iter()
+                    .filter(|row| !(row.kind == "grid" && row.parked))
+                {
                     jobs.push(json!({"accountName":tracked.name,"kind":row.kind,"id":row.id}));
                 }
             }
@@ -375,7 +388,8 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
-        self.idle_release_guarded(user, request, ttl, IdleReleasePurpose::Recovery, || false)
+        let recovery = IdleReleasePurpose::Recovery;
+        self.idle_release_guarded(user, request, ttl, recovery, || false, || {})
     }
 
     pub(crate) fn idle_release_guarded(
@@ -385,6 +399,7 @@ impl Users {
         ttl: Duration,
         purpose: IdleReleasePurpose,
         has_retained_resident: impl FnOnce() -> bool,
+        latched: impl FnOnce(),
     ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
@@ -439,6 +454,8 @@ impl Users {
         let id = drain.id.clone();
         state.rebalance_start_token = None;
         state.drain = Some(drain);
+        // Still under the user's lock: no latch can end and no session begin before this ran.
+        latched();
         drop(state);
         let entry = Arc::downgrade(&entry);
         tokio::spawn(async move {
@@ -696,7 +713,8 @@ impl Users {
 
 fn idle_proof(user: &str, drain: &Drain, idle: &IdleRelease) -> Value {
     json!({"userTag":crate::accounts::user_tag(user),"drainId":drain.id,
-        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at})
+        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at,
+        "bootId":crate::state::boot_id()})
 }
 
 fn idle_refusal(state: &Activity) -> Option<&'static str> {
@@ -789,7 +807,9 @@ mod tests {
         let users = Users::default();
         let before = crate::accounts::now_ms();
         let proof = users.idle_release("u", REQUEST, TTL).unwrap();
-        assert_eq!(proof.as_object().unwrap().len(), 5);
+        // Six since `bootId` joined the proof, so the router can tell which process gave it.
+        assert_eq!(proof.as_object().unwrap().len(), 6);
+        assert_eq!(proof["bootId"], crate::state::boot_id());
         assert_eq!(proof["userTag"], crate::accounts::user_tag("u"));
         assert_eq!(proof["released"], true);
         assert!(proof["checkedAt"].as_u64().unwrap() >= before);
@@ -902,6 +922,7 @@ mod tests {
                 account_flush: Duration::from_millis(60),
                 access: None,
                 router_lease: Default::default(),
+                box_lease: Default::default(),
                 idle_release_ttl: TTL,
             },
             started: std::time::Instant::now(),
@@ -1183,6 +1204,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: Some(Box::new(receipt)),
+                            signing: None,
                         })
                         .unwrap();
                     let frame: Value = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1394,6 +1416,37 @@ mod tests {
                 assert!(account.running.any());
             })
             .await;
+    }
+
+    #[test]
+    fn a_drain_waits_for_a_grid_until_it_is_paused_and_its_orders_have_ended() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        let grid = |paused, settling| {
+            vec![safe_cex_algo_grid::factory::GridJob {
+                id: "g".into(),
+                symbol: "BTC".into(),
+                side: safe_cex_algo_grid::GridSide::Long,
+                paused,
+                settling,
+            }]
+        };
+        users.start("u", DEFAULT_CAP_MS);
+        running.refresh_grids(grid(false, false));
+        let status = users.status("u");
+        assert_eq!(
+            status["runningJobs"],
+            json!([{"accountName":"acct","kind":"grid","id":"g"}])
+        );
+        running.refresh_grids(grid(true, true));
+        let status = users.status("u");
+        assert_eq!(
+            (&status["runningJobs"], &status["pendingStarts"]),
+            (&json!([]), &json!(1))
+        );
+        assert_eq!(status["released"], false);
+        running.refresh_grids(grid(true, false));
+        assert_eq!(users.status("u")["released"], true);
     }
 
     #[test]
@@ -1905,8 +1958,9 @@ mod resident_movement_guard_tests {
         let ttl = Duration::from_secs(20);
         for purpose in [IdleReleasePurpose::Recovery, IdleReleasePurpose::ReturnHome] {
             let users = Users::default();
-            let issue =
-                |purpose| users.idle_release_guarded("fixture", "request", ttl, purpose, || false);
+            let issue = |purpose| {
+                users.idle_release_guarded("fixture", "request", ttl, purpose, || false, || {})
+            };
             let proof = issue(purpose).unwrap();
             let other = match purpose {
                 IdleReleasePurpose::Recovery => IdleReleasePurpose::ReturnHome,
@@ -1937,11 +1991,30 @@ mod resident_movement_guard_tests {
                 assert!(entry.state.try_lock().is_err());
                 true
             },
+            || panic!("a refusal latches nothing"),
         );
         assert!(
             matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
         );
         assert!(users.status("fixture")["drainId"].is_null());
+        let mut latched = 0;
+        for _ in 0..2 {
+            let ttl = Duration::from_secs(20);
+            let purpose = IdleReleasePurpose::ReturnHome;
+            let mark = || {
+                assert!(entry.state.try_lock().is_err());
+                latched += 1;
+            };
+            users
+                .idle_release_guarded("fixture", "granted", ttl, purpose, || false, mark)
+                .unwrap();
+        }
+        assert_eq!(latched, 1, "a repeated proof installs no second latch");
+        let id = users.status("fixture")["drainId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(users.cancel("fixture", &id));
         assert!(users.reserve_socket("fixture").is_ok());
     }
 }

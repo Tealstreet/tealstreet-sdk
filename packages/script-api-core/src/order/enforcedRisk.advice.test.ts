@@ -537,10 +537,8 @@ describe('actionable risk advice', () => {
       ],
     });
     const edit = { orderId: 'edit', fromPrice: price(75), toPrice: price(99) };
-    expect(decideStopEdit(book, side, { ...edit, toPrice: price(79.5) }, 'refuse')).toMatchObject({
-      kind: 'refuse',
-      reason: 'stopNotFound',
-    });
+    // short of its limit it still protects nothing, before or after: the edit changes no risk and passes (TEAL-493)
+    expect(decideStopEdit(book, side, { ...edit, toPrice: price(79.5) }, 'refuse')).toEqual({ kind: 'allow' });
     // below 80 the stop-limit never fills; at 94.5 it does, and the trade's worst stays the 116 it already was
     const controls = [
       { book, expected: 94.5 },

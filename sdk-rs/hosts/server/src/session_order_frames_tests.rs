@@ -66,7 +66,9 @@ async fn submit(session: &mut Session, age: u64, registration: Option<&str>) -> 
 }
 
 async fn order_frame(sent: &mut crate::out::Receiver, op: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // Longer than a venue that decides after its answer may take.
+    let limit = safe_cex_algos::decisions::DECISION_WAIT_MS + 2_000;
+    tokio::time::timeout(Duration::from_millis(limit), async {
         while let Some(text) = sent.recv().await {
             let frame: Value = serde_json::from_str(&text).unwrap();
             if frame["t"] == op {
@@ -815,7 +817,7 @@ async fn woo_market_submit_sends_without_a_caller_id() {
 // stop and an attached stopLoss (2026-11-20), and AGT-110 found OKX, KuCoin, Bitget,
 // Bitunix and Binance live. Plain orders keep their venue ID form. Coinbase's narrower rule is
 // unit-tested. Was `blofin_reduce_only_trigger_submit_sends_without_a_caller_id` (#3754).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn trigger_submit_sends_without_a_caller_id_where_the_adapter_refuses_one() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -879,9 +881,15 @@ async fn trigger_submit_sends_without_a_caller_id_where_the_adapter_refuses_one(
                         venue,
                         &json!({"orders":[params.clone()]}),
                     );
+                    // A Bybit engine never sends the decision Paradex would, so its wait runs out.
+                    let undecided = safe_cex_algos::decisions::decides_after_answer(venue);
                     assert_eq!(
                         outcome["d"]["outcome"],
-                        if legs > 0 { "unknown" } else { "placed" },
+                        if legs > 0 || undecided {
+                            "unknown"
+                        } else {
+                            "placed"
+                        },
                         "{venue} {params}: {outcome}"
                     );
                     let sent_ids = tape.client_order_ids.lock().unwrap().clone();

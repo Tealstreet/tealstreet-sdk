@@ -18,6 +18,7 @@ type ProofAxis = 'target' | 'live' | 'history';
 type Owner = { ownerId: string; generation: number } | undefined;
 type ReadFault = 'none' | 'target' | 'live' | 'history' | 'afterCancel' | 'network' | 'denied' | 'changed';
 const cleanup: Array<() => void> = [];
+let accountsBuilt = 0;
 afterEach(() => cleanup.splice(0).forEach((dispose) => dispose()));
 
 async function account(
@@ -308,7 +309,9 @@ async function account(
   const page = new RustEngineExchange(
     'bybit',
     {
-      key: 'fixture-key',
+      // Its own account, id and key: the same account's next engine still holds an order this one left unanswered.
+      accountId: `fixture-${(accountsBuilt += 1)}`,
+      key: `fixture-key-${accountsBuilt}`,
       ...(localPage ? { secret: 'fixture-secret' } : { secret: '', remoteSigner: pageSigner }),
       workerMirror: true,
       publicDataOnly: false,

@@ -2230,6 +2230,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     builder_fee_rate_maker: options.asterdex.builder_fee_rate_maker.take(),
                     builder_fee_rate_taker: options.asterdex.builder_fee_rate_taker.take(),
                     skip_builder_fee,
+                    builder_fee: options.builder_fee_bps,
                 }),
                 entropy,
             )?;
@@ -2308,6 +2309,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     api_key_index: options.api_key_index.take(),
                     integrator_account_index: options.lighter_integrator_account_index.take(),
                     skip_builder_fee,
+                    builder_fee: options.builder_fee_bps,
                     stop_slippage_pct: options.lighter_stop_slippage_pct.take().unwrap_or(1.0),
                     ws_routed: options.lighter_ws_route,
                 }),
@@ -2982,6 +2984,10 @@ pub struct EngineOptions {
     /// sets each fee venue's own internal option from it.
     #[serde(default)]
     pub builder_fee_exempt: bool,
+    /// `builderFeeBps`: the trader's own rate on Lighter and AsterDEX, `null` while
+    /// unknown (no fee). Absent keeps the venue's standard fee.
+    #[serde(default)]
+    pub builder_fee_bps: safe_cex_engine::builder_fee::BuilderFee,
     /// The browser's main-thread engine, fed by a data source's frames
     /// (`safe_cex_engine::frame_fed`), for the venues in [`FRAME_FED_VENUES`].
     #[serde(default)]

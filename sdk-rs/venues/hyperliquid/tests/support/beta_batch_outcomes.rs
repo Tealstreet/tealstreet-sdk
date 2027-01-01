@@ -115,8 +115,8 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
             } else {
                 ("10", "9")
             };
-            // The published batch journal keeps a plain cancel's terminal miss `applied`, which
-            // TWAP and the chaser read as gone (TEAL-58).
+            // An already-gone row is unproven when a refused sibling ends the command: never
+            // `applied`, since the order may have filled (TEAL-1262).
             let row = failed(&actions)
                 .elements
                 .as_ref()
@@ -125,10 +125,18 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
                         .find(|row| row.element.index == usize::from(!success_first))
                 })
                 .map(|row| &row.result);
-            assert!(
-                matches!(row, Some(safe_cex_engine::write_plan::ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
-                "{row:?}"
-            );
+            use safe_cex_engine::write_plan::ElementResult;
+            if accepted == r#""success""# {
+                assert!(
+                    matches!(row, Some(ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
+                    "{row:?}"
+                );
+            } else {
+                assert!(
+                    matches!(row, Some(ElementResult::Unknown { .. })),
+                    "{row:?}"
+                );
+            }
             assert!(e.store().order(cancelled).is_none());
             assert_eq!(
                 e.store().order(refused).unwrap().status,
@@ -338,8 +346,13 @@ fn confirmed_cancel_does_not_emit_unknown_guidance_or_diagnostics() {
             })
             .to_string(),
         );
-        let actions = e.drain_plain().collect::<Vec<_>>();
+        let mut actions = e.drain_plain().collect::<Vec<_>>();
         assert!(e.store().order("9").is_none());
+        if status != "success" {
+            let read = cancel_after_fill::status_read(&actions).expect("its final status");
+            support::answer_final(&mut e, &read, "canceled", 1., 1.);
+            actions.extend(e.drain_plain());
+        }
         assert_eq!(
             actions
                 .iter()

@@ -10,13 +10,17 @@ import { withProxyTokenProvider } from '@tealstreet/safe-cex/src/accessToken';
 import { createAxiosHttpOverWebsocketAdapter } from '@tealstreet/safe-cex/src/httpOverWebsocket/axiosHttpOverWebsocketAdapter';
 import { getTransport } from '@tealstreet/safe-cex/src/transport/registry';
 
+import { REFUSED_PAUSE_MS, TokenRefusedError } from './accessTokens';
+
 type Tunnel = ReturnType<typeof createAxiosHttpOverWebsocketAdapter>;
 type RequestConfig = Parameters<Tunnel['prepare']>[0];
 
 const SIGN_IN_RETRY_MS = 10_000;
+/** Short, because the tunnel asks for a new token only 30 s before the old one ends. */
+const RENEWAL_RETRY_MS = 5_000;
 
 export function createOrderRoute(
-  getToken: () => string | Promise<string>,
+  getHostToken: () => string | Promise<string>,
   isFlowstack: () => boolean,
   onOpen: (open: boolean) => void,
 ) {
@@ -26,6 +30,15 @@ export function createOrderRoute(
   let warming = false;
   let state: HOWConnectionState = 'closed';
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let renewalRetryAt = 0;
+  const getToken = async (): Promise<string> => {
+    try {
+      return await getHostToken();
+    } catch (error) {
+      if (error instanceof TokenRefusedError) renewalRetryAt = performance.now() + REFUSED_PAUSE_MS;
+      throw error;
+    }
+  };
   const setOpen = (now: boolean): void => {
     if (ended || now === open) return;
     open = now;
@@ -97,6 +110,18 @@ export function createOrderRoute(
     },
     /** For a page that slept: the open socket may be dead. An order still waiting for its answer ends unknown. */
     reconnect: tunnel.reconnect,
+    /** Call when the exchange server has accepted a new token. */
+    renew: (): void => tunnel.renew(true),
+    /**
+     * Call often. The tunnel asks for a new token only once, and there may have been none to give it then.
+     * This tries again on its own, because the server connection may be down or already renewed.
+     */
+    retryRenewal(): void {
+      const now = performance.now();
+      if (ended || now < renewalRetryAt) return;
+      renewalRetryAt = now + RENEWAL_RETRY_MS;
+      tunnel.renew(false);
+    },
     dispose: tunnel.dispose,
   };
 }

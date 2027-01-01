@@ -121,6 +121,12 @@ impl AutoStopMaintainer {
             .map_err(|error| JsError::new(&error))
     }
 
+    pub fn waits(&self, input: &str) -> Result<String, JsError> {
+        self.inner
+            .waits(input)
+            .map_err(|error| JsError::new(&error))
+    }
+
     pub fn frozen(&self) -> String {
         self.inner.frozen()
     }

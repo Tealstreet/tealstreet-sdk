@@ -52,6 +52,7 @@ fn activation_scope_advertises_runtime_full_writes() {
             "delegatedOrderFramesV1",
             "delegatedOrderActionsV1",
             "delegatedFullWriteActionsV1",
+            "delegatedGridV1",
         ] {
             assert_eq!(value[flag], cfg!(feature = "delegated-order-frames"));
         }
@@ -74,6 +75,7 @@ fn activation_scope_keeps_partial_protocol_when_runtime_disabled() {
             "delegatedOrderFramesV1",
             "delegatedOrderActionsV1",
             "delegatedFullWriteActionsV1",
+            "delegatedGridV1",
         ] {
             assert_eq!(value[flag], false);
         }

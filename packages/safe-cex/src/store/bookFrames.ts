@@ -1,7 +1,9 @@
 import type { Frame } from '@tealstreet/safe-cex-wasm/wire';
-import type { OrderBook } from '../generated/OrderBook';
+import type { BookSizeMarket, SizedOrderBook, SizedOrderBookOrders } from '../utils/bookSizes';
 
-export type FrameBook = { symbol: string; orderbook: OrderBook };
+import { bookContractSize } from '../utils/bookSizes';
+
+export type FrameBook = { symbol: string; orderbook: SizedOrderBook };
 /** Wire `[price, amount, total]` rows from a full book, or nonzero levels sorted in book order. */
 type SortedLevels = { prices: Float64Array; amounts: Float64Array };
 type BookLevels = Float64Array | SortedLevels;
@@ -81,14 +83,26 @@ function mergeLevels(previous: SortedLevels, rows: Float64Array, descending: boo
   return { prices: nextPrices.subarray(0, count), amounts: nextAmounts.subarray(0, count) };
 }
 
-function side(levels: BookLevels): OrderBook['bids'] {
-  const result: OrderBook['bids'] = [];
+/**
+ * Each level is made once, with its coin and dollar sizes. The arithmetic is `sizedLevel`'s, written out: without a
+ * JIT, as on phones, a call per level took 120 µs more on every update of a 1,000-level book (`yarn bench:books`).
+ */
+function side(levels: BookLevels, contractSize: number, isInverse: boolean): SizedOrderBookOrders[] {
+  const result: SizedOrderBookOrders[] = [];
   if (levels instanceof Float64Array) {
     for (let i = 0; i < levels.length; i += 3) {
       const price = levels[i];
       const amount = levels[i + 1];
       const total = levels[i + 2];
-      if (amount !== 0) result.push({ price, amount, total });
+      if (amount === 0) continue;
+      const size = amount * contractSize;
+      result.push({
+        price,
+        amount,
+        total,
+        amountBase: isInverse ? size / price : size,
+        amountQuote: isInverse ? size : size * price,
+      });
     }
     return result;
   }
@@ -99,7 +113,15 @@ function side(levels: BookLevels): OrderBook['bids'] {
     const amount = levels.amounts[i];
     total += amount;
     if (!Number.isFinite(total)) throw invalid();
-    result.push({ price: levels.prices[i], amount, total });
+    const price = levels.prices[i];
+    const size = amount * contractSize;
+    result.push({
+      price,
+      amount,
+      total,
+      amountBase: isInverse ? size / price : size,
+      amountQuote: isInverse ? size : size * price,
+    });
   }
   return result;
 }
@@ -118,7 +140,13 @@ export class BookFrames {
     this.ids = undefined;
   }
 
-  read(frame: Frame, symbols: readonly string[], ids: readonly string[]): FrameBook[] {
+  /** `markets` shares the index of `symbols` and `ids`; only its contract size and direction are read. */
+  read(
+    frame: Frame,
+    symbols: readonly string[],
+    ids: readonly string[],
+    markets: readonly BookSizeMarket[],
+  ): FrameBook[] {
     const cached = this.frames.get(frame);
     if (cached) return cached;
     const full = [...(frame.books?.() ?? [])];
@@ -131,23 +159,23 @@ export class BookFrames {
     const identities = new Map(symbols.map((symbol, i) => [symbol, ids[i]]));
     const states = new Map(this.states);
     for (const [symbol, state] of states) if (identities.get(symbol) !== state.id) states.delete(symbol);
-    const changed = new Map<string, BookState>();
+    const changed = new Map<string, { state: BookState; market: BookSizeMarket }>();
     const identity = (market: number) => {
       const symbol = symbols[market];
       const id = ids[market];
       if (!symbol || id === undefined) throw new Error('Order book snapshot required: unknown market');
-      return { symbol, id };
+      return { symbol, id, market: markets[market] };
     };
     for (const book of full) {
-      const { symbol, id } = identity(book.market);
+      const { symbol, id, market } = identity(book.market);
       validateSnapshot(book.bids, true);
       validateSnapshot(book.asks, false);
       const state = { id, bids: book.bids.slice(), asks: book.asks.slice() };
       states.set(symbol, state);
-      changed.set(symbol, state);
+      changed.set(symbol, { state, market });
     }
     for (const book of deltas) {
-      const { symbol, id } = identity(book.market);
+      const { symbol, id, market } = identity(book.market);
       const previous = states.get(symbol);
       if (!previous || previous.id !== id) throw new Error(`Order book snapshot required for ${symbol}`);
       const state = {
@@ -156,10 +184,18 @@ export class BookFrames {
         asks: mergeLevels(sortedLevels(previous.asks), book.asks, false),
       };
       states.set(symbol, state);
-      changed.set(symbol, state);
+      changed.set(symbol, { state, market });
     }
-    const books = [...changed].map(([symbol, state]) => {
-      return { symbol, orderbook: { bids: side(state.bids), asks: side(state.asks) } };
+    const books = [...changed].map(([symbol, { state, market }]) => {
+      const contractSize = bookContractSize(market);
+      const isInverse = market.isInverse === true;
+      return {
+        symbol,
+        orderbook: {
+          bids: side(state.bids, contractSize, isInverse),
+          asks: side(state.asks, contractSize, isInverse),
+        },
+      };
     });
     this.states = states;
     this.symbols = symbols;

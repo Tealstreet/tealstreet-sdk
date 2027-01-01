@@ -8,8 +8,7 @@ import { jsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { ENABLE_RECONNECTING_WEBSOCKET } from '../../../config/config';
 import { BaseWebSocket } from '../../../exchanges/base.ws';
 import { BASE_WS_URL, INTERVAL } from '../../../exchanges/blofin/blofin.types';
-import { LogSeverity } from '../../../types';
-import { getCandleStartTime } from '../../../utils/getCandleStartTime';
+import { LogSeverity, timeframeToSeconds } from '../../../types';
 import { calcOrderBookTotal } from '../../../utils/orderbook';
 import { roundUSD } from '../../../utils/roundUSD';
 import { updateOrderBook } from '../../../utils/updateOrderBook';
@@ -24,6 +23,12 @@ type SubscribedTopics = {
 };
 
 type SubscriptionTopic = { channel: string; instId: string };
+
+/** The newest best bid and ask of a market, from `books5` or `books`. */
+type Quote = { bid: number; ask: number; venueMs: number; receivedMs: number };
+
+/** An older quote no longer moves a candle. Live, neither book stream paused longer than 690 ms. */
+const FRESH_QUOTE_MS = 1_000;
 
 export const BLOFIN_MAX_SUBSCRIBE_FRAME_BYTES = 4096;
 
@@ -81,9 +86,25 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
     const baseOnClose = this.onClose;
     this.onClose = (event?: any): void => {
       baseOnClose(event);
+      // No quote from before the gap may move a candle after it.
+      this.quotes.clear();
       this.armConnectionFailureNotice();
     };
   }
+
+  private readonly quotes = new Map<string, Quote>();
+  private readonly quoteListeners = new Map<string, Set<(quote: Quote) => void>>();
+
+  /** A best bid and ask from either book stream; an older one than the held one is ignored. */
+  private takeQuote = (instId: string, bid: number, ask: number, venueMs: number) => {
+    const listeners = this.quoteListeners.get(instId);
+    if (!listeners || !(bid > 0 && bid < ask && Number.isFinite(ask) && Number.isFinite(venueMs))) return;
+    const held = this.quotes.get(instId);
+    if (held && held.venueMs > venueMs) return;
+    const quote = { bid, ask, venueMs, receivedMs: Date.now() };
+    this.quotes.set(instId, quote);
+    listeners.forEach((listener) => listener(quote));
+  };
 
   topics: SubscribedTopics = {};
   messageHandlers: MessageHandlers = {
@@ -251,7 +272,7 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
         openInterest: 0,
         percentage,
         volume: parseFloat(update.volCurrency24h),
-        quoteVolume: parseFloat(update.vol24h),
+        quoteVolume: parseFloat(update.volCurrency24h) * last,
       };
       return applyReferenceFixture(
         this.store,
@@ -303,7 +324,10 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
     const secondaryHandler = `books5.${market.id}`;
     const secondaryTopic = { channel: 'books5', instId: market.id };
 
-    let lastCandle: Candle | null = null;
+    // BloFin's own candle. Never the shown one, or the price would drift with the book.
+    let nativeCandle: Candle | null = null;
+    let shownCandle: Candle | null = null;
+    let isClosed = false;
 
     type BooksSnapshotWithTs = {
       ts: string | number;
@@ -379,24 +403,55 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
       return hasInvalidNumber ? null : nextCandle;
     };
 
+    const isSameCandle = (a: Candle | null, b: Candle | null) =>
+      !!a &&
+      !!b &&
+      a.timestamp === b.timestamp &&
+      a.open === b.open &&
+      a.high === b.high &&
+      a.low === b.low &&
+      a.close === b.close &&
+      a.volume === b.volume;
+
+    // Between the best bid and ask while the bar is open and the quote is fresh (TEAL-1401).
+    const show = (quote: Quote | undefined) => {
+      if (!nativeCandle) return;
+      let next = nativeCandle;
+      const start = nativeCandle.timestamp * 1000;
+      const isInBar =
+        !!quote && quote.venueMs >= start && quote.venueMs < start + timeframeToSeconds[opts.interval] * 1000;
+      if (quote && isInBar && !isClosed && Date.now() - quote.receivedMs <= FRESH_QUOTE_MS) {
+        const close = Math.min(Math.max(nativeCandle.close, quote.bid), quote.ask);
+        next = {
+          ...nativeCandle,
+          close,
+          high: Math.max(nativeCandle.high, close),
+          low: Math.min(nativeCandle.low, close),
+        };
+      }
+      if (isSameCandle(shownCandle, next)) return;
+      shownCandle = next;
+      callback(next);
+    };
+
     const parser = (data: Data) => {
       const nextCandle = parseCandleUpdate(data);
       if (!nextCandle) return;
 
-      const isSameCandle =
-        !!lastCandle &&
-        lastCandle.timestamp === nextCandle.timestamp &&
-        lastCandle.open === nextCandle.open &&
-        lastCandle.high === nextCandle.high &&
-        lastCandle.low === nextCandle.low &&
-        lastCandle.close === nextCandle.close &&
-        lastCandle.volume === nextCandle.volume;
-      if (isSameCandle) {
+      if (nativeCandle && nextCandle.timestamp < nativeCandle.timestamp) {
+        // A bar already left behind: its own values, and the open bar stays.
+        callback(nextCandle);
         return;
       }
-
-      lastCandle = nextCandle;
-      callback(lastCandle);
+      if (nativeCandle && nextCandle.timestamp > nativeCandle.timestamp) {
+        // Left without its final message: end it on BloFin's last values, not the book's.
+        if (!isSameCandle(shownCandle, nativeCandle)) callback(nativeCandle);
+        isClosed = false;
+      }
+      nativeCandle = nextCandle;
+      const row = Array.isArray(data.data) ? data.data[0] : data.data;
+      isClosed ||= Number(Array.isArray(row) ? row[8] : row?.confirm) === 1;
+      show(this.quotes.get(market.id));
     };
 
     // use orderbook for mid market chart to speed up appearance of chart
@@ -410,29 +465,12 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
         );
         return;
       }
-      const timestamp = Number.parseInt(String(snapshot.ts), 10);
-      const candleStart = getCandleStartTime(opts.interval, timestamp / 1000);
-      const topBid = parseFloat(snapshot.bids?.[0]?.[0]);
-      const topAsk = parseFloat(snapshot.asks?.[0]?.[0]);
-      if (!Number.isFinite(topBid) || !Number.isFinite(topAsk) || !lastCandle || !Number.isFinite(lastCandle.close)) {
-        return;
-      }
-
-      if (lastCandle.timestamp !== candleStart) {
-        return;
-      }
-
-      const newClose = [topBid, lastCandle.close, topAsk].sort((a, b) => a - b)[1]; // median of top bid/ask/last
-      if (newClose === lastCandle.close) return;
-
-      lastCandle = {
-        ...lastCandle,
-        close: newClose,
-        high: Math.max(lastCandle.high, newClose),
-        low: Math.min(lastCandle.low, newClose),
-      };
-
-      callback(lastCandle);
+      this.takeQuote(
+        market.id,
+        parseFloat(snapshot.bids?.[0]?.[0]),
+        parseFloat(snapshot.asks?.[0]?.[0]),
+        Number.parseInt(String(snapshot.ts), 10),
+      );
     };
 
     const waitForConnectedAndSubscribe = () => {
@@ -453,9 +491,14 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
       }
     };
 
+    const listeners = this.quoteListeners.get(market.id) ?? new Set();
+    this.quoteListeners.set(market.id, listeners);
+    listeners.add(show);
     waitForConnectedAndSubscribe();
 
     return () => {
+      listeners.delete(show);
+      if (!listeners.size) this.quoteListeners.delete(market.id);
       this.messageHandlers[handler] = [...(this.messageHandlers[handler] || []).filter((f) => f !== parser)];
       if (!this.messageHandlers[handler].length) {
         delete this.topics[handler];
@@ -545,6 +588,7 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
       lastBookSeqId = undefined;
       orderBook.bids = [];
       orderBook.asks = [];
+      callback(orderBook);
     };
 
     const parser = (data: Data) => {
@@ -618,41 +662,14 @@ export class BlofinPublicWebsocket extends BaseWebSocket<BlofinExchange> {
         lastBookSeqId = seqId;
       }
 
-      // Use O(1) hashmap lookup instead of O(n) find
-      const ticker = this.store.tickersBySymbol[market.symbol];
-      const lastPrice = ticker?.last;
-
-      if (lastPrice) {
-        orderBook.asks = orderBook.asks.filter((a) => a.price >= lastPrice);
-        orderBook.bids = orderBook.bids.filter((b) => b.price <= lastPrice);
-      }
-
       calcOrderBookTotal(orderBook);
       callback(orderBook);
+      const ts = (Array.isArray(data.data) ? data.data[0] : data.data)?.ts;
+      this.takeQuote(market.id, orderBook.bids[0]?.price, orderBook.asks[0]?.price, Number(ts));
     };
 
-    const secondaryParser = (data: Data) => {
-      // always snapshot — top-N levels (books5 channel)
-      const snapshot = parseBookSnapshot(data);
-      if (!snapshot) return;
-
-      // Replace prices covered by the snapshot, preserving only deeper levels.
-      // Replacing by array index can duplicate prices when the top of book moves.
-      for (const side of ['bids', 'asks'] as const) {
-        const levels = snapshot[side]
-          .map(([price, amount]) => ({ price: parseFloat(price), amount: parseFloat(amount), total: 0 }))
-          .filter((level) => level.amount !== 0);
-        const boundary = levels[levels.length - 1]?.price;
-        const deeper =
-          levels.length < 5 || boundary === undefined
-            ? []
-            : orderBook[side].filter((level) => (side === 'bids' ? level.price < boundary : level.price > boundary));
-        orderBook[side] = [...levels, ...deeper];
-      }
-
-      calcOrderBookTotal(orderBook);
-      callback(orderBook);
-    };
+    // Subscribed beside the book, but only `books` writes it, as in the Rust engine (TEAL-1384).
+    const secondaryParser = () => {};
 
     const waitForConnectedAndSubscribe = () => {
       if (this.isConnected) {

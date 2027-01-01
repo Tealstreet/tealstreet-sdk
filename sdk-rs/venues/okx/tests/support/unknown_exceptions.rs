@@ -492,7 +492,6 @@ fn unknown_exception_cancel_rows() {
         );
         let second = mutation(&prepared(&mut e, 6.));
         let rows: Vec<Value> = serde_json::from_str(second.body.as_deref().unwrap()).unwrap();
-        let identity = rows[0][field].as_str().unwrap().to_owned();
         let acks:Vec<_>=rows.iter().enumerate().map(|(i,r)|json!({field:r[field],"sCode":if i==0 {"51412"} else {"0"},"sMsg":if i==0 {"uncertain cancel"} else {""}})).collect();
         reply(
             &mut e,
@@ -501,9 +500,17 @@ fn unknown_exception_cancel_rows() {
             7.,
         );
         let mut out = prepared(&mut e, 7.);
-        let error = pin(&out, 2, &[], &identity, true, 0);
-        let elements = &error.elements.as_ref().expect("indexed cancel journal").0;
-        assert_eq!(elements.len(), rows.len());
+        let error = unproven_cancel(&out);
+        let all = &error.elements.as_ref().expect("indexed cancel journal").0;
+        assert_eq!(all.len(), count);
+        let (before, rest) = all.split_at(rows.len());
+        let (elements, unsent) = rest.split_at(rows.len());
+        let applied = |row: &safe_cex_engine::write_plan::ElementOutcome| {
+            matches!(row.result, ElementResult::Applied { .. })
+        };
+        assert!(before.iter().all(applied), "an earlier batch stays proven");
+        assert_eq!(unsent.len(), 1);
+        assert!(matches!(unsent[0].result, ElementResult::NotSent { .. }));
         assert!(matches!(elements[0].result, ElementResult::Unknown { .. }));
         for (element, row) in elements.iter().zip(&rows).skip(1) {
             assert!(matches!(
@@ -512,7 +519,7 @@ fn unknown_exception_cancel_rows() {
                     effect: safe_cex_engine::write_plan::AppliedEffect::Cancel,
                     target_order_id: Some(target),
                     ..
-                } if target == row[field].as_str().unwrap()
+                } if native(target) == row[field].as_str().unwrap()
             ));
         }
         reply(
@@ -523,8 +530,33 @@ fn unknown_exception_cancel_rows() {
         );
         out.extend(prepared(&mut e, 8.));
         out.extend(fire_armed(&mut e, &out.clone(), 30_000.));
-        pin(&out, 2, &[], &identity, true, 0);
+        unproven_cancel(&out);
     }
+}
+
+/// The one terminal of a cancel whose second batch had an unproven row; nothing follows it.
+fn unproven_cancel(out: &[Action]) -> VenueError {
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+        "no suffix or retry: {out:?}"
+    );
+    let terminals = terminals(out, 2);
+    let [Err(error)] = terminals.as_slice() else {
+        panic!("one Unknown terminal: {out:?}")
+    };
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    for text in [
+        "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open.",
+        "The cancel of your BTCUSDT order was not sent, so it may still be open",
+    ] {
+        assert!(error.message.contains(text), "{}", error.message);
+    }
+    error.clone()
+}
+
+fn native(id: &str) -> &str {
+    id.split('_').next().unwrap()
 }
 
 #[test]

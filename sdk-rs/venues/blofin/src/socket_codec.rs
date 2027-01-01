@@ -1,5 +1,6 @@
 //! Native wire codecs; the engine owns epochs, authentication and retries.
 use super::*;
+use candles::CandleState;
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::SubscriptionTopic;
 use safe_cex_engine::socket::Config;
@@ -8,6 +9,15 @@ use safe_cex_engine::socket_lifecycle::{
     Interest, Invalidation, LifecycleEvent, RetireReason, SocketError, TrafficPolicy,
 };
 use std::collections::BTreeSet;
+
+/// In subscribe order: `orders-algo` last, after `orders`.
+const PRIVATE_CHANNELS: [&str; 5] = [
+    "account",
+    "usdc-account",
+    "positions",
+    "orders",
+    "orders-algo",
+];
 
 pub(super) enum Change {
     AddBook(String),
@@ -23,7 +33,8 @@ fn policy(private: bool) -> FeedPolicy {
             safe_cex_engine::SocketChannel::Public
         },
         supervision: Config {
-            connect_timeout_ms: if private { 10_000. } else { 20_000. },
+            // Half the engine's 20 s public-feed notice, so one hung dial is retried before it shows.
+            connect_timeout_ms: 10_000.,
             auth_timeout_ms: private.then_some(10_000.),
             idle_timeout_ms: 20_000.,
             ping_interval_ms: Some(5_000.),
@@ -51,7 +62,7 @@ fn policy(private: bool) -> FeedPolicy {
 }
 /// A book's streams; the first carries the book itself.
 const BOOK_CHANNELS: [&str; 2] = ["books", "books5"];
-fn candle_channel(i: Interval) -> Option<String> {
+pub(super) fn candle_channel(i: Interval) -> Option<String> {
     interval(i).map(|bar| format!("candle{bar}"))
 }
 fn interest(channel: &str, id: &str) -> Interest {
@@ -145,7 +156,7 @@ impl Blofin {
         change: Option<&Change>,
     ) -> Vec<Interest> {
         if private {
-            return ["account", "positions", "orders", "orders-algo"]
+            return PRIVATE_CHANNELS
                 .into_iter()
                 .map(|channel| Interest::from_wire_args(format!("{{\"channel\":\"{channel}\"}}")))
                 .collect();
@@ -166,7 +177,7 @@ impl Blofin {
                 add(symbol, &BOOK_CHANNELS);
             }
         }
-        for (symbol, i) in self.candles.keys() {
+        for (symbol, i) in self.candles.open.keys() {
             if !matches!(change, Some(Change::RemoveCandle(s, n)) if s == symbol && n == i)
                 && let Some(channel) = candle_channel(*i)
             {
@@ -199,16 +210,12 @@ impl Blofin {
                 self.books.remove(&symbol);
             }
             Change::AddCandle(symbol, i) => {
-                self.candles.insert(
-                    (symbol, i),
-                    CandleState {
-                        subscribers: 1,
-                        last: None,
-                    },
-                );
+                self.candles
+                    .open
+                    .insert((symbol, i), CandleState::subscribed());
             }
             Change::RemoveCandle(symbol, i) => {
-                self.candles.remove(&(symbol, i));
+                self.candles.open.remove(&(symbol, i));
             }
         }
     }
@@ -238,13 +245,13 @@ impl Blofin {
                     }
                 }
                 Change::AddCandle(symbol, i) => {
-                    if let Some(state) = self.candles.get_mut(&(symbol.clone(), *i)) {
+                    if let Some(state) = self.candles.open.get_mut(&(symbol.clone(), *i)) {
                         state.subscribers += 1;
                         continue;
                     }
                 }
                 Change::RemoveCandle(symbol, i) => {
-                    let Some(state) = self.candles.get_mut(&(symbol.clone(), *i)) else {
+                    let Some(state) = self.candles.open.get_mut(&(symbol.clone(), *i)) else {
                         continue;
                     };
                     if state.subscribers > 1 {
@@ -376,10 +383,13 @@ impl Blofin {
             }
             LifecycleEvent::Retired { .. } if private => {
                 self.account.connection.socket = None;
-                self.account.authenticated = false;
+                if std::mem::take(&mut self.account.authenticated) {
+                    self.positions_stream_gap(cx);
+                }
             }
             LifecycleEvent::Retired { .. } => {
                 self.public.socket = None;
+                self.candles.stream_ended();
                 if let Some((_, change)) = self.public.pending.take() {
                     self.commit_change(change);
                 }
@@ -451,7 +461,7 @@ impl Blofin {
         if private {
             let mut ordered: Vec<_> = interests.iter().collect();
             ordered.sort_by_key(|item| {
-                ["account", "positions", "orders", "orders-algo"]
+                PRIVATE_CHANNELS
                     .iter()
                     .position(|channel| {
                         item.wire_args.as_ref() == format!("{{\"channel\":\"{channel}\"}}")

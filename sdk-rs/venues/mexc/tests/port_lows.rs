@@ -122,7 +122,7 @@ fn completed(e: &mut TestEngine, command: u32) -> serde_json::Value {
 }
 
 #[test]
-fn independent_book_query_sorts_base_totals_and_preserves_large_version() {
+fn independent_book_query_sorts_contract_totals_and_preserves_large_version() {
     assert!(
         MexcFutures::new(Options::default())
             .capabilities()
@@ -146,15 +146,15 @@ fn independent_book_query_sorts_base_totals_and_preserves_large_version() {
     assert_eq!(
         book["bids"],
         serde_json::json!([
-            {"price":60000.0,"amount":0.001,"total":0.001},
-            {"price":59999.0,"amount":0.002,"total":0.003}
+            {"price":60000.0,"amount":10.0,"total":10.0},
+            {"price":59999.0,"amount":20.0,"total":30.0}
         ])
     );
     assert_eq!(
         book["asks"],
         serde_json::json!([
             {"price":60001.0,"amount":0.0,"total":0.0},
-            {"price":60002.0,"amount":0.003,"total":0.003}
+            {"price":60002.0,"amount":30.0,"total":30.0}
         ])
     );
     assert!(e.book("BTCUSDT").is_none());
@@ -177,7 +177,7 @@ const EMPTY: &str =
     r#"{"success":true,"code":0,"data":{"version":"9007199254740993","bids":[],"asks":[]}}"#;
 
 #[test]
-fn book_queries_validate_input_and_capture_their_own_scale_and_limit() {
+fn book_queries_validate_input_and_keep_contracts_and_their_own_limit() {
     let (mut e, _) = started();
     e.drain_actions().for_each(drop);
     for (symbol, limit) in [
@@ -213,12 +213,12 @@ fn book_queries_validate_input_and_capture_their_own_scale_and_limit() {
     let body = r#"{"success":true,"code":0,"data":{"version":"9007199254740993","bids":[[60000,10]],"asks":[]}}"#;
     book_response(&mut e, &second, body);
     let result = completed(&mut e, 83);
-    assert_eq!(result["bids"][0]["amount"].as_f64(), Some(0.1));
+    assert_eq!(result["bids"][0]["amount"].as_f64(), Some(10.0));
     assert_eq!(result["asks"], serde_json::json!([]));
     book_response(&mut e, &first, body);
     assert_eq!(
         completed(&mut e, 82)["bids"][0]["amount"].as_f64(),
-        Some(0.001)
+        Some(10.0)
     );
 }
 
@@ -247,8 +247,8 @@ fn query_response_cannot_replace_a_newer_subscribed_book() {
     e.drain_actions().for_each(drop);
     book_response_at(&mut e, &query, EMPTY, 302.0);
     assert_eq!(completed(&mut e, 84)["bids"], serde_json::json!([]));
-    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(60000.0, 0.003)]);
-    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(60001.0, 0.004)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().bids(), [(60000.0, 30.0)]);
+    assert_eq!(e.book("BTCUSDT").unwrap().asks(), [(60001.0, 40.0)]);
 }
 
 #[test]
@@ -278,40 +278,16 @@ fn malformed_books_and_overflow_reject_the_whole_query() {
             Some(safe_cex_engine::ErrorKind::Internal)
         );
     }
-    for size in [f64::INFINITY, 0.0, -1.0] {
-        e.store_mut()
-            .update_markets(|m| m.contract_size = Some(size));
-        e.handle(
-            300.0,
-            Event::Command(Command::FetchOrderBook {
-                command: 86,
-                symbol: "BTCUSDT".into(),
-                limit: None,
-            }),
-        );
-        let out = e.drain_actions().collect::<Vec<_>>();
-        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
-            out.iter()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 86, .. })))
-        );
-    }
-    for (size, rows) in [(1e308, "[[1,1e308]]"), (1.0, "[[2,1e308],[1,1e308]]")] {
-        e.store_mut()
-            .update_markets(|m| m.contract_size = Some(size));
-        let query = book_query(&mut e, 87, Some(1));
-        book_response(
-            &mut e,
-            &query,
-            &format!(
-                r#"{{"success":true,"code":0,"data":{{"version":1,"bids":{rows},"asks":[]}}}}"#
-            ),
-        );
-        assert_eq!(
-            failure(&mut e, 87).kind,
-            Some(safe_cex_engine::ErrorKind::Internal)
-        );
-    }
+    let query = book_query(&mut e, 87, Some(1));
+    book_response(
+        &mut e,
+        &query,
+        r#"{"success":true,"code":0,"data":{"version":1,"bids":[[2,1e308],[1,1e308]],"asks":[]}}"#,
+    );
+    assert_eq!(
+        failure(&mut e, 87).kind,
+        Some(safe_cex_engine::ErrorKind::Internal)
+    );
 }
 
 #[test]
@@ -496,11 +472,11 @@ fn standalone_json_book_query_reaches_unsigned_rest_and_preserves_native_result(
     assert_eq!(book["lastUpdateId"], "9007199254740993");
     assert_eq!(
         book["bids"],
-        serde_json::json!([{"price":60000.0,"amount":0.002,"total":0.002}])
+        serde_json::json!([{"price":60000.0,"amount":20.0,"total":20.0}])
     );
     assert_eq!(
         book["asks"],
-        serde_json::json!([{"price":60002.0,"amount":0.004,"total":0.004}])
+        serde_json::json!([{"price":60002.0,"amount":40.0,"total":40.0}])
     );
     assert!(e.venue().book("BTCUSDT").is_none());
 }

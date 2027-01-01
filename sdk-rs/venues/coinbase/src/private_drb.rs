@@ -490,6 +490,9 @@ impl Coinbase {
             {
                 continue;
             }
+            if slot == 2 {
+                self.reads.issue();
+            }
             self.drb_read(
                 cx,
                 match slot {
@@ -500,6 +503,21 @@ impl Coinbase {
                 method,
                 params,
             );
+        }
+    }
+    /// The account poll now, unless a positions read is out or the session is being renewed: then
+    /// the next timer asks.
+    pub(crate) fn drb_read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.private_drb.auth_refused {
+            let error = VenueError::new("drb credentials rejected").kind(ErrorKind::AuthInvalid);
+            self.positions_unreadable(cx, &error);
+            return;
+        }
+        self.private_drb.next_poll = 0.;
+        let out = |p: &InFlight| matches!(p.kind, Kind::Positions);
+        if !self.private_drb.pending.values().any(out) {
+            self.drb_ensure_http(cx);
+            self.drb_poll(cx);
         }
     }
     pub(crate) fn drb_private_response(
@@ -544,16 +562,23 @@ impl Coinbase {
                         Kind::History(h) => self.drb_history_response(cx, *h, value),
                         kind => {
                             let slot = kind.slot();
-                            if read.revision == self.private_drb.revisions[slot]
-                                && let Err(e) = self.drb_publish(
-                                    cx,
-                                    &kind,
-                                    value,
-                                    read.orders_token,
-                                    read.overlay,
-                                )
-                            {
-                                warn(cx, e);
+                            let current = read.revision == self.private_drb.revisions[slot];
+                            let published = if current {
+                                self.drb_publish(cx, &kind, value, read.orders_token, read.overlay)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(e) = &published {
+                                warn(cx, e.as_str());
+                            }
+                            if matches!(kind, Kind::Positions) {
+                                match published {
+                                    Ok(()) if !current => self.positions_overtaken(cx),
+                                    read => {
+                                        let read = read.map(|()| Vec::new());
+                                        self.positions_landed(cx, read.map_err(VenueError::new));
+                                    }
+                                }
                             }
                         }
                     }
@@ -629,6 +654,7 @@ impl Coinbase {
             Kind::Auth => {
                 self.private_drb.http.invalidate();
                 self.private_drb.active = false;
+                self.positions_unreadable(cx, &error);
                 if self.private_drb.auth_refused {
                     return;
                 }
@@ -638,10 +664,14 @@ impl Coinbase {
                         .delay(self.private_drb.failures);
                 cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
             }
-            _ if !self.private_drb.auth_refused => {
-                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error)
+            kind => {
+                if !self.private_drb.auth_refused {
+                    cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
+                }
+                if matches!(kind, Kind::Positions) {
+                    self.positions_landed(cx, Err(error));
+                }
             }
-            _ => {}
         }
     }
     pub(crate) fn drb_private_failed(

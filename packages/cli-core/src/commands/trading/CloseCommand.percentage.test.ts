@@ -60,11 +60,11 @@ describe.each([PositionSide.Long, PositionSide.Short])('CLI percentage close pol
     await expect(run('0.1%')).rejects.toThrow(/0\.261.*floors to 0.*step 1/);
     expect(placeOrder).not.toHaveBeenCalled();
   });
-  it('explicit 130.5 native contracts still refuse', async () => {
+  it('floors a dollar size to whole contracts, like a percentage', async () => {
     const { run, placeOrder } = fixture(side);
     // At 0.1 USDT/DOGE and 100 DOGE/contract, $1305 is exactly 130.5 native contracts.
-    await expect(run('$1305')).rejects.toThrow(/130\.5.*lot step 1/);
-    expect(placeOrder).not.toHaveBeenCalled();
+    await run('$1305');
+    expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 130, reduceOnly: true }));
   });
   it.each(['50%', '100%'])('%s visibly refuses unknown native size', async (size) => {
     const { run, placeOrder } = fixture(side, true);

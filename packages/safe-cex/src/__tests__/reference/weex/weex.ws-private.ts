@@ -4,6 +4,7 @@ import type { WeexExchange } from './weex.exchange';
 import { bigIntAsStringJsonParse } from '@tealstreet/json-parse/src/jsonParse';
 import { BaseWebSocket, HeaderCapableWebSocketUnavailableError } from '../../../exchanges/base.ws';
 import { LogSeverity, Order, OrderStatus } from '../../../types';
+import { derivedPrice, quotientError } from '../../../utils/incrementalFills';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { signWeexMessage } from './weex.api';
@@ -224,8 +225,9 @@ export class WeexPrivateWebsocket extends BaseWebSocket<WeexExchange> {
     const fills = Array.isArray(json.d) ? json.d : [];
 
     for (const fill of fills) {
-      const price =
-        toNumber(fill.fillValue) && toNumber(fill.fillSize) ? toNumber(fill.fillValue) / toNumber(fill.fillSize) : 0;
+      const value = toNumber(fill.fillValue);
+      const size = toNumber(fill.fillSize);
+      const price = value && size ? derivedPrice(value, size, quotientError(value, value, size, size)) : 0;
       const amount = Math.abs(toNumber(fill.fillSize));
       const order = this.store.orders.find((item) => item.id === String(fill.orderId));
       const side = order?.side || (String(fill.orderSide).toUpperCase() === 'SELL' ? 'sell' : 'buy');

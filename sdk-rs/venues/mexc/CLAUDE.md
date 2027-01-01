@@ -11,3 +11,6 @@ milliseconds before cancelling it with an `errorCode`. Each decision names its o
 
 Order pushes carry `positionType` as `"long"`/`"short"` while reads number it (live 2026-12-24). A
 row that fails to decode is dropped without a notice, so accept both.
+
+Book volumes, live and from `fetchOrderBook`, are plain contracts as MEXC sends them (TEAL-1400). Orders,
+positions, fills and tickers are still multiplied by `contractSize`; the book must not be.

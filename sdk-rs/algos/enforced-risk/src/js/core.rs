@@ -29,6 +29,7 @@ pub const FAMILIES: &[&str] = &[
     "decideEntryStopAmend",
     "decideStopEdit",
     "decideStopCloser",
+    "decideStopLimitCross",
     "decideStopSmaller",
     "decideOpeningAmend",
     "partialBesideFull",
@@ -42,7 +43,7 @@ pub fn run(family: &str, input: &Wire) -> Option<Res<Wire>> {
 
 fn answer(family: &str, input: &Wire) -> Res<Wire> {
     Ok(match family {
-        "decideStopEdit" | "decideStopCloser" | "decideStopSmaller" => {
+        "decideStopEdit" | "decideStopCloser" | "decideStopLimitCross" | "decideStopSmaller" => {
             Wire::of(&er::decide_stop_edit(
                 &book::build(input.get("book"))?,
                 input.get("side").read()?,

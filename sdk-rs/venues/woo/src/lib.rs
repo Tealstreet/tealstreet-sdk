@@ -650,13 +650,16 @@ impl Venue for Woo {
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
 
     fn guard_order_mutations(&self) -> bool {
         true
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => Some(request.command()),

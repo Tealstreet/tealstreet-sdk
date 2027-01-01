@@ -160,6 +160,8 @@ const LOADED = { markets: true, tickers: true, balance: true, orders: true, posi
 /** The hosted server: every account it was sent, and what it knows of each when asked for a snapshot. */
 export const server = {
   loaded: LOADED as object,
+  /** Everything the page sent, in order. */
+  frames: [] as { socket: Socket; t: string; d: any }[],
   inits: [] as { socket: Socket; accountName: string; instanceId: string; seq: number }[],
   /** Sends the latest registration a frame that says how complete the account's data is. */
   frame(loaded: object, { snapshot = false, skip = 0 } = {}) {
@@ -177,6 +179,8 @@ export const server = {
 
 function serve(socket: Socket, { t, d }: any) {
   assert.equal(new URL(socket.url).host, 'server.test');
+  server.frames.push({ socket, t, d });
+  if (t === 'ping') socket.receive({ t: 'pong', d });
   if (t !== 'init') return;
   assert.equal(d.hyperliquidBuilder, undefined, 'the page sent the server another builder');
   server.inits.push({ socket, accountName: d.accountName, instanceId: d.instanceId, seq: 0 });

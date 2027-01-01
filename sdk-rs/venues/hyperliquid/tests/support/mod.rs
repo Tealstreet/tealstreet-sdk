@@ -67,8 +67,10 @@ pub fn ready_identity(
         vault,
         safe_cex_engine::PublicFeedPolicy::Direct,
         Hip3 {
+            perps: META,
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
     );
     (engine, socket)
@@ -85,8 +87,10 @@ pub fn ready_with_policy(
         None,
         policy,
         Hip3 {
+            perps: META,
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
     );
     (engine, socket, subscriptions.0)
@@ -100,8 +104,46 @@ pub fn ready_with_hip3_meta(hip_meta: &str) -> (Engine<Hyperliquid>, SocketId) {
         None,
         safe_cex_engine::PublicFeedPolicy::Direct,
         Hip3 {
+            perps: META,
             meta: hip_meta,
             hold_orders: None,
+            dexes: &["xyz"],
+        },
+    );
+    (engine, socket)
+}
+/// An account on a Hyperliquid that lists the perps in `perps`.
+pub fn ready_with_perps(perps: &str) -> (Engine<Hyperliquid>, SocketId) {
+    let (engine, socket, _) = ready_identity_policy(
+        "disabled",
+        false,
+        None,
+        "30",
+        None,
+        safe_cex_engine::PublicFeedPolicy::Direct,
+        Hip3 {
+            perps,
+            meta: HIP3_META,
+            hold_orders: None,
+            dexes: &["xyz"],
+        },
+    );
+    (engine, socket)
+}
+/// An account on a Hyperliquid with these builder exchanges, each listing `<dex>:FOO`.
+pub fn ready_with_builder_exchanges(dexes: &[&str]) -> (Engine<Hyperliquid>, SocketId) {
+    let (engine, socket, _) = ready_identity_policy(
+        "disabled",
+        true,
+        None,
+        "30",
+        None,
+        safe_cex_engine::PublicFeedPolicy::Direct,
+        Hip3 {
+            perps: META,
+            meta: HIP3_META,
+            hold_orders: None,
+            dexes,
         },
     );
     (engine, socket)
@@ -116,8 +158,10 @@ pub fn ready_holding_dex_orders(dex: &str) -> (Engine<Hyperliquid>, SocketId, Ve
         None,
         safe_cex_engine::PublicFeedPolicy::Direct,
         Hip3 {
+            perps: META,
             meta: HIP3_META,
             hold_orders: Some(dex),
+            dexes: &["xyz"],
         },
     );
     (engine, socket, held)
@@ -134,8 +178,10 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
         None,
         safe_cex_engine::PublicFeedPolicy::Direct,
         Hip3 {
+            perps: META,
             meta: "{}",
             hold_orders: None,
+            dexes: &["xyz"],
         },
         false,
     );
@@ -145,8 +191,12 @@ pub fn ready_with_dex_catalogue_retry() -> (Engine<Hyperliquid>, SocketId, safe_
 }
 /// The HIP-3 dex's metadata, and a dex whose open-orders read is held back.
 struct Hip3<'a> {
+    /// The metadata of Hyperliquid's own perps.
+    perps: &'a str,
     meta: &'a str,
     hold_orders: Option<&'a str>,
+    /// Every builder exchange; each lists `meta` under its own name.
+    dexes: &'a [&'a str],
 }
 
 fn ready_identity_policy(
@@ -176,8 +226,10 @@ pub fn ready_builder_fee_exempt() -> (Engine<Hyperliquid>, SocketId) {
         None,
         safe_cex_engine::PublicFeedPolicy::Direct,
         Hip3 {
+            perps: META,
             meta: HIP3_META,
             hold_orders: None,
+            dexes: &["xyz"],
         },
         true,
     );
@@ -201,9 +253,17 @@ fn ready_identity_timers(
     Vec<(safe_cex_engine::TimerId, f64)>,
 ) {
     let Hip3 {
+        perps,
         meta: hip_meta,
         hold_orders,
+        dexes,
     } = hip3;
+    let listed = serde_json::to_string(
+        &std::iter::once(serde_json::Value::Null)
+            .chain(dexes.iter().map(|name| serde_json::json!({ "name": name })))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let secret = test_agent_secret(TEST_SECRET);
     let (signer, identities) = agent(&secret);
     let mut e = safe_cex_engine::test_support::seeded_engine(Hyperliquid::new(Options {
@@ -225,7 +285,7 @@ fn ready_identity_timers(
     let mut subscriptions = Vec::new();
     let mut held = Vec::new();
     let mut timers = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..20 + 10 * dexes.len() {
         let actions = prepared_now(&mut e).into_iter().collect::<Vec<_>>();
         if actions.is_empty() {
             break;
@@ -248,7 +308,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.into(),"metaAndAssetCtxs"=>META.to_owned(),"perpDexs"=>if hip{r#"[null,{"name":"xyz"}]"#.into()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {
@@ -480,6 +540,22 @@ pub fn prepared_now<V: safe_cex_engine::Venue>(engine: &mut Engine<V>) -> Vec<Ac
     output
 }
 
+/// Whether this is a read of one coin's leverage and margin mode.
+#[allow(dead_code)]
+pub fn reads_setting(r: &HttpRequest) -> bool {
+    r.url.ends_with("/info") && kind(r) == "activeAssetData"
+}
+/// The account's answer to `reads_setting` when it agrees with the store.
+#[allow(dead_code)]
+pub fn unchanged_setting<V: safe_cex_engine::Venue>(e: &Engine<V>, r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    let coin = body["coin"].as_str().unwrap();
+    let symbol = format!("{}-PERP", coin.to_uppercase().replace(':', "|"));
+    let own = e.store().setting(&symbol).expect("a known coin");
+    let isolated = own.margin_type == Some(safe_cex_engine::model::MarginType::Isolated);
+    let kind = if isolated { "isolated" } else { "cross" };
+    serde_json::json!({"coin":coin,"leverage":{"type":kind,"value":own.leverage}}).to_string()
+}
 /// Deliver only emitted timers through the supplied horizon; never invent a wake.
 pub fn advance_packet_timers<V: safe_cex_engine::Venue>(
     engine: &mut Engine<V>,
@@ -787,4 +863,10 @@ pub fn subscribe_amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: 
 }
 pub fn amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
     message(e, socket, at, &serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":at,"bbo":[{"px":"99","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}).to_string());
+}
+/// The coin a read names.
+#[allow(dead_code)]
+pub fn coin(r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    body["coin"].as_str().unwrap().to_owned()
 }

@@ -1,20 +1,26 @@
 //! Trading command jobs: each command owns a Preflight root and one streamed
 //! serial Plan. A lost write response is never retried.
 use super::*;
+mod cover;
 mod effects;
 use effects::{EffectRow, EffectWrite};
+use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order, stops_the_rest};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
     WriteFact, decode_int,
 };
 use safe_cex_engine::credential_selection::CredentialRole;
+use safe_cex_engine::error::{GONE_ORDER_TEXT, closed_unconfirmed};
+use safe_cex_engine::gone_order::OrderEnd;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
     HttpOwnerRetirement, Plan, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData,
 };
 use safe_cex_engine::setting_holds::SettingKey;
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{
+    AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult, WritePlan,
+};
 use safe_cex_engine::{CommandWait, ErrorKind, Outcome, VenueError};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -60,75 +66,99 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     }
 }
 
+/// Every row: the order-tpsl duplicate first, the attached-level edit's own 102067 last.
+const ROWS: &[Row] = &[
+    // TEAL-969: a second whole-position TP/SL was refused with no new stop.
+    // This first row is only used for a successful HTTP response to order-tpsl.
+    refused(Key::Int(DUPLICATE_POSITION_TPSL), ErrorKind::Rejected),
+    Row {
+        key: Key::Int(429),
+        verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
+        only: None,
+    },
+    // "Bad Request" and "Invalid signature" body codes.
+    refused(Key::Int(400), ErrorKind::InvalidInput),
+    refused(Key::Int(401), ErrorKind::AuthInvalid),
+    // Request parameter validation.
+    refused(Key::Range(152001, 152015), ErrorKind::InvalidInput),
+    refused(Key::Int(152420), ErrorKind::InvalidInput),
+    refused(Key::Int(152423), ErrorKind::InvalidInput),
+    // Attached TP/SL shape. 152611 and 152612 seen live, nothing placed (TEAL-1216).
+    refused(Key::Range(152601, 152602), ErrorKind::InvalidInput),
+    refused(Key::Range(152611, 152614), ErrorKind::InvalidInput),
+    // Order, price and size rules.
+    refused(Key::Int(542), ErrorKind::Rejected),
+    refused(Key::Int(102014), ErrorKind::Rejected),
+    refused(Key::Int(102015), ErrorKind::Rejected),
+    refused(Key::Int(102022), ErrorKind::Rejected),
+    refused(Key::Range(102037, 102055), ErrorKind::Rejected),
+    refused(Key::Int(102064), ErrorKind::Rejected),
+    refused(Key::Int(102065), ErrorKind::Rejected),
+    // Undocumented: the position limit at this leverage, order ID 0 (live, TEAL-1216).
+    refused(Key::Int(102087), ErrorKind::Rejected),
+    refused(Key::Int(102089), ErrorKind::Rejected),
+    refused(Key::Int(102167), ErrorKind::Rejected),
+    // Native: Multi-Position mode refuses the whole placement.
+    refused(Key::Int(102143), ErrorKind::Unsupported),
+    // Balance and margin.
+    refused(Key::Int(103003), ErrorKind::Rejected),
+    refused(Key::Int(150004), ErrorKind::Rejected),
+    // Leverage and margin-mode settings blocked.
+    refused(Key::Int(110006), ErrorKind::Rejected),
+    refused(Key::Int(110019), ErrorKind::Rejected),
+    // Authentication.
+    refused(Key::Int(152401), ErrorKind::AuthInvalid),
+    refused(Key::Int(152402), ErrorKind::AuthExpired),
+    // 152405 (stale timestamp) stays unlisted: see `STALE_WRITE_DETAIL`.
+    refused(Key::Int(152406), ErrorKind::AuthPermission),
+    refused(Key::Int(152408), ErrorKind::AuthInvalid),
+    refused(Key::Int(152409), ErrorKind::AuthInvalid),
+    // Seen live inside a 200 on refused placements (deaws2 capture).
+    refused(Key::Int(102016), ErrorKind::Rejected),
+    // Price band: min/max buy, min/max sell ("Order maximum sell price is
+    // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
+    refused(Key::Range(102122, 102125), ErrorKind::Rejected),
+    // 102060: post-only amend would match; the order stayed unchanged (capture 2026-12-01).
+    // https://docs.blofin.com/index.html#amend-order
+    Row {
+        key: Key::Int(102060),
+        verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
+        only: Some(Intent::Amend),
+    },
+    // "Please update the app to the latest version.": how BloFin refuses an attached leg's
+    // edit in the plain fields. The leg stayed unchanged (live, TEAL-1252).
+    Row {
+        key: Key::Int(102136),
+        verdict: Verdict::Refused(ErrorKind::Unsupported),
+        only: Some(Intent::Amend),
+    },
+    // Attached TP/SL level rules, each documented as a refusal of the request; 102190 seen
+    // live with the order unchanged. 102177, 102182 and 102185 are undocumented.
+    refused(Key::Range(102175, 102176), ErrorKind::InvalidInput),
+    refused(Key::Range(102178, 102181), ErrorKind::InvalidInput),
+    refused(Key::Range(102183, 102184), ErrorKind::InvalidInput),
+    refused(Key::Range(102186, 102193), ErrorKind::InvalidInput),
+    // Internal error: proves nothing.
+    Row {
+        key: Key::Int(103013),
+        verdict: Verdict::Unknown(Some(ErrorKind::Internal)),
+        only: None,
+    },
+    // "The order has been canceled" and "Cancel failed: does not exist".
+    gone(1000),
+    gone(102068),
+    // "Order modification failed as the order has been filled, triggered, canceled or does
+    // not exist": an attached-level edit of a cancelled entry changed nothing (live,
+    // TEAL-1252). Any other edit, an amend-tpsl above all, leaves it Unknown, like 102068.
+    Row {
+        key: Key::Int(102067),
+        verdict: Verdict::Refused(ErrorKind::Rejected),
+        only: Some(Intent::Amend),
+    },
+];
+
 const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
-    rows: &[
-        // TEAL-969: a second whole-position TP/SL was refused with no new stop.
-        // This first row is only used for a successful HTTP response to order-tpsl.
-        refused(Key::Int(DUPLICATE_POSITION_TPSL), ErrorKind::Rejected),
-        Row {
-            key: Key::Int(429),
-            verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
-            only: None,
-        },
-        // "Bad Request" and "Invalid signature" body codes.
-        refused(Key::Int(400), ErrorKind::InvalidInput),
-        refused(Key::Int(401), ErrorKind::AuthInvalid),
-        // Request parameter validation.
-        refused(Key::Range(152001, 152015), ErrorKind::InvalidInput),
-        refused(Key::Int(152420), ErrorKind::InvalidInput),
-        refused(Key::Int(152423), ErrorKind::InvalidInput),
-        // Attached TP/SL shape. 152611 and 152612 seen live, nothing placed (TEAL-1216).
-        refused(Key::Range(152601, 152602), ErrorKind::InvalidInput),
-        refused(Key::Range(152611, 152614), ErrorKind::InvalidInput),
-        // Order, price and size rules.
-        refused(Key::Int(542), ErrorKind::Rejected),
-        refused(Key::Int(102014), ErrorKind::Rejected),
-        refused(Key::Int(102015), ErrorKind::Rejected),
-        refused(Key::Int(102022), ErrorKind::Rejected),
-        refused(Key::Range(102037, 102055), ErrorKind::Rejected),
-        refused(Key::Int(102064), ErrorKind::Rejected),
-        refused(Key::Int(102065), ErrorKind::Rejected),
-        // Undocumented: the position limit at this leverage, order ID 0 (live, TEAL-1216).
-        refused(Key::Int(102087), ErrorKind::Rejected),
-        refused(Key::Int(102089), ErrorKind::Rejected),
-        refused(Key::Int(102167), ErrorKind::Rejected),
-        // Native: Multi-Position mode refuses the whole placement.
-        refused(Key::Int(102143), ErrorKind::Unsupported),
-        // Balance and margin.
-        refused(Key::Int(103003), ErrorKind::Rejected),
-        refused(Key::Int(150004), ErrorKind::Rejected),
-        // Leverage and margin-mode settings blocked.
-        refused(Key::Int(110006), ErrorKind::Rejected),
-        refused(Key::Int(110019), ErrorKind::Rejected),
-        // Authentication.
-        refused(Key::Int(152401), ErrorKind::AuthInvalid),
-        refused(Key::Int(152402), ErrorKind::AuthExpired),
-        // 152405 (stale timestamp) stays unlisted: see `STALE_WRITE_DETAIL`.
-        refused(Key::Int(152406), ErrorKind::AuthPermission),
-        refused(Key::Int(152408), ErrorKind::AuthInvalid),
-        refused(Key::Int(152409), ErrorKind::AuthInvalid),
-        // Seen live inside a 200 on refused placements (deaws2 capture).
-        refused(Key::Int(102016), ErrorKind::Rejected),
-        // Price band: min/max buy, min/max sell ("Order maximum sell price is
-        // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
-        refused(Key::Range(102122, 102125), ErrorKind::Rejected),
-        // 102060: post-only amend would match; the order stayed unchanged (capture 2026-12-01).
-        // https://docs.blofin.com/index.html#amend-order
-        Row {
-            key: Key::Int(102060),
-            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
-            only: Some(Intent::Amend),
-        },
-        // Internal error: proves nothing.
-        Row {
-            key: Key::Int(103013),
-            verdict: Verdict::Unknown(Some(ErrorKind::Internal)),
-            only: None,
-        },
-        // "The order has been canceled" and "Cancel failed: does not exist".
-        gone(1000),
-        gone(102068),
-    ],
+    rows: ROWS.split_at(ROWS.len() - 1).0,
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[
@@ -140,6 +170,12 @@ const TPSL_PLACEMENT_CODES: CodeTable = CodeTable {
 
 const CODES: CodeTable = CodeTable {
     rows: TPSL_PLACEMENT_CODES.rows.split_at(1).1,
+    ..TPSL_PLACEMENT_CODES
+};
+
+/// An attached level's own edit (`amend-order` naming `attachTpslId`).
+const LEVEL_EDIT_CODES: CodeTable = CodeTable {
+    rows: ROWS.split_at(1).1,
     ..TPSL_PLACEMENT_CODES
 };
 
@@ -183,7 +219,14 @@ pub(crate) struct Trading {
     /// native id, new native ids, symbol). A later cancel of the original or its
     /// market reaches them.
     restored: VecDeque<(String, Vec<String>, String)>,
+    /// Entries whose lost stop needs no word when they end: told, protected or given up.
+    told_cut: HashSet<String>,
+    /// The separate stops filled parts were given (TEAL-1292).
+    separate_stops: cover::Stops,
+    pub(crate) gone: crate::gone_order::GoneTargets,
 }
+/// How many of those are remembered.
+const TOLD_KEPT: usize = 4096;
 /// How many put-back orders are remembered for a later cancel to follow.
 const RESTORED_KEPT: usize = 64;
 struct Queued {
@@ -263,9 +306,27 @@ struct Job {
     /// Re-reads of an accepted native edit that did not yet read as edited.
     amend_reads: u8,
     report: crate::unknown_telemetry::Report,
+    /// Entries whose filled part gets a stop of its own before they go (TEAL-1292).
+    cover: Option<Box<cover::Cover>>,
+    /// An edit's own calls, held until its filled part has a stop.
+    after_cover: VecDeque<Step>,
+    /// Entries whose stop the trader gives up with them.
+    gave_up: Vec<String>,
 }
 #[derive(Default)]
 struct Owed {
+    /// The first row is a leg removal and the second its fallback cancel.
+    leg_fallback: bool,
+    /// How that removal itself ended, for when its fallback cancel changes nothing.
+    leg_removal: Option<ElementResult>,
+    /// The orders a cancel names, in the command's order.
+    named: Vec<String>,
+    /// The order each journal row cancels, by its native ID.
+    cancels: Vec<Option<String>>,
+    /// A replaced order's successors, each with the order the command names for it.
+    successors: Vec<(String, String)>,
+    /// Journal rows of orders BloFin found gone without saying how they ended.
+    gone: Vec<usize>,
     /// Put-backs by client order id, with the held legs whose cancel they follow.
     put_backs: HashMap<String, Vec<String>>,
     /// Held legs whose cancel BloFin acknowledged.
@@ -437,23 +498,116 @@ enum Effect {
         inst_id: String,
     },
     Cancel(Vec<Target>),
-    /// One leg of a two-leg tpsl order dropped by amend-tpsl; the store rows it removes.
-    AmendTpsl(Vec<String>),
-    /// After an amend-tpsl: the tpsl order must still hold the leg that was kept (live, 2026-11-02).
-    VerifyTpsl {
-        inst_id: String,
-        tpsl_id: String,
-        kept: OrderType,
-    },
+    /// One leg of a two-leg tpsl order dropped by amend-tpsl.
+    AmendTpsl,
+    /// After an amend-tpsl: the tpsl order must still hold the leg that was kept (live,
+    /// 2026-11-02) and no longer the one it removed (TEAL-868).
+    VerifyTpsl(Box<RemovedLeg>),
     Verify(Target),
     /// A native in-place stop edit (amend-order, amend-tpsl or amend-algo): a
     /// refusal leaves the stop as it was. `symbol` names it ("BTCUSDT stop").
     NativeAmend {
         symbol: String,
+        /// An attached level's own edit, the one amend whose 102067 is a refusal.
+        level: bool,
     },
+    /// The read naming the attached level the next step edits, when no stored source has its id
+    /// (a frame-fed page: its handed-over state carries none).
+    ReadLevel(Box<LevelEdit>),
     /// The read after an accepted native edit: the order must show exactly it.
     VerifyAmend(Box<AmendCheck>),
+    /// A covered cancel's own reads.
+    Cover(cover::CoverRead),
     Setting,
+}
+/// A leg an amend-tpsl removes, as planned.
+struct RemovedLeg {
+    inst_id: String,
+    tpsl_id: String,
+    id: String,
+    symbol: String,
+    kind: OrderType,
+    price: f64,
+}
+/// An edit of one attached leg's trigger.
+struct LevelEdit {
+    symbol: String,
+    inst_id: String,
+    order_id: String,
+    sl: bool,
+    trigger: f64,
+}
+impl LevelEdit {
+    /// BloFin edits an attached leg only through its level: the plain `newSlTriggerPrice` on the
+    /// order is refused with 102136 (live, TEAL-1252). Omitted level fields stay unchanged.
+    fn body(&self, level: &str) -> Result<String, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Level<'a> {
+            attach_tpsl_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            new_tp_trigger_price: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            new_sl_trigger_price: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Amend<'a> {
+            inst_id: &'a str,
+            order_id: &'a str,
+            attach_algo_orders: [Level<'a>; 1],
+        }
+        let trigger = num::format(self.trigger);
+        serde_json::to_string(&Amend {
+            inst_id: &self.inst_id,
+            order_id: &self.order_id,
+            attach_algo_orders: [Level {
+                attach_tpsl_id: level,
+                new_tp_trigger_price: (!self.sl).then_some(&trigger),
+                new_sl_trigger_price: self.sl.then_some(&trigger),
+            }],
+        })
+        .map_err(|e| e.to_string())
+    }
+    /// The level's id in an order-detail answer, or why this edit cannot be sent.
+    fn level(&self, response: &Response<'_>) -> Result<String, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Detail<'a> {
+            #[serde(borrow, default)]
+            order_id: crate::wire::Str<'a>,
+            #[serde(borrow, default)]
+            state: crate::wire::Str<'a>,
+            #[serde(borrow, default)]
+            attach_algo_orders: Option<Vec<crate::wire::Attachment<'a>>>,
+        }
+        let symbol = &self.symbol;
+        let read = (200..300).contains(&response.status) && check(response).is_ok();
+        let reply = read
+            .then(|| serde_json::from_str::<Data<OneOrMany<Detail<'_>>>>(response.body).ok())
+            .flatten()
+            .ok_or_else(|| format!("Your {symbol} could not be read, so nothing was edited"))?;
+        let rows = match &reply.data {
+            OneOrMany::One(row) => std::slice::from_ref(row),
+            OneOrMany::Many(rows) => rows.as_slice(),
+        };
+        let row = rows
+            .iter()
+            .find(|row| *row.order_id == *self.order_id)
+            .ok_or_else(|| format!("BloFin does not list your {symbol}; nothing was edited"))?;
+        if &*row.state != "live" {
+            return Err(format!(
+                "Your {symbol}’s order is no longer waiting (BloFin reads it {}); nothing was edited",
+                &*row.state
+            ));
+        }
+        crate::wire::attached_level(
+            row.attach_algo_orders.as_deref().unwrap_or_default(),
+            self.sl,
+        )
+        .map(str::to_owned)
+        .ok_or_else(|| format!("BloFin lists no single {symbol} to edit; nothing was edited"))
+    }
 }
 /// What an accepted native stop edit must leave on its native order.
 struct AmendCheck {
@@ -497,13 +651,17 @@ enum Commit {
     Mode(bool),
 }
 #[derive(Clone)]
-struct Target {
-    id: String,
-    inst_id: String,
-    family: u8,
+pub(crate) struct Target {
+    pub(crate) id: String,
+    pub(crate) inst_id: String,
+    pub(crate) family: u8,
     store_ids: Vec<String>,
+    /// The ids its caller named, of those above or its own.
+    pub(crate) named: Vec<String>,
     filled: f64,
     filled_native: f64,
+    /// The order as placed, when only its acknowledgement names it and it carried a stop.
+    bracket: Option<Box<Order>>,
 }
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -788,7 +946,7 @@ fn lost_cancel_route<'s>(
     let order = store
         .lost_order(id)
         .filter(|o| o.status != OrderStatus::Creating && !o.id.starts_with("creating:"))
-        .filter(|o| o.parent_id.is_none())?;
+        .filter(|o| o.attached_to().is_none())?;
     let family = match (order.kind, id.split_once("__")) {
         (OrderType::Limit | OrderType::Market, None) => 0,
         (OrderType::Conditional, None) => 2,
@@ -859,7 +1017,7 @@ fn cancel_store_ids(
 fn tpsl_leg_of<'i>(store: &safe_cex_engine::Store, id: &'i str) -> Option<&'i str> {
     let order = store
         .lost_order(id)
-        .filter(|o| o.parent_id.is_none() && o.status != OrderStatus::Creating)?;
+        .filter(|o| o.attached_to().is_none() && o.status != OrderStatus::Creating)?;
     let suffix = match order.kind {
         OrderType::TakeProfit => "__take_profit",
         OrderType::StopLoss => "__stop_loss",
@@ -933,12 +1091,13 @@ fn positive(value: f64, label: &str) -> Result<(), String> {
     }
 }
 impl Job {
+    /// An order found gone is not one of these: the engine reads how it ended (TEAL-1262).
     fn has_unknown(&self) -> bool {
         self.writes.as_ref().is_some_and(|writes| {
-            writes
-                .outcomes()
-                .iter()
-                .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+            writes.outcomes().iter().any(|row| {
+                matches!(&row.result, ElementResult::Unknown { error }
+                    if !error.message.contains(GONE_ORDER_TEXT))
+            })
         })
     }
     fn settle_applied(&mut self, request: &Request) -> Result<(), VenueError> {
@@ -954,51 +1113,123 @@ impl Job {
         Ok(())
     }
     fn prepare_writes(&mut self) {
-        let mut elements = Vec::new();
+        // A leg removed by an amend, whose refusal falls back to cancelling the order.
+        let removes_leg = self.intent == Intent::Cancel
+            && (self.steps.front()).is_some_and(|step| matches!(step.effect, Effect::AmendTpsl));
+        let mut writes = WritePlan::new(Vec::new());
         for step in self
             .steps
             .iter_mut()
+            .chain(&mut self.after_cover)
             .chain(&mut self.amend_fallback)
             .chain(&mut self.restore)
         {
-            if step.read() {
-                continue;
-            }
-            step.write_index = Some(elements.len());
-            for offset in 0..step.element_count() {
-                let row = match (&step.effect, &step.placement) {
-                    (Effect::Place { .. }, Some(write)) => step
-                        .receipts
-                        .iter()
-                        .find(|receipt| receipt.identity == write.payloads[offset].client_order_id)
-                        .map_or(Named::Other, |receipt| {
-                            Named::Placement(receipt.symbol.clone())
-                        }),
-                    (Effect::Cancel(_), _) => Named::Cancel,
-                    _ => Named::Other,
-                };
-                self.owed.rows.push(row);
-                elements.push(Element {
-                    index: elements.len(),
-                    client_order_id: step
-                        .placement
-                        .as_ref()
-                        .map(|write| write.payloads[offset].client_order_id.clone()),
-                    role: None,
-                });
+            Self::enrol(&mut writes, &mut self.owed, step, removes_leg);
+        }
+        self.owed.leg_fallback = removes_leg;
+        self.writes = Some(writes);
+    }
+    /// Journals the steps from `start` on, planned after the job began.
+    fn enrol_from(&mut self, start: usize) {
+        if let Some(writes) = &mut self.writes {
+            for step in self.steps.range_mut(start..) {
+                Self::enrol(writes, &mut self.owed, step, false);
             }
         }
-        self.writes = Some(WritePlan::new(elements));
+    }
+    fn enrol(writes: &mut WritePlan, owed: &mut Owed, step: &mut Step, removes_leg: bool) {
+        if step.read() {
+            return;
+        }
+        step.write_index = Some(owed.rows.len());
+        for offset in 0..step.element_count() {
+            let row = match (&step.effect, &step.placement) {
+                (Effect::Place { .. }, Some(write)) => step
+                    .receipts
+                    .iter()
+                    .find(|receipt| receipt.identity == write.payloads[offset].client_order_id)
+                    .map_or(Named::Other, |receipt| {
+                        Named::Placement(receipt.symbol.clone())
+                    }),
+                (Effect::Cancel(_), _) => Named::Cancel,
+                _ => Named::Other,
+            };
+            let own = match &step.effect {
+                Effect::Cancel(targets) => targets.get(offset).map(|target| &target.id),
+                Effect::AmendTpsl if removes_leg => owed.named.first(),
+                _ => None,
+            };
+            let named = own.map(|id| {
+                let successor = |(new, _): &&(String, String)| new == id;
+                let old = owed.successors.iter().find(successor);
+                old.map_or(id, |(_, old)| old).clone()
+            });
+            owed.cancels.push(named);
+            writes.push(Element {
+                index: owed.rows.len(),
+                client_order_id: step
+                    .placement
+                    .as_ref()
+                    .map(|write| write.payloads[offset].client_order_id.clone()),
+                role: None,
+            });
+            owed.rows.push(row);
+        }
+    }
+
+    /// The journal, a named cancel's rows by the orders the command names.
+    fn rows(&self) -> Option<Vec<ElementOutcome>> {
+        let mut rows = self.writes.as_ref()?.outcomes();
+        // Seen only when the command failed over another order: nothing read how these ended.
+        for row in &mut rows {
+            if self.owed.gone.contains(&row.element.index)
+                && matches!(row.result, ElementResult::Applied { .. })
+            {
+                row.result = ElementResult::Unknown {
+                    error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
+                };
+            }
+        }
+        if self.owed.named.is_empty() {
+            return Some(rows);
+        }
+        let ids = self.owed.cancels.iter().cloned();
+        let rows = rows_by_order(&self.owed.named, ids.zip(rows));
+        Some(match &self.cover {
+            Some(cover) if cover.cancels() => cover.outcomes(&self.owed.named, rows),
+            _ => rows,
+        })
     }
 
     fn settle_write(&mut self, index: Option<usize>, results: Vec<ElementResult>) {
-        if let (Some(writes), Some(index)) = (&mut self.writes, index) {
+        if let Some(index) = index {
             for (offset, result) in results.into_iter().enumerate() {
-                let recorded = writes.record(index + offset, result);
-                debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
+                self.record_write(index + offset, result);
             }
         }
         self.pending_write = None;
+    }
+
+    /// The journal's one writer. A leg removal's first row is the named leg's: once its fallback
+    /// cancel is sent, that one's result is the leg's too, unless that cancel changed nothing.
+    fn record_write(&mut self, index: usize, result: ElementResult) {
+        let Some(writes) = &mut self.writes else {
+            return;
+        };
+        let own = match index {
+            0 if self.owed.leg_fallback => {
+                self.owed.leg_removal = Some(result.clone());
+                None
+            }
+            1 if self.owed.leg_fallback => match result {
+                ElementResult::NotSent { .. } => self.owed.leg_removal.clone(),
+                _ => Some(result.clone()),
+            },
+            _ => None,
+        };
+        let own = own.is_none_or(|own| writes.record(0, own).is_ok());
+        let recorded = writes.record(index, result).is_ok();
+        debug_assert!(own && recorded, "BloFin reporting index missing");
     }
 
     fn settle_pending(&mut self, error: &VenueError) {
@@ -1028,10 +1259,10 @@ impl Job {
     }
     fn failure(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) -> VenueError {
         self.settle_pending(&error);
-        let mut error = self
-            .writes
-            .as_ref()
-            .map_or(error.clone(), |writes| writes.attach(error));
+        let mut error = error;
+        if let Some(rows) = self.rows() {
+            error.elements = Some(Box::new(ElementOutcomes(rows)));
+        }
         let uncertain = error.outcome == Some(Outcome::Unknown)
             || error.elements.as_ref().is_some_and(|rows| {
                 rows.iter()
@@ -1374,6 +1605,9 @@ impl Job {
             verify_reads: 0,
             amend_reads: 0,
             report: Default::default(),
+            cover: None,
+            after_cover: VecDeque::new(),
+            gave_up: Vec::new(),
         }
     }
 }
@@ -1390,7 +1624,11 @@ impl Step {
     fn read(&self) -> bool {
         matches!(
             self.effect,
-            Effect::Verify(_) | Effect::VerifyTpsl { .. } | Effect::VerifyAmend(_)
+            Effect::Verify(_)
+                | Effect::VerifyTpsl(_)
+                | Effect::ReadLevel(_)
+                | Effect::VerifyAmend(_)
+                | Effect::Cover(_)
         )
     }
     fn is_place(&self) -> bool {
@@ -1410,8 +1648,12 @@ impl Step {
         match self.effect {
             Effect::Place { .. } => Intent::Place,
             Effect::Cancel(_) => Intent::Cancel,
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => Intent::Amend,
-            Effect::Verify(_) | Effect::VerifyTpsl { .. } | Effect::VerifyAmend(_) => Intent::Read,
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => Intent::Amend,
+            Effect::Verify(_)
+            | Effect::VerifyTpsl(_)
+            | Effect::ReadLevel(_)
+            | Effect::VerifyAmend(_)
+            | Effect::Cover(_) => Intent::Read,
             Effect::Setting => Intent::Setting,
         }
     }
@@ -1436,7 +1678,7 @@ impl Blofin {
                     .map(|target| Some(target.id.clone()))
                     .collect(),
             ),
-            Effect::AmendTpsl(_) | Effect::NativeAmend { .. } => (
+            Effect::AmendTpsl | Effect::NativeAmend { .. } => (
                 AppliedEffect::Amend,
                 vec![body.as_ref().and_then(EffectRow::target).map(str::to_owned)],
             ),
@@ -1457,9 +1699,9 @@ impl Blofin {
     ) {
         if let Some(active) = self.trading.active.as_ref()
             && active.job.command == request.command
-            && let Some(writes) = active.job.writes.as_ref()
+            && let Some(rows) = active.job.rows()
         {
-            evidence.write_plan(writes);
+            evidence.write_plan(&WritePlan::from(rows));
         }
     }
 
@@ -1809,18 +2051,14 @@ impl Blofin {
         };
         let quantities = if family == 0 && amount > m.limits.amount.max {
             positive(m.limits.amount.max, "maximum size")?;
-            let lots = (amount / m.limits.amount.max).ceil();
-            if lots > 1000.0 {
-                return Err("BloFin order requires too many splits".into());
-            }
-            // TS:2199-2220 rounds equal lots, then appends its native remainder.
-            let rest = num::adjust(amount % m.limits.amount.max, m.precision.amount);
-            let each = num::adjust((amount - rest) / lots, m.precision.amount);
-            let mut quantities = vec![each; lots as usize];
-            if rest != 0.0 {
-                quantities.push(rest);
-            }
-            quantities
+            num::split_lots(
+                amount,
+                m.limits.amount.max,
+                safe_cex_engine::Venue::order_minimum(self, m, opts.kind).amount,
+                m.precision.amount,
+                1000,
+            )
+            .ok_or("BloFin order requires too many splits")?
         } else {
             vec![amount]
         };
@@ -2102,6 +2340,27 @@ impl Blofin {
         };
         entry.filter(|entry| !ids.contains(entry))
     }
+    /// Which cancels one part can hold: the job batches BloFin's plain, TP/SL and trigger orders
+    /// apart, with its pause between two requests.
+    pub(crate) fn shared_cancel(&self, order: &Order) -> CancelGroup {
+        let native = order.id.split("__").next().unwrap_or(&order.id);
+        let replaced = |(old, ..): &(String, _, _)| old.as_str() == native;
+        let source = self.account.sources.get(&order.id);
+        let inline = source.is_none_or(|s| s.tpsl_id.is_empty());
+        // A leg attached to its entry goes by that entry's cancel, and a replaced order
+        // cancels its successors: calls and results of that order alone.
+        if native != order.id && inline
+            || matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            || self.trading.restored.iter().any(replaced)
+        {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: 1,
+            max: usize::MAX,
+            one_symbol: false,
+        }
+    }
     fn cancel_targets(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Vec<Target>, String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -2162,12 +2421,14 @@ impl Blofin {
                         inst_id: m.id.clone(),
                         family,
                         store_ids,
+                        named: vec![],
                         filled: order.filled,
                         filled_native: order
                             .extra
                             .as_ref()
                             .and_then(|e| e.filled_in_placement_units)
                             .unwrap_or(order.filled / m.contract_size.unwrap_or(1.0)),
+                        bracket: None,
                     });
                 }
                 continue;
@@ -2212,10 +2473,16 @@ impl Blofin {
                     inst_id: m.id.clone(),
                     family,
                     store_ids,
+                    named: vec![],
                     filled: native_order.filled,
                     filled_native,
+                    bracket: None,
                 });
             }
+        }
+        for target in &mut out {
+            let named = |id: &&String| **id == target.id || target.store_ids.contains(id);
+            target.named = ids.iter().filter(named).cloned().collect();
         }
         Ok(out)
     }
@@ -2411,7 +2678,11 @@ impl Blofin {
             #[serde(skip_serializing_if = "Option::is_none")]
             new_tp_trigger_price: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            new_tp_trigger_price_type: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             new_sl_trigger_price: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            new_sl_trigger_price_type: Option<&'a str>,
         }
         let mut body = Amend {
             inst_id: &source.inst_id,
@@ -2422,8 +2693,11 @@ impl Blofin {
             new_size: None,
             new_trigger_price: None,
             new_tp_trigger_price: None,
+            new_tp_trigger_price_type: None,
             new_sl_trigger_price: None,
+            new_sl_trigger_price_type: None,
         };
+        let mut level_edit = None;
         let mut fields = Vec::new();
         let mut texts = Vec::new();
         let mut rows = Vec::new();
@@ -2470,6 +2744,26 @@ impl Blofin {
             }
             leg_edit = trigger.map(|trigger| (sl, if sl { source.sl } else { source.tp }, trigger));
             body.tpsl_id = Some(&source.tpsl_id);
+            [
+                body.new_tp_trigger_price_type,
+                body.new_sl_trigger_price_type,
+            ] = kept_trigger_types(source);
+            for (sent, carried, name) in [
+                (
+                    body.new_tp_trigger_price_type,
+                    source.carried[0],
+                    "tpTriggerPriceType",
+                ),
+                (
+                    body.new_sl_trigger_price_type,
+                    source.carried[1],
+                    "slTriggerPriceType",
+                ),
+            ] {
+                if let Some(kind) = sent.filter(|_| !carried) {
+                    texts.push((name, kind.to_owned()));
+                }
+            }
             (
                 "/api/v1/trade/amend-tpsl",
                 TPSL_PENDING,
@@ -2490,13 +2784,14 @@ impl Blofin {
                 // Attached protection follows its entry's size.
                 return Ok(None);
             };
-            if sl {
-                body.new_sl_trigger_price = Some(num::format(trigger));
-                fields.push(("slTriggerPrice", trigger));
-            } else {
-                body.new_tp_trigger_price = Some(num::format(trigger));
-                fields.push(("tpTriggerPrice", trigger));
-            }
+            fields.push((
+                if sl {
+                    "slTriggerPrice"
+                } else {
+                    "tpTriggerPrice"
+                },
+                trigger,
+            ));
             if sibling(sl) > 0.0 {
                 fields.push((
                     if sl {
@@ -2507,6 +2802,8 @@ impl Blofin {
                     sibling(sl),
                 ));
             }
+            // A level edit keeps each leg's reference type, as BloFin documents.
+            texts.extend(stored_leg_types(source));
             rows.push(ProvenRow {
                 id: order.id.clone(),
                 observed: (order.price, order.amount),
@@ -2523,7 +2820,17 @@ impl Blofin {
                     .and_then(|e| e.remaining_native)
                     .unwrap_or(parent.amount / contract),
             ));
-            body.order_id = Some(&source.order_id);
+            level_edit = Some(LevelEdit {
+                symbol: format!(
+                    "{} {}",
+                    order.symbol,
+                    if sl { "stop" } else { "take profit" }
+                ),
+                inst_id: source.inst_id.clone(),
+                order_id: source.order_id.clone(),
+                sl,
+                trigger,
+            });
             (
                 "/api/v1/trade/amend-order",
                 "/api/v1/trade/order-detail",
@@ -2598,29 +2905,15 @@ impl Blofin {
             if source.tp > 0.0 || source.sl > 0.0 {
                 fields.push(("tpTriggerPrice", source.tp));
                 fields.push(("slTriggerPrice", source.sl));
-                for (trigger, order_price, kind, carried, names) in [
-                    (
-                        source.tp,
-                        source.tp_order_price,
-                        &source.tp_type,
-                        source.carried[0],
-                        ("tpOrderPrice", "tpTriggerPriceType"),
-                    ),
-                    (
-                        source.sl,
-                        source.sl_order_price,
-                        &source.sl_type,
-                        source.carried[1],
-                        ("slOrderPrice", "slTriggerPriceType"),
-                    ),
+                for (trigger, order_price, name) in [
+                    (source.tp, source.tp_order_price, "tpOrderPrice"),
+                    (source.sl, source.sl_order_price, "slOrderPrice"),
                 ] {
                     if trigger > 0.0 && order_price != 0.0 {
-                        fields.push((names.0, order_price));
-                    }
-                    if trigger > 0.0 && !kind.is_empty() && !carried {
-                        texts.push((names.1, kind.clone()));
+                        fields.push((name, order_price));
                     }
                 }
+                texts.extend(stored_leg_types(source));
             }
             body.order_id = Some(&source.order_id);
             (
@@ -2631,7 +2924,8 @@ impl Blofin {
         } else {
             return Ok(None);
         };
-        if body.new_size.is_none()
+        if level_edit.is_none()
+            && body.new_size.is_none()
             && body.new_price.is_none()
             && body.new_trigger_price.is_none()
             && body.new_tp_trigger_price.is_none()
@@ -2639,13 +2933,35 @@ impl Blofin {
         {
             return Err("BloFin amend has nothing to change".into());
         }
+        let level = level_edit.is_some();
+        // An unnamed level is read first, and that read completes the body.
+        let (native_body, level_read) = match level_edit {
+            None => (
+                serde_json::to_string(&body).map_err(|e| e.to_string())?,
+                None,
+            ),
+            Some(edit) => {
+                let level = &source.levels[usize::from(edit.sl)];
+                (edit.body(level)?, level.is_empty().then_some(edit))
+            }
+        };
+        let level_read = level_read.map(|edit| Step {
+            write_index: None,
+            placement: None,
+            receipts: Vec::new(),
+            orders: Vec::new(),
+            path: read,
+            body: String::new(),
+            effect: Effect::ReadLevel(Box::new(edit)),
+            delay: 0.0,
+        });
         let amend = Step {
             write_index: None,
             placement: None,
             receipts: Vec::new(),
             orders: Vec::new(),
             path,
-            body: serde_json::to_string(&body).map_err(|e| e.to_string())?,
+            body: native_body,
             effect: Effect::NativeAmend {
                 symbol: format!(
                     "{} {}",
@@ -2657,6 +2973,7 @@ impl Blofin {
                         _ => "trigger order",
                     }
                 ),
+                level,
             },
             delay: 0.0,
         };
@@ -2689,7 +3006,9 @@ impl Blofin {
             })),
             delay: 0.0,
         };
-        Ok(Some(vec![amend, verify]))
+        Ok(Some(
+            level_read.into_iter().chain([amend, verify]).collect(),
+        ))
     }
     /// A proven native edit moves its stored rows and sources at once: with the
     /// private socket down no frame follows, and a REST census may not run (TEAL-216).
@@ -2780,8 +3099,29 @@ impl Blofin {
         }
         cx.store.invalidate_order_snapshots();
     }
+    /// A proven leg removal ends the leg's row, and the kept leg's source stops naming it, so
+    /// the next edit does not expect it. A row moved since planning is a newer edit.
+    fn apply_removed_leg(&mut self, cx: &mut Cx<'_, Pending>, leg: &RemovedLeg) {
+        if cx
+            .store
+            .order(&leg.id)
+            .is_some_and(|row| !crate::account::near(row.price, leg.price))
+        {
+            return;
+        }
+        cx.store.set_order_status(&leg.id, OrderStatus::Canceled);
+        self.account.sources.remove(&leg.id);
+        self.account.source_written.remove(&leg.id);
+        for source in self.account.sources.values_mut() {
+            if source.tpsl_id == leg.tpsl_id {
+                source.clear_leg(leg.kind);
+            }
+        }
+        cx.store.invalidate_order_snapshots();
+    }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
+        &self,
         cx: &Cx<'_, Pending>,
         ids: &[String],
         targets: &[Target],
@@ -2790,7 +3130,8 @@ impl Blofin {
         let ([id], [target], true) = (ids, targets, sibling_survives) else {
             return None;
         };
-        let leg = cx.store.order(id)?.kind;
+        let order = cx.store.order(id)?;
+        let leg = order.kind;
         if target.family != 1 || !matches!(leg, OrderType::StopLoss | OrderType::TakeProfit) {
             return None;
         }
@@ -2802,15 +3143,26 @@ impl Blofin {
             #[serde(skip_serializing_if = "Option::is_none")]
             new_tp_trigger_price: Option<&'static str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            new_tp_trigger_price_type: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             new_sl_trigger_price: Option<&'static str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            new_sl_trigger_price_type: Option<&'a str>,
         }
+        let [tp_type, sl_type] = self
+            .account
+            .sources
+            .get(id)
+            .map_or([None; 2], kept_trigger_types);
         // BloFin: a trigger price of 0 removes that leg.
         let removing_tp = leg == OrderType::TakeProfit;
         let body = Amend {
             inst_id: &target.inst_id,
             tpsl_id: &target.id,
             new_tp_trigger_price: removing_tp.then_some("0"),
+            new_tp_trigger_price_type: tp_type.filter(|_| !removing_tp),
             new_sl_trigger_price: (!removing_tp).then_some("0"),
+            new_sl_trigger_price_type: sl_type.filter(|_| removing_tp),
         };
         let amend = Step {
             write_index: None,
@@ -2819,7 +3171,7 @@ impl Blofin {
             orders: Vec::new(),
             path: "/api/v1/trade/amend-tpsl",
             body: serde_json::to_string(&body).ok()?,
-            effect: Effect::AmendTpsl(vec![id.clone()]),
+            effect: Effect::AmendTpsl,
             delay: 0.0,
         };
         let verify = Step {
@@ -2829,15 +3181,14 @@ impl Blofin {
             orders: Vec::new(),
             path: TPSL_PENDING,
             body: String::new(),
-            effect: Effect::VerifyTpsl {
+            effect: Effect::VerifyTpsl(Box::new(RemovedLeg {
                 inst_id: target.inst_id.clone(),
                 tpsl_id: target.id.clone(),
-                kept: if removing_tp {
-                    OrderType::StopLoss
-                } else {
-                    OrderType::TakeProfit
-                },
-            },
+                id: id.clone(),
+                symbol: order.symbol.clone(),
+                kind: leg,
+                price: order.price,
+            })),
             delay: 0.0,
         };
         Some((amend, verify))
@@ -3053,7 +3404,7 @@ impl Blofin {
             !cx.store
                 .orders()
                 .iter()
-                .any(|o| o.id == *id || o.parent_id.as_ref() == Some(id))
+                .any(|o| o.id == *id || o.attached_to() == Some(id.as_str()))
         });
         let policy = PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,
@@ -3102,6 +3453,8 @@ impl Blofin {
         let command_id = match &command {
             Command::PlaceOrders { command, .. }
             | Command::CancelOrders { command, .. }
+            | Command::CancelOrdersWithoutStop { command, .. }
+            | Command::CoverFilledPart { command, .. }
             | Command::AmendOrder { command, .. }
             | Command::CancelSymbolOrders { command, .. }
             | Command::SetLeverage { command, .. }
@@ -3119,10 +3472,14 @@ impl Blofin {
             let intent = match &command {
                 Command::PlaceOrders { .. } => Intent::Place,
                 Command::AmendOrder { .. } => Intent::Amend,
-                Command::CancelOrders { .. } | Command::CancelSymbolOrders { .. } => Intent::Cancel,
+                Command::CancelOrders { .. }
+                | Command::CancelOrdersWithoutStop { .. }
+                | Command::CoverFilledPart { .. }
+                | Command::CancelSymbolOrders { .. } => Intent::Cancel,
                 _ => Intent::Setting,
             };
             let mut job = Job::new(command_id, intent);
+            let without_stop = matches!(command, Command::CancelOrdersWithoutStop { .. });
             match command {
                 Command::PlaceOrders { orders, .. } => {
                     if self.trading.acknowledged.len() >= 4096 {
@@ -3235,12 +3592,17 @@ impl Blofin {
                         &mut job, targets, sent_rows, sent_kept, &withheld,
                     )?;
                 }
-                Command::CancelOrders { mut ids, .. } => {
+                Command::CancelOrders { mut ids, .. }
+                | Command::CancelOrdersWithoutStop { mut ids, .. } => {
+                    job.owed.named.clone_from(&ids);
                     for (old, new, _) in &self.trading.restored {
                         if ids
                             .iter()
                             .any(|id| id.split("__").next() == Some(old.as_str()))
                         {
+                            let added = new.iter().filter(|n| !ids.contains(n));
+                            let added = added.map(|new| (new.clone(), old.clone()));
+                            job.owed.successors.extend(added);
                             ids.extend(
                                 new.iter()
                                     .filter(|n| !ids.contains(n))
@@ -3326,7 +3688,28 @@ impl Blofin {
                         }
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
-                    let amend = Self::single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
+                    let amend = self.single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
+                    let mut plain = Vec::new();
+                    let mut entries = Vec::new();
+                    for target in targets {
+                        match self.may_need_cover(cx, &target, &ids) {
+                            Some(entry) if !without_stop => entries.push((entry, target)),
+                            _ => {
+                                if target.family == 0 {
+                                    job.gave_up.push(target.id.clone());
+                                }
+                                plain.push(target);
+                            }
+                        }
+                    }
+                    let targets = plain;
+                    if !entries.is_empty() {
+                        job.cover = Some(Box::new(cover::Cover::new(
+                            cover::Purpose::Cancel,
+                            entries,
+                            &job.owed,
+                        )));
+                    }
                     self.add_cancels_and_restores(
                         &mut job,
                         targets,
@@ -3343,9 +3726,12 @@ impl Blofin {
                         job.steps.push_back(step);
                     }
                     // Every other named order had already ended: only the legs are left to answer.
-                    if job.steps.is_empty() && !job.stayed.is_empty() {
+                    if job.steps.is_empty() && job.cover.is_none() && !job.stayed.is_empty() {
                         return Err(job.stayed.join(" "));
                     }
+                }
+                Command::CoverFilledPart { id, .. } => {
+                    job.cover = self.keep_cover(cx, &id)?;
                 }
                 Command::CancelSymbolOrders { symbol, .. } => {
                     let ids = cx
@@ -3372,7 +3758,10 @@ impl Blofin {
                                 .map(|(id, _)| id.clone()),
                         )
                         .collect::<Vec<_>>();
-                    Self::add_cancels(&mut job, self.cancel_targets(cx, &ids)?);
+                    let targets = self.cancel_targets(cx, &ids)?;
+                    job.gave_up
+                        .extend(targets.iter().map(|target| target.id.clone()));
+                    Self::add_cancels(&mut job, targets);
                 }
                 Command::AmendOrder {
                     id, price, amount, ..
@@ -3430,6 +3819,12 @@ impl Blofin {
                     Self::add_cancels(&mut job, self.cancel_targets(cx, &[id])?);
                     self.add_placements(&mut job, rows)?;
                     self.guard_replacement(cx, &mut job, order, price, sent)?;
+                    if attached {
+                        job.cover = self.edit_cover(cx, order, price)?;
+                    }
+                    if job.cover.is_some() {
+                        job.after_cover = std::mem::take(&mut job.steps);
+                    }
                 }
                 Command::SetLeverage {
                     symbol, leverage, ..
@@ -3546,7 +3941,11 @@ impl Blofin {
                 "Changing margin type with open positions / orders is allowed but can cause unexpected behavior. Symbols with open positions will remain synced to previous mode until position is closed.",
             );
         }
-        if job.steps.is_empty() {
+        if self.trading.told_cut.len() >= TOLD_KEPT {
+            self.trading.told_cut.clear();
+        }
+        self.trading.told_cut.extend(job.gave_up.drain(..));
+        if job.steps.is_empty() && job.cover.is_none() {
             let _ = cx.done_empty_plan(&preflight, "[]".into());
             return self.next_job(cx);
         }
@@ -3564,10 +3963,14 @@ impl Blofin {
             At::Data(slot, context) => Some((*slot, *context)),
             _ => None,
         };
+        if let Err(error) = self.cover_next(cx, &mut active.job) {
+            return self.end(cx, active, current, error);
+        }
         let Some(step) = active.job.steps.pop_front() else {
             return self.finish(cx, active, current);
         };
         if matches!(step.effect, Effect::Place { .. } | Effect::Verify(_))
+            && active.job.cover.is_none()
             && active.job.replacement_targets.iter().any(|target| {
                 self.filled_native(&target.id) > target.filled_native
                     || cx.store.order(&target.id).is_some_and(|o| {
@@ -3635,16 +4038,13 @@ impl Blofin {
         if let Some(index) = write_index {
             let count = step.element_count();
             active.job.pending_write = Some((index, count));
-            if let Some(writes) = &mut active.job.writes {
-                for offset in 0..count {
-                    let recorded = writes.record(
-                        index + offset,
-                        ElementResult::Unknown {
-                            error: Box::new(unknown("Write dispatched; awaiting outcome")),
-                        },
-                    );
-                    debug_assert!(recorded.is_ok(), "BloFin reporting index missing");
-                }
+            for offset in 0..count {
+                active.job.record_write(
+                    index + offset,
+                    ElementResult::Unknown {
+                        error: Box::new(unknown("Write dispatched; awaiting outcome")),
+                    },
+                );
             }
         }
         let plan = active.plan.clone().expect("admitted Plan");
@@ -3652,7 +4052,16 @@ impl Blofin {
             (active.job.intent, step.intent()),
             (Intent::Place, Intent::Cancel) | (Intent::Amend, Intent::Place)
         );
-        let context = if narrowed {
+        let covering = step.is_place()
+            && active.job.intent == Intent::Cancel
+            && active
+                .job
+                .cover
+                .as_ref()
+                .is_some_and(|cover| cover.placing());
+        let context = if covering {
+            cx.plan_cancel_cover_leg_context(&plan, &slot, &step.orders)
+        } else if narrowed {
             cx.plan_leg_context_with_intent(&plan, &slot, step.intent())
         } else {
             cx.plan_leg_context(&plan, &slot)
@@ -3697,6 +4106,15 @@ impl Blofin {
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
             let _ = cx.present_plan_failure(&plan, words);
+        } else if let Some(words) = active
+            .job
+            .cover
+            .as_ref()
+            .filter(|_| !step.read())
+            .and_then(|cover| cover.if_lost())
+        {
+            active.job.owed.staged = true;
+            let _ = cx.present_plan_failure(&plan, words);
         } else if let Some(words) = active.job.unknown_words(None, Some(&step)) {
             active.job.owed.staged = true;
             let _ = cx.present_plan_failure(&plan, words);
@@ -3721,11 +4139,13 @@ impl Blofin {
                     }
                 }
             }
-            Effect::AmendTpsl(_)
+            Effect::AmendTpsl
             | Effect::NativeAmend { .. }
-            | Effect::VerifyTpsl { .. }
+            | Effect::VerifyTpsl(_)
+            | Effect::ReadLevel(_)
             | Effect::VerifyAmend(_)
             | Effect::Verify(_)
+            | Effect::Cover(_)
             | Effect::Setting => {}
         }
         let (method, path) = if let Effect::Verify(target) = &step.effect {
@@ -3736,6 +4156,14 @@ impl Blofin {
                     step.path, target.inst_id, target.id
                 ),
             )
+        } else if let Effect::ReadLevel(edit) = &step.effect {
+            (
+                Method::Get,
+                format!(
+                    "{}?instId={}&orderId={}",
+                    step.path, edit.inst_id, edit.order_id
+                ),
+            )
         } else if let Effect::VerifyAmend(check) = &step.effect {
             (
                 Method::Get,
@@ -3744,13 +4172,15 @@ impl Blofin {
                     step.path, check.inst_id, check.key.0, check.key.1
                 ),
             )
-        } else if let Effect::VerifyTpsl {
-            inst_id, tpsl_id, ..
-        } = &step.effect
-        {
+        } else if let Effect::Cover(read) = &step.effect {
+            (Method::Get, read.path())
+        } else if let Effect::VerifyTpsl(leg) = &step.effect {
             (
                 Method::Get,
-                format!("{}?instId={inst_id}&tpslId={tpsl_id}", step.path),
+                format!(
+                    "{}?instId={}&tpslId={}",
+                    step.path, leg.inst_id, leg.tpsl_id
+                ),
             )
         } else {
             (Method::Post, step.path.to_owned())
@@ -3822,6 +4252,17 @@ impl Blofin {
         // Never released, even over budget: a put-back's leg is definitely gone.
         let unreleased = error.outcome == Some(Outcome::NotSent);
         let mut error = error;
+        let wrote = active
+            .job
+            .writes
+            .as_ref()
+            .is_some_and(|w| !w.outcomes().is_empty());
+        if active.job.cover.is_some()
+            && wrote
+            && let Err(told) = self.cover_failed(cx, &mut active.job, error.clone(), false)
+        {
+            error = told;
+        }
         if active.job.restoring {
             error.protection =
                 (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
@@ -3834,7 +4275,8 @@ impl Blofin {
         let words = if error.outcome == Some(Outcome::Unknown) {
             active.job.unknown_words(Some(&error.message), None)
         } else {
-            active.job.definite_words(&recorded)
+            let own = active.job.cover.as_ref().map(|_| recorded.clone());
+            active.job.definite_words(&recorded).or(own)
         };
         match &active.plan {
             None => {
@@ -4019,7 +4461,12 @@ impl Blofin {
             return self.next_job(cx);
         }
         let ids = serde_json::to_string(&active.job.ids).expect("order ids");
-        if cx.done_plan(plan, ids).is_ok() {
+        let keeping = active.job.cover.as_ref().is_some_and(|cover| cover.keeps());
+        let done = match keeping {
+            true => cx.done_unwritten_plan(plan, ids),
+            false => cx.done_plan(plan, ids),
+        };
+        if done.is_ok() {
             self.commit(cx, &active.job.commit);
         } else {
             let error = active
@@ -4197,6 +4644,31 @@ impl Blofin {
             self.refresh_account(cx);
         }
     }
+    fn read_cover_again(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut active: Active,
+        request: &Request,
+        read: &cover::CoverRead,
+    ) {
+        let step = cover::read_step(read.clone());
+        let next = serial(&step);
+        active.job.steps.push_front(step);
+        let plan = active.plan.clone().expect("live Plan");
+        match cx.continue_serial_plan_after(
+            &plan,
+            &request.slot,
+            &request.context,
+            VERIFY_PAUSE_MS,
+            next,
+        ) {
+            Ok(()) => self.trading.active = Some(active),
+            Err(reason) => {
+                let error = VenueError::new(reason.venue_error().message);
+                self.end(cx, active, Some((&request.slot, &request.context)), error)
+            }
+        }
+    }
     /// A call failed before or after release; a released write is Unknown.
     pub(crate) fn trade_call_failed(
         &mut self,
@@ -4241,6 +4713,18 @@ impl Blofin {
                         Err(_) => active.job.steps.push_front(step),
                     }
                 }
+                // Nor does it end the other entries: this one stays, and says so.
+                if active.job.cover.as_ref().is_some_and(|c| c.writing())
+                    && error.kind != Some(ErrorKind::Timeout)
+                {
+                    match self.cover_failed(cx, &mut active.job, error, true) {
+                        Ok(()) => {
+                            let at = At::Data(&request.slot, &request.context);
+                            return self.drive(cx, active, at);
+                        }
+                        Err(kept) => error = kept,
+                    }
+                }
             }
             if released {
                 // The engine seals and reports this released call's loss.
@@ -4254,6 +4738,15 @@ impl Blofin {
                 }
             }
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
+        } else if let Effect::Cover(read) = &request.step.effect {
+            match self.cover_answer(cx, &mut active.job, read, None) {
+                Ok(true) => return self.read_cover_again(cx, active, &request, read),
+                Ok(false) => {
+                    let at = At::Data(&request.slot, &request.context);
+                    return self.drive(cx, active, at);
+                }
+                Err(kept) => error = kept,
+            }
         }
         self.end(cx, active, None, error);
     }
@@ -4312,6 +4805,20 @@ impl Blofin {
             }
             let error = VenueError::new("BloFin replacement final order verification failed");
             return self.end(cx, active, current, error);
+        }
+        if let Effect::ReadLevel(edit) = &request.step.effect {
+            let body = edit.level(&response).and_then(|level| edit.body(&level));
+            return match (body, active.job.steps.front_mut()) {
+                (Ok(body), Some(amend)) => {
+                    amend.body = body;
+                    self.drive(cx, active, At::Data(&request.slot, &request.context))
+                }
+                (body, _) => {
+                    self.reconcile_orders(cx);
+                    let why = body.err().unwrap_or_else(|| "nothing was edited".into());
+                    self.end(cx, active, current, not_sent(why))
+                }
+            };
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
             let fault = amend_mismatch(&response, check);
@@ -4392,8 +4899,66 @@ impl Blofin {
                 }
             };
         }
-        if let Effect::VerifyTpsl { tpsl_id, kept, .. } = &request.step.effect {
-            if !tpsl_keeps_leg(&response, tpsl_id, *kept) {
+        if let Effect::Cover(read) = &request.step.effect {
+            return match self.cover_answer(cx, &mut active.job, read, Some(&response)) {
+                Ok(false) => self.drive(cx, active, At::Data(&request.slot, &request.context)),
+                Ok(true) => self.read_cover_again(cx, active, &request, read),
+                Err(error) => self.end(cx, active, current, error),
+            };
+        }
+        if let Effect::VerifyTpsl(leg) = &request.step.effect {
+            let read = removal_read(&response, leg);
+            let (removed, kept) = match &read {
+                Ok(read) => *read,
+                Err(_) => (false, true),
+            };
+            // An accepted edit can apply after its answer, and a failed read proves nothing:
+            // read again. Only a read without the kept leg releases the fallback's cancel.
+            if kept && !removed {
+                if active.job.amend_reads + 1 < VERIFY_READS {
+                    active.job.amend_reads += 1;
+                    let step = request.step;
+                    let next = serial(&step);
+                    active.job.steps.push_front(step);
+                    let plan = active.plan.clone().expect("live Plan");
+                    return match cx.continue_serial_plan_after(
+                        &plan,
+                        &request.slot,
+                        &request.context,
+                        VERIFY_PAUSE_MS,
+                        next,
+                    ) {
+                        Ok(()) => self.trading.active = Some(active),
+                        Err(reason) => {
+                            let error = VenueError::new(reason.venue_error().message);
+                            self.end(cx, active, current, error)
+                        }
+                    };
+                }
+                self.reconcile_orders(cx);
+                let name = if leg.kind == OrderType::TakeProfit {
+                    "take profit"
+                } else {
+                    "stop"
+                };
+                let (why, kind) = match read {
+                    Ok(_) => ("BloFin still lists it".to_owned(), ErrorKind::Internal),
+                    Err(why) => (
+                        format!("it could not be read back ({why})"),
+                        ErrorKind::VenueUnavailable,
+                    ),
+                };
+                let error = VenueError::new(format!(
+                    "BloFin accepted removing the {} {name}, but {why}. Check Open Orders",
+                    leg.symbol
+                ))
+                .kind(kind);
+                return self.end(cx, active, current, error);
+            }
+            if removed {
+                self.apply_removed_leg(cx, leg);
+            }
+            if !kept {
                 // The kept leg does not read as resting, so a refused cancel must not drop its
                 // put-back: a duplicate beats no stop, as on master (TEAL-892).
                 active.job.owed.sibling_put_backs.clear();
@@ -4408,9 +4973,23 @@ impl Blofin {
             return self.drive(cx, active, At::Data(&request.slot, &request.context));
         }
         let mut reconcile = false;
-        if let Err(error) =
-            self.write_answer(cx, &mut active.job, &request, &response, &mut reconcile)
-        {
+        let covering = active.job.cover.as_ref().is_some_and(|c| c.writing());
+        let stayed = (active.job.stayed.len(), active.job.cancel_refused);
+        let mut answer =
+            self.write_answer(cx, &mut active.job, &request, &response, &mut reconcile);
+        if covering {
+            active.job.stayed.truncate(stayed.0);
+            active.job.cancel_refused = stayed.1;
+            if let Err(error) = self.cover_written(cx, &mut active.job, &request, answer) {
+                active.job.report.answered(response.status);
+                cx.store.invalidate_order_snapshots();
+                return self.end(cx, active, current, error);
+            }
+            answer = Ok(());
+        } else if answer.is_ok() {
+            self.note_cancels(cx, &mut active.job, &request);
+        }
+        if let Err(error) = answer {
             if reconcile {
                 self.reconcile_orders(cx);
             }
@@ -4453,7 +5032,8 @@ impl Blofin {
             let goes_on = active.job.names_cancels
                 && !active.job.found_gone
                 && request.step.is_cancel()
-                && definite_refusal(&error);
+                && definite_refusal(&error)
+                && !stops_the_rest(&error);
             if !goes_on && !(definite_refusal(&error) && active.job.salvage(&error)) {
                 active.job.report.answered(response.status);
                 return self.end(cx, active, current, error);
@@ -4463,6 +5043,9 @@ impl Blofin {
         if active.job.has_unknown() {
             // An ignored native row: the journal's Unknown terminal reports this answer.
             active.job.report.answered(response.status);
+        }
+        if let Err(error) = self.cover_next(cx, &mut active.job) {
+            return self.end(cx, active, current, error);
         }
         // Native facts are recorded before the TS dispatch policy permits
         // another call, including an ignored row refusal.
@@ -4561,6 +5144,8 @@ impl Blofin {
                 return Err(unknown(UNKNOWN_WRITE));
             }
             &TPSL_PLACEMENT_CODES
+        } else if matches!(effect, Effect::NativeAmend { level: true, .. }) {
+            &LEVEL_EDIT_CODES
         } else {
             &CODES
         };
@@ -4748,6 +5333,26 @@ impl Blofin {
                 let any_accepted = !accepted.is_empty();
                 for id in accepted {
                     if cx.store.order(&id).is_none() {
+                        let bracket = rows
+                            .iter()
+                            .flatten()
+                            .find(|row| row.placement_id(*family) == id)
+                            .and_then(|row| {
+                                request.step.orders.iter().find(|order| {
+                                    order.client_order_id.as_deref() == Some(&*row.client_order_id)
+                                })
+                            })
+                            .filter(|order| {
+                                order.stop_loss.is_some()
+                                    && order.kind == OrderType::Limit
+                                    && !order.reduce_only
+                            })
+                            .map(|order| {
+                                Box::new(Order {
+                                    id: id.clone(),
+                                    ..order.clone()
+                                })
+                            });
                         self.trading.acknowledged.insert(
                             id.clone(),
                             Target {
@@ -4755,8 +5360,10 @@ impl Blofin {
                                 inst_id: inst_id.clone(),
                                 family: *family,
                                 store_ids: vec![],
+                                named: vec![],
                                 filled: 0.0,
                                 filled_native: 0.0,
+                                bracket: bracket.filter(|_| *family == 0),
                             },
                         );
                     }
@@ -4850,6 +5457,7 @@ impl Blofin {
                     .ok_or_else(|| unknown("BloFin cancellation lacks its effect description"))?;
                 let mut maybe_live = false;
                 let mut refused = Vec::new();
+                let mut found_gone = Vec::new();
                 for (index, (target, row)) in targets.iter().zip(&matched).enumerate() {
                     let Some(row) = row else {
                         results.push(ElementResult::Unknown {
@@ -4860,16 +5468,27 @@ impl Blofin {
                     // BloFin's tpsl and algo cancels answer code 500 with this text for an order
                     // already filled, triggered, canceled or missing; legacy counts it done too.
                     // Only under the documented code: the same text under an unlisted one stays unproven.
-                    let gone_text = row.code == "500"
-                        && row
-                            .message()
-                            .to_ascii_lowercase()
-                            .contains("filled, triggered, canceled or does not exist");
+                    let gone_text = row.code == "500" && says_gone(row.message());
                     let gone = matches!(&*row.code, "1000" | "102068") || gone_text;
                     // Each row speaks for itself: code 2 is "partially succeeded".
                     let accepted = row.code == "0"
                         || (reply.code == "0" && row.code.is_empty() && !row.has_unproven_error());
                     let replacing = !job.replacement_targets.is_empty();
+                    let covered = gone && job.cover.as_mut().is_some_and(|cover| cover.note_gone());
+                    if gone && !covered {
+                        // 1000 is documented as canceled, but also answers with the text that
+                        // doesn't say how the order ended.
+                        let canceled = row.code == "1000" && !says_gone(row.message());
+                        found_gone.push((index, canceled));
+                        let row = request.write_index.filter(|_| !canceled);
+                        job.owed.gone.extend(row.map(|first| first + index));
+                        // The named leg's own row ends as its fallback cancel does.
+                        if job.owed.leg_fallback && row == Some(1) {
+                            job.owed.gone.push(0);
+                        }
+                        let end = canceled.then_some(OrderEnd::Cancelled);
+                        self.cancel_found_gone(cx, request.command, target, end);
+                    }
                     if gone && replacing {
                         replacement_already_gone = true;
                         job.found_gone = true;
@@ -4892,8 +5511,12 @@ impl Blofin {
                             &format!("BloFin cancellation rejected: {}", row.reason()),
                         ));
                     }
-                    if accepted || (gone_text && !replacing) {
+                    if accepted {
                         items.push(BatchItem::Accepted(&target.id));
+                    } else if gone_text && !replacing {
+                        // 500 is generic: name its "does not exist" as the documented code,
+                        // so the orders are read again (TEAL-1279).
+                        items.push(BatchItem::Native(native("102068", row.message())));
                     } else {
                         items.push(BatchItem::Native(native(&row.code, row.message())));
                     }
@@ -4917,6 +5540,20 @@ impl Blofin {
                             .iter()
                             .map(String::as_str)
                             .collect::<Vec<_>>();
+                        // It may have filled: an order that opens stays listed, and counted as
+                        // risk, until the read that follows. A stop or close goes now, so a
+                        // new one never merges with it.
+                        let opens = gone
+                            && !replacing
+                            && ids.iter().any(|id| {
+                                cx.store.order(id).is_some_and(|order| {
+                                    !order.reduce_only && order.parent_id.is_none()
+                                })
+                            });
+                        if opens {
+                            job.canceling.retain(|id| !target.store_ids.contains(id));
+                            continue;
+                        }
                         if gone {
                             cx.store.remove_orders(&ids);
                         } else {
@@ -4965,6 +5602,14 @@ impl Blofin {
                         }
                     }
                 }
+                // Seen only when the command failed over another order.
+                for (index, canceled) in found_gone {
+                    if !canceled {
+                        results[index] = ElementResult::Unknown {
+                            error: Box::new(closed_unconfirmed("", GONE_ORDER_TEXT, false)),
+                        };
+                    }
+                }
                 job.settle_write(request.write_index, results);
                 for (target, message) in refused {
                     job.cancel_stays(target, &message);
@@ -4993,13 +5638,9 @@ impl Blofin {
                 }
                 if reply.code != "0"
                     && error.is_none()
-                    && !rows.iter().all(|row| {
-                        row.code == "1000"
-                            || row
-                                .message()
-                                .to_ascii_lowercase()
-                                .contains("filled, triggered, canceled or does not exist")
-                    })
+                    && !rows
+                        .iter()
+                        .all(|row| row.code == "1000" || says_gone(row.message()))
                 {
                     error = Some(format!(
                         "BloFin cancellation rejected: {}",
@@ -5032,7 +5673,7 @@ impl Blofin {
                 let _ = cx.http_write_fact(context, accepted, None);
                 Ok(())
             }
-            Effect::AmendTpsl(removed) => {
+            Effect::AmendTpsl => {
                 let refused = failed_row(&rows, request.step.intent());
                 if reply.code == "0" && refused.is_none() {
                     job.settle_applied(request)?;
@@ -5042,9 +5683,6 @@ impl Blofin {
                         None,
                     );
                     cx.store.invalidate_order_snapshots();
-                    for id in removed {
-                        cx.store.set_order_status(id, OrderStatus::Canceled);
-                    }
                     if let Some(verify) = job.amend_verify.take() {
                         job.steps.push_front(verify);
                     }
@@ -5076,7 +5714,7 @@ impl Blofin {
                 }
                 Ok(())
             }
-            Effect::NativeAmend { symbol } => {
+            Effect::NativeAmend { symbol, .. } => {
                 let refused = failed_row(&rows, request.step.intent());
                 if reply.code == "0" && refused.is_none() {
                     job.settle_applied(request)?;
@@ -5091,11 +5729,8 @@ impl Blofin {
                 let (code, msg) =
                     failed_detail(&reply.code, &reply.msg, &rows, request.step.intent())
                         .expect("failed native amendment answer");
-                let gone = matches!(code, "1000" | "102068")
-                    || (code == "500"
-                        && msg
-                            .to_ascii_lowercase()
-                            .contains("filled, triggered, canceled or does not exist"));
+                let gone = matches!(code, "1000" | "102067" | "102068")
+                    || (code == "500" && says_gone(msg));
                 let reason = venue_reason(msg, code);
                 let message = if gone {
                     format!(
@@ -5120,41 +5755,66 @@ impl Blofin {
                 }
                 Err(error)
             }
-            Effect::Verify(_) | Effect::VerifyTpsl { .. } | Effect::VerifyAmend(_) => {
+            Effect::Verify(_)
+            | Effect::VerifyTpsl(_)
+            | Effect::ReadLevel(_)
+            | Effect::VerifyAmend(_)
+            | Effect::Cover(_) => {
                 unreachable!("a Read call")
             }
         }
     }
 }
 
-/// Whether a tpsl read shows `tpsl_id` still holding the `kept` leg's trigger.
-fn tpsl_keeps_leg(response: &Response<'_>, tpsl_id: &str, kept: OrderType) -> bool {
+/// Whether a tpsl read shows the leg removed, and the other one kept; or why it proves neither.
+fn removal_read(response: &Response<'_>, leg: &RemovedLeg) -> Result<(bool, bool), String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Leg<'a> {
+    struct Row<'a> {
         #[serde(borrow, default)]
         tpsl_id: crate::wire::Str<'a>,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        tp_trigger_price: crate::wire::Number,
-        #[serde(default, deserialize_with = "crate::wire::nullable_number")]
-        sl_trigger_price: crate::wire::Number,
+        // Null or blank is no leg; malformed text proves nothing, so it fails the read.
+        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
+        tp_trigger_price: f64,
+        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
+        sl_trigger_price: f64,
     }
-    (200..300).contains(&response.status)
-        && check(response).is_ok()
-        && serde_json::from_str::<Data<OneOrMany<Leg<'_>>>>(response.body).is_ok_and(|reply| {
-            let rows: Vec<&Leg<'_>> = match &reply.data {
-                OneOrMany::One(row) => vec![row],
-                OneOrMany::Many(rows) => rows.iter().collect(),
-            };
-            rows.iter().any(|row| {
-                &*row.tpsl_id == tpsl_id
-                    && if kept == OrderType::TakeProfit {
-                        row.tp_trigger_price.0 > 0.0
-                    } else {
-                        row.sl_trigger_price.0 > 0.0
-                    }
-            })
+    let misread = || "the read was not understood".to_owned();
+    // BloFin answers most errors as HTTP 200 with its code in the body. Without a code the
+    // body can be a firewall's or gateway's whole page, which is never shown.
+    check(response).map_err(|why| {
+        let coded = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
+            .is_ok_and(|envelope| !matches!(&*envelope.code, "" | "0"));
+        if coded {
+            why.trim_end_matches('.').to_owned()
+        } else if (200..300).contains(&response.status) {
+            misread()
+        } else {
+            format!("the read answered HTTP {}", response.status)
+        }
+    })?;
+    let reply =
+        serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body).map_err(|_| misread())?;
+    let rows = match &reply.data {
+        OneOrMany::One(row) => std::slice::from_ref(row),
+        OneOrMany::Many(rows) => rows.as_slice(),
+    };
+    let holds = |kind: OrderType| {
+        rows.iter().any(|row| {
+            &*row.tpsl_id == leg.tpsl_id.as_str()
+                && if kind == OrderType::TakeProfit {
+                    row.tp_trigger_price > 0.0
+                } else {
+                    row.sl_trigger_price > 0.0
+                }
         })
+    };
+    let kept = if leg.kind == OrderType::TakeProfit {
+        OrderType::StopLoss
+    } else {
+        OrderType::TakeProfit
+    };
+    Ok((!holds(leg.kind), holds(kept)))
 }
 
 /// Why an accepted native edit could not be confirmed.
@@ -5170,6 +5830,12 @@ enum ReadBackFault {
     /// The order filled before the edit applied: BloFin acks the amend, then fails it on
     /// the orders channel (`amendResult` -1, live 2026-12-16, Sentry ETG).
     Filled(String),
+}
+/// BloFin's one text for every way an order can be no longer open.
+fn says_gone(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("filled, triggered, canceled or does not exist")
 }
 const TPSL_PENDING: &str = "/api/v1/trade/orders-tpsl-pending";
 /// Lists a tpsl order in every state, triggered (`effective`) and cancelled included.
@@ -5218,15 +5884,21 @@ impl ReadBackRow<'_> {
             _ => &self.algo_id,
         }
     }
-    fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
-        self.attach_algo_orders.as_deref().and_then(<[_]>::first)
+    /// The attached level holding the stop (`sl`) or take-profit, as `account::source` reads it.
+    fn attachment(&self, sl: bool) -> Option<&crate::wire::Attachment<'_>> {
+        crate::wire::attached_leg(self.attach_algo_orders.as_deref().unwrap_or_default(), sl)
     }
-    /// A leg field reads from the order first, then its first attachment (as `account::source`).
-    fn leg(&self, own: f64, attached: impl Fn(&crate::wire::Attachment<'_>) -> f64) -> f64 {
+    /// A leg field reads from the order first, then the attached level holding that leg.
+    fn leg(
+        &self,
+        own: f64,
+        sl: bool,
+        attached: impl Fn(&crate::wire::Attachment<'_>) -> f64,
+    ) -> f64 {
         if own != 0.0 {
             own
         } else {
-            self.attachment().map_or(0.0, attached)
+            self.attachment(sl).map_or(0.0, attached)
         }
     }
     fn text(&self, name: &str) -> &str {
@@ -5236,7 +5908,7 @@ impl ReadBackRow<'_> {
         } else {
             &self.sl_trigger_price_type
         };
-        match self.attachment() {
+        match self.attachment(!take_profit) {
             Some(a) if own.is_empty() && take_profit => &a.tp_trigger_price_type,
             Some(a) if own.is_empty() => &a.sl_trigger_price_type,
             _ => own,
@@ -5244,10 +5916,10 @@ impl ReadBackRow<'_> {
     }
     fn field(&self, name: &str) -> f64 {
         match name {
-            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| a.tp_trigger_price.0),
-            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| a.sl_trigger_price.0),
-            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| a.tp_order_price.0),
-            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| a.sl_order_price.0),
+            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, false, |a| a.tp_trigger_price.0),
+            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, true, |a| a.sl_trigger_price.0),
+            "tpOrderPrice" => self.leg(self.tp_order_price.0, false, |a| a.tp_order_price.0),
+            "slOrderPrice" => self.leg(self.sl_order_price.0, true, |a| a.sl_order_price.0),
             "size" => self.size.0,
             "price" => self.price.0,
             "triggerPrice" => self.trigger_price.0,
@@ -5440,6 +6112,39 @@ fn unknown(message: impl Into<String>) -> VenueError {
     unknown_guidance(VenueError::new(message).outcome(Outcome::Unknown))
 }
 
+/// The trigger types an `amend-tpsl` must restate: BloFin puts every leg whose type it omits,
+/// edited or not, on its default `last`, and refuses a type for a leg the order lacks
+/// (live, TEAL-1252).
+fn kept_trigger_types(source: &crate::account::Source) -> [Option<&str>; 2] {
+    [(source.tp, &source.tp_type), (source.sl, &source.sl_type)].map(|(trigger, kind)| {
+        Some(kind.as_str()).filter(|kind| trigger > 0.0 && matches!(*kind, "mark" | "index"))
+    })
+}
+
+/// Each attached leg's reference type its read-back must show: wherever the stored order knows
+/// it and did not carry it over a row that omitted it (TEAL-755).
+fn stored_leg_types(
+    source: &crate::account::Source,
+) -> impl Iterator<Item = (&'static str, String)> + '_ {
+    [
+        (
+            source.tp,
+            &source.tp_type,
+            source.carried[0],
+            "tpTriggerPriceType",
+        ),
+        (
+            source.sl,
+            &source.sl_type,
+            source.carried[1],
+            "slTriggerPriceType",
+        ),
+    ]
+    .into_iter()
+    .filter(|(trigger, kind, carried, _)| *trigger > 0.0 && !kind.is_empty() && !carried)
+    .map(|(_, kind, _, name)| (name, kind.clone()))
+}
+
 const PROTECTION_CHANGED: &str = "BloFin protection changed before cancel; check Open Orders";
 /// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
@@ -5587,6 +6292,9 @@ mod tests {
     fn the_code_table_holds_the_shared_invariants() {
         safe_cex_engine::classify::assert_table(&CODES);
         safe_cex_engine::classify::assert_table(&TPSL_PLACEMENT_CODES);
+        safe_cex_engine::classify::assert_table(&LEVEL_EDIT_CODES);
+        // The level table is the general one plus its 102067, nothing taken away.
+        assert_eq!(LEVEL_EDIT_CODES.rows.len(), CODES.rows.len() + 1);
     }
 
     #[test]
@@ -5632,6 +6340,40 @@ mod tests {
         for code in ["152600", "152603", "152610", "152615"] {
             assert_eq!(
                 verdict(code, Intent::Place),
+                Verdict::Unknown(None),
+                "{code}"
+            );
+        }
+    }
+
+    /// TEAL-1252: 102136 is proven for an edit alone, 102067 for an attached-level edit alone;
+    /// the level rules are documented.
+    #[test]
+    fn attached_level_codes_refuse_and_their_undocumented_neighbours_do_not() {
+        assert!(verdict("102136", Intent::Amend).is_refusal());
+        assert_eq!(verdict("102136", Intent::Place), Verdict::Unknown(None));
+        let level = |code: &str, intent| LEVEL_EDIT_CODES.verdict(&native(code, ""), intent);
+        assert!(level("102067", Intent::Amend).is_refusal());
+        assert!(level("102136", Intent::Amend).is_refusal());
+        assert_eq!(level("102067", Intent::Place), Verdict::Unknown(None));
+        // An amend-tpsl's 102067 may follow a stop that fired: it proves nothing.
+        for table in [&CODES, &TPSL_PLACEMENT_CODES] {
+            for intent in [Intent::Amend, Intent::Cancel, Intent::Place] {
+                assert_eq!(
+                    table.verdict(&native("102067", ""), intent),
+                    Verdict::Unknown(None)
+                );
+            }
+        }
+        for code in [
+            "102175", "102176", "102178", "102181", "102183", "102184", "102186", "102189",
+            "102190", "102193",
+        ] {
+            assert!(verdict(code, Intent::Amend).is_refusal(), "{code}");
+        }
+        for code in ["102174", "102177", "102182", "102185", "102194"] {
+            assert_eq!(
+                verdict(code, Intent::Amend),
                 Verdict::Unknown(None),
                 "{code}"
             );
