@@ -14466,6 +14466,8 @@ mod streaming_tests {
         let (reads, _) = asked(&mut engine);
         lists(&mut engine, reads[0], &[]);
         assert!(asked(&mut engine).1.is_empty());
+        // Its first timer only tells the user that it still looks.
+        let at = at + crate::cancel_split::LIST_WAIT_MS;
         engine.handle(at, Event::TimerFired { timer });
         let text = crate::error::unlisted_after_cancel_all("", 0);
         assert_eq!(asked(&mut engine).1, [(6, text)]);
