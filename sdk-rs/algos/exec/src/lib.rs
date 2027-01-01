@@ -175,6 +175,7 @@ enum Evaluation {
     Place(VecDeque<placement::Placement>),
     Swarm {
         orders: Vec<Value>,
+        cuts: Vec<String>,
         symbol: String,
         side: String,
     },
@@ -749,6 +750,7 @@ impl Exec {
                 }
                 Evaluation::Swarm {
                     orders,
+                    cuts,
                     symbol,
                     side,
                 } => {
@@ -769,6 +771,7 @@ impl Exec {
                         self.chains.insert(id, chain);
                         continue;
                     }
+                    log_cuts(host, &chain.req_id, cuts);
                     let group = self.id();
                     let req_id = chain.req_id.clone();
                     self.swarms.insert(
@@ -1167,14 +1170,12 @@ fn evaluate(
             algo_commands::evaluate(symbol, &args, store, req_id, host)
         }
         "swarm" => match swarm::prepare(symbol, &args, store, host) {
-            Ok((orders, cuts, symbol, side)) => {
-                log_cuts(host, req_id, cuts);
-                Evaluation::Swarm {
-                    orders,
-                    symbol,
-                    side,
-                }
-            }
+            Ok((orders, cuts, symbol, side)) => Evaluation::Swarm {
+                orders,
+                cuts,
+                symbol,
+                side,
+            },
             Err(error) => failed(error),
         },
         "scale" | "bump" => order_tools::evaluate(symbol, &args, store, text),

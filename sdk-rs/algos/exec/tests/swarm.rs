@@ -161,6 +161,24 @@ fn a_second_swarm_is_refused_whole_against_calls_from_first_payload() {
     assert_eq!(p.calls.len(), 20);
     assert_eq!(result(&p, "two")["success"], false);
 }
+/// A refused swarm sends nothing, so it must not say that its orders were made smaller.
+#[test]
+fn a_swarm_says_its_cuts_only_when_it_goes_out() {
+    let said = |p: &Port| {
+        let logs = p.events.iter().filter(|(op, _)| op == "exec-log");
+        logs.filter(|(_, d)| d["message"].as_str().unwrap().starts_with("Reduced"))
+            .count()
+    };
+    let mut p = port();
+    p.store["venue"] = json!("hyperliquid");
+    p.store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.05}]);
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.049,"price":49000}]);
+    let mut e = Exec::default();
+    e.handle(&req("swarm sell $2000 into 20 reduce", "first"), &mut p);
+    assert_eq!((p.calls.len(), said(&p)), (20, 20));
+    e.handle(&req("swarm sell $2000 into 20 reduce", "second"), &mut p);
+    assert_eq!((p.calls.len(), said(&p)), (20, 20));
+}
 #[test]
 fn oversized_tiny_bad_symbol_and_bad_randomness_swarm_refuse_without_dispatch() {
     for text in [
