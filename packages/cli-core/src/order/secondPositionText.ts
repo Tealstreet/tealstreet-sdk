@@ -13,4 +13,4 @@ export const otherStillOpenText = (exchange: ExchangeLike, other: SecondPosition
 /** Beside a list of positions. */
 export const alsoOpenText = (exchange: ExchangeLike, other: SecondPosition): string =>
   `You also have ${other.marginType === 'isolated' ? 'an isolated' : 'a cross'} ${other.symbol} ${other.side} position of ${sizeText(exchange, other)}. ` +
-  `It isn’t listed here and has no Auto SL. Manage it on the exchange.`;
+  `It isn’t in this list, and Auto SL doesn’t cover it. Manage it on the exchange.`;

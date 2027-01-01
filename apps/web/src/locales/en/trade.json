@@ -55,7 +55,7 @@
     "lockedPositionCloseConfirm": "This position is locked. Close anyway?",
     "positionCloseSummary": "Closed {{closed}} of {{total}}.",
     "positionCloseLocked": "{{symbol}} {{side}} is locked.",
-    "secondPosition": "Also open on {{symbol}}: {{side}} {{size}} ({{margin}}). It isn’t in this list and has no Auto SL. Manage it on {{exchange}}.",
+    "secondPosition": "Also open on {{symbol}}: {{side}} {{size}} ({{margin}}). It isn’t in this list, and Auto SL doesn’t cover it. Manage it on {{exchange}}.",
     "secondPositionStillOpen": "Your other {{symbol}} position is still open: {{side}} {{size}} ({{margin}}).",
     "secondPositionStop": "You have two {{symbol}} positions on {{exchange}}, and this stop may belong to the other one. Check it there.",
     "positionCloseLockedGroup": "Skipped {{symbol}} {{side}}: this venue cannot close positions by id and another position in this group is locked.",
