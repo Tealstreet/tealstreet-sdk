@@ -4753,7 +4753,99 @@ fn blofin_resizes_its_sized_stop_beside_the_traders_whole_stop() {
 
 // TS: "a stop that rests with a fixed size on %s" (TEAL-1535): a unified Bitget account gets auto stop
 // loss's stop with the size held when it was sent
-const BITGET: [&str; 2] = ["bitget", "bitgetusdc"];
+const BITGET: [&str; 3] = ["bitget", "bitgetusdc", "bitgetinverse"];
+
+/// A stop of ours and the trader's take profit from one order, which share one size there.
+fn pair(size: f64, price: f64) -> Vec<Order> {
+    let mut own = sized("7", size, price);
+    own.id = "7__stop_loss".into();
+    let mut target = untagged(sized("7", size, 70_000.0));
+    target.id = "7__take_profit".into();
+    target.order_type = OrderType::TakeProfit;
+    vec![own, target]
+}
+
+fn settle_often(world: &mut World) {
+    for _ in 0..4 {
+        settle(world);
+    }
+}
+
+#[test]
+fn bitget_gives_the_missing_part_its_own_stop_beside_a_shared_one() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.003, pair(0.001, 58_000.0));
+        settle(&mut world);
+        assert_eq!(world.placed(), vec![(58_000.0, 0.002)], "{venue}");
+        assert!(world.amends().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn bitget_never_resizes_or_cancels_a_shared_stop() {
+    for venue in BITGET {
+        // larger than the position, and where it should be
+        let mut world = world_on(venue, 0.001, pair(0.002, 58_000.0));
+        settle_often(&mut world);
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+        // the newest of two: only the stop of our own is made smaller
+        let mut orders = vec![sized("5", 0.002, 58_000.0)];
+        orders.extend(pair(0.001, 58_000.0));
+        let mut world = world_on(venue, 0.002, orders);
+        settle(&mut world);
+        assert_eq!(world.amends(), vec![("5".into(), None, Some(0.001))]);
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+        // farther than a stop of our own that covers the position
+        let mut orders = vec![sized("5", 0.001, 58_000.0)];
+        orders.extend(pair(0.002, 57_000.0));
+        let mut world = world_on(venue, 0.001, orders);
+        settle_often(&mut world);
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+    }
+}
+
+#[test]
+fn bitget_moves_a_shared_stop_by_its_price_while_it_fits() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.002, pair(0.002, 57_000.0));
+        world.pass();
+        assert_eq!(
+            world.amends(),
+            vec![("7__stop_loss".into(), Some(58_000.0), None)]
+        );
+    }
+}
+
+#[test]
+fn bitget_places_its_own_stop_beside_a_shared_one_it_cannot_move() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.001, pair(0.002, 57_000.0));
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.001)], "{venue}");
+        assert!(world.amends().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn bitget_gives_the_missing_part_its_own_stop_after_two_clear_refusals() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.003, vec![sized("101", 0.001, 58_000.0)]);
+        world.venue = Box::new(|action, orders| match action {
+            Action::Amend { .. } => fail("amend refused"),
+            _ => ok_venue(action, orders),
+        });
+        world.pass();
+        assert_eq!(world.amends().len(), 1);
+        assert!(world.placed().is_empty());
+        for _ in 0..4 {
+            world.advance(2_500.0);
+            world.pass();
+        }
+        assert_eq!(world.amends().len(), 2, "{venue}");
+        assert_eq!(world.placed(), vec![(58_000.0, 0.002)], "{venue}");
+        assert!(world.cancelled().is_empty());
+    }
+}
 
 #[test]
 fn bitget_grows_a_sized_stop_where_it_rests() {
