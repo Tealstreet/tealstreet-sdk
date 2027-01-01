@@ -766,7 +766,8 @@ fn a_frame_fed_engine_named_an_interest_opens_and_reads_nothing_but_an_old_price
     name(&mut h, all(&["BTC"]));
     advance(&mut h, 20_000.0);
     assert!(h.sockets.is_empty() && bulk_reads(&h) == 0);
-    trailing_order(&mut h, "ETHUSDT");
+    // No frame named ETH's margin mode, so the order reads it too (TEAL-1489).
+    trailing(&mut h, "ETHUSDT");
     let body = json!({"code":"00000","data":[row(Product::Usdt, "ETH", "200")]}).to_string();
     h.respond("/market/ticker?symbol=ETHUSDT", 200, &body);
     let request = h.take("place-plan-order");

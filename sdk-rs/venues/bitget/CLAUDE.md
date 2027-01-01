@@ -51,3 +51,8 @@ A classic order row may have no price of its own for a fill, only the order's av
 step. It prices an order's first fill only, and every later one is "not known" (TEAL-1453, rule in
 packages/safe-cex/src/exchanges/CLAUDE.md). On inverse markets there is a second reason: contracts are worth dollars, so
 an average there is not the total in dollars over the size, and no difference of two averages is a price.
+
+Every order carries the coin's margin mode, so it is never sent with a guessed one (TEAL-1489). An engine that
+reads its own account reads the setting before the order. A frame-fed page engine takes it from the frames and
+reads it itself only for a coin no frame has named. No usable answer means nothing is sent. On a unified account a
+coin missing from a complete answer is cross: that is Bitget's documented default.

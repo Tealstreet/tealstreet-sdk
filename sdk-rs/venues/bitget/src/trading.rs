@@ -984,11 +984,14 @@ impl BitgetFutures {
     }
 
     fn start_job(&mut self, cx: &mut Cx<'_, Pending>, preflight: Preflight, intent: Command) {
-        // Frame-fed: settings and hedge mode arrive as frames, never read here.
+        // Frame-fed: settings and hedge mode arrive as frames. Only a coin whose margin mode no
+        // frame has named is read here, because every order carries the mode.
         let metadata = symbols(cx, &intent)
             .into_iter()
-            .filter(|_| !cx.frame_fed())
             .filter(|symbol| {
+                if cx.frame_fed() {
+                    return mode_unread(cx, symbol);
+                }
                 cx.store.setting(symbol).is_none()
                     || (!cx
                         .store
@@ -1685,6 +1688,10 @@ impl BitgetFutures {
         if let Some(mut job) = self.trading.active.take() {
             if job.preflight.owner() == preflight.owner() {
                 job.parked = None;
+                // The frames it waited for may have named the margin mode.
+                if cx.frame_fed() {
+                    job.metadata.retain(|symbol| mode_unread(cx, symbol));
+                }
                 return self.drive(cx, job, At::Entry);
             }
             self.trading.active = Some(job);
@@ -6062,6 +6069,10 @@ fn command_id(command: &Command) -> Option<u32> {
         } => Some(*command),
         _ => None,
     }
+}
+/// Nothing has named the coin's margin mode yet, so an order would carry a guess.
+fn mode_unread(cx: &Cx<'_, Pending>, symbol: &str) -> bool {
+    (cx.store.setting(symbol)).is_none_or(|setting| setting.margin_type.is_none())
 }
 fn symbols(cx: &Cx<'_, Pending>, command: &Command) -> Vec<String> {
     let mut result = match command {
