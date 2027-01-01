@@ -3,7 +3,16 @@ import type { StoreData } from '../../generated/StoreData';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderStatus, OrderStopTriggerType, OrderType, PlaceOrderOpts } from '../../types';
+import {
+  MarginType,
+  OrderSide,
+  OrderStatus,
+  OrderStopTriggerType,
+  OrderType,
+  PlaceOrderOpts,
+  PositionMode,
+  PositionSide,
+} from '../../types';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { MexcExchange } from '../reference/mexc/mexc.exchange';
 import { ENDPOINTS } from '../reference/mexc/mexc.types';
@@ -42,8 +51,19 @@ const opts = (): PlaceOrderOpts => ({
   amount: 60,
   price: 60000,
 });
-const setup = () => {
+/** The coin's setting as the account answered it: cross, 20x both ways. */
+const knowSetting = (exchange: MexcExchange) => {
+  exchange['symbolSettings'].set('BTCUSDT', {
+    marginType: MarginType.Cross,
+    buyLeverage: 20,
+    sellLeverage: 20,
+    positionMode: PositionMode.Hedged,
+  });
+  return exchange;
+};
+const setup = (known = true) => {
   const exchange = new MexcExchange('mexc', { key: 'key', secret: 'secret' }, new FrameStore());
+  if (known) knowSetting(exchange);
   const order = normalizeOrder(wireOrder(), market)!;
   applyReferenceFixture(
     exchange.store,
@@ -92,6 +112,60 @@ describe('MEXC trading reference safety', () => {
       expect(post).not.toHaveBeenCalled();
     },
   );
+
+  // As the Rust engine, `sdk-rs/venues/mexc/tests/setting_before_order.rs` (TEAL-1489).
+  describe('a coin whose setting was not read', () => {
+    const isolated = [
+      { positionType: 1, leverage: 5, openType: 1 },
+      { positionType: 2, leverage: 8, openType: 1 },
+    ];
+    const unread = (rows: unknown) => {
+      const { exchange } = setup(false);
+      const get = rows instanceof Error ? vi.fn().mockRejectedValue(rows) : vi.fn().mockResolvedValue(ok(rows));
+      const post = vi.fn().mockResolvedValue(ok('sent'));
+      exchange.xhr = { get, post } as any;
+      return { exchange, get, post };
+    };
+
+    it.each([
+      [OrderSide.Buy, 5],
+      [OrderSide.Sell, 8],
+    ])('reads it before a %s and sends the account own mode and leverage', async (side, leverage) => {
+      const { exchange, get, post } = unread(isolated);
+      await exchange.placeOrder({ ...opts(), side });
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(post).toHaveBeenCalledWith(ENDPOINTS.ORDER_SUBMIT, expect.objectContaining({ openType: 1, leverage }));
+    });
+
+    it.each([
+      ['a failed read', new Error('down')],
+      ['an empty answer', []],
+      ['a row without a mode', [{ positionType: 1, leverage: 5, openType: 0 }]],
+      ['a row for the other side only', [isolated[1]]],
+    ])('sends nothing after %s', async (_name, rows) => {
+      const { exchange, post } = unread(rows);
+      await expect(exchange.placeOrder(opts())).rejects.toThrow("The order wasn't sent. Please try again.");
+      await expect(exchange.setLeverage('BTCUSDT', 7, PositionSide.Long)).rejects.toThrow(
+        "The change wasn't sent. Please try again.",
+      );
+      expect(post).not.toHaveBeenCalled();
+    });
+
+    it('shows nothing after a failed read', async () => {
+      const { exchange } = unread(new Error('down'));
+      await expect(exchange.fetchLeverageForSymbol('BTCUSDT')).resolves.toBeNull();
+      expect(exchange.store.fetchedLeverage.BTCUSDT).toBeUndefined();
+    });
+
+    it('keeps the mode when the leverage changes', async () => {
+      const { exchange, post } = unread(isolated);
+      await exchange.setLeverage('BTCUSDT', 7, PositionSide.Long);
+      expect(post).toHaveBeenCalledWith(
+        ENDPOINTS.CHANGE_LEVERAGE,
+        expect.objectContaining({ positionType: 1, leverage: 7, openType: 1 }),
+      );
+    });
+  });
 
   it('uses long leverage for a sell stop without a caller reduce-only flag', async () => {
     const { exchange } = setup();

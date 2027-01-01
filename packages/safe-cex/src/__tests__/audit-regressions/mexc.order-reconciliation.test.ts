@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { FrameStore } from '../../store/frameStore';
-import { OrderSide, OrderStatus, OrderStopTriggerType, OrderType, PositionMode } from '../../types';
+import { MarginType, OrderSide, OrderStatus, OrderStopTriggerType, OrderType, PositionMode } from '../../types';
 import { applyReferenceFixture } from '../cutover/referenceFixture';
 import { MexcExchange } from '../reference/mexc/mexc.exchange';
 import { ENDPOINTS } from '../reference/mexc/mexc.types';
@@ -40,6 +40,12 @@ const setup = () => {
     { markets: [market] },
     exchange.store.markets.map((row) => row.symbol),
   );
+  exchange['symbolSettings'].set('BTCUSDT', {
+    marginType: MarginType.Cross,
+    buyLeverage: 20,
+    sellLeverage: 20,
+    positionMode: PositionMode.Hedged,
+  });
   return exchange;
 };
 const brackets = { stopLossPrice: '55000', takeProfitPrice: '65000', lossTrend: 2, profitTrend: 3 };

@@ -317,7 +317,7 @@ export const normalizePosition = (
 export const fakePositionsForMarket = (
   market: Market,
   positionMode = PositionMode.Hedged,
-  marginType = MarginType.Cross,
+  marginType?: MarginType,
   leverage: number | Partial<Record<PositionSide, number>> = 20,
 ): Position[] => {
   const sides = positionMode === PositionMode.OneWay ? [PositionSide.Long] : [PositionSide.Long, PositionSide.Short];

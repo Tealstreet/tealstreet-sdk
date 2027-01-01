@@ -100,12 +100,17 @@ const extractRows = <T = Record<string, any>>(payload: any, keys: string[] = [])
 };
 
 type MexcSymbolConfig = {
-  marginType: MarginType;
+  /** Empty until the account or an open position names it. */
+  marginType?: MarginType;
   buyLeverage: number;
   sellLeverage: number;
   positionMode: PositionMode;
+  /** Sides nobody has named yet: their 20x is what the store starts with, and it is never sent. */
+  unread?: PositionSide[];
 };
 
+const ORDER_NOT_SENT = "The order wasn't sent. Please try again.";
+const CHANGE_NOT_SENT = "The change wasn't sent. Please try again.";
 const MEXC_TRIGGER_GTE = 1;
 const MEXC_TRIGGER_LTE = 2;
 const MEXC_EXECUTE_CYCLE_SEVEN_DAYS = 2;
@@ -407,7 +412,7 @@ export class MexcExchange extends BaseExchange {
         return fakePositionsForMarket(
           market,
           config?.positionMode || this.accountPositionMode,
-          config?.marginType || MarginType.Cross,
+          config?.marginType,
           config
             ? {
                 [PositionSide.Long]: config.buyLeverage,
@@ -802,7 +807,7 @@ export class MexcExchange extends BaseExchange {
       return [await this.placePlanOrder(opts)];
     }
 
-    await this.ensureSymbolConfig(opts.symbol);
+    await this.ensureOrderConfig(opts);
     const payload = this.formatRegularOrderPayload(opts);
 
     try {
@@ -853,13 +858,15 @@ export class MexcExchange extends BaseExchange {
     }
     const side = opts.reduceOnly ? REVERSE_ORDER_SIDE[opts.side].close : REVERSE_ORDER_SIDE[opts.side].open;
     const leverage = this.getLeverageForOrder(opts);
+    const { marginType } = this.symbolSettings.get(opts.symbol) || this.deriveSymbolConfig(opts.symbol);
+    if (!marginType) throw new Error(ORDER_NOT_SENT);
     return omitUndefined({
       symbol: market.id,
       price: opts.type === OrderType.Market ? undefined : `${adjust(opts.price || 0, market.precision.price)}`,
       vol,
       side,
       type,
-      openType: REVERSE_MARGIN_TYPE[this.symbolSettings.get(opts.symbol)?.marginType || MarginType.Cross],
+      openType: REVERSE_MARGIN_TYPE[marginType],
       leverage: Math.min(Math.max(leverage, market.limits.leverage.min), market.limits.leverage.max),
       externalOid: `ts_${uuid()}`,
       reduceOnly: opts.reduceOnly || undefined,
@@ -957,7 +964,7 @@ export class MexcExchange extends BaseExchange {
       throw new Error(message);
     }
 
-    const config = await this.ensureSymbolConfig(opts.symbol);
+    const config = await this.ensureOrderConfig({ ...opts, reduceOnly: true });
     const leverage = Math.min(
       Math.max(this.getLeverageForOrder({ ...opts, reduceOnly: true }), market.limits.leverage.min),
       market.limits.leverage.max,
@@ -1351,9 +1358,7 @@ export class MexcExchange extends BaseExchange {
     order.type === OrderType.Limit || order.type === OrderType.Market;
 
   private placeRegularOrdersBatch = async (orders: PlaceOrderOpts[]): Promise<string[]> => {
-    await Promise.all(
-      [...new Set(orders.map((order) => order.symbol))].map((symbol) => this.ensureSymbolConfig(symbol)),
-    );
+    for (const order of orders) await this.ensureOrderConfig(order);
 
     const payload = orders.map((order) => ({
       ...this.formatRegularOrderPayload(order),
@@ -1821,6 +1826,7 @@ export class MexcExchange extends BaseExchange {
     })();
   };
 
+  /** Null when neither the account nor an open position names the coin's setting: it is never a guess. */
   fetchLeverageForSymbol = async (symbol: string): Promise<FetchedLeverage | null> => {
     const market = this.store.marketsBySymbol[symbol];
     const config = this.symbolSettings.get(symbol) || this.deriveSymbolConfig(symbol);
@@ -1831,8 +1837,14 @@ export class MexcExchange extends BaseExchange {
           params: { symbol: market.id },
         });
         const rows = extractRows<Record<string, any>>(data);
-        const longRow = rows.find((row) => toNumber(row.positionType, Number.NaN) === 1);
-        const shortRow = rows.find((row) => toNumber(row.positionType, Number.NaN) === 2);
+        const named = (row: Record<string, any>) => [1, 2].includes(toNumber(row.openType)) && toNumber(row.leverage) > 0;
+        if (!rows.length || !rows.every(named)) throw new Error('MEXC returned no setting');
+        const oneWay = config.positionMode === PositionMode.OneWay;
+        const rowOf = (positionType: 1 | 2) =>
+          rows.find((row) => toNumber(row.positionType, Number.NaN) === positionType);
+        // One-way has one leverage for both directions; in hedge mode one side never names the other's.
+        const longRow = rowOf(1) ?? (oneWay ? rowOf(2) : undefined);
+        const shortRow = rowOf(2) ?? (oneWay ? rowOf(1) : undefined);
         const buyLeverage = toNumber(longRow?.leverage, config.buyLeverage);
         const sellLeverage = toNumber(shortRow?.leverage, config.sellLeverage);
         const maxLeverageCandidates = rows
@@ -1840,13 +1852,14 @@ export class MexcExchange extends BaseExchange {
           .filter(Number.isFinite);
         const maxLeverage = maxLeverageCandidates.length ? Math.min(...maxLeverageCandidates) : undefined;
         const marginType = normalizeMarginType(
-          longRow?.openType ?? shortRow?.openType ?? REVERSE_MARGIN_TYPE[config.marginType],
+          longRow?.openType ?? shortRow?.openType ?? config.marginType,
         );
         const nextConfig = {
           ...config,
           buyLeverage,
           sellLeverage,
           marginType,
+          unread: config.unread?.filter((side) => !(side === PositionSide.Long ? longRow : shortRow)),
         };
 
         if (maxLeverage && maxLeverage > 0 && maxLeverage !== market.limits.leverage.max) {
@@ -1896,6 +1909,7 @@ export class MexcExchange extends BaseExchange {
       );
     }
 
+    if (!config.marginType) return null;
     const fetchedLeverage = {
       buyLeverage: config.buyLeverage,
       sellLeverage: config.sellLeverage,
@@ -1925,7 +1939,11 @@ export class MexcExchange extends BaseExchange {
     if (!market) throw new Error(`Market ${symbol} not found`);
 
     const nextLeverage = Math.min(Math.max(leverage, market.limits.leverage.min), market.limits.leverage.max);
-    const currentConfig = this.symbolSettings.get(symbol) || this.deriveSymbolConfig(symbol);
+    const currentConfig = await this.ensureSymbolConfig(
+      symbol,
+      side ? [side] : [PositionSide.Long, PositionSide.Short],
+      CHANGE_NOT_SENT,
+    );
     const positionTypes: Array<1 | 2> = side === PositionSide.Short ? [2] : side === PositionSide.Long ? [1] : [1, 2];
     for (const positionType of positionTypes) {
       const { data } = await this.xhr.post(
@@ -1977,10 +1995,14 @@ export class MexcExchange extends BaseExchange {
     if (!market) throw new Error(`Market ${symbol} not found`);
 
     const marginType = isolated ? MarginType.Isolated : MarginType.Cross;
-    const currentConfig = this.symbolSettings.get(symbol) || this.deriveSymbolConfig(symbol);
+    const currentConfig = await this.ensureSymbolConfig(
+      symbol,
+      [PositionSide.Long, PositionSide.Short],
+      CHANGE_NOT_SENT,
+    );
     const leverageByPositionType = {
-      1: Math.min(Math.max(currentConfig.buyLeverage || 20, market.limits.leverage.min), market.limits.leverage.max),
-      2: Math.min(Math.max(currentConfig.sellLeverage || 20, market.limits.leverage.min), market.limits.leverage.max),
+      1: Math.min(Math.max(currentConfig.buyLeverage, market.limits.leverage.min), market.limits.leverage.max),
+      2: Math.min(Math.max(currentConfig.sellLeverage, market.limits.leverage.min), market.limits.leverage.max),
     };
     for (const positionType of [1, 2] as const) {
       const { data } = await this.xhr.post(
@@ -2053,40 +2075,46 @@ export class MexcExchange extends BaseExchange {
     };
   };
 
+  /** What is known without asking: an open position names its own side, or both in one-way. */
   private deriveSymbolConfig = (symbol: string): MexcSymbolConfig => {
     const existingConfig = this.symbolSettings.get(symbol);
     const positions = this.store.positions.filter((item) => item.symbol === symbol && item.contracts);
     const position = positions[0];
     const positionMode = position?.positionMode || existingConfig?.positionMode || this.accountPositionMode;
-    const longPosition = positions.find((item) => item.side === PositionSide.Long);
-    const shortPosition = positions.find((item) => item.side === PositionSide.Short);
-    const oneWayPositionLeverage =
-      positionMode === PositionMode.OneWay && position ? toNumber(position.leverage, 20) : undefined;
+    const own = (side: PositionSide) =>
+      positions.find((item) => item.side === side || positionMode === PositionMode.OneWay);
+    const named = position?.info?.openType ?? position?.marginType ?? existingConfig?.marginType;
     return {
-      marginType: normalizeMarginType(position?.info?.openType ?? position?.marginType ?? existingConfig?.marginType),
-      buyLeverage:
-        longPosition !== undefined
-          ? toNumber(longPosition.leverage, existingConfig?.buyLeverage ?? 20)
-          : (oneWayPositionLeverage ?? existingConfig?.buyLeverage ?? existingConfig?.sellLeverage ?? 20),
-      sellLeverage:
-        shortPosition !== undefined
-          ? toNumber(shortPosition.leverage, existingConfig?.sellLeverage ?? 20)
-          : (oneWayPositionLeverage ?? existingConfig?.sellLeverage ?? existingConfig?.buyLeverage ?? 20),
+      marginType: named === undefined ? undefined : normalizeMarginType(named),
+      buyLeverage: toNumber(own(PositionSide.Long)?.leverage, existingConfig?.buyLeverage ?? 20),
+      sellLeverage: toNumber(own(PositionSide.Short)?.leverage, existingConfig?.sellLeverage ?? 20),
       positionMode,
+      unread: (existingConfig ? (existingConfig.unread ?? []) : [PositionSide.Long, PositionSide.Short]).filter(
+        (side) => !own(side),
+      ),
     };
   };
 
-  private ensureSymbolConfig = async (symbol: string): Promise<MexcSymbolConfig> => {
-    const existingConfig = this.symbolSettings.get(symbol);
-    if (existingConfig) return existingConfig;
+  /** The coin's setting, read first when it is not known for `sides`. Nothing is sent without it. */
+  private ensureSymbolConfig = async (
+    symbol: string,
+    sides: PositionSide[],
+    notSent: string,
+  ): Promise<MexcSymbolConfig & { marginType: MarginType }> => {
+    const known = () => {
+      const config = this.symbolSettings.get(symbol) || this.deriveSymbolConfig(symbol);
+      const { marginType, unread = [] } = config;
+      return marginType && !sides.some((side) => unread.includes(side)) ? { ...config, marginType } : undefined;
+    };
+    if (!known()) await this.fetchLeverageForSymbol(symbol);
+    const config = known();
+    if (!config) throw new Error(notSent);
+    return config;
+  };
 
-    if (!this.isPublicDataOnly) {
-      await this.fetchLeverageForSymbol(symbol);
-      const fetchedConfig = this.symbolSettings.get(symbol);
-      if (fetchedConfig) return fetchedConfig;
-    }
-
-    return this.deriveSymbolConfig(symbol);
+  private ensureOrderConfig = (opts: PlaceOrderOpts) => {
+    const long = (opts.side === OrderSide.Buy) !== !!opts.reduceOnly;
+    return this.ensureSymbolConfig(opts.symbol, [long ? PositionSide.Long : PositionSide.Short], ORDER_NOT_SENT);
   };
 
   private getLeverageForOrder = (opts: PlaceOrderOpts): number => {

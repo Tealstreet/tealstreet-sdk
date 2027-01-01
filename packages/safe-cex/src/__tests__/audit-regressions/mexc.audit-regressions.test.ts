@@ -33,7 +33,18 @@ import {
   toMexcSymbol,
 } from '../reference/mexc/mexc.utils';
 
-const createExchange = () => new MexcExchange('mexc', { key: 'key', secret: 'secret' }, new FrameStore());
+/** The coin's setting as the account answered it: cross, 20x both ways. */
+const knowSetting = (exchange: MexcExchange, symbol = 'BTCUSDT') => {
+  exchange['symbolSettings'].set(symbol, {
+    marginType: MarginType.Cross,
+    buyLeverage: 20,
+    sellLeverage: 20,
+    positionMode: PositionMode.Hedged,
+  });
+  return exchange;
+};
+const createUnreadExchange = () => new MexcExchange('mexc', { key: 'key', secret: 'secret' }, new FrameStore());
+const createExchange = () => knowSetting(createUnreadExchange());
 
 const market = normalizeMarket({
   symbol: 'BTC_USDT',
@@ -670,7 +681,7 @@ describe('MEXC futures audit regressions', () => {
   });
 
   it('uses positionId when changing margin type for an open position', async () => {
-    const exchange = createExchange();
+    const exchange = createUnreadExchange();
     const post = vi.fn().mockResolvedValue({ data: { success: true, code: 0 } });
     const openLong = normalizePosition(
       {
@@ -691,7 +702,13 @@ describe('MEXC futures audit regressions', () => {
       { markets: [market], positions: openLong ? [openLong] : [] },
       exchange.store.markets.map((row) => row.symbol),
     );
-    exchange.xhr = { post } as any;
+    // The position names the long side; the short side is read.
+    const rows = [
+      { positionType: 1, openType: 2, leverage: 50 },
+      { positionType: 2, openType: 2, leverage: 20 },
+    ];
+    const get = vi.fn().mockResolvedValue({ data: { success: true, code: 0, data: rows } });
+    exchange.xhr = { get, post } as any;
 
     await exchange.changeMarginType(true, 'BTCUSDT');
 
@@ -744,7 +761,7 @@ describe('MEXC futures audit regressions', () => {
   });
 
   it('hydrates symbol margin and leverage before placing a cold regular order', async () => {
-    const exchange = createExchange();
+    const exchange = createUnreadExchange();
     const get = vi.fn().mockResolvedValue({
       data: {
         success: true,
@@ -1972,7 +1989,7 @@ describe('MEXC futures audit regressions', () => {
     // (Open) then WS state=4 with errorCode=10 (Canceled by venue) both
     // arrive BEFORE the placement HTTP 200 returns. Without the shield,
     // `addOptimisticRegularOrder` would flip the row back to Open.
-    const exchange = createExchange();
+    const exchange = knowSetting(createUnreadExchange(), 'ARBUSDC');
     const now = 1_700_000_000_000;
     vi.spyOn(virtualClock, 'getCurrentTimeMs').mockReturnValue(now);
 
