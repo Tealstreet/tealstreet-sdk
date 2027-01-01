@@ -96,7 +96,7 @@ function resolveUrl(input) {
   return input;
 }
 
-const { TEST_NAMES, VALID_TESTS } = require('../config/scenarios.js');
+const { TEST_NAMES, selectTests } = require('../config/scenarios.js');
 
 // Parse command line arguments
 const args = process.argv.slice(2);
@@ -152,9 +152,6 @@ for (let i = 0; i < args.length; i++) {
       exchangeList = exchangesArg.split(',').map((e) => e.trim());
     }
     i++;
-  } else if (arg === '--tests' && i + 1 < args.length) {
-    testList = args[i + 1];
-    i++;
   } else if (arg === '--browser' && i + 1 < args.length) {
     browser = args[i + 1];
     i++;
@@ -171,8 +168,10 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-if (testList.split(',').some((key) => !VALID_TESTS.includes(key.trim()))) {
-  console.error('Invalid test selection. Available tests:', VALID_TESTS.join(', '));
+try {
+  testList = selectTests(args, exchangeList);
+} catch (error) {
+  console.error(error.message);
   process.exit(1);
 }
 

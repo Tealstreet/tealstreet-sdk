@@ -16,18 +16,37 @@ const scenarios = {
   'stop-orders': 'Place stop orders with partial, full close, all trigger types',
 };
 
-module.exports = {
-  VALID_TESTS: ['all', ...Object.keys(scenarios)],
-  TEST_NAMES: Object.values(scenarios),
-};
+const VALID_TESTS = ['all', ...Object.keys(scenarios)];
 
-// An explicitly selected scenario must actually register on every venue.
-// The full suite can still skip individual unsupported scenarios.
-if (require.main === module && ['position-flip', 'partial-closes'].includes(process.env.SCENARIO)) {
-  const configs = require('./exchanges.js');
-  const selected = JSON.parse(process.env.MATRIX);
-  if (!selected.length || selected.some((venue) => configs[venue]?.supportsPositionFlip !== true)) {
-    const supported = Object.keys(configs).filter((venue) => configs[venue].supportsPositionFlip === true);
-    throw new Error('For this scenario select only these exchanges: ' + supported.join(', '));
+function validateScenarios(input, venues) {
+  const keys = input.split(',').map((key) => key.trim());
+  if (
+    keys.some((key) => !VALID_TESTS.includes(key)) ||
+    new Set(keys).size !== keys.length ||
+    (keys.includes('all') && keys.length !== 1)
+  ) {
+    throw new Error('Invalid test selection. Available tests: ' + VALID_TESTS.join(', '));
   }
+  if (keys.some((key) => ['position-flip', 'partial-closes'].includes(key))) {
+    const configs = require('./exchanges.js');
+    const supported = Object.keys(configs).filter((venue) => configs[venue]?.supportsPositionFlip === true);
+    if (!venues.length || venues.some((venue) => !supported.includes(venue))) {
+      throw new Error('For this scenario select only these exchanges: ' + supported.join(', '));
+    }
+  }
+  return keys.join(',');
+}
+
+// A missing value must not silently turn a targeted run into every scenario.
+function selectTests(args, venues, fallback = 'all') {
+  const flags = args.filter((arg) => arg === '--tests' || arg.startsWith('--tests='));
+  if (!flags.length) return validateScenarios(fallback, venues);
+  if (flags.length !== 1 || flags[0] !== '--tests') throw new Error('Invalid test selection. Use --tests once.');
+  return validateScenarios(args[args.indexOf('--tests') + 1] ?? '', venues);
+}
+
+module.exports = { VALID_TESTS, TEST_NAMES: Object.values(scenarios), selectTests };
+
+if (require.main === module) {
+  validateScenarios(process.env.SCENARIO || 'all', JSON.parse(process.env.MATRIX));
 }

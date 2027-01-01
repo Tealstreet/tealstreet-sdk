@@ -93,15 +93,38 @@ test('bootstrap exemptions only use registered test titles', () => {
   for (const name of names) assert.ok(TEST_NAMES.includes(name), name);
 });
 
-test('the parallel runner rejects invalid test selectors before requiring exchanges', () => {
-  for (const selection of ['', 'unknown', 'load-balance,']) {
-    assert.throws(
-      () =>
-        execFileSync(process.execPath, [path.join(root, 'scripts/run-e2e-parallel.js'), '--tests', selection], {
-          env: { PATH: '' },
-          stdio: 'pipe',
-        }),
-      (error) => error.status === 1 && /Invalid test selection/.test(error.stderr),
-    );
+test('both runners refuse malformed and unsupported selections before spawning', () => {
+  for (const [runner, venueFlag] of [
+    ['run-e2e.js', '--exchange'],
+    ['run-e2e-parallel.js', '--exchanges'],
+  ]) {
+    const reject = (args, message) =>
+      assert.throws(
+        () =>
+          execFileSync(process.execPath, [path.join(root, 'scripts', runner), venueFlag, 'woo', ...args], {
+            env: { PATH: '' },
+            stdio: 'pipe',
+          }),
+        (error) => error.status === 1 && message.test(error.stderr),
+      );
+    for (const args of [
+      ['--tests'],
+      ['--tests', ''],
+      ['--tests', 'unknown'],
+      ['--tests', 'load-balance,'],
+      ['--tests', 'all,load-balance'],
+      ['--tests', 'load-balance', '--tests', 'all'],
+      ['--tests=load-balance'],
+    ]) {
+      reject(args, /Invalid test selection/);
+    }
+    reject(['--tests', 'load-balance,position-flip'], /select only these exchanges/);
   }
+});
+
+test('omitted selection still means all and explicit test lists are normalized', () => {
+  const { selectTests } = require('../../apps/web/cypress/config/scenarios.js');
+  assert.equal(selectTests([], ['woo']), 'all');
+  assert.equal(selectTests([], ['woo'], 'load-balance'), 'load-balance');
+  assert.equal(selectTests(['--tests', 'load-balance, partial-closes'], ['okx']), 'load-balance,partial-closes');
 });

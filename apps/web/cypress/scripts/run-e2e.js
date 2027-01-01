@@ -18,7 +18,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 
-const { VALID_TESTS } = require('../config/scenarios.js');
+const { VALID_TESTS, selectTests } = require('../config/scenarios.js');
 
 // Read valid exchanges from exchanges.js (single source of truth)
 const exchangeConfigs = require('../config/exchanges.js');
@@ -73,9 +73,6 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--exchange' && i + 1 < args.length) {
     env.CYPRESS_EXCHANGE = args[i + 1];
     i++;
-  } else if (arg === '--tests' && i + 1 < args.length) {
-    env.CYPRESS_ENABLED_TESTS = args[i + 1];
-    i++;
   } else if (arg === '--open') {
     openMode = true;
   } else if (arg === '--browser' && i + 1 < args.length) {
@@ -100,18 +97,11 @@ if (env.CYPRESS_EXCHANGE && !VALID_EXCHANGES.includes(env.CYPRESS_EXCHANGE)) {
   process.exit(1);
 }
 
-// Validate tests
-if (env.CYPRESS_ENABLED_TESTS) {
-  const requestedTests = env.CYPRESS_ENABLED_TESTS.split(',').map((t) => t.trim());
-  const invalidTests = requestedTests.filter((test) => !VALID_TESTS.includes(test));
-
-  if (invalidTests.length > 0) {
-    console.error(`\n❌ Error: Invalid test name(s): ${invalidTests.join(', ')}\n`);
-    console.error('Valid test names:');
-    VALID_TESTS.forEach((test) => console.error(`  - ${test}`));
-    console.error('');
-    process.exit(1);
-  }
+try {
+  env.CYPRESS_ENABLED_TESTS = selectTests(args, env.CYPRESS_EXCHANGE ? [env.CYPRESS_EXCHANGE] : [], env.CYPRESS_ENABLED_TESTS);
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
 }
 
 // Build Cypress command arguments
