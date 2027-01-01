@@ -310,7 +310,7 @@ impl Orderly {
     /// Reads the margin modes again and keeps the command until they are here.
     fn await_modes(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId, command: Command) {
         if self.trading.unread.len() >= 100 {
-            cx.fail(id, not_sent("Orderly trading queue is full"));
+            Self::refuse(cx, id, "Orderly trading queue is full".into());
             return;
         }
         let deadline = cx.command_deadline(id);
