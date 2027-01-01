@@ -25,6 +25,8 @@ use std::collections::{HashMap, HashSet};
 /// Private REST pause after a 418/429 that carries no usable `Retry-After`.
 /// While the private stream is live, REST re-reads the account only this often.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
+/// How long an order that triggered before it was listed may take to show that it rests on.
+const FIRED_MS: f64 = 60_000.0;
 /// The retry of a failed order list while `loaded.orders_stale`.
 const ORDERS_RELIST_MS: f64 = 10_000.0;
 const REST_PAUSE_MS: f64 = 30_000.0;
@@ -1507,6 +1509,7 @@ impl BitgetFutures {
                         cx.store.set_orders_loaded();
                         if !snapshot.virtual_only {
                             unproven.extend(refused);
+                            self.retire_fired(cx.store, snapshot.started, &unproven);
                             cx.orders_reconciled_except(&unproven, u64::MAX);
                         }
                     }
@@ -3095,7 +3098,14 @@ impl BitgetFutures {
     pub(crate) fn prune_fired(&mut self, waits: &[String], now: f64) {
         self.account
             .fired
-            .retain(|id, at| waits.contains(id) || now - *at < 60_000.0);
+            .retain(|id, at| waits.contains(id) || now - *at < FIRED_MS);
+    }
+
+    /// Whether this order had triggered long enough before `then` for a list read since to show it, if
+    /// it rests on.
+    pub(crate) fn fired_before(&self, id: &str, then: f64) -> bool {
+        let at = self.account.fired.get(id);
+        at.is_some_and(|at| then - *at >= FIRED_MS)
     }
 
     pub(crate) fn order_terminal(&self, id: &str) -> bool {
