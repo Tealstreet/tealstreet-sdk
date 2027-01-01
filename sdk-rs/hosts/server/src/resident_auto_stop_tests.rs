@@ -381,6 +381,7 @@ fn world_holding(holds: Holds) -> World {
                 Arc::new(move || delivered.load(std::sync::atomic::Ordering::SeqCst))
             },
             authority: crate::resident_auto_stop::authorizing(),
+            cover: crate::resident_auto_stop::covering(),
             holds,
         },
         maintaining_holds,
@@ -4108,6 +4109,7 @@ async fn an_unanswered_write_releases_its_signer_and_keeps_its_side_held() {
         }),
         delivered: Arc::new(|| 0),
         authority: crate::resident_auto_stop::authorizing(),
+        cover: crate::resident_auto_stop::covering(),
         holds: Holds::default(),
     });
     world.venue.silent.set(true);
@@ -4367,6 +4369,7 @@ async fn idle_cost(n: usize, seconds: u64, ticker_ms: u64) -> String {
                     0
                 }),
                 authority: crate::resident_auto_stop::authorizing(),
+                cover: crate::resident_auto_stop::covering(),
                 holds: Holds::default(),
             })
         })
@@ -5378,6 +5381,7 @@ async fn admission_refuses_a_side_held_since_the_outside_check() {
             }),
             delivered: Arc::new(|| 0),
             authority: crate::resident_auto_stop::authorizing(),
+            cover: crate::resident_auto_stop::covering(),
             holds: holds.clone(),
         });
         world.resident.deliver(&delivery(1, true));
@@ -10919,11 +10923,6 @@ fn covers(world: &World) -> usize {
 async fn the_resident_covers_a_filled_part_with_auto_stop_off() {
     let mut world = world();
     part_due(&world, false, None);
-    world.round(true).await;
-    assert!(
-        world.venue.sent.borrow().is_empty(),
-        "nothing before a policy arrives"
-    );
     world.resident.deliver(&delivery(1, false));
     world.round(true).await;
     assert_eq!(covers(&world), 1);
@@ -10937,14 +10936,25 @@ async fn the_resident_covers_a_filled_part_with_auto_stop_off() {
     assert_eq!(covers(&world), 1);
 }
 
+// TEAL-1563: no connected client gives a filled part its stop, so the server does whoever writes Auto SL.
 #[tokio::test]
-async fn only_the_writer_covers_a_filled_part() {
-    let mut held = world();
-    part_due(&held, false, None);
-    held.held.set(true);
-    held.resident.deliver(&delivery(1, false));
-    held.round(true).await;
-    assert!(held.venue.sent.borrow().is_empty(), "a client writes");
+async fn a_filled_part_gets_its_stop_while_a_client_writes_auto_stop() {
+    for on in [true, false] {
+        let mut world = world();
+        part_due(&world, false, None);
+        world.held.set(true);
+        world
+            .maintaining_holds
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        world.resident.take_input(Input::Joined);
+        world.resident.deliver(&delivery(1, on));
+        for _ in 0..3 {
+            world.round(true).await;
+        }
+        assert_eq!(covers(&world), 1, "on {on}");
+        assert!(world.placed().is_empty(), "Auto SL stays the client's");
+        assert_eq!(world.writers().last(), Some(&json!("client")));
+    }
 
     // It attaches while the resident asks which parts are due.
     let mut joined = world();
@@ -10953,15 +10963,119 @@ async fn only_the_writer_covers_a_filled_part() {
     *joined.venue.after_send.borrow_mut() = Some(Box::new(move || holder.set(true)));
     joined.resident.deliver(&delivery(1, false));
     joined.round(true).await;
-    assert_eq!(joined.venue.sent.borrow().len(), 1);
-    assert_eq!(covers(&joined), 0);
+    assert_eq!(covers(&joined), 1);
+}
 
+#[tokio::test]
+async fn a_filled_part_gets_its_stop_while_the_risk_settings_are_missing_or_incomplete() {
+    let mode_only = |revision, unsendable| Delivery {
+        mode_only: true,
+        unsendable,
+        ..delivery(revision, true)
+    };
+    for (case, deliveries) in [
+        ("none", vec![]),
+        ("the mode alone", vec![mode_only(1, false)]),
+        (
+            "a newer one incomplete",
+            vec![delivery(1, true), mode_only(2, false)],
+        ),
+        (
+            "one too large to send",
+            vec![delivery(1, true), mode_only(1, true)],
+        ),
+    ] {
+        let mut world = world();
+        part_due(&world, false, None);
+        for delivery in &deliveries {
+            world
+                .delivered
+                .store(delivery.revision, std::sync::atomic::Ordering::SeqCst);
+            world.resident.deliver(delivery);
+        }
+        world.round(true).await;
+        world.round(true).await;
+        assert_eq!(covers(&world), 1, "{case}");
+        assert!(world.placed().is_empty(), "{case}: no Auto SL on them");
+    }
+}
+
+// A page that hears no answer in 5 s writes Auto SL itself, and the server cannot know: it still gives the
+// part one stop, and no second one later.
+#[tokio::test]
+async fn a_page_that_heard_no_answer_leaves_the_filled_part_one_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    part_due(&world, false, None);
+    world.held.set(true);
+    world.stands_down.set(true);
+    world.resident.take_input(Input::Joined);
+    world.frames.borrow_mut().clear();
+    world.round(true).await;
+    assert_eq!(covers(&world), 1, "before its settings arrive");
+    world.resident.deliver(&delivery(1, false));
+    for at in [1_005_100.0, 1_011_000.0] {
+        clock.set(at);
+        world.round(true).await;
+        assert_eq!(covers(&world), 1);
+    }
+}
+
+// The page elsewhere cannot see this box: it is told the server gives filled parts their stop, and the
+// first waits for one the page may have on its way. Auto SL stays with the page.
+#[tokio::test]
+async fn a_page_elsewhere_hears_who_covers_filled_parts_while_a_client_writes() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let outbox = crate::event_link::Outbox::new("box-1");
+    let mut world = telling(world(), &outbox);
+    part_due(&world, false, None);
+    world.held.set(true);
+    world
+        .resident
+        .deliver(&delivery_known_as("asl:one", 1, true));
+    world.round(true).await;
+    let said = vec![("asl:one".to_owned(), vec![StopCover::FilledPart])];
+    assert_eq!(outbox.said_covers(), said);
+    assert_eq!(covers(&world), 0, "it says so first");
+    assert!(world.resident.rechecks.contains_key(COVER_RECHECK));
+    clock.set(1_000_100.0 + TAKEOVER_SETTLE.as_millis() as f64);
+    world.round(true).await;
+    assert_eq!(covers(&world), 1);
+    assert!(world.placed().is_empty());
+
+    world
+        .delegated
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    world.round(false).await;
+    assert!(outbox.said_covers().is_empty(), "its key cannot sign");
+}
+
+#[tokio::test]
+async fn nothing_covers_a_filled_part_without_the_key_after_a_stop_or_where_attached_stops_work() {
+    let mut stopped = world();
+    part_due(&stopped, false, None);
+    stopped.resident.take_input(Input::Stop);
+    let mut unsigned = world();
+    part_due(&unsigned, false, None);
+    unsigned
+        .delegated
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     let mut elsewhere = world();
     part_due(&elsewhere, false, None);
     elsewhere.venue.late_stops.set(false);
-    elsewhere.resident.deliver(&delivery(1, false));
-    elsewhere.round(true).await;
-    assert!(elsewhere.venue.sent.borrow().is_empty());
+    let mut retired = world();
+    part_due(&retired, false, None);
+    retired.resident.gate.cover = Arc::new(|| None);
+    for (case, world) in [
+        ("stopped", &mut stopped),
+        ("unsigned", &mut unsigned),
+        ("elsewhere", &mut elsewhere),
+        ("retired", &mut retired),
+    ] {
+        world.resident.deliver(&delivery(1, false));
+        world.round(true).await;
+        assert_eq!(covers(world), 0, "{case}");
+    }
 }
 
 #[tokio::test]

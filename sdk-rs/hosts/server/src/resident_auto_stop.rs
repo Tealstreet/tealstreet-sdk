@@ -373,6 +373,10 @@ pub struct Gate {
     /// (the second argument, the one admission is given), once a newer revision was delivered or
     /// once the resident key cannot sign. None: nothing may be sent.
     pub authority: Arc<Authority>,
+    /// Lets one stop for a filled part go out (TEAL-1563), whoever writes Auto SL and on any policy:
+    /// the signer's hold until it settles, and the send authority the engine reads again before each
+    /// signature. None once the account is retired or its resident key cannot sign.
+    pub cover: Arc<Cover>,
     /// The account's held placements, kept by the registry so a rebuilt account's resident
     /// (new settings, a replacement) inherits them on the same box; a restart or a move restores
     /// them from the ownership record (TEAL-875, `resident_held_record`).
@@ -396,6 +400,9 @@ pub type Mark = Box<dyn std::any::Any>;
 /// A write's send authority (see `Gate::authority`).
 pub type Authority = dyn Fn(u64, u64) -> Option<safe_cex_algos::CommandAuthority> + Send + Sync;
 
+/// Lets a stop for a filled part go out (see `Gate::cover`).
+pub type Cover = dyn Fn() -> Option<(WriteHold, safe_cex_algos::CommandAuthority)> + Send + Sync;
+
 /// An authority that admits every send, for tests that do not fence one.
 #[cfg(test)]
 pub(crate) fn authorizing() -> Arc<Authority> {
@@ -404,6 +411,12 @@ pub(crate) fn authorizing() -> Arc<Authority> {
             Some(Box::new(()) as safe_cex_algos::AuthorityGuard)
         }))
     })
+}
+
+/// Lets every stop for a filled part go out.
+#[cfg(test)]
+pub(crate) fn covering() -> Arc<Cover> {
+    Arc::new(|| Some((Box::new(()) as WriteHold, authorizing()(0, 0)?)))
 }
 
 /// Keeps the account's signer on the resident key while it lives.
@@ -1005,6 +1018,9 @@ pub(crate) struct Resident {
     client_may_write: bool,
     /// The resident's first write after taking over waits until then (epoch ms).
     settle_until: f64,
+    /// No stop for a filled part goes out until then: a page that placed them until now may have one
+    /// on its way (epoch ms).
+    cover_settle_until: f64,
     /// A write waits on the venue: joiners hear the writer the resident acts as, and a change is
     /// sent once that write settles, so no page writes beside an unanswered stop.
     writing_out: bool,
@@ -1820,6 +1836,7 @@ impl Resident {
             acting: Writer::Client,
             client_may_write: false,
             settle_until: 0.0,
+            cover_settle_until: 0.0,
             writing_out: false,
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
@@ -1973,7 +1990,7 @@ impl Resident {
         if on {
             covers.push(StopCover::AutoStop);
         }
-        if writer == Writer::Resident && self.covers_filled_parts() {
+        if self.covers_filled_parts() {
             covers.push(StopCover::FilledPart);
         }
         let leading = covers.first().copied();
@@ -1993,6 +2010,9 @@ impl Resident {
         let no_page = was_withheld && !self.page_placed && cover.page() == Page::Free;
         if cover.says(self.lease.as_deref(), &covers) {
             self.client_may_write |= !no_page;
+            if !no_page {
+                self.cover_settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
+            }
             self.maintainer
                 .take_over(executor::now_ms(), self.port.store().positions_undated);
         }
@@ -2049,9 +2069,12 @@ impl Resident {
         }
     }
 
-    /// Whether a partly filled entry's own stop does not work here, so the resident gives that part one.
+    /// Whether a partly filled entry's own stop does not work here, so the resident gives that part one,
+    /// also while a client writes Auto SL (TEAL-1563).
     fn covers_filled_parts(&self) -> bool {
         self.port.capabilities().attached_stop_starts_when_whole
+            && !self.stopped.get()
+            && (self.gate.may_write)()
     }
 
     /// While the resident cannot place its stops, how long a page on another device still says it
@@ -2662,9 +2685,18 @@ impl Resident {
             .any(|held| lists_its_own_sends(&store, &held.symbol))
     }
 
+    /// Maintains Auto SL where the resident writes it, then gives filled parts their stop whoever does.
+    async fn round(&mut self, woken: bool) {
+        let before = (self.acting, self.yielding);
+        self.maintain_round(woken).await;
+        if woken || before != (self.acting, self.yielding) {
+            self.cover_filled_parts().await;
+        }
+    }
+
     /// Advertises the writer and, while it is the resident, maintains when `woken` or when it has
     /// just become the writer.
-    async fn round(&mut self, woken: bool) {
+    async fn maintain_round(&mut self, woken: bool) {
         // also when not the writer: a side can be proven flat with no row changed (TEAL-1099)
         self.awaits_lists = !store_lists_current(&self.port.store());
         self.awaits_positions = !store_positions_current(&self.port.store());
@@ -2763,7 +2795,6 @@ impl Resident {
         };
         self.round_revision = policy.revision;
         self.maintain(&mut policy).await;
-        self.cover_filled_parts(&mut policy.state).await;
         if self
             .maintainer
             .late_takeover_read(executor::now_ms(), LATE_TAKEOVER_READ_MS)
@@ -3533,7 +3564,7 @@ impl Resident {
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
         self.writing_out = true;
-        let waited = self.while_taking_inputs(state, answer).await;
+        let waited = self.while_taking_inputs(Some(state), answer).await;
         self.writing_out = false;
         waited
     }
@@ -3541,7 +3572,7 @@ impl Resident {
     /// `answer` within its bound, with every input taken and every closed trade noted as it arrives.
     async fn while_taking_inputs<F: std::future::Future>(
         &mut self,
-        state: &mut AutoStopState,
+        mut state: Option<&mut AutoStopState>,
         answer: F,
     ) -> Result<F::Output, tokio::time::error::Elapsed> {
         let mut inputs = self.inputs.take();
@@ -3574,7 +3605,10 @@ impl Resident {
                     output = answer.as_mut() => break output,
                     () = cover_ends => self.withhold_cover(),
                     Some(_) = changes.recv() => {
-                        if self.trades_moved() {
+                        // with no policy there is nothing to follow
+                        if let Some(state) = state.as_deref_mut()
+                            && self.trades_moved()
+                        {
                             self.follow_trades_in_round(state);
                         }
                     }
@@ -3850,19 +3884,7 @@ impl Resident {
         {
             return None;
         }
-        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
-            self.wait_for_orders();
-            return None;
-        }
-        let unread = {
-            let store = self.port.store();
-            let mut symbols = symbols.iter();
-            symbols
-                .find(|symbol| !self.coverage.covers_symbol(&store, symbol))
-                .map(|symbol| (*symbol).to_owned())
-        };
-        if let Some(symbol) = unread {
-            self.wait_for_symbol(&symbol);
+        if !self.orders_read(symbols) {
             return None;
         }
         // told `client` during this round (a joiner taken just now, a settled write): the next
@@ -3886,15 +3908,42 @@ impl Resident {
         Some(maintaining)
     }
 
-    /// Gives each entry's filled part its own stop where the venue starts the attached one only
-    /// once the entry has filled whole (TEAL-1292), Auto SL on or off. The engine says which
-    /// entries are due; its command reads the venue again and decides what is placed.
-    async fn cover_filled_parts(&mut self, state: &mut AutoStopState) {
-        self.rechecks.remove(COVER_RECHECK);
-        if !self.covers_filled_parts() {
-            return;
+    /// Whether the orders of `symbols` are read; else it waits for them.
+    fn orders_read(&mut self, symbols: &[&str]) -> bool {
+        if self.coverage == OrderCoverage::Current && !self.coverage.covers(&self.port.store()) {
+            self.wait_for_orders();
+            return false;
         }
-        loop {
+        let unread = {
+            let store = self.port.store();
+            let mut symbols = symbols.iter();
+            symbols
+                .find(|symbol| !self.coverage.covers_symbol(&store, symbol))
+                .map(|symbol| (*symbol).to_owned())
+        };
+        if let Some(symbol) = &unread {
+            self.wait_for_symbol(symbol);
+        }
+        unread.is_none()
+    }
+
+    /// Gives each entry's filled part its own stop where the venue starts the attached one only
+    /// once the entry has filled whole (TEAL-1292). It needs neither Auto SL nor its settings, and no
+    /// connected client does it, so it goes on while one writes Auto SL (TEAL-1563). The engine says
+    /// which entries are due; its command reads the venue again and decides what is placed.
+    async fn cover_filled_parts(&mut self) {
+        self.rechecks.remove(COVER_RECHECK);
+        while self.covers_filled_parts() {
+            let now = executor::now_ms();
+            if self.page_places().is_some() {
+                self.page_placed = true;
+                self.recheck_cover(now + COVER_RETRY_MS);
+                return;
+            }
+            if now < self.cover_settle_until {
+                self.recheck_cover(self.cover_settle_until);
+                return;
+            }
             let asked = self.port.command(Command::Venue {
                 command: self.port.next_command_id(),
                 action: VenueAction::FilledPartsDue,
@@ -3910,55 +3959,66 @@ impl Resident {
             };
             let Some(part) = parts.and_then(|parts| parts.due.into_iter().next()) else {
                 if let Some(at) = next {
-                    self.rechecks.insert(COVER_RECHECK.to_owned(), at);
+                    self.recheck_cover(at);
                 }
                 return;
             };
-            if !self.cover_filled_part(state, part).await {
-                let at = executor::now_ms() + COVER_RETRY_MS;
-                self.rechecks.insert(COVER_RECHECK.to_owned(), at);
+            let mut policy = self.policy.take();
+            let state = policy.as_mut().map(|policy| &mut policy.state);
+            let sent = self.cover_filled_part(state, part).await;
+            self.policy = policy;
+            if !sent {
+                self.recheck_cover(executor::now_ms() + COVER_RETRY_MS);
                 return;
             }
         }
     }
 
-    /// Sends one cover under the round's authority. False when nothing was sent.
-    async fn cover_filled_part(&mut self, state: &mut AutoStopState, part: FilledPart) -> bool {
+    fn recheck_cover(&mut self, at: f64) {
+        self.rechecks.insert(COVER_RECHECK.to_owned(), at);
+    }
+
+    /// Sends one cover. False when nothing was sent.
+    async fn cover_filled_part(
+        &mut self,
+        mut state: Option<&mut AutoStopState>,
+        part: FilledPart,
+    ) -> bool {
         let entry = self.port.store().order(&part.id).map(|e| e.symbol.clone());
         let symbols: Vec<&str> = entry.as_deref().into_iter().collect();
-        let Some(maintaining) = self.may_send(&symbols, |_| false) else {
+        // a stop that arrived meanwhile ends it; a delivery changes nothing here
+        self.take_inputs();
+        if !self.covers_filled_parts()
+            || self.page_places().is_some()
+            || !self.orders_read(&symbols)
+        {
+            return false;
+        }
+        let Some((_hold, authority)) = (self.gate.cover)() else {
             return false;
         };
-        let Some(authority) = (self.gate.authority)(self.round_revision, maintaining) else {
-            self.settle_again_if_maintained();
-            return false;
-        };
+        crate::state::Log::info(&format!(
+            "{}: resident stop for a filled part",
+            self.account
+        ));
         let id = self.port.next_command_id();
-        let (admit, port) = (self.gate.admit.clone(), self.port.clone());
-        let mut command = Some(Command::CoverFilledPart {
+        let _marked = (self.mark)(id);
+        let command = Command::CoverFilledPart {
             command: id,
             id: part.id,
-        });
-        let (mark, account) = (&self.mark, &self.account);
-        let (mut marked, mut queued) = (None, None);
-        let hold = admit(self.round_revision, maintaining, &mut || {
-            crate::state::Log::info(&format!("{account}: resident stop for a filled part"));
-            marked = Some(mark(id));
-            queued = command
-                .take()
-                .map(|command| port.command_with_authority(command, authority.clone()));
-        });
-        let (Some(_hold), Some(queued)) = (hold, queued) else {
-            self.settle_again_if_maintained();
-            return false;
         };
-        let _marked = marked;
-        let failure = match self.await_answer(state, queued).await {
+        let queued = self.port.command_with_authority(command, authority);
+        self.writing_out = true;
+        let answer = self.while_taking_inputs(state.as_deref_mut(), queued).await;
+        self.writing_out = false;
+        let failure = match answer {
             Ok(Ok(_)) => None,
             Ok(Err(error)) => Some(error),
             Err(_) => Some(VenueError::new(COVER_UNCONFIRMED).outcome(Outcome::Unknown)),
         };
-        self.after_write(state);
+        if let Some(state) = state {
+            self.after_write(state);
+        }
         let Some(error) = failure else {
             return true;
         };
@@ -3981,7 +4041,7 @@ impl Resident {
                 // nothing is out, so a page that joins or an account that stops is told at once
                 let pause = Duration::from_millis(*delay_ms as u64);
                 let _ = self
-                    .while_taking_inputs(state, tokio::time::sleep(pause))
+                    .while_taking_inputs(Some(state), tokio::time::sleep(pause))
                     .await;
                 return SendResult::Done { ids: Vec::new() };
             }

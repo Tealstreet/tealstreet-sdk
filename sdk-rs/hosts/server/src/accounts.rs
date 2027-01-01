@@ -1305,6 +1305,7 @@ fn resident_auto_stop_gate_when(
     let (current, delivered, sending) = (account.clone(), account.clone(), account.clone());
     let (admitting, authorizing) = (signing.clone(), signing.clone());
     let fencing = registry.clone();
+    let (covering, covered, listed) = (signing.clone(), account.clone(), registry.clone());
     Some(crate::resident_auto_stop::Gate {
         may_write: Arc::new(move || {
             current().is_some_and(|account| {
@@ -1339,6 +1340,15 @@ fn resident_auto_stop_gate_when(
             Some(Arc::new(move || {
                 resident_may_send(&account, &registry, revision, maintaining, || lease())
             }))
+        }),
+        cover: Arc::new(move || {
+            let signing = covering.upgrade()?;
+            let lease = signing.resident_authority()?;
+            let hold = while_current(&covered, &listed, |_, _| signing.hold_resident())?;
+            let (account, registry) = (covered.clone(), listed.clone());
+            let authority: safe_cex_algos::CommandAuthority =
+                Arc::new(move || while_current(&account, &registry, |_, _| lease()));
+            Some((hold, authority))
         }),
         holds,
     })
@@ -1376,20 +1386,33 @@ fn resident_may_send<T>(
     maintaining: u64,
     take: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
+    while_current(account, registry, |account, holders| {
+        if holders.client_writes_auto_stop()
+            || holders.maintaining_holds > maintaining
+            || account.running.risk_revision() > revision
+            || account.running.risk_policy_in_transit()
+        {
+            return None;
+        }
+        take()
+    })
+}
+
+/// Runs `take` under the locks `resident_may_send` names, while the account is still the registry's
+/// current entry and its holders are not disposed. All a stop for a filled part needs (TEAL-1563).
+fn while_current<T>(
+    account: &impl Fn() -> Option<Arc<Account>>,
+    registry: &std::sync::Weak<LabelState<AccountEntries>>,
+    take: impl FnOnce(&Account, &Holders) -> Option<T>,
+) -> Option<T> {
     let account = account()?;
     let entries = registry.upgrade()?;
     let accounts = entries.lock().ok()?;
     let holders = account.holders.lock().ok()?;
-    if !is_current(&accounts, &account)
-        || holders.disposed
-        || holders.client_writes_auto_stop()
-        || holders.maintaining_holds > maintaining
-        || account.running.risk_revision() > revision
-        || account.running.risk_policy_in_transit()
-    {
+    if !is_current(&accounts, &account) || holders.disposed {
         return None;
     }
-    take()
+    take(&account, &holders)
 }
 
 /// Whether `account` is still the registry's entry for its key: a replacement installs its

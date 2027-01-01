@@ -3066,6 +3066,11 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
 
             *account.holders.lock().unwrap().by_id.get_mut(&7).unwrap() = live;
             assert!(authority().is_none(), "a client holds the account live");
+            // TEAL-1563: a stop for a filled part goes out beside it, also with a delivery on its way
+            let (hold, cover) = (gate.cover)().expect("whoever writes Auto SL");
+            assert!(cover().is_some());
+            assert!(crate::accounts::testing::signer_busy(&account));
+            drop(hold);
             park(&account, 7);
             assert!(authority().is_some(), "control: parked again");
 
@@ -3086,14 +3091,17 @@ async fn a_queued_resident_write_is_fenced_by_its_authority() {
             drop(guard);
             registry.dispose(&account, Disposal::PageDisposed);
             assert!(authority().is_none(), "the account is retired");
+            assert!(cover().is_none() && (gate.cover)().is_none());
 
             let (other, _inbox) = resident(&registry, "B");
             park(&other, 7);
             let gate = auto_stop_gate(&registry, &other);
             let authority = (gate.authority)(0, seen(&other)).unwrap();
             assert!(authority().is_some(), "control");
+            let (_hold, cover) = (gate.cover)().unwrap();
             other.delegated().unwrap().revoke();
             assert!(authority().is_none(), "the resident key is erased");
+            assert!(cover().is_none() && (gate.cover)().is_none());
             registry.dispose(&other, Disposal::PageDisposed);
         })
         .await;
