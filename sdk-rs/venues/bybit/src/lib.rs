@@ -867,6 +867,15 @@ impl BybitLinear {
         }
     }
 
+    /// The account state `symbol` belongs to, whichever category is selected.
+    pub(crate) fn account_of(&self, symbol: &str) -> &account::AccountState {
+        let category = self.category_for(symbol);
+        self.products
+            .iter()
+            .find(|state| state.category == category)
+            .map_or(&self.account, |state| &state.account)
+    }
+
     fn category_enabled(&self, category: Category) -> bool {
         self.category == category || self.products.iter().any(|state| state.category == category)
     }

@@ -302,3 +302,49 @@ fn an_inverse_pair_is_kept_the_same_way() {
         );
     }
 }
+
+/// One account holds both markets: whichever moved last, each pair is found in its own.
+#[test]
+fn a_pair_is_found_whichever_market_moved_last() {
+    for last in ["BTCUSDT", "BTCUSD"] {
+        let mut h = ready(PROFILES[4]);
+        let market = |symbol: &str, text: String| {
+            if symbol == "BTCUSD" {
+                text.replace("linear", "inverse")
+                    .replace("BTCUSDT", "BTCUSD")
+                    .replace("\"sl\"", "\"sl-inverse\"")
+                    .replace("\"tp\"", "\"tp-inverse\"")
+            } else {
+                text
+            }
+        };
+        let other = if last == "BTCUSD" {
+            "BTCUSDT"
+        } else {
+            "BTCUSD"
+        };
+        for symbol in [other, last] {
+            for text in [
+                r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"Buy","size":"20","avgPrice":"100","markPrice":"100","leverage":"10","unrealisedPnl":"0","positionIdx":0}]}"#.to_owned(),
+                format!(
+                    r#"{{"topic":"order","data":[{},{}]}}"#,
+                    row("sl", "PartialStopLoss", "7", "1000"),
+                    row("tp", "PartialTakeProfit", "7", "1000")
+                ),
+            ] {
+                h.message("/v5/private", &market(symbol, text));
+            }
+        }
+        cancel(&mut h, &["tp"]);
+        let added = h.take(STOP_ADDED);
+        assert!(
+            body(&added).contains(r#""symbol":"BTCUSDT""#),
+            "{last} last"
+        );
+        h.reply(added.id, 200, OK);
+        assert!(
+            body(&cancels(&mut h)).contains(r#""orderId":"tp""#),
+            "{last} last"
+        );
+    }
+}

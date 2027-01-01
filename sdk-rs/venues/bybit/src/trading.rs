@@ -1351,7 +1351,10 @@ impl BybitLinear {
             && !is_virtual(&order.id)
             && self.category_for(&order.symbol) != Category::Spot
             && self.category_for(&order.symbol) != Category::Option
-            && self.account.position_bound.contains(&order.id)
+            && self
+                .account_of(&order.symbol)
+                .position_bound
+                .contains(&order.id)
             && order.amount != 0.0
     }
 

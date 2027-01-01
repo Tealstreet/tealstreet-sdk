@@ -67,7 +67,8 @@ impl BybitLinear {
     /// the same size and creation time. An unknown time counts as a match, because a second
     /// order costs less than a missing stop.
     fn may_be_paired(&self, order: &Order, other: &Order) -> bool {
-        let created = |order: &Order| self.account.created.get(&order.id);
+        let account = self.account_of(&order.symbol);
+        let created = |order: &Order| account.created.get(&order.id);
         !self.variant.is_hyro()
             && order.id != other.id
             && order.symbol == other.symbol
@@ -78,7 +79,7 @@ impl BybitLinear {
             && self.partial_stop(other)
             && ![order, other]
                 .iter()
-                .any(|o| self.account.trailing_profit.contains(&o.id))
+                .any(|o| account.trailing_profit.contains(&o.id))
             && match (created(order), created(other)) {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
