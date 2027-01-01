@@ -1,4 +1,6 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+#[path = "trading/filled_part_stop.rs"]
+mod filled_part_stop;
 mod support;
 #[path = "trading/unknown_hook.rs"]
 mod unknown_hook;
