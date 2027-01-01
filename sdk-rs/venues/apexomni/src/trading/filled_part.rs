@@ -121,6 +121,8 @@ pub(super) struct FilledPart {
     /// When the read now out was first asked for, and how often it was.
     asked: f64,
     tries: u32,
+    /// The stop going out now. Inside a cancel the engine lets nothing else be placed.
+    pub(super) sends: Option<Order>,
     placed: Option<String>,
     dropping: VecDeque<String>,
     /// ApeX refused the entry's cancel: the order is read once before this is told.
@@ -140,6 +142,7 @@ impl FilledPart {
             sources: HashMap::new(),
             asked: 0.0,
             tries: 0,
+            sends: None,
             placed: None,
             dropping: VecDeque::new(),
             refused: None,
@@ -253,10 +256,6 @@ pub(super) fn is_separate_stop(order: &Order, entry: &str) -> bool {
     order.kind == OrderType::StopLoss
         && order.status == OrderStatus::Open
         && RULES.marks(order.client_order_id.as_deref(), entry)
-}
-/// Whether this client ID ties its stop to `entry`.
-pub(super) fn is_tied(client: &str, entry: &str) -> bool {
-    RULES.marks(Some(client), entry)
 }
 fn rests(row: &OrderRow<'_>) -> bool {
     matches!(row.status.as_ref(), "OPEN" | "UNTRIGGERED")
@@ -427,8 +426,19 @@ impl ApexOmni {
     ) -> Result<(), VenueError> {
         let market = cx.store.market(&stop.symbol);
         let too_small = market.is_some_and(|market| stop.amount < market.limits.amount.min);
+        let (id, symbol) = (String::new(), stop.symbol.clone());
+        let sends = Order {
+            kind: stop.kind,
+            side: stop.side,
+            amount: stop.amount,
+            reduce_only: stop.reduce_only == Some(true),
+            ..CancelOrderRef { id, symbol }.limit_stand_in()
+        };
         match self.stop_step(cx, job, stop) {
             Ok(step) => {
+                job.part
+                    .iter_mut()
+                    .for_each(|part| part.sends = Some(sends.clone()));
                 job.steps.push_back(step);
                 Ok(())
             }
@@ -1008,6 +1018,7 @@ impl ApexOmni {
         }
         let next = job.next_call();
         let done = job.steps.is_empty();
+        let keeps = job.part.as_ref().is_some_and(|part| part.plan.keeps());
         let ids = job.ids.clone();
         self.trading.active = Some(job);
         let (plan, slot, context) = (&delivery.plan, &delivery.slot, &delivery.context);
@@ -1015,7 +1026,13 @@ impl ApexOmni {
             Err(error) => error,
             Ok(()) if done => {
                 let _ = cx.finish_plan_call(plan, slot, context);
-                match cx.done_plan(plan, serde_json::to_string(&ids).unwrap()) {
+                let ids = serde_json::to_string(&ids).unwrap();
+                // Every part can have its stop already; a cancel always writes.
+                let ended = match keeps {
+                    true => cx.done_unwritten_plan(plan, ids),
+                    false => cx.done_plan(plan, ids),
+                };
+                match ended {
                     Ok(()) => return,
                     Err(error) => error.venue_error(),
                 }

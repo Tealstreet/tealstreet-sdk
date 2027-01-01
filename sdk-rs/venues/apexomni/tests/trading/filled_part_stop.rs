@@ -330,9 +330,6 @@ fn a_cancel_gives_the_filled_part_its_stop_first() {
     assert_eq!(apex.writes, ["cancel parent"]);
 }
 
-/// ApeX signs a refused write once more, so a refusal takes two answers.
-const REFUSALS: [(&str, Fault); 2] = [("place", Fault::Refuse), ("place", Fault::Refuse)];
-
 #[test]
 fn a_stop_the_trader_took_back_is_not_put_back() {
     let mut apex = Apex::with(4.0);
@@ -361,7 +358,7 @@ fn a_stop_that_fired_without_closing_its_part_is_placed_once_more() {
 #[test]
 fn a_refused_stop_is_told_and_the_order_keeps_waiting() {
     let mut apex = Apex::with(4.0);
-    apex.faults.extend(REFUSALS);
+    apex.faults.push(("place", Fault::Refuse));
     let error = apex.keep().unwrap_err();
     assert!(
         error.message.contains("refused a separate stop"),
@@ -375,7 +372,12 @@ fn a_refused_stop_is_told_and_the_order_keeps_waiting() {
     let mut apex = Apex::with(4.0);
     apex.new_stop = "CANCELED";
     let error = apex.keep().unwrap_err();
-    assert_eq!(error.outcome, Some(Outcome::Rejected), "{}", error.message);
+    assert!(
+        error.message.contains("refused a separate stop"),
+        "{}",
+        error.message
+    );
+    assert_eq!(apex.row("parent").status, "OPEN");
 }
 
 #[test]
@@ -394,10 +396,10 @@ fn a_stop_without_an_answer_is_not_sent_again_while_it_may_still_land() {
     let _ = apex.keep();
     assert!(apex.writes.is_empty(), "too early: {:?}", apex.writes);
     apex.e.now += 120_000.0;
-    let _ = apex.keep();
-    apex.e.now += 120_000.0;
-    let _ = apex.keep();
+    apex.keep().unwrap();
     assert_eq!(apex.writes, ["place 4@50000"]);
+    apex.keep().unwrap();
+    assert!(apex.writes.is_empty(), "once: {:?}", apex.writes);
 }
 
 #[test]
@@ -407,7 +409,7 @@ fn a_cancel_waits_for_the_stop() {
         if lost {
             apex.faults.push(("place", Fault::Drop));
         } else {
-            apex.faults.extend(REFUSALS);
+            apex.faults.push(("place", Fault::Refuse));
         }
         let error = apex.cancel("parent").unwrap_err();
         assert!(error.message.contains(CANCEL_HELD), "{}", error.message);

@@ -1388,6 +1388,10 @@ impl ApexOmni {
             Accepted::Leverage(..) => Some(Intent::Setting),
         };
         let context = match intent {
+            _ if matches!(accepted, Accepted::Part(Call::Place)) => {
+                let stop = job.part.as_ref().and_then(|part| part.sends.as_ref());
+                cx.plan_cancel_cover_leg_context(&plan, &slot, stop)
+            }
             Some(intent) => cx.plan_leg_context_with_intent(&plan, &slot, intent),
             None => cx.plan_leg_context(&plan, &slot),
         };

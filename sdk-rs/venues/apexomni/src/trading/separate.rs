@@ -373,12 +373,6 @@ impl Trading {
         if self.is_editing(entry) {
             return vec![];
         }
-        // A stop tied to the order is taken back (`cover`), so it is nothing to tell.
-        self.separate.retain(|k| {
-            k.leg.entry != entry
-                || k.leg.kind != OrderType::StopLoss
-                || !filled_part::is_tied(&k.leg.client, entry)
-        });
         let texts = self.left_texts(entry);
         self.separate.retain(|k| k.leg.entry != entry);
         texts

@@ -4006,8 +4006,9 @@ fn a_separate_leg_is_never_larger_than_the_position() {
     let leg = without_reconcile_read(http(out)).remove(0);
     assert_eq!(form(&leg)["type"], "STOP_MARKET");
     assert_eq!(form(&leg)["size"], "2");
-    // The client id names the order it belongs to.
-    assert!(form(&leg)["clientOrderId"].starts_with("apexomni-parent-"));
+    // The client id ties it to its order with the engine's mark, no longer with the order's ID, so the
+    // stop for a filled part is never placed twice (`filled_part::tied_id`, TEAL-1431).
+    assert!(form(&leg)["clientOrderId"].starts_with("apexomni-f9"));
 }
 
 #[test]
