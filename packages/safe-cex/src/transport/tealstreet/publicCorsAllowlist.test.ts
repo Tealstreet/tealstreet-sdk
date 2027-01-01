@@ -8,12 +8,19 @@ import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from 
 const PUBLIC_CORS_CONFIG = resolve(__dirname, '../../../../../terraform/exchange-proxy-haproxy-tokyo.cfg');
 const VENUES = resolve(__dirname, '../../../../../sdk-rs/venues');
 const CRATE: Record<string, string> = {
+  binanceinverse: 'binance',
+  binancespot: 'binance',
   bingxspot: 'bingx',
   bitgetinverse: 'bitget',
   bitgetusdc: 'bitget',
+  bybitdemo: 'bybit',
   bybitinverse: 'bybit',
   bybitspot: 'bybit',
   coinbasespot: 'coinbase',
+  kucoinspot: 'kucoin',
+  okxdemo: 'okx',
+  okxeu: 'okx',
+  okxeudemo: 'okx',
 };
 
 const crateSource = (crate: string): string => {
@@ -51,7 +58,8 @@ describe('public CORS proxy allowlist', () => {
     expect(readsViaPublicProxy('blofin', 'https://demo-trading-openapi.blofin.com/api/v1/market/candles')).toBe(false);
     expect(readsViaPublicProxy('okx', 'https://www.okx.com/api/v5/market/candles')).toBe(false);
     expect(readsViaPublicProxy('bybit', 'https://api-demo.bybit.com/v5/market/kline')).toBe(false);
-    expect(readsViaPublicProxy('bybitdemo', 'https://api-demo.bybit.com/v5/market/kline')).toBe(false);
+    // Opened for guests (TEAL-1483): the public proxy forwards this host, and a signed-out page has no other way.
+    expect(readsViaPublicProxy('bybitdemo', 'https://api-demo.bybit.com/v5/market/kline')).toBe(true);
     expect(readsViaPublicProxy('blofin', 'https://openapi.blofin.com/api/v1/market/candles')).toBe(true);
     expect(readsViaPublicProxy('bingx', 'https://open-api.bingx.com.evil.invalid/openApi/swap/v3/quote/klines')).toBe(
       false,
