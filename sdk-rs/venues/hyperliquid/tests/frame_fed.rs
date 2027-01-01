@@ -37,10 +37,14 @@ fn a_held_symbol_moves_only_a_stop_that_places_first() {
             }),
         );
         let actions = prepared_now(&mut page);
-        let read = actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if kind(r) == "orderStatus"));
-        assert_eq!(read, moves, "size {size}: {actions:?}");
+        let asked: Vec<_> = (actions.iter())
+            .filter_map(|a| match a {
+                Action::Http(r) => Some((kind(r), r.body.clone())),
+                _ => None,
+            })
+            .collect();
+        let read = asked.iter().any(|(kind, _)| kind == "orderStatus");
+        assert_eq!(read, moves, "size {size}: {asked:?}");
         let refused = actions.iter().any(|a| {
             matches!(a, Action::Notice(Notice::CommandFailed { command: 90, error })
                 if error.message.contains("You can add a new stop"))
