@@ -1735,21 +1735,33 @@ fn a_placed_orders_first_execution_is_announced_even_without_its_last_quantity()
 /// An order the exchange has and our list lacks (TEAL-1215).
 #[test]
 fn a_cancel_all_asks_the_exchange_what_is_open() {
-    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
-    let mut h = Harness::new();
-    cancel_all_with_an_empty_list(&mut h.e, h.now, "E-BTC-USDT", |_| None)
+    use safe_cex_engine::test_support::cancel_all_after;
+    let (mut h, timers) = with_its_list_read();
+    cancel_all_after(&mut h.e, h.now, timers, "E-BTC-USDT", |_| None)
         .asks_the_exchange("openOrders");
 }
 
 /// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
 #[test]
 fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
-    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
-    let mut h = Harness::new();
-    cancel_all_with_an_empty_list(&mut h.e, h.now, "E-BTC-USDT", |r| {
+    use safe_cex_engine::test_support::cancel_all_after;
+    let (mut h, timers) = with_its_list_read();
+    cancel_all_after(&mut h.e, h.now, timers, "E-BTC-USDT", |r| {
         r.url
             .contains("openOrders")
             .then(|| r#"{"code":"0","data":[]}"#.to_owned())
     })
     .is_done_within(20.);
+}
+
+/// The reads of the startup are answered, and the timers the engine still waits for.
+fn with_its_list_read() -> (Harness, Vec<(safe_cex_engine::TimerId, f64)>) {
+    let mut h = Harness::new();
+    let list = |r: &HttpRequest| r.url.contains("/fapi/v2/openOrders");
+    while let Some(at) = h.requests.iter().position(list) {
+        let read = h.requests.remove(at);
+        h.reply(read, r#"{"code":"0","data":[]}"#);
+    }
+    let timers = h.timers.clone();
+    (h, timers)
 }

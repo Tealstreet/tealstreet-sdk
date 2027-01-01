@@ -2495,6 +2495,10 @@ struct IoCore {
     /// Symbols (empty: the account) that the commit of this response's order list could not prove.
     #[cfg(feature = "cancel-split")]
     orders_read_short: Vec<String>,
+    /// A fixture whose tests are about something else leaves out a cancel-all's look beyond our own
+    /// list (`Cx::cancel_all_looks_beyond`).
+    #[cfg(any(test, feature = "test-support"))]
+    cancel_all_stays_home: bool,
     #[cfg(feature = "order-locks")]
     /// Each order read's order-lock epoch and its release (row sequence, send).
     order_read_tokens: crate::IdMap<RequestId, (u64, crate::order_read_cover::OrderReadMark)>,
@@ -2833,6 +2837,8 @@ impl Default for IoCore {
             cancel_splits: Default::default(),
             #[cfg(feature = "cancel-split")]
             orders_read_short: Vec::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            cancel_all_stays_home: false,
             #[cfg(feature = "order-locks")]
             order_read_tokens: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -3467,6 +3473,15 @@ impl<P> Cx<'_, P> {
     /// time must let every other command run between two of its orders.
     pub fn is_ladder(&self, command: CommandId) -> bool {
         self.io.core_ref().core.order_pace.is_ladder(command)
+    }
+
+    /// Whether a cancel of a whole symbol also reaches for orders that our own list lacks. Always,
+    /// but in a fixture whose tests are about something else.
+    pub fn cancel_all_looks_beyond(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        return !self.io.core_ref().core.cancel_all_stays_home;
+        #[cfg(not(any(test, feature = "test-support")))]
+        true
     }
 
     /// Why `command`, a placement still queued, may send nothing (`stopped_early`).
@@ -9158,6 +9173,7 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "cancel-split")]
                 let command = {
+                    let looks_beyond = cx.cancel_all_looks_beyond();
                     let venue = &self.venue;
                     let group = |order: &crate::model::Order| venue.cancel_group(order);
                     #[cfg(not(target_arch = "wasm32"))]
@@ -9184,7 +9200,7 @@ impl<V: Venue> Engine<V> {
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
                         names_accepted: venue.symbol_cancel_names_accepted(),
                         needs_row: venue.cancel_needs_stored_order(),
-                        needs_list: venue.symbol_cancel_needs_list(),
+                        needs_list: looks_beyond && venue.symbol_cancel_needs_list(),
                     };
                     let all = match &command {
                         Command::CancelSymbolOrders { command, symbol }
@@ -10542,6 +10558,12 @@ impl<V: Venue> Engine<V> {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn dispatch_now(&self) -> f64 {
         self.io.core.dispatch_now
+    }
+
+    /// Whether a cancel-all looks beyond our own list, as it always does outside tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn look_beyond_own_orders(&mut self, looks: bool) {
+        self.io.core.cancel_all_stays_home = !looks;
     }
 
     /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
@@ -14129,6 +14151,7 @@ mod streaming_tests {
     fn listing(ids: &[&str]) -> Engine<StreamVenue> {
         let mut engine = with_orders(ids);
         engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
         cancel_all(&mut engine, 5);
         assert_eq!(sent(&mut engine), ["s5:A"]);
         engine
@@ -14206,6 +14229,7 @@ mod streaming_tests {
     fn a_cancel_all_without_the_exchanges_list_is_not_confirmed() {
         let mut engine = with_orders(&["1"]);
         engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
         let (socket, text) = (SocketId(1), "read-orders:A");
         engine.handle(0., Event::WsMessage { socket, text });
         let (early, _) = asked(&mut engine);
@@ -14259,7 +14283,7 @@ mod streaming_tests {
         }
         let (reads, ends) = asked(&mut engine);
         let text = crate::error::unlisted_after_cancel_all("A", 3);
-        assert!(reads.is_empty() && ends == [(5, text)]);
+        assert_eq!((reads, ends), (vec![], vec![(5, text)]));
     }
 
     /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left

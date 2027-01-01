@@ -3713,9 +3713,8 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
     let (mut e, _) = ready_engine();
     cancel_all_with_an_empty_list(&mut e, 5., "BTCUSDT", |r| {
-        r.url
-            .contains("-pending")
-            .then(|| r#"{"code":"0","msg":"","data":[]}"#.to_owned())
+        let reads = r.url.contains("-pending") || r.url.contains("/account/");
+        reads.then(|| r#"{"code":"0","msg":"","data":[]}"#.to_owned())
     })
     .is_done_within(20.);
 }

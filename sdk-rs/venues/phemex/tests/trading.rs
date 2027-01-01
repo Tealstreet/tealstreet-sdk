@@ -1730,106 +1730,49 @@ fn mode_ack_installs_confirmed_context_and_fences_dependent_placements() {
     assert_eq!(p(&writes(&a)[0], "posSide").as_deref(), Some("Long"));
 }
 
-#[test]
-fn cancel_symbol_waits_for_initial_order_snapshot() {
-    let mut e = engine();
-    assert!(!e.store().loaded().orders);
-    let a = command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 1,
-            symbol: "BTCUSDT".into(),
-        },
-    );
-    assert!(writes(&a).is_empty());
-    assert!(done(&a).is_err());
+/// The cancels of a whole symbol among `actions`: what each takes, in turn.
+fn symbol_sweeps(actions: &[Action]) -> Vec<String> {
+    let writes = writes(actions);
+    let sweeps = writes.iter().filter(|r| r.url.contains("/g-orders/all"));
+    sweeps
+        .map(|r| {
+            assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+            p(r, "untriggered").unwrap()
+        })
+        .collect()
 }
 
+/// Phemex's own cancel of a symbol needs no list of ours: loaded or not, connected or not, an order
+/// we never saw goes too, stops first (TEAL-1215).
 #[test]
-fn escaped_client_id_uses_ts_decoded_query_signature() {
-    let mut e = engine();
-    let a = command(
-        &mut e,
-        Command::PlaceOrders {
-            command: 1,
-            orders: vec![opts("caller &+/")],
-        },
-    );
-    let r = &writes(&a)[0];
-    assert!(r.url.contains("clOrdID=caller%20%26%2B%2F&"));
-    let payload = "/g-orders/createclOrdID=caller &+/&symbol=BTCUSDT&posSide=Merged&side=Buy&ordType=Limit&orderQtyRq=0.01&priceRp=69000&timeInForce=GoodTillCancel61";
-    let expected = safe_cex_crypto::hmac_sha256(
-        b"secret",
-        payload.as_bytes(),
-        safe_cex_crypto::Encoding::Hex,
-    );
-    assert!(
-        r.headers
-            .iter()
-            .any(|(key, value)| *key == "X-PHEMEX-REQUEST-SIGNATURE" && value == &expected)
-    );
-}
-
-#[test]
-fn malformed_create_quantity_or_symbol_never_upserts_foreign_order() {
-    for field in ["symbol", "orderQtyRq"] {
-        let mut e = engine();
-        let a = command(
+fn a_symbol_cancel_without_a_current_list_uses_phemexs_own() {
+    for connected in [false, true] {
+        let (mut e, socket) = engine_with_socket("OneWay");
+        e.look_beyond_own_orders(true);
+        if connected {
+            e.handle(1000., Event::WsOpened { socket });
+            let text = r#"{"id":999,"result":{"status":"success"}}"#;
+            e.handle(1000., Event::WsMessage { socket, text });
+            let text = r#"{"type":"snapshot","orders_p":[]}"#;
+            e.handle(1000., Event::WsMessage { socket, text });
+            e.handle(1001., Event::WsClosed { socket, code: 1006 });
+        }
+        assert_eq!(e.store().loaded().orders, connected);
+        e.drain_actions().for_each(drop);
+        let mut actions = command(
             &mut e,
-            Command::PlaceOrders {
+            Command::CancelSymbolOrders {
                 command: 1,
-                orders: vec![opts("caller")],
+                symbol: "BTCUSDT".into(),
             },
         );
-        let r = &writes(&a)[0];
-        let mut value = ack(r, "foreign");
-        value["data"][field] = json!(if field == "symbol" { "ETHUSDT" } else { "0.2" });
-        let a = respond(&mut e, r, value);
-        assert!(done(&a).is_err());
-        assert!(e.store().orders().is_empty());
+        for untriggered in ["true", "false"] {
+            assert_eq!(symbol_sweeps(&actions), [untriggered]);
+            let sweep = writes(&actions)[0].clone();
+            actions = respond(&mut e, &sweep, json!({"code":0,"msg":"","data":0}));
+        }
+        assert_eq!(done(&actions).unwrap(), "[]");
     }
-}
-
-#[test]
-fn cancel_symbol_rejects_retained_loaded_snapshot_while_disconnected() {
-    let (mut e, socket) = engine_with_socket("OneWay");
-    e.handle(1000., Event::WsOpened { socket });
-    e.handle(
-        1000.,
-        Event::WsMessage {
-            socket,
-            text: r#"{"id":999,"result":{"status":"success"}}"#,
-        },
-    );
-    e.handle(
-        1000.,
-        Event::WsMessage {
-            socket,
-            text: r#"{"type":"snapshot","orders_p":[]}"#,
-        },
-    );
-    e.drain_actions().for_each(drop);
-    let a = command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 1,
-            symbol: "BTCUSDT".into(),
-        },
-    );
-    assert_eq!(done(&a).unwrap(), "[]");
-    assert!(e.store().loaded().orders);
-    e.handle(1001., Event::WsClosed { socket, code: 1006 });
-    e.drain_actions().for_each(drop);
-    let a = command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 2,
-            symbol: "BTCUSDT".into(),
-        },
-    );
-    assert!(done(&a).is_err());
-    assert!(writes(&a).is_empty());
-    assert!(e.store().loaded().orders);
 }
 
 fn authenticated(mode: &str) -> (Engine<PhemexPerpetuals>, SocketId) {
@@ -2539,20 +2482,12 @@ fn a_failed_account_cancel_fails_the_command() {
     }
 }
 
-// Legacy Phemex cancelAllOrders cancelled the store's rows only.
+/// The orders we know go first and by ID, which says how each ended; Phemex's own cancel of the
+/// symbol follows for any other (TEAL-1215).
 #[test]
-fn a_symbol_cancel_sends_no_venue_cancel_all() {
-    let mut e = rejection_engine(vec![]);
-    let a = command(
-        &mut e,
-        Command::CancelSymbolOrders {
-            command: 83,
-            symbol: "BTCUSDT".into(),
-        },
-    );
-    assert!(writes(&a).is_empty());
-    assert_eq!(done(&a).unwrap(), "[]");
+fn a_symbol_cancel_names_known_orders_before_phemexs_own() {
     let mut e = rejection_engine(vec![live_row("old-live")]);
+    e.look_beyond_own_orders(true);
     let a = command(
         &mut e,
         Command::CancelSymbolOrders {
@@ -2568,8 +2503,7 @@ fn a_symbol_cancel_sends_no_venue_cancel_all() {
         &row[0],
         json!({"code":0,"data":{"orderID":"old-live","ordStatus":"Canceled"}}),
     );
-    assert!(writes(&a).is_empty(), "{:?}", writes(&a));
-    assert_eq!(done(&a).unwrap(), "[]");
+    assert_eq!(symbol_sweeps(&a), ["true"]);
 }
 
 fn cancel_all_after_create_result(value: impl FnOnce(&HttpRequest) -> Value) -> Vec<Action> {

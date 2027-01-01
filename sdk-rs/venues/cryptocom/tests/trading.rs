@@ -787,9 +787,8 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     let mut h = Harness::new();
     h.load();
     cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
-        r.url
-            .contains("orders")
-            .then(|| r#"{"code":0,"result":{"data":[]}}"#.to_owned())
+        let ours = r.url.contains("orders") || r.url.contains("get-positions");
+        ours.then(|| r#"{"code":0,"result":{"data":[]}}"#.to_owned())
     })
     .is_done_within(20.);
 }

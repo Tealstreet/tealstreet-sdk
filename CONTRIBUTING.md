@@ -132,6 +132,9 @@ always execute so the duration gate measures the current runner. For example:
 R6_FLOOR_RUNS=1000 yarn test --filter=@tealstreet/script-api-core
 ```
 
+To test single Rust packages in minutes, push a throwaway branch with one extra workflow that triggers on that branch and runs `cargo test --locked -p <package>`, one matrix job per package.
+Keep that workflow out of every PR, push each new try to a new branch name, and delete the branches afterwards.
+
 ## Licensing
 
 This repository is MIT-licensed (see `LICENSE`). By opening a pull request you

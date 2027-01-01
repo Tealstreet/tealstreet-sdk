@@ -288,9 +288,12 @@ pub fn seeded_entropy(seed: u64) -> crate::entropy::Entropy {
     )
 }
 
-/// Tests explicitly choose reproducible signing entropy as well as identities.
+/// Tests explicitly choose reproducible signing entropy as well as identities. A cancel-all here stays
+/// with our own list; `cancel_all_with_an_empty_list` has it look at the exchange's as well.
 pub fn seeded_engine<V: Venue>(venue: V) -> Engine<V> {
-    Engine::new(venue, Some(seeded_entropy(0x7365_6564_6564_4944))).unwrap()
+    let mut engine = Engine::new(venue, Some(seeded_entropy(0x7365_6564_6564_4944))).unwrap();
+    engine.look_beyond_own_orders(false);
+    engine
 }
 
 /// Permanently exhaust the order-read admission domain for lifecycle controls.
@@ -1325,6 +1328,17 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     symbol: &str,
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
+    cancel_all_after(engine, now, Vec::new(), symbol, answer)
+}
+
+/// The same where the engine already waits for `timers`.
+pub fn cancel_all_after<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    mut timers: Vec<(TimerId, f64)>,
+    symbol: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
     const COMMAND: crate::CommandId = 90_001;
     let known = engine.store().orders().iter().map(|o| o.id.clone());
     let known: Vec<String> = known.collect();
@@ -1333,6 +1347,7 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
     engine.store_mut().forget_lost_orders(&known);
     assert!(engine.store().loaded().orders, "the list must be loaded");
     assert!(engine.store().market(symbol).is_some(), "unknown {symbol}");
+    engine.look_beyond_own_orders(true);
     drop(prepared_actions(engine, now));
     let command = crate::Command::CancelSymbolOrders {
         command: COMMAND,
@@ -1345,7 +1360,6 @@ pub fn cancel_all_with_an_empty_list<V: Venue>(
         took_ms: 0.,
     };
     let mut at = now;
-    let mut timers = Vec::new();
     let mut answers: Vec<(crate::RequestId, f64, String)> = Vec::new();
     for _ in 0..400 {
         for action in prepared_actions(engine, at) {
