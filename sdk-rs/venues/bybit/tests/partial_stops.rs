@@ -1274,14 +1274,15 @@ fn a_partial_take_profit_moved_over_10x_away_is_sent() {
                 "{profile:?} {side}: {:?}",
                 h.result(91)
             );
-            let sent = [
-                "/v5/order/amend",
-                profile.cancel_path(),
-                "/v5/order/realtime",
-            ]
-            .iter()
-            .any(|path| h.has_request(path));
-            assert!(sent, "{profile:?} {side}: {:?}", h.paths());
+            // Where there is no native amend, the take profit is canceled and placed anew.
+            let (request, field) = if h.has_request("/v5/order/amend") {
+                (h.take("/v5/order/amend"), "triggerPrice")
+            } else {
+                accept_cancel(&mut h, profile);
+                (h.take("/v5/position/trading-stop"), "takeProfit")
+            };
+            let sent: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+            assert_eq!(sent[field], price.to_string(), "{profile:?} {side}: {sent}");
         }
     }
 }
