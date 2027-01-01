@@ -7829,6 +7829,10 @@ impl<V: Venue> Engine<V> {
         // A poisoned engine traps before any expiry cleanup; then a due root
         // is sealed before this receipt can find it still live.
         self.assert_live();
+        #[cfg(feature = "cancel-split")]
+        {
+            self.io.core.cancel_splits.now = now;
+        }
         if self.io.core.frame_fed
             && matches!(
                 &event,
@@ -14450,6 +14454,52 @@ mod streaming_tests {
             let (reads, _) = asked(&mut engine);
             lists(&mut engine, reads[0], &[]);
             assert_eq!(asked(&mut engine).1, [(6, "done".into())], "{answered}");
+        }
+    }
+
+    /// TEAL-1469: whole lists without an order prove that it has ended only a minute after it was
+    /// accepted, or sent without an answer. Until then a second press isn't done either.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_second_cancel_all_waits_a_minute_for_an_order_no_list_shows() {
+        let press = |engine: &mut Engine<StreamVenue>, at: f64, command: CommandId| {
+            let symbol = "A".into();
+            let all = Command::CancelSymbolOrders { command, symbol };
+            engine.handle(at, Event::Command(all));
+            let mut ends = Vec::new();
+            for _ in 0..8 {
+                let (reads, ended) = asked(engine);
+                ends.extend(ended);
+                for cancel in sent(engine) {
+                    let named = cancel.starts_with('c');
+                    answer(engine, command, if named { "unsent" } else { "ok" });
+                }
+                for read in reads {
+                    lists(engine, read, &[]);
+                }
+            }
+            ends
+        };
+        for lost in [false, true] {
+            for (at, end) in [
+                (59_000., crate::error::UNHEARD_AFTER_CANCEL_ALL),
+                (61_000., "done"),
+            ] {
+                let mut engine = with_orders(&[]);
+                engine.venue.needs_list = true;
+                engine.look_beyond_own_orders(true);
+                if lost {
+                    place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+                    sent(&mut engine);
+                    answer(&mut engine, 4, "unknown");
+                    asked(&mut engine);
+                } else {
+                    engine.accept_unlisted("A", "10");
+                }
+                let unheard = crate::error::UNHEARD_AFTER_CANCEL_ALL.to_owned();
+                assert_eq!(press(&mut engine, 2., 5), [(5, unheard)], "{lost}");
+                assert_eq!(press(&mut engine, at, 6), [(6, end.into())], "{lost} {at}");
+            }
         }
     }
 
