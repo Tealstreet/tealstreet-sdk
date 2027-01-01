@@ -129,7 +129,7 @@ jobs:
       - name: Build exchange matrix
         id: matrix
         env:
-          E2E_SELECTION: ${{ inputs.exchanges || 'all' }}
+          E2E_SELECTION: ${{ github.event_name == 'schedule' && 'all' || inputs.exchanges }}
         run: |
           MATRIX=$(node apps/web/cypress/scripts/list-exchanges.js)
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"

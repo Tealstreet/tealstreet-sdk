@@ -69,11 +69,12 @@ test('Slack summary requires the whole matrix and successful job and download ou
   assert.equal(failure.status, 1);
   assert.match(failure.stdout, /E2E Tests Failed/);
   assert.doesNotMatch(failure.stdout, /incomplete/);
+  incomplete(report({ E2E_JOB_RESULT: 'cancelled' }), /Exchange job did not succeed/);
 });
 
 test('the workflow carries the planned matrix into reporting', () => {
   const workflow = fs.readFileSync(path.resolve(__dirname, '../workflows/e2e.yml'), 'utf8');
-  assert.ok(workflow.includes('E2E_SELECTION: ${{ inputs.exchanges'));
+  assert.ok(workflow.includes("E2E_SELECTION: ${{ github.event_name == 'schedule' && 'all' || inputs.exchanges }}"));
   assert.ok(workflow.includes('E2E_EXPECTED_EXCHANGES: ${{ needs.setup.outputs.matrix }}'));
   assert.ok(workflow.includes('E2E_JOB_RESULT: ${{ needs.e2e.result }}'));
   assert.ok(workflow.includes('E2E_DOWNLOAD_RESULT: ${{ steps.download.outcome }}'));

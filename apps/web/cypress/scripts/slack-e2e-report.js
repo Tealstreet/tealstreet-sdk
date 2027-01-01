@@ -525,7 +525,7 @@ async function main() {
   const crashedSpecs = exchanges.filter((ex) => ex.totalPassed + ex.totalFailed === 0).length;
   // A normal test failure already explains a red job. A red job with only
   // passing results means the files alone are insufficient evidence.
-  if (job !== undefined && job !== 'success' && !totalFailed && !crashedSpecs) {
+  if (job !== undefined && job !== 'success' && !(job === 'failure' && (totalFailed || crashedSpecs))) {
     issues.push('Exchange job did not succeed');
   }
   const allPassed = !issues.length && totalFailed === 0 && crashedSpecs === 0;
