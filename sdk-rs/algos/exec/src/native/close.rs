@@ -3,7 +3,7 @@
 use super::{Adapter, Host, nuke::FreshRead};
 use crate::{message_of, outcome::call_outcome, placement::nearest, protection, rows};
 use safe_cex_algos::executor::{Instant, sleep_ms};
-use safe_cex_engine::model::PositionSide;
+use safe_cex_engine::model::{MarginType, PositionSide, SecondPosition};
 use serde_json::{Value, json};
 use std::{future::Future, pin::pin, task::Poll};
 
@@ -17,6 +17,8 @@ pub(super) const READ_LIMIT_MS: f64 = 10_000.;
 struct Sent {
     symbol: String,
     side: String,
+    /// The closed position's margin mode, if the exchange held a second one on that side.
+    margin: Option<MarginType>,
     before: f64,
     /// What a current position list last showed; `None` when nothing proved it.
     proven: Option<f64>,
@@ -61,6 +63,12 @@ fn side_text(side: PositionSide) -> &'static str {
         PositionSide::Short => "short",
     }
 }
+fn margin_text(mode: MarginType) -> &'static str {
+    match mode {
+        MarginType::Cross => "cross",
+        MarginType::Isolated => "isolated",
+    }
+}
 /// What is left can be smaller than one step: never call it 0.
 fn amount(value: f64, step: f64) -> String {
     let rounded = if step > 0. {
@@ -83,6 +91,9 @@ struct Closes {
     placed: usize,
     ids: Vec<Value>,
     cuts: Vec<String>,
+    /// The positions behind fully closed ones, which the closes did not touch. After a partial close the
+    /// listed one still stands for both.
+    others: Vec<SecondPosition>,
     failures: Vec<(String, Value)>,
 }
 impl Closes {
@@ -145,7 +156,7 @@ impl Closes {
         json!({"message":said.join(" "),"outcome":"notSent"})
     }
     /// One leg can be two rows, such as cross and isolated: they close as one.
-    fn accepted_full(&mut self, symbol: &str, side: &str, before: f64) {
+    fn accepted_full(&mut self, symbol: &str, side: &str, margin: Option<MarginType>, before: f64) {
         self.full += 1;
         let mut sent = self.sent.iter_mut();
         match sent.find(|close| close.symbol == symbol && close.side == side) {
@@ -153,6 +164,7 @@ impl Closes {
             None => self.sent.push(Sent {
                 symbol: symbol.into(),
                 side: side.into(),
+                margin,
                 before,
                 proven: None,
             }),
@@ -343,6 +355,16 @@ impl Adapter {
                 closes.failures.push((symbol.into(), skipped));
                 continue;
             }
+            // Before the send: the other position is listed once this one is gone.
+            let other = self.other_position(position);
+            let named = |mode| position["marginType"] == margin_text(mode);
+            let margin = [MarginType::Cross, MarginType::Isolated]
+                .into_iter()
+                .find(|mode| other.is_some() && named(*mode));
+            // In one-way mode it can be on the other side, which a sweep closes next.
+            closes.others.retain(|p| {
+                p.symbol != symbol || side_text(p.side) != side || !named(p.margin_type)
+            });
             let leg = protection::prepare_close(position, scope["size"].as_str(), &self.snapshot())
                 .map_err(|message| json!({"message":message,"outcome":"notSent"}));
             let placement = match leg {
@@ -358,7 +380,8 @@ impl Adapter {
                     closes.ids.extend(ids);
                     if full {
                         let before = position["contracts"].as_f64().unwrap_or(0.).abs();
-                        closes.accepted_full(symbol, side, before);
+                        closes.accepted_full(symbol, side, margin, before);
+                        closes.others.extend(other);
                     }
                 }
                 Err(error) => closes.failures.push((symbol.into(), error)),
@@ -381,6 +404,7 @@ impl Adapter {
             placed,
             mut ids,
             cuts: mut said,
+            others,
             failures,
             ..
         } = closes;
@@ -402,6 +426,7 @@ impl Adapter {
                 (false, true) => format!("Closed {placed} listed position(s)"),
             });
         }
+        said.extend(others.iter().map(|other| self.still_open_text(other)));
         if !none.is_empty() {
             said.push(none);
         }
@@ -573,6 +598,9 @@ impl Adapter {
                 .as_ref()
                 .filter(|read| !read.skipped.contains(&close.symbol))
                 .map(|read| {
+                    if self.lists_other(close) {
+                        return 0.;
+                    }
                     close.size_in(
                         read.open
                             .iter()
@@ -583,7 +611,43 @@ impl Adapter {
         read
     }
 
+    /// The second position behind this row, which has its ID.
+    fn other_position(&self, position: &Value) -> Option<SecondPosition> {
+        let store = self.cx.port.store();
+        let mut second = store.second_positions.iter();
+        second.find(|p| position["id"] == *p.id).cloned()
+    }
+
+    fn still_open_text(&self, other: &SecondPosition) -> String {
+        let store = self.cx.port.store();
+        let market = store.markets.get(&other.symbol);
+        format!(
+            "Your other {} {} position ({}, {}) is still open.",
+            other.symbol,
+            side_text(other.side),
+            margin_text(other.margin_type),
+            amount(other.contracts, market.map_or(0., |m| m.precision.amount))
+        )
+    }
+
+    /// The closed position is gone and the second one on its market and side has taken its place.
+    fn lists_other(&self, close: &Sent) -> bool {
+        let store = self.cx.port.store();
+        let mut rows = store
+            .positions
+            .iter()
+            .filter(|p| p.symbol == close.symbol && side_text(p.side) == close.side)
+            .peekable();
+        rows.peek().is_some()
+            && rows.all(|p| {
+                close.margin.is_some() && p.margin_type.is_some() && p.margin_type != close.margin
+            })
+    }
+
     fn stored(&self, close: &Sent) -> f64 {
+        if self.lists_other(close) {
+            return 0.;
+        }
         let store = self.cx.port.store();
         close.size_in(
             store

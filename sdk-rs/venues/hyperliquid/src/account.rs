@@ -320,6 +320,8 @@ struct PendingSpotCollateral {
     available: Option<f64>,
     ws: bool,
 }
+const UNKNOWN_ACCOUNT: &str =
+    "Hyperliquid account identity could not be resolved; re-add this account";
 
 /// Account lookups at start: tries before the failure is shown, and the wait before each retry.
 const LOOKUP_TRIES: u32 = 4;
@@ -575,6 +577,12 @@ impl Hyperliquid {
                 _ => {}
             }
         }
+    }
+    /// An account that signs, or has a key, and whose owner is not known yet.
+    pub(crate) fn unresolved(&self) -> bool {
+        !self.options.public_data_only
+            && self.user().is_none()
+            && (self.options.key.is_some() || self.options.signs())
     }
     pub(crate) fn user(&self) -> Option<&str> {
         self.options
@@ -1130,8 +1138,7 @@ impl Hyperliquid {
         // Partial discovery may start real account reads, not an empty snapshot.
         // A keyed account's own reads load it: empty here would read as no open orders.
         // A key whose account is still being looked up has rows we have not read: not empty ones.
-        let resolving =
-            self.user().is_none() && self.options.key.is_some() && !self.options.public_data_only;
+        let resolving = self.unresolved();
         if self.options.public_data_only || (self.user().is_none() && !resolving) {
             cx.store.set_orders(Vec::new());
         }
@@ -1160,21 +1167,14 @@ impl Hyperliquid {
         if self.spot {
             self.account.mode_resolved = true;
             self.account.builder_approved = Some(false);
-            if !self.options.public_data_only && self.user().is_some() {
-                self.refresh_spot(cx, true);
-                self.refresh_orders_scope(cx, "");
-                self.check_owner(cx);
-                self.account.sync_timer = Some(cx.set_poll_timer_with_bounds(
-                    10_000.0,
-                    safe_cex_engine::PollTimerBounds {
-                        minimum_interval_ms: 10_000.0,
-                        ..Default::default()
-                    },
-                ));
+            if resolving {
+                self.send_role(cx);
+            } else if !self.options.public_data_only && self.user().is_some() {
+                self.start_spot_account(cx);
             }
             return;
         }
-        if self.options.public_data_only || (self.user().is_none() && self.options.key.is_none()) {
+        if self.options.public_data_only || (self.user().is_none() && !resolving) {
             // Public or unresolved discovery keeps the metadata fee defaults.
             // A real trading account must be known before querying its fee tier.
             return;
@@ -1185,11 +1185,24 @@ impl Hyperliquid {
         }
         self.private_bootstrap(cx);
     }
+    fn start_spot_account(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.refresh_spot(cx, true);
+        self.refresh_orders_scope(cx, "");
+        self.check_owner(cx);
+        self.account.sync_timer = Some(cx.set_poll_timer_with_bounds(
+            10_000.0,
+            safe_cex_engine::PollTimerBounds {
+                minimum_interval_ms: 10_000.0,
+                ..Default::default()
+            },
+        ));
+    }
     fn send_role(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.role_pending {
             return;
         }
         let Some(key) = self.options.key.as_deref() else {
+            cx.notice(Level::Error, code::CONFIG_INVALID, UNKNOWN_ACCOUNT);
             return;
         };
         #[derive(Serialize)]
@@ -2039,14 +2052,14 @@ impl Hyperliquid {
                 }
                 self.apply_role(raw);
                 self.report_setup_problem(cx);
-                if self.user().is_some() {
-                    self.private_bootstrap(cx);
+                if self.user().is_none() {
+                    cx.notice(Level::Error, code::CONFIG_INVALID, UNKNOWN_ACCOUNT);
+                } else if self.spot {
+                    cx.store.set_no_positions();
+                    self.start_spot_account(cx);
+                    self.schedule_socket_refresh(cx, true);
                 } else {
-                    cx.notice(
-                        Level::Error,
-                        code::CONFIG_INVALID,
-                        "Hyperliquid account identity could not be resolved; re-add this account",
-                    );
+                    self.private_bootstrap(cx);
                 }
             }
             Request::Mode => {
