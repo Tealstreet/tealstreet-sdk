@@ -18,6 +18,12 @@ use serde_json::Map;
 const SLICE_CHASER_MAX_ATTEMPTS: u32 = 1000;
 /// How often a timed-out slice looks whether its chase has settled.
 const SLICE_SETTLE_POLL_MS: f64 = 250.0;
+/// How often a due slice asks whether the account's live updates are back.
+#[cfg(not(target_arch = "wasm32"))]
+const UPDATES_POLL_MS: f64 = 1_000.0;
+/// How long they may be missing before the trader is told (TEAL-1517).
+#[cfg(not(target_arch = "wasm32"))]
+const UPDATES_MISSING_MS: f64 = 30_000.0;
 
 /// A slice's size on the market's step.
 enum SliceSize {
@@ -60,6 +66,9 @@ pub struct TwapInstance {
     pub state: TwapState,
     tracked_chaser_ids: Vec<String>,
     slice_due_at: Option<f64>,
+    /// Since when a due slice waits for the account's live updates, and whether the trader was told.
+    #[cfg(not(target_arch = "wasm32"))]
+    waits_for_updates: Option<(f64, bool)>,
     chaser_watch_at: Option<f64>,
     slice_timeouts: Vec<SliceTimeout>,
     pending: Vec<PendingSlice>,
@@ -127,6 +136,8 @@ impl TwapInstance {
             state,
             tracked_chaser_ids: Vec::new(),
             slice_due_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            waits_for_updates: None,
             chaser_watch_at: None,
             slice_timeouts: Vec::new(),
             pending: Vec::new(),
@@ -1153,6 +1164,19 @@ impl TwapInstance {
                 .min_by(|(_, a), (_, b)| a.due_at.total_cmp(&b.due_at))
                 .map(|(index, timeout)| (index, timeout.due_at));
             let slice_due = self.slice_due_at.filter(|due_at| *due_at <= now);
+            #[cfg(not(target_arch = "wasm32"))]
+            if (timeout.is_some() || slice_due.is_some())
+                && self.waits_for_updates(now, view, effects)
+            {
+                let later = now + UPDATES_POLL_MS;
+                if slice_due.is_some() {
+                    self.slice_due_at = Some(later);
+                }
+                for timeout in &mut self.slice_timeouts {
+                    timeout.due_at = timeout.due_at.max(later);
+                }
+                return;
+            }
             match (timeout, slice_due) {
                 (Some((index, due_at)), slice) if slice.is_none_or(|slice| due_at <= slice) => {
                     let timeout = self.slice_timeouts.remove(index);
@@ -1165,6 +1189,36 @@ impl TwapInstance {
                 _ => return,
             }
         }
+    }
+
+    /// Nobody would hear of a fill while the account's live updates are missing, so a TWAP that
+    /// opens sends nothing until they are back.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn waits_for_updates(
+        &mut self,
+        now: f64,
+        view: &dyn TwapMarketView,
+        effects: &mut Vec<TwapEffect>,
+    ) -> bool {
+        let symbol = self.options.symbol();
+        if self.options.reduce_only || !view.opens_without_updates(symbol, self.options.side) {
+            if let Some((_, true)) = self.waits_for_updates.take() {
+                effects.push(TwapEffect::Warn {
+                    message: format!("TWAP on {symbol} goes on: live updates are back."),
+                });
+            }
+            return false;
+        }
+        let (since, told) = self.waits_for_updates.get_or_insert((now, false));
+        if now - *since >= UPDATES_MISSING_MS && !std::mem::replace(told, true) {
+            effects.push(TwapEffect::Warn {
+                message: format!(
+                    "TWAP on {symbol} is paused: no live updates from the exchange for {} seconds. It goes on by itself once they are back.",
+                    UPDATES_MISSING_MS / 1000.0
+                ),
+            });
+        }
+        true
     }
 
     pub fn pause(&mut self) {

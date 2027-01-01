@@ -36,8 +36,13 @@ fn ready_with_policy(private: bool, policy: PublicFeedPolicy) -> (Engine<Hyperli
     for a in e.drain_plain().collect::<Vec<_>>() {
         match a {
             Action::WsConnect {
-                socket: s, channel, ..
+                socket: s,
+                channel,
+                url,
+                ..
             } => {
+                // The hosts send it through a port that leads to the perps' host, which serves this name too.
+                assert_eq!(url, "wss://api.hyperliquid.xyz/ws");
                 assert_eq!(
                     channel,
                     Some(if private {
