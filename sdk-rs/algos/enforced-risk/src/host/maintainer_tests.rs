@@ -4751,6 +4751,75 @@ fn blofin_resizes_its_sized_stop_beside_the_traders_whole_stop() {
     assert!(world.placed().is_empty() && world.cancelled().is_empty());
 }
 
+// TS: "a stop that rests with a fixed size on %s" (TEAL-1535): a unified Bitget account gets auto stop
+// loss's stop with the size held when it was sent
+const BITGET: [&str; 2] = ["bitget", "bitgetusdc"];
+
+#[test]
+fn bitget_grows_a_sized_stop_where_it_rests() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.002, vec![sized("101", 0.001, 58_000.0)]);
+        world.pass();
+        assert_eq!(world.amends(), vec![("101".into(), None, Some(0.002))]);
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn bitget_leaves_stops_that_cover_the_position_together() {
+    for venue in BITGET {
+        let own = vec![sized("101", 0.001, 58_000.0), sized("102", 0.002, 58_000.0)];
+        let mut world = world_on(venue, 0.003, own);
+        settle(&mut world);
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+    }
+}
+
+#[test]
+fn bitget_shrinks_a_sized_stop_once_the_position_stays_smaller() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.001, vec![sized("101", 0.002, 58_000.0)]);
+        world.pass();
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+        settle(&mut world);
+        assert_eq!(world.amends(), vec![("101".into(), None, Some(0.001))]);
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn bitget_moves_a_stop_with_its_new_size_after_the_position_shrank() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.001, vec![sized("101", 0.002, 57_000.0)]);
+        world.pass();
+        assert_eq!(
+            world.amends(),
+            vec![("101".into(), Some(58_000.0), Some(0.001))]
+        );
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn bitget_leaves_a_whole_stop_to_follow_by_itself() {
+    for venue in BITGET {
+        let mut world = world_on(venue, 0.005, vec![full("101", 58_000.0)]);
+        settle(&mut world);
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+    }
+}
+
+#[test]
+fn bitget_never_touches_the_traders_sized_stop_or_counts_it() {
+    for venue in BITGET {
+        let theirs = untagged(sized("theirs", 0.002, 58_500.0));
+        let mut world = world_on(venue, 0.002, vec![theirs, sized("101", 0.001, 58_000.0)]);
+        world.pass();
+        assert_eq!(world.amends(), vec![("101".into(), None, Some(0.002))]);
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    }
+}
+
 // TS: "counts the parts together and leaves them alone" (TEAL-961)
 #[test]
 fn woo_counts_the_parts_of_a_split_stop_as_one() {

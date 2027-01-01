@@ -450,6 +450,15 @@ pub fn splits_sized_stops(exchange_name: &str) -> bool {
     exchange_name == "woo"
 }
 
+/// TS: resizesRestingStops. A stop of auto stop loss's own can rest there with a fixed size although the
+/// venue has whole-position ones, and may be resized where it rests: Bitget, whose unified accounts get
+/// one with the size held when it is sent (TEAL-1535). Its row says which kind rests, never the account
+/// type. Proven 2027-01-01: a new size keeps the stop's id, and one larger than the position cannot be
+/// moved (25157).
+pub fn resizes_resting_stops(exchange_name: &str) -> bool {
+    matches!(exchange_name, "bitget" | "bitgetusdc" | "bitgetinverse")
+}
+
 /// TS: replacesSizedStop. A whole stop takes the place of a sized one of ours there: it is placed
 /// first, then consolidation cancels the sized one (TEAL-939).
 pub fn replaces_sized_stop(exchange_name: &str) -> bool {

@@ -20,8 +20,9 @@ use super::saved_max_loss::SavedMaxLoss;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, gathers_own_stops,
     holds_one_whole_stop, is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on,
-    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, splits_sized_stops,
-    stop_guards_side, stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
+    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, resizes_resting_stops,
+    splits_sized_stops, stop_guards_side, stop_row_id, stop_trigger_of,
+    whole_stop_replaces_take_profit,
 };
 use super::telemetry::{
     AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
@@ -3759,6 +3760,14 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
     }
 }
 
+/// TS: restsSized. The side's stop has a size of its own where a whole one was expected, so it follows
+/// no position (TEAL-1535).
+fn rests_sized(plan: &SidePlan, exchange_name: &str) -> bool {
+    plan.whole
+        .as_ref()
+        .is_some_and(|whole| !is_full_stop(whole) && resizes_resting_stops(exchange_name))
+}
+
 /// TS: placementAmountOf. The amend amount that leaves `native_size` working: on every venue the
 /// order's new native total, fills included, never a share of its base `remaining` (TEAL-866).
 /// `None` where the fills are unknown.
@@ -6482,10 +6491,15 @@ impl SidePass {
         } else {
             Stage::AwaitAmend(after)
         };
+        let amount = if of_entry {
+            None
+        } else {
+            self.sized_down(&ctx.view, &plan, &stop)
+        };
         Ok(Some(Action::Amend {
             order: stop,
             price: Some(price),
-            amount: None,
+            amount,
         }))
     }
 
@@ -6704,6 +6718,18 @@ impl SidePass {
             }
             _ => ctx.view.remaining_of(stop),
         }
+    }
+
+    /// TS: sizedDown. A stop the position shrank under is not moved there at its old size, so its move
+    /// brings the new one (TEAL-1535). Never for a resting entry's stop, whose size is that entry's.
+    fn sized_down(&self, view: &StoreView<'_>, plan: &SidePlan, stop: &Order) -> Option<f64> {
+        if !rests_sized(plan, view.exchange_name) || plan.open != Some(true) || is_full_stop(stop) {
+            return None;
+        }
+        let size = self.position_size(view, &plan.market)?;
+        (view.remaining_of(stop) > size * (1.0 + 1e-9))
+            .then(|| placement_amount_of(view, stop, size))
+            .flatten()
     }
 
     /// TS: positionSizeOf. The side's native size, where it is read and not 0.
@@ -7351,6 +7377,7 @@ impl SidePass {
             && ctx.maintainer.blofin_slot_refuted_for(&self.m, ctx.now) > 0.0;
         beside_take_profit
             || slot_refused
+            || rests_sized(plan, view.exchange_name)
             || (view.exchange_name == "blofin"
                 && own_sized == Some(true)
                 && ctx
@@ -7375,7 +7402,8 @@ impl SidePass {
         sized: f64,
     ) -> Option<PartGroup> {
         let venue = ctx.view.exchange_name;
-        let one_stop = splits_sized_stops(venue) || cannot_amend_stops(venue);
+        let one_stop =
+            splits_sized_stops(venue) || cannot_amend_stops(venue) || rests_sized(plan, venue);
         (sized > 0.0 && !is_full_stop(kept) && one_stop).then(|| self.own_parts(ctx, plan))
     }
 
