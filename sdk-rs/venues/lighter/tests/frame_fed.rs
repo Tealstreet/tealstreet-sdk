@@ -86,6 +86,14 @@ fn source_frame_with(leverage: Option<f64>) -> Vec<u8> {
 
 /// The same snapshot with `more` orders resting beside order 42.
 fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
+    source_frame_holding(leverage, more, Vec::new())
+}
+
+fn source_frame_holding(
+    leverage: Option<f64>,
+    more: Vec<Order>,
+    held: Vec<safe_cex_engine::model::Position>,
+) -> Vec<u8> {
     let mut source = safe_cex_engine::Store::default();
     if let Some(leverage) = leverage {
         source.update_setting("ETH", |s| {
@@ -96,6 +104,7 @@ fn source_frame_of(leverage: Option<f64>, more: Vec<Order>) -> Vec<u8> {
     let mut orders = vec![resting()];
     orders.extend(more);
     source.set_orders(orders);
+    source.set_positions(held);
     snapshot_frame(&source)
 }
 
@@ -1086,50 +1095,319 @@ fn a_refused_entry_refuses_stops_whose_rows_lag() {
     }
 }
 
-/// Cancel all during the confirmation is held, not refused. The order that already rested is
-/// cancelled as soon as Lighter's queue is free, whether or not the group was proven; the engine
-/// then sends the cancel-all, or ends it as not confirmed.
-#[test]
-fn cancel_all_beside_a_group_cancels_the_resting_order_once_the_group_ends() {
-    for proven in [true, false] {
-        let (mut e, mut timers) = fed();
-        let sent = send_grouped(&mut e, &mut timers, vec![grouped(90)]);
-        let ids = legs(&sent);
-        nuke(&mut e, 9);
-        let held = run(&mut e, &mut timers, NOW);
-        assert!(
-            terminal(&held, 9).is_none() && http(&held).is_empty(),
-            "{held:?}"
-        );
-        let rows: Vec<_> = ids[..if proven { 3 } else { 1 }]
-            .iter()
-            .map(|id| (id.clone(), if *id == ids[0] { "open" } else { "pending" }))
-            .collect();
-        let (mut out, now) = settle(&mut e, &mut timers, &sent, &rows, TX_QUEUED);
-        out.extend(run(&mut e, &mut timers, now + 200.0));
-        let group = terminal(&out, 5);
-        assert_eq!(
-            matches!(group, Some(Notice::CommandDone { .. })),
-            proven,
-            "{out:?}"
-        );
-        assert!(terminal(&out, 9).is_none(), "{proven}: {out:?}");
-        let mut cancels = http(&out);
-        assert_eq!(cancels.len(), 1, "{proven}: {out:?}");
-        if !proven {
-            // An unproven write leaves the nonce unknown.
-            assert!(cancels[0].url.contains("/api/v1/nextNonce?"), "{out:?}");
-            let now = now + 200.0;
-            reply_at(&mut e, now, &cancels[0], 200, r#"{"code":200,"nonce":11}"#);
-            cancels = http(&run(&mut e, &mut timers, now));
-            assert_eq!(cancels.len(), 1, "{cancels:?}");
+/// Lighter as the page sees it. Every transaction is accepted at once.
+struct Desk {
+    e: Engine<Lighter>,
+    timers: Timers,
+    now: f64,
+    /// What `nextNonce` says. It lags: a test moves it on once Lighter has confirmed something.
+    counts: u64,
+    /// Lighter lists a placed group as resting, and a cancelled order as cancelled.
+    lists_placed: bool,
+    lists_cancelled: bool,
+    /// Each transaction: type, nonce, and the order a cancel names.
+    sent: Vec<(u64, u64, Option<u64>)>,
+    ended: Vec<Notice>,
+}
+impl Desk {
+    /// Orders 42, 43 and 44 rest on ETH and 45 on BTC.
+    fn new() -> Self {
+        let (mut e, mut timers) = page_engine();
+        let more = [("43", "ETH"), ("44", "ETH"), ("45", "BTC")].map(|(id, symbol)| Order {
+            id: id.into(),
+            symbol: symbol.into(),
+            ..resting()
+        });
+        let held = safe_cex_engine::model::Position {
+            id: "ETH:long".into(),
+            symbol: "ETH".into(),
+            side: safe_cex_engine::model::PositionSide::Long,
+            entry_price: 90.,
+            notional: 90.,
+            leverage: 10.,
+            margin_type: None,
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: 1.,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        };
+        let frame = source_frame_holding(None, more.into(), vec![held]);
+        e.apply_frame(NOW, &frame, true).unwrap();
+        run(&mut e, &mut timers, NOW);
+        Self {
+            e,
+            timers,
+            now: NOW,
+            counts: 10,
+            lists_placed: false,
+            lists_cancelled: true,
+            sent: Vec::new(),
+            ended: Vec::new(),
         }
-        let body = cancels[0].body.as_deref().unwrap();
-        assert!(
-            body.contains("tx_type=15") && body.contains("%22Index%22%3A42%2C"),
-            "{proven}: {body}"
-        );
     }
+    fn until(&mut self, until: f64) {
+        while self.now <= until {
+            let actions = run(&mut self.e, &mut self.timers, self.now);
+            if actions.is_empty() {
+                self.now += 50.0;
+            }
+            for action in actions {
+                match action {
+                    Action::Http(r) => self.answer(&r),
+                    Action::Notice(
+                        end @ (Notice::CommandDone { .. } | Notice::CommandFailed { .. }),
+                    ) => self.ended.push(end),
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn later(&mut self, ms: f64) {
+        self.until(self.now + ms);
+    }
+    fn answer(&mut self, r: &HttpRequest) {
+        let cancelled = |id: u64| self.sent.iter().any(|(.., named)| *named == Some(id));
+        let row = |id: u64, index: u64, status: &str| {
+            serde_json::json!({"order_index": index, "client_order_index": id, "status": status,
+                "filled_base_amount": "0", "initial_base_amount": "2"})
+        };
+        let body = if r.url.contains("/nextNonce?") {
+            serde_json::json!({"code":200,"nonce":self.counts})
+        } else if r.url.contains("/sendTx") {
+            let tx = tx_info(r);
+            let kind = if tx["Orders"].is_array() { 28 } else { 15 };
+            let nonce = tx["Nonce"].as_u64().unwrap();
+            self.sent.push((kind, nonce, tx["Index"].as_u64()));
+            serde_json::json!({"code":200,"tx_hash":"transaction-hash"})
+        } else if r.url.contains("/accountInactiveOrders?") {
+            let named = self.sent.iter().filter_map(|(.., named)| *named);
+            let rows: Vec<_> = named.map(|id| row(0, id, "canceled")).collect();
+            let rows = if self.lists_cancelled { rows } else { vec![] };
+            serde_json::json!({"code":200,"orders":rows})
+        } else if r.url.contains("/accountOrders?") {
+            let asked = proof_ids(r).into_iter().map(|id| id.parse().unwrap());
+            let rows: Vec<_> = asked
+                .filter_map(|id: u64| {
+                    let status = match cancelled(id) {
+                        true if self.lists_cancelled => "canceled",
+                        _ if self.lists_placed => "open",
+                        _ => return None,
+                    };
+                    Some(row(id, 1, status))
+                })
+                .collect();
+            serde_json::json!({"code":200,"orders":rows})
+        } else if r.url.contains("/tx?by=hash") {
+            serde_json::json!({"code":200,"status":1})
+        } else {
+            return;
+        };
+        reply_at(&mut self.e, self.now, r, 200, &body.to_string());
+    }
+    fn command(&mut self, command: Command) {
+        self.e.handle(self.now, Event::Command(command));
+    }
+    fn place(&mut self, orders: Vec<PlaceOrderOpts>) {
+        self.command(Command::PlaceOrders { command: 5, orders });
+        self.later(0.0);
+        assert_eq!(self.sent, [(28, 10, None)]);
+    }
+    fn cancel_all(&mut self, command: u32) {
+        let symbol = "ETH".into();
+        self.command(Command::CancelSymbolOrders { command, symbol });
+    }
+    fn end(&self, id: u32) -> Option<Result<(), &safe_cex_engine::VenueError>> {
+        self.ended.iter().find_map(|end| match end {
+            Notice::CommandDone { command, .. } if *command == id => Some(Ok(())),
+            Notice::CommandFailed { command, error } if *command == id => Some(Err(error)),
+            _ => None,
+        })
+    }
+    fn cancels(&self) -> Vec<u64> {
+        self.sent.iter().filter_map(|(.., named)| *named).collect()
+    }
+    /// No nonce is used twice, none is left out, and a later transaction has a later one.
+    fn nonces_follow(&self) {
+        let nonces: Vec<u64> = self.sent.iter().map(|(_, nonce, _)| *nonce).collect();
+        let expected: Vec<u64> = (10..10 + nonces.len() as u64).collect();
+        assert_eq!(nonces, expected, "{:?}", self.sent);
+    }
+}
+
+/// TEAL-1284: the resting orders are cancelled while the group is still being confirmed. Lighter's
+/// count need not have the group's transaction yet: the cancels still get later nonces. The group's
+/// answer arrives while the cancels wait for theirs.
+#[test]
+fn a_cancel_all_goes_ahead_of_a_group_confirmed_meanwhile() {
+    let mut desk = Desk::new();
+    desk.lists_cancelled = false;
+    desk.place(vec![grouped(90)]);
+    desk.cancel_all(9);
+    desk.later(600.0);
+    assert_eq!(desk.cancels(), [42, 43, 44], "{:?}", desk.sent);
+    assert!(desk.end(5).is_none() && desk.end(9).is_none());
+    desk.nonces_follow();
+    desk.lists_placed = true;
+    desk.counts = 14;
+    desk.later(2_000.0);
+    assert!(matches!(desk.end(5), Some(Ok(()))), "{:?}", desk.ended);
+    assert!(desk.end(9).is_none(), "{:?}", desk.ended);
+    desk.lists_cancelled = true;
+    desk.later(8_000.0);
+    assert!(desk.cancels().len() > 3, "the group too: {:?}", desk.sent);
+    assert!(matches!(desk.end(9), Some(Ok(()))), "{:?}", desk.ended);
+    desk.nonces_follow();
+}
+
+/// The group's answer never comes: it ends Unknown at its bound, and so does the cancel-all, which
+/// then still tries to cancel it. No nonce is used twice or left out on the way.
+#[test]
+fn a_cancel_all_goes_ahead_of_a_group_that_is_never_confirmed() {
+    let mut desk = Desk::new();
+    desk.place(vec![grouped(90)]);
+    desk.cancel_all(9);
+    desk.later(1_500.0);
+    assert_eq!(desk.cancels(), [42, 43, 44], "{:?}", desk.sent);
+    assert!(desk.end(5).is_none(), "{:?}", desk.ended);
+    desk.counts = 14;
+    desk.until(NOW + 10_500.0);
+    let unknown = |desk: &Desk, command| {
+        let end = desk.end(command);
+        let end = end.unwrap_or_else(|| panic!("{command} goes on: {:?}", desk.sent));
+        let error = end.expect_err("nothing confirms it");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    };
+    unknown(&desk, 5);
+    desk.later(15_000.0);
+    unknown(&desk, 9);
+    desk.counts = 10 + desk.sent.len() as u64;
+    desk.command(Command::CancelOrders {
+        command: 11,
+        ids: vec!["45".into()],
+    });
+    desk.later(1_000.0);
+    assert!(matches!(desk.end(11), Some(Ok(()))), "{:?}", desk.ended);
+    desk.nonces_follow();
+}
+
+/// Lighter accepted a later transaction, so the lost group did use its nonce: the next cancel goes on
+/// from there and asks for none.
+#[test]
+fn a_lost_group_does_not_reset_the_nonce_after_a_later_cancel() {
+    let mut desk = Desk::new();
+    desk.place(vec![grouped(90)]);
+    desk.command(Command::CancelOrders {
+        command: 9,
+        ids: vec!["42".into()],
+    });
+    desk.counts = 900;
+    desk.until(NOW + 10_500.0);
+    assert!(matches!(desk.end(5), Some(Err(_))), "{:?}", desk.ended);
+    assert!(matches!(desk.end(9), Some(Ok(()))), "{:?}", desk.ended);
+    desk.command(Command::CancelOrders {
+        command: 11,
+        ids: vec!["45".into()],
+    });
+    desk.later(1_000.0);
+    let cancels = [(15, 11, Some(42)), (15, 12, Some(45))];
+    assert_eq!(desk.sent[1..], cancels);
+}
+
+/// While an entry is being confirmed, a cancel overtakes an opening order queued before it, but never
+/// a close or a stop: that one goes as soon as the entry is confirmed, and the cancel after it.
+#[test]
+fn a_cancel_overtakes_an_opening_order_but_never_a_close_or_stop() {
+    let order = |kind: &str, side: &str, price: f64, reduces: bool| -> PlaceOrderOpts {
+        serde_json::from_value(serde_json::json!({"symbol":"ETH","type":kind,"side":side,
+            "amount":0.2,"price":price,"reduceOnly":reduces}))
+        .unwrap()
+    };
+    for (queued, overtaken) in [
+        (order("limit", "sell", 110., true), false),
+        (order("stop_market", "sell", 80., true), false),
+        (order("limit", "buy", 89., false), true),
+    ] {
+        let kind = queued.kind;
+        let mut desk = Desk::new();
+        desk.place(vec![grouped(90)]);
+        desk.command(Command::PlaceOrders {
+            command: 6,
+            orders: vec![queued],
+        });
+        desk.command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["42".into()],
+        });
+        desk.later(600.0);
+        let waiting: &[u64] = if overtaken { &[42] } else { &[] };
+        assert_eq!(desk.cancels(), waiting, "{kind:?}: {:?}", desk.sent);
+        desk.lists_placed = true;
+        desk.counts = 11 + waiting.len() as u64;
+        desk.later(8_000.0);
+        let cancel = desk.sent.iter().position(|(.., named)| *named == Some(42));
+        let own = (desk.sent.iter().skip(1)).position(|(.., named)| named.is_none());
+        let (cancel, own) = (cancel.expect("the cancel"), own.expect("its order") + 1);
+        assert_eq!(cancel < own, overtaken, "{kind:?}: {:?}", desk.sent);
+        for command in [5, 6, 9] {
+            let end = desk.end(command);
+            assert!(matches!(end, Some(Ok(()))), "{kind:?} {command}: {end:?}");
+        }
+        desk.nonces_follow();
+    }
+}
+
+/// A cancel-all ends the rest of a ladder and then cancels what was sent of it.
+#[test]
+fn a_cancel_all_ends_the_rest_of_a_ladder() {
+    let mut desk = Desk::new();
+    desk.place(vec![grouped(90), grouped(89), grouped(88)]);
+    desk.cancel_all(9);
+    desk.later(600.0);
+    assert_eq!(desk.cancels(), [42, 43, 44], "{:?}", desk.sent);
+    desk.lists_placed = true;
+    desk.counts = 14;
+    desk.later(8_000.0);
+    let end = desk.end(5).expect("ended").unwrap_err();
+    assert_eq!(
+        end.message,
+        "Placed 1 of 3 orders. 2 weren’t sent because you cancelled the orders."
+    );
+    let groups = desk.sent.iter().filter(|(kind, ..)| *kind == 28).count();
+    assert_eq!(groups, 1, "{:?}", desk.sent);
+    assert!(desk.cancels().len() > 3, "its first too: {:?}", desk.sent);
+    assert!(desk.end(9).is_some(), "{:?}", desk.ended);
+    desk.nonces_follow();
+}
+
+/// A cancel of another order goes between two orders of a ladder, which then goes on.
+#[test]
+fn a_cancel_by_id_goes_ahead_of_a_ladder_that_goes_on() {
+    let mut desk = Desk::new();
+    desk.lists_cancelled = false;
+    desk.place(vec![grouped(90), grouped(89)]);
+    desk.command(Command::CancelOrders {
+        command: 9,
+        ids: vec!["42".into()],
+    });
+    desk.later(300.0);
+    assert_eq!(desk.sent, [(28, 10, None), (15, 11, Some(42))]);
+    desk.lists_placed = true;
+    desk.later(3_000.0);
+    assert_eq!(
+        desk.sent[2..],
+        [(28, 12, None)],
+        "beside the cancel's proof"
+    );
+    desk.lists_cancelled = true;
+    desk.later(5_000.0);
+    for command in [5, 9] {
+        let end = desk.end(command);
+        assert!(matches!(end, Some(Ok(()))), "{command}: {:?}", desk.ended);
+    }
+    desk.nonces_follow();
 }
 
 #[test]

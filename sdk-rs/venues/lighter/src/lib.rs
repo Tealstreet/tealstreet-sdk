@@ -1254,6 +1254,10 @@ impl Venue for Lighter {
     fn symbol_cancel_needs_list(&self) -> bool {
         true
     }
+    /// A cancel of everything ends a placement whose next orders wait for the last one's proof.
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::UNSPACED)
+    }
     /// Its list leaves out an order Lighter's rows showed cancelled.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true

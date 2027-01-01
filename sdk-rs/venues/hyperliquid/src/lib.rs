@@ -184,6 +184,8 @@ struct Connection {
     private_bootstrap: socket_codec::PrivateBootstrap,
     // Transport liveness and epoch retirement cannot forgive a missing private bootstrap.
     private_bootstrap_misses: u8,
+    /// Why this account's streams deliver nothing, until they do.
+    account_outage: Option<socket_codec::AccountOutage>,
     /// Subscribe (true) and unsubscribe frames encoded for the current socket and not
     /// yet answered, oldest first, and whether the engine's ledger shows each was sent.
     /// The venue answers every sent frame, in order, with an ack or an error.
@@ -1933,7 +1935,9 @@ impl Venue for Hyperliquid {
         {
             return;
         }
-        if !self.observe_private_snapshot(cx, text) || self.subscription_reply(cx, text) {
+        let handled = !self.observe_private_snapshot(cx, text) || self.subscription_reply(cx, text);
+        self.account_stream_accepted(cx);
+        if handled {
             return;
         }
         if cx.public_feed_policy() == PublicFeedPolicy::Direct {

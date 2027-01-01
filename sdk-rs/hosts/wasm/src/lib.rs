@@ -3163,9 +3163,15 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
-                attached_stop_starts_when_whole: any(&["bitunix", "blofin", "hyperliquid"], venue),
+                attached_stop_starts_when_whole: any(
+                    &["apexomni", "bitunix", "blofin", "hyperliquid"],
+                    venue,
+                ),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
+                // TEAL-1409: docs or a live check, cited at each. OKX says so once it has read the
+                // account's level, AsterDEX on a V3 connection.
+                closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3299,6 +3305,8 @@ mod tests {
             "paradex",
             "woo",
         ];
+        /// Plain reduce-only orders only (TEAL-1409).
+        const CLOSING: [&str; 3] = ["backpack", "binancepm", "kucoin"];
         let venues = [
             "coinbase",
             "coinbasespot",
@@ -3385,6 +3393,11 @@ mod tests {
                 ENFORCING.contains(&venue),
                 "{venue}"
             );
+            assert_eq!(
+                capabilities.closing_orders_only_close,
+                CLOSING.contains(&venue),
+                "{venue}"
+            );
             for (kind, wire) in kinds {
                 for symbol in ["PERP", "SPOT", "UNLISTED"] {
                     for reduce_only in [None, Some(false), Some(true)] {
@@ -3396,7 +3409,12 @@ mod tests {
                         assert_eq!(order.kind, kind);
                         assert_eq!(
                             capabilities.reduce_only_enforced(&store, &order),
-                            capabilities.enforces_reduce_only
+                            (capabilities.enforces_reduce_only
+                                || capabilities.closing_orders_only_close
+                                    && !matches!(
+                                        kind,
+                                        OrderType::Conditional | OrderType::TrailingStopLoss
+                                    ))
                                 && symbol == "PERP"
                                 && reduce_only == Some(true),
                             "{venue} {kind:?} {symbol} {reduce_only:?}"

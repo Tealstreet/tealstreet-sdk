@@ -1742,6 +1742,9 @@ impl Venue for BinanceFutures {
             order_read_covers: self.refreshes_orders(),
             nuke_account_cancel: true,
             reduce_only_market: !matches!(self.options.variant, Variant::Spot | Variant::Options),
+            // Proven live in both position modes on Portfolio Margin only. `new` settles the variant from
+            // the connection's options, so an account not connected as one keeps the hold.
+            closing_orders_only_close: self.options.variant == Variant::PortfolioMargin,
             ..capabilities
         }
     }

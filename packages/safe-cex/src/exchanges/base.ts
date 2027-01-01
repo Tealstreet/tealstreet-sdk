@@ -334,6 +334,15 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
   capabilities?.enforcesReduceOnly === true;
 
 /**
+ * Whether a plain market, limit, stop-loss or take-profit order marked reduce-only can only close a
+ * position here, in every position mode (TEAL-1409). True wherever `enforcesReduceOnly` is; trailing stops
+ * and stops attached to an entry need that one. OKX says so only once it knows the account's mode, so a
+ * record read before that reads false. Unknown and older engines read false.
+ */
+export const closingOrdersOnlyClose = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.closingOrdersOnlyClose === true || enforcesReduceOnly(capabilities);
+
+/**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
  * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
  * Send it without one and place the stop after the fill. Unknown and older engines read false.

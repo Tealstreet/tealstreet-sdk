@@ -1258,6 +1258,9 @@ impl Venue for Okx {
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
             nuke_account_cancel: true,
+            // Hedge-mode closes name their side, one-way ones carry `reduceOnly`, which OKX promises for
+            // futures and multi-currency accounts only (API v5, Place order): unread and portfolio are out.
+            closing_orders_only_close: matches!(self.account.account_level, 2 | 3),
             ..safe_cex_engine::Capabilities::BASE
         }
     }

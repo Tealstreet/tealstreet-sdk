@@ -20,8 +20,9 @@ use super::saved_max_loss::SavedMaxLoss;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, gathers_own_stops,
     holds_one_whole_stop, is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on,
-    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, splits_sized_stops,
-    stop_guards_side, stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
+    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, resizes_resting_stops,
+    shares_size_with_target, splits_sized_stops, stop_guards_side, stop_row_id, stop_trigger_of,
+    whole_stop_replaces_take_profit,
 };
 use super::telemetry::{
     AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
@@ -781,6 +782,9 @@ pub struct MaintainerState {
     /// TS: partRefusals. A refused growth part backs off apart from the first stop, which a kept
     /// stop clears on every pass (WOO, TEAL-961).
     part_refusals: BTreeMap<String, Backoff>,
+    /// TS: refusedGrowths. How often in a row the exchange clearly refused to make a stop larger, by
+    /// `side_entry`. From the second time on the missing part gets a stop of its own (TEAL-1535).
+    refused_growths: BTreeMap<String, u32>,
     blofin_stop_slot_holds: BTreeMap<String, BlofinStopSlotHold>,
     blofin_stop_slot_retries: BTreeMap<String, BlofinStopSlotRetry>,
     consolidate_cancelled: BTreeSet<String>,
@@ -3759,6 +3763,23 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
     }
 }
 
+/// How often a larger size may be refused before the missing part gets a stop of its own (TEAL-1535).
+const GROWTH_TRIES: u32 = 2;
+
+/// TS: sharesSize. A new size for this stop would be the trader's take profit's too, so it keeps the one it
+/// has (TEAL-1535).
+fn shares_size(view: &StoreView<'_>, stop: &Order) -> bool {
+    resizes_resting_stops(view.exchange_name) && shares_size_with_target(stop, view.orders)
+}
+
+/// TS: restsSized. The side's stop has a size of its own where a whole one was expected, so it follows
+/// no position (TEAL-1535).
+fn rests_sized(plan: &SidePlan, exchange_name: &str) -> bool {
+    plan.whole
+        .as_ref()
+        .is_some_and(|whole| !is_full_stop(whole) && resizes_resting_stops(exchange_name))
+}
+
 /// TS: placementAmountOf. The amend amount that leaves `native_size` working: on every venue the
 /// order's new native total, fills included, never a share of its base `remaining` (TEAL-866).
 /// `None` where the fills are unknown.
@@ -3856,7 +3877,7 @@ fn surplus_parts(
     let mut surplus = Vec::new();
     for o in group.parts.iter().rev() {
         let rests = view.remaining_of(o);
-        if o.id == kept.id || left - rests < sized - 1e-9 * sized {
+        if o.id == kept.id || shares_size(view, o) || left - rests < sized - 1e-9 * sized {
             continue;
         }
         surplus.push(Rc::clone(o));
@@ -3886,7 +3907,8 @@ fn shrink_parts(
     let shrunk = group.parts.iter().rev().find_map(|o| {
         let rests = view.remaining_of(o);
         let to = lots.up(rests - (group.covered - sized));
-        (to >= lots.min - tolerance && to < rests - tolerance).then_some((o, to))
+        (!shares_size(view, o) && to >= lots.min - tolerance && to < rests - tolerance)
+            .then_some((o, to))
     });
     let shrink = match shrunk {
         Some((o, to)) => Some((
@@ -4001,6 +4023,8 @@ struct WriteFailure {
     of_entry: bool,
     /// A new stop the venue refused or did not answer for, never a move.
     of_placement: bool,
+    /// A refused larger size: this much of the position, of that size, has no stop (TEAL-1535).
+    uncovered: Option<(f64, f64)>,
 }
 
 impl WriteFailure {
@@ -4021,6 +4045,7 @@ impl From<Param> for WriteFailure {
             unprotected: false,
             of_entry: false,
             of_placement: false,
+            uncovered: None,
         }
     }
 }
@@ -4234,6 +4259,8 @@ pub struct SidePass {
     none_goes_farther: bool,
     /// What a growth part was sent for: the size without a stop, and the position's.
     uncovered: Option<(f64, f64)>,
+    /// The stop a larger size is out for (TEAL-1535), with the same two sizes.
+    growing: Option<(String, (f64, f64))>,
     /// The backoff this pass's last refused write began, whose warning `finish` keeps with it.
     refused: Option<RefusedWrite>,
     /// TS runPasses' `repriced`: bands learned this round (TEAL-643).
@@ -4280,6 +4307,7 @@ impl SidePass {
             shrinking: false,
             none_goes_farther: false,
             uncovered: None,
+            growing: None,
             refused: None,
             repriced: 0,
             asking: None,
@@ -4498,6 +4526,10 @@ impl SidePass {
             return Some(PassStep::Finished);
         };
         if plan.open == Some(false) {
+            let of_side = side_entry(&k, "");
+            ctx.maintainer
+                .refused_growths
+                .retain(|key, _| !key.starts_with(&of_side));
             ctx.maintainer.near_liquidation_noticed.remove(&m);
             ctx.maintainer.unseen_stops.remove(&k);
             ctx.maintainer.clear_first_stop(&m);
@@ -5326,17 +5358,35 @@ impl SidePass {
         let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
         self.note_move_answer(ctx, &result);
         let outcome = match std::mem::replace(&mut self.stage, Stage::Done) {
-            Stage::AwaitAmend(after) => match result {
-                SendResult::Failed {
-                    message,
-                    may_have_taken_effect,
-                    fields,
-                } => Err(PassError::Move(WriteFailure::sent(
+            Stage::AwaitAmend(after) => match (result, self.growing.take()) {
+                // an answer that leaves the outcome open is read again first: a part beside it could be one
+                // too many
+                (
+                    SendResult::Failed {
+                        message,
+                        may_have_taken_effect: false,
+                        ..
+                    },
+                    Some((id, uncovered)),
+                ) => self.growth_refused(ctx, &id, Param::Text(message), uncovered, after),
+                (
+                    SendResult::Failed {
+                        message,
+                        may_have_taken_effect,
+                        fields,
+                    },
+                    _,
+                ) => Err(PassError::Move(WriteFailure::sent(
                     message,
                     may_have_taken_effect,
                     &fields,
                 ))),
-                _ => Ok(after),
+                (_, grown) => {
+                    if let Some((id, _)) = grown {
+                        ctx.maintainer.refused_growths.remove(&side_entry(&k, &id));
+                    }
+                    Ok(after)
+                }
             },
             Stage::AwaitEntryStopAmend {
                 stop,
@@ -6448,6 +6498,15 @@ impl SidePass {
         if places_before_cancel(ctx.view.exchange_name) {
             return self.replace(ctx, stop, price, &plan, None, After::Stop(index + 1));
         }
+        let smaller = if of_entry {
+            None
+        } else {
+            self.sized_down(&ctx.view, &plan, &stop)
+        };
+        // it stays as it is, and a stop of its own at this price goes beside it below (TEAL-1535)
+        if smaller.is_some() && shares_size(&ctx.view, &stop) {
+            return Ok(None);
+        }
         let entry = entry_standing(&stop, ctx.view.orders);
         // refused while its entry is part-filled: not sent again until that entry changes (TEAL-1086)
         if let Some(refused) = ctx.maintainer.part_filled_refusals.get(&pending_key)
@@ -6485,7 +6544,7 @@ impl SidePass {
         Ok(Some(Action::Amend {
             order: stop,
             price: Some(price),
-            amount: None,
+            amount: smaller,
         }))
     }
 
@@ -6704,6 +6763,73 @@ impl SidePass {
             }
             _ => ctx.view.remaining_of(stop),
         }
+    }
+
+    /// TS: sizedDown. A stop the position shrank under is not moved there at its old size, so its move
+    /// brings the new one (TEAL-1535). Never for a resting entry's stop, whose size is that entry's.
+    fn sized_down(&self, view: &StoreView<'_>, plan: &SidePlan, stop: &Order) -> Option<f64> {
+        if !rests_sized(plan, view.exchange_name) || plan.open != Some(true) || is_full_stop(stop) {
+            return None;
+        }
+        let size = self.position_size(view, &plan.market)?;
+        (view.remaining_of(stop) > size * (1.0 + 1e-9))
+            .then(|| placement_amount_of(view, stop, size))
+            .flatten()
+    }
+
+    /// TS: isLeftBehind. One that is larger than the position can neither be moved nor cancelled without the
+    /// take profit. While it rests farther than `price` it does not count as the side's stop, so another is
+    /// placed beside it (TEAL-1535).
+    fn is_left_behind(
+        &self,
+        view: &StoreView<'_>,
+        plan: &SidePlan,
+        stop: &Order,
+        price: f64,
+    ) -> bool {
+        let at = stop_trigger_of(stop);
+        shares_size(view, stop)
+            && self.sized_down(view, plan, stop).is_some()
+            && at.is_some()
+            && past_price(self.side, at, price, &plan.market)
+    }
+
+    /// The exchange clearly refused a larger size: told once and tried again, then the missing part gets a
+    /// stop of its own (TEAL-1535).
+    fn growth_refused(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        id: &str,
+        reason: Param,
+        (uncovered, size): (f64, f64),
+        after: After,
+    ) -> Result<After, PassError> {
+        let refusals = ctx
+            .maintainer
+            .refused_growths
+            .entry(side_entry(&self.k, id))
+            .or_default();
+        *refusals += 1;
+        let asked = move_key(&self.k, id, None);
+        if *refusals < GROWTH_TRIES {
+            // held with it, so the wait keeps saying which part has no stop
+            for (_, held) in self
+                .refused_moves
+                .iter_mut()
+                .filter(|(key, _)| *key == asked)
+            {
+                held.error.uncovered = Some((uncovered, size));
+            }
+            return Err(PassError::PartUncovered {
+                reason,
+                uncovered,
+                size,
+            });
+        }
+        self.refused_moves.retain(|(key, _)| *key != asked);
+        ctx.maintainer.move_holds.remove(&asked);
+        ctx.maintainer.pass_again(&self.k);
+        Ok(after)
     }
 
     /// TS: positionSizeOf. The side's native size, where it is read and not 0.
@@ -7351,6 +7477,7 @@ impl SidePass {
             && ctx.maintainer.blofin_slot_refuted_for(&self.m, ctx.now) > 0.0;
         beside_take_profit
             || slot_refused
+            || rests_sized(plan, view.exchange_name)
             || (view.exchange_name == "blofin"
                 && own_sized == Some(true)
                 && ctx
@@ -7372,11 +7499,22 @@ impl SidePass {
         ctx: &PassContext<'_, '_>,
         plan: &SidePlan,
         kept: &Order,
+        price: f64,
         sized: f64,
     ) -> Option<PartGroup> {
         let venue = ctx.view.exchange_name;
-        let one_stop = splits_sized_stops(venue) || cannot_amend_stops(venue);
-        (sized > 0.0 && !is_full_stop(kept) && one_stop).then(|| self.own_parts(ctx, plan))
+        let one_stop =
+            splits_sized_stops(venue) || cannot_amend_stops(venue) || rests_sized(plan, venue);
+        if !(sized > 0.0 && !is_full_stop(kept) && one_stop) {
+            return None;
+        }
+        let view = &ctx.view;
+        let mut group = self.own_parts(ctx, plan);
+        group
+            .parts
+            .retain(|o| !self.is_left_behind(view, plan, o, price));
+        group.covered = size_of(view, &group.parts);
+        Some(group)
     }
 
     /// TS applySide's `splitGroup`: the parts the venue's engine made of one stop over the max lot, once they
@@ -7445,7 +7583,13 @@ impl SidePass {
         let lots = Lots::of(&view, &plan.market);
         let tolerance = 1e-9 * sized;
         let no_amend = cannot_amend_stops(view.exchange_name);
-        let growable = group.parts.iter().rev().filter(|_| !no_amend);
+        let refused_growths = &ctx.maintainer.refused_growths;
+        let growable = group.parts.iter().rev().filter(|o| {
+            let refusals = refused_growths.get(&side_entry(&k, &o.id));
+            !no_amend
+                && !shares_size(&view, o)
+                && refusals.is_none_or(|refusals| *refusals < GROWTH_TRIES)
+        });
         let room = growable.into_iter().find_map(|o| {
             let rests = view.remaining_of(o);
             let grown = lots.up(sized - group.covered + rests);
@@ -7458,6 +7602,8 @@ impl SidePass {
             }
             ctx.maintainer.last_sent_price.remove(&k); // a size change, as below
             self.note_asking(ctx, &order.id, None);
+            self.growing = rests_sized(plan, view.exchange_name)
+                .then(|| (order.id.clone(), (sized - group.covered, sized)));
             self.stage = Stage::AwaitAmend(After::Done);
             return Ok(Some(Action::Amend {
                 order,
@@ -7502,7 +7648,14 @@ impl SidePass {
         } else {
             need
         };
-        self.uncovered = no_amend.then_some((sized - group.covered, sized));
+        // a pair left behind still stops that part, only farther away
+        let left_behind = || {
+            let own = self.own_parts(ctx, plan).parts;
+            own.iter()
+                .any(|o| self.is_left_behind(&view, plan, o, price))
+        };
+        let says_part = no_amend || (rests_sized(plan, view.exchange_name) && !left_behind());
+        self.uncovered = says_part.then_some((sized - group.covered, sized));
         Ok(Some(self.place_side_stop(ctx, price, amount, true)))
     }
 
@@ -7674,7 +7827,7 @@ impl SidePass {
         for moving in ctx.maintainer.moving_stops.entry(k.clone()).or_default() {
             moving.holds = false;
         }
-        let group = self.part_group(ctx, &plan, &kept, sized);
+        let group = self.part_group(ctx, &plan, &kept, price, sized);
         let tolerance = 1e-9 * sized;
         let growing = group
             .as_ref()
@@ -7804,7 +7957,7 @@ impl SidePass {
             )
             .into_iter()
             .chain(parts_plan.surplus)
-            .filter(|o| !self.replaced.contains(&o.id))
+            .filter(|o| !self.replaced.contains(&o.id) && !shares_size(&view, o))
             .collect();
         let at = stop_trigger_of(&kept).unwrap_or(f64::NAN);
         let extras: Vec<Rc<Order>> = extras
@@ -8111,7 +8264,17 @@ impl SidePass {
         {
             let of_move = ctx.maintainer.failed_moves.contains(&self.k);
             // worded as the pass that was refused worded it, so the wait never says a lost stop is kept
-            let message = self.write_failed_message(ctx, &initial, price, error);
+            let message = match error.uncovered {
+                Some((uncovered, size)) => messages::auto_part_uncovered(
+                    &self.symbol,
+                    side,
+                    uncovered,
+                    size,
+                    &initial.market,
+                    Param::reason(error.reason),
+                ),
+                None => self.write_failed_message(ctx, &initial, price, error),
+            };
             return ctx.maintainer.warn(&m, message, of_move, now);
         }
         match &outcome {

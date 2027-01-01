@@ -153,6 +153,56 @@ fn positive(
         })
 }
 
+/// Where Hyperliquid account streams leave from: `TEALSTREET_HYPERLIQUID_STREAM_PROXIES`, or the box
+/// itself when that is empty. `TEALSTREET_HYPERLIQUID_ACCOUNTS_PER_PROXY` stays below the limit
+/// Hyperliquid has per address (`DESIGN.md` "Hyperliquid stream addresses").
+pub fn hyperliquid_streams_from_env()
+-> Result<std::sync::Arc<safe_cex_native::stream_addresses::StreamAddresses>, String> {
+    hyperliquid_streams(
+        std::env::var("TEALSTREET_HYPERLIQUID_STREAM_PROXIES")
+            .ok()
+            .as_deref(),
+        std::env::var("TEALSTREET_HYPERLIQUID_ACCOUNTS_PER_PROXY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+const HYPERLIQUID_ACCOUNTS_WARN_AT: usize = 10;
+
+fn hyperliquid_streams(
+    proxies: Option<&str>,
+    limit: Option<&str>,
+) -> Result<std::sync::Arc<safe_cex_native::stream_addresses::StreamAddresses>, String> {
+    let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
+    for entry in proxies.unwrap_or_default().split(',').map(str::trim) {
+        if entry.is_empty() {
+            continue;
+        }
+        let address = entry.parse().map_err(|_| {
+            "TEALSTREET_HYPERLIQUID_STREAM_PROXIES must be a comma-separated list of ip:port"
+                .to_owned()
+        })?;
+        if addresses.contains(&address) {
+            return Err("TEALSTREET_HYPERLIQUID_STREAM_PROXIES names an address twice".into());
+        }
+        addresses.push(address);
+    }
+    let limit = match limit.filter(|value| !value.is_empty()) {
+        None => 10,
+        Some(value) => value
+            .parse()
+            .ok()
+            .filter(|limit| (1..=14).contains(limit))
+            .ok_or("TEALSTREET_HYPERLIQUID_ACCOUNTS_PER_PROXY must be between 1 and 14")?,
+    };
+    Ok(safe_cex_native::stream_addresses::StreamAddresses::new(
+        addresses,
+        limit,
+        HYPERLIQUID_ACCOUNTS_WARN_AT,
+    ))
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub port: u16,
@@ -333,6 +383,26 @@ mod tests {
                     .unwrap_err();
                 assert_eq!(error, format!("{name} must be a positive integer"));
             }
+        }
+    }
+
+    #[test]
+    fn hyperliquid_stream_proxies_are_strict_and_empty_means_direct() {
+        let free = |proxies, limit| {
+            super::hyperliquid_streams(proxies, limit).map(|streams| streams.health().free)
+        };
+        assert_eq!(free(None, None), Ok(None));
+        assert_eq!(free(Some(""), Some("")), Ok(None));
+        assert_eq!(
+            free(Some("10.20.0.10:8443, 10.20.0.3:8443"), None),
+            Ok(Some(20))
+        );
+        assert_eq!(free(Some("10.20.0.10:8443"), Some("7")), Ok(Some(7)));
+        for proxies in ["10.20.0.10", "host:8443", "10.20.0.3:8443,10.20.0.3:8443"] {
+            assert!(free(Some(proxies), None).is_err(), "{proxies}");
+        }
+        for limit in ["0", "15", "x"] {
+            assert!(free(None, Some(limit)).is_err(), "{limit}");
         }
     }
 

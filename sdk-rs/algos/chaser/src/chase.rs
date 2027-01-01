@@ -231,6 +231,9 @@ pub struct Chase {
     pub position_seen: Cell<Option<f64>>,
     /// Ticker changes seen, to tell a chase that has stopped getting market data.
     pub tickers_seen: Cell<u64>,
+    /// It opens, and the account's live updates are missing: its order stays, and is not moved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub waits_for_updates: Cell<bool>,
     /// A placement is on the wire: its order may land, so nothing finishes the chase yet.
     placing: Cell<bool>,
     placing_ended: Notify,
@@ -281,6 +284,8 @@ impl Chase {
             verify_fills: Cell::new(false),
             position_seen: Cell::new(None),
             tickers_seen: Cell::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            waits_for_updates: Cell::new(false),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]

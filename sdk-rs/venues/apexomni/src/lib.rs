@@ -385,6 +385,7 @@ impl Venue for ApexOmni {
             fresh_positions: true,
             order_read_covers: true,
             nuke_account_cancel: true,
+            attached_stop_starts_when_whole: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
