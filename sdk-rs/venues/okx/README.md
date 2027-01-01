@@ -258,7 +258,7 @@ order as `cross`. This crate differs from it on purpose; do not restore that par
 
 A cross entry placed or cancelled beside an isolated position makes OKX push a size-0 row for the cross one.
 Both share our position id, so a size-0 row closes the held position only when its `mgnMode` matches
-(`closes_another`). In a full list, a size-0 row never replaces the live row that shares its id. A full list
+(`other_mode`). In a full list, a size-0 row never replaces the live row that shares its id. A full list
 without the position still ends it.
 The TypeScript reference closes on any size-0 row; no parity case covers that.
 
