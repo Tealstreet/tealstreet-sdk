@@ -70,6 +70,12 @@ pub trait TwapMarketView {
     fn is_stale(&self, _symbol: &str) -> bool {
         false
     }
+    /// The account's live updates are missing, and this side could open
+    /// (`AlgoStore::opens_without_updates`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_without_updates(&self, _symbol: &str, _side: OrderSide) -> bool {
+        false
+    }
     /// `None` once the chaser runtime has dropped the chaser.
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress>;
     /// Start a slice's chaser. Asked, not an effect: the slice's count and the
@@ -269,6 +275,9 @@ pub enum TwapEffect {
     },
     /// A user-facing error log (`LogSeverity.Error`).
     Log { message: String },
+    /// A user-facing warning.
+    #[cfg(not(target_arch = "wasm32"))]
+    Warn { message: String },
     /// Send `{ op: 'twap:stateUpdate', data }` to the account's clients.
     StateUpdate { data: Value },
     /// Host-side diagnostics the TS worker wrote to `console.error`.

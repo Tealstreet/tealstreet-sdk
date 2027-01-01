@@ -112,7 +112,7 @@ fn explicit_classic_market_tpsl_blank_or_absent_execution_keeps_market_wire() {
 }
 
 #[test]
-fn market_execution_survives_v2_frames_and_a_second_engine_reload() {
+fn market_execution_survives_frames_and_a_second_engine_reload() {
     for rest in [true, false] {
         let mut source = source(&row("loss_plan", Some(json!("")), Some("market")), rest);
         let frame = source.engine.snapshot_frame(source.now).to_vec();
@@ -123,7 +123,7 @@ fn market_execution_survives_v2_frames_and_a_second_engine_reload() {
                 .1
                 .to_vec()
         };
-        assert_eq!(state(&frame)[4], 2);
+        assert_eq!(state(&frame)[4], 3);
         let mut first = reloaded(&frame);
         let next = first.engine.snapshot_frame(first.now).to_vec();
         assert_eq!(state(&frame), state(&next));

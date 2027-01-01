@@ -1972,6 +1972,12 @@ with no attached stop is refused: adding one is a different write. The body
 writes directly rather than calling `updateOrder` on the returned adapter, so a
 host wrapping adapter methods by name (web's `countOrderWrites`) must list it.
 
+### An order id a caller kept still finds its order (TEAL-1540)
+
+Bitget lists a stop that shares one order with a take profit as `<order>__stop_loss`, and as `<order>` once
+that take profit is cancelled. `updateOrder`, `cancelOrder` and `cancelOrders({ ids })` match with `namesOrder`
+(`order/attachedLegs.ts`), never by comparing ids. The engine does the same for its own commands (`row_now`).
+
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 
 `toSafeCexPlaceOrder` and `clampReduceOnly` used to live inside

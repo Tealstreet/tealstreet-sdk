@@ -1741,6 +1741,9 @@ impl Venue for BinanceFutures {
         safe_cex_engine::Capabilities {
             order_read_covers: self.refreshes_orders(),
             reduce_only_market: !matches!(self.options.variant, Variant::Spot | Variant::Options),
+            // Proven live in both position modes on Portfolio Margin only. `new` settles the variant from
+            // the connection's options, so an account not connected as one keeps the hold.
+            closing_orders_only_close: self.options.variant == Variant::PortfolioMargin,
             ..capabilities
         }
     }
