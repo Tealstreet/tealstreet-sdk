@@ -4599,6 +4599,43 @@ fn okx_places_its_stop_beside_the_traders_trailing_stop() {
     }
 }
 
+/// TEAL-1317: once the listed one of a cross and an isolated position closes, OKX's engine lists the other in
+/// its place, so the side is never seen flat. OKX drops the closed one's stop, at once or a moment later.
+#[test]
+fn okx_covers_the_position_that_takes_a_closed_ones_place() {
+    for stop_goes_late in [false, true] {
+        let mut world = world_on("okx", 1.0, Vec::new());
+        world.pass();
+        world.set_orders(vec![slot_stop("stop", 58_000.0)]);
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world.clear();
+        world.venue = Box::new(|action, _| SendResult::Done {
+            ids: match action {
+                Action::PlaceStop { .. } => vec!["next".into()],
+                _ => Vec::new(),
+            },
+        });
+        let mut other = long(0.4);
+        other.position.entry_price = 62_000.0;
+        world.positions = vec![other];
+        world.pricing.price.set(61_000.0);
+        if stop_goes_late {
+            world.pass();
+            world.advance(1_000.0);
+        }
+        world.set_orders(Vec::new());
+        for _ in 0..6 {
+            world.pass();
+            if !world.placed().is_empty() {
+                world.set_orders(vec![slot_stop("next", 61_000.0)]);
+            }
+            world.advance(15_000.0);
+        }
+        assert_eq!(world.placed(), vec![(61_000.0, 0.0)], "{stop_goes_late}");
+    }
+}
+
 // TS: "knows the whole stop it placed on BloFin, and moves it"
 #[test]
 fn blofin_knows_the_whole_stop_it_placed_by_its_row_id() {
@@ -4985,6 +5022,40 @@ fn woo_cancels_a_part_the_position_no_longer_needs() {
     settle(&mut world);
     assert_eq!(world.cancelled(), vec!["103".to_owned()]);
     assert!(world.amends().is_empty());
+}
+
+/// Three parts on WOO or Bitrue, the newest nearer the market: near enough to stay for good, or held from loosening.
+fn parts_with_the_newest_nearer(venue: &str, contracts: f64, nearer: f64) -> World {
+    let mut world = woo_parts(contracts, &[("101", 0.002), ("102", 0.002)]);
+    world.exchange = venue.into();
+    world.orders.push(Rc::new(sized("103", 0.002, nearer)));
+    world.maintainer.hold_loosening(K, world.now);
+    world
+}
+
+// a part goes only while others at least as near the market cover the position without it
+#[test]
+fn a_nearer_part_is_never_cancelled_for_farther_ones() {
+    for venue in ["woo", "bitrue"] {
+        for nearer in [58_020.0, 58_500.0] {
+            let mut world = parts_with_the_newest_nearer(venue, 0.004, nearer);
+            settle(&mut world);
+            assert_eq!(world.cancelled(), vec!["102".to_owned()], "{venue}");
+            assert!(world.amends().is_empty(), "{venue}");
+        }
+    }
+}
+
+#[test]
+fn woo_shrinks_the_farthest_part_before_a_nearer_one() {
+    for nearer in [58_020.0, 58_500.0] {
+        let mut world = parts_with_the_newest_nearer("woo", 0.005, nearer);
+        settle(&mut world);
+        assert_eq!(placed_ids(&world), vec!["102".to_owned()]);
+        let amounts = world.amends().into_iter().filter_map(|(_, _, size)| size);
+        assert_amounts(amounts.collect(), &[0.001]);
+        assert!(world.cancelled().is_empty());
+    }
 }
 
 // TS: "backs off a refused growth part instead of sending it every pass"
