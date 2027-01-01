@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-01 — #5100 raises Orderly for cancelling several orders in parts
+
+Orderly now builds the engine's split cancel (`cancel-split`), so one missing or refused order no longer stops the cancel of
+the others (TEAL-1306). Of the ten exchanges of this change only Orderly was built without that code before. Master `045fbbdd` measures
+[2555320 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53095103117/job/164415465965). CI measured `008cb21e` at the
+size below, 141294 B more and 12710 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB.
+No other module was over.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| orderly | [2696614](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53144377374/job/164569405370) | 2683904 | 2828288 |
+
 ## 2026-12-31 — #4804 raises combined for a filled part's own stop before a cancel
 
 A cancel of a partly filled order now places the filled part's stop first on BloFin too, from the engine's shared `cover`
