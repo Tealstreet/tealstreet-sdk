@@ -7,6 +7,7 @@ mod history;
 mod identity;
 mod private_read;
 mod sign;
+mod stop_pair;
 mod trading;
 mod unknown_outcome;
 mod wire;
@@ -755,6 +756,11 @@ impl MexcFutures {
                 call: trading::Call::SettingRead { .. },
                 ..
             }) => self.setting_read_failed(cx, command, ErrorKind::Network),
+            Pending::Trade(trading::Request {
+                command,
+                call: trading::Call::LegsRead { .. },
+                ..
+            }) => self.legs_read_failed(cx, command),
             Pending::Trade(request) => {
                 let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
                     Some(trading::band_unreadable(symbol))
@@ -828,6 +834,10 @@ impl Venue for MexcFutures {
     }
 
     fn cancel_needs_stored_order(&self) -> bool {
+        true
+    }
+    /// A stop order that holds both prices ends both (TEAL-1549).
+    fn takes_cancel_anyway(&self) -> bool {
         true
     }
     /// Its cancel of a symbol is the exchange's own request.

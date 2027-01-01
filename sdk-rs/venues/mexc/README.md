@@ -104,6 +104,26 @@ definitive refusal; unknown outcomes never restore or resend. See
 [`mexc-protective-edits.md`](../../../../docs/plans/callers/mexc-protective-edits.md)
 for the endpoint classes, legacy signer-window limit and native controls.
 
+## One stop order with two prices (TEAL-1549)
+
+`stoporder/list/orders` documents one order with `stopLossPrice` and `takeProfitPrice`, and
+`triggerSide` 0 until one of them triggers. An order that holds both shows as two rows,
+`<order>__stop_loss` and `<order>__take_profit`, both with that order as `parent_id`
+(`src/stop_pair.rs`). With one price it keeps its own ID. When MEXC adds or removes a side, the rows
+change with it. Not seen live: there is no MEXC test key.
+
+- A cancel that names one side is refused `NotSent` with `CANCEL_LINKED`, as `stoporder/cancel` ends the
+  order. The trader's "cancel anyway", both sides together, and Cancel all send one request for it.
+- Moving one price sends the other one unchanged (`stoporder/change_plan_price`). A new size for one side
+  is refused: it would need a cancel of both, which cannot be put back exactly.
+
+## Waiting entries (TEAL-1560)
+
+`order/get` does not document an entry's stop loss and take profit; `order/list/open_orders` does. An
+entry that only a private message named, without them, has neither `stop_loss_known` nor
+`take_profit_known`. Its edit first reads the list, 2 s at most, before anything is cancelled. Nothing
+attached: it goes on. Anything else is refused `NotSent`, and the next try knows what the list said.
+
 ## Limit amends (TEAL-29)
 
 MEXC documents no modify for a regular limit, so an amend cancels and then submits a

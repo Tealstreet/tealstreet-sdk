@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use support::*;
 
 const ISOLATED: &str = r#"{"success":true,"code":0,"data":[{"positionType":1,"leverage":5,"openType":1},{"positionType":2,"leverage":8,"openType":1}]}"#;
-const RESTING: &str = r#"{"channel":"push.personal.order","data":{"orderId":"resting","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#;
+const RESTING: &str = r#"{"channel":"push.personal.order","data":{"orderId":"resting","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
 const NOW: f64 = 1_000.;
 
 /// An account whose reads have landed, with `positions`; no coin's setting was read.

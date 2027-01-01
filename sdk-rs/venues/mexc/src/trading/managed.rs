@@ -348,7 +348,7 @@ impl MexcFutures {
                         .as_ref()
                         .and_then(|job| job.protection.as_ref())
                         .is_some_and(|edit| {
-                            accepted_native(e.data.map(|data| data.get()), &edit.observed.id)
+                            accepted_native(e.data.map(|data| data.get()), edit.native_id())
                         }),
                     Call::Cancel { ids, regular: true } => e
                         .payload()

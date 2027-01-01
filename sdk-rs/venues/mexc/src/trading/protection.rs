@@ -43,6 +43,16 @@ pub struct Edit {
     pub refusal: Option<String>,
     pub started: f64,
 }
+impl Edit {
+    /// MEXC's own ID: a stop order that holds both prices shows as two rows.
+    pub fn native_id(&self) -> &str {
+        if self.scope == Scope::Stop {
+            alias(&self.observed.id).0
+        } else {
+            &self.observed.id
+        }
+    }
+}
 pub fn alias(id: &str) -> (&str, Option<bool>) {
     for (suffix, take) in [
         ("__take_profit", true),
@@ -393,9 +403,8 @@ pub fn native_edit(edit: &Edit) -> Result<Option<Step>, String> {
             path,
             json(&Pair {
                 symbol: (edit.scope == Scope::Plan).then_some(raw.symbol.as_ref()),
-                order_id: (edit.scope != Scope::Stop).then_some(edit.observed.id.as_str()),
-                stop_plan_order_id: (edit.scope == Scope::Stop)
-                    .then_some(edit.observed.id.as_str()),
+                order_id: (edit.scope != Scope::Stop).then_some(edit.native_id()),
+                stop_plan_order_id: (edit.scope == Scope::Stop).then_some(edit.native_id()),
                 stop_loss_price: num::format(sl),
                 take_profit_price: num::format(tp),
                 loss_trend: source(raw.loss_trend.or(raw.trend), sl)?,
@@ -724,7 +733,7 @@ impl MexcFutures {
                 } else {
                     &raw.order_id
                 };
-                if id == &edit.observed.id {
+                if *id == edit.native_id() {
                     if found.is_some() {
                         return Err("MEXC duplicate native order identity".into());
                     }
@@ -751,9 +760,11 @@ impl MexcFutures {
             {
                 return Err("MEXC native order side is unproven; stop not changed".into());
             }
-            let decoded = self
-                .map_order(cx, &raw, edit.scope)
+            let rows = self
+                .map_rows(cx, &raw, edit.scope)
                 .ok_or("MEXC invalid native protection")?;
+            let same = rows.iter().find(|row| row.id == edit.observed.id);
+            let decoded = same.unwrap_or(&rows[0]);
             if decoded.symbol != edit.observed.symbol
                 || decoded.side != edit.observed.side
                 || decoded.filled != 0.
@@ -864,6 +875,7 @@ impl MexcFutures {
                     || decoded.price != edit.observed.price
                     || decoded.amount != edit.observed.amount
                     || decoded.kind != edit.observed.kind
+                    || same.is_none()
                 {
                     return Err("MEXC native protection changed; stop not changed".into());
                 }
@@ -926,20 +938,21 @@ impl MexcFutures {
                         stop_loss: if edit.leg == Some(false) {
                             edit.price.or(raw.stop_loss_price)
                         } else {
-                            raw.stop_loss_price
+                            raw.stop_loss_price.or(o.stop_loss)
                         }
                         .filter(|p| *p > 0.),
                         take_profit: if edit.leg == Some(true) {
                             edit.price.or(raw.take_profit_price)
                         } else {
-                            raw.take_profit_price
+                            raw.take_profit_price.or(o.take_profit)
                         }
                         .filter(|p| *p > 0.),
-                        sl_trigger_type: raw.loss_trend.map(|s| reference(Some(s))).transpose()?,
-                        tp_trigger_type: raw
-                            .profit_trend
-                            .map(|s| reference(Some(s)))
-                            .transpose()?,
+                        sl_trigger_type: (raw.loss_trend.map(|s| reference(Some(s))))
+                            .transpose()?
+                            .or_else(|| o.extra.as_ref().and_then(|e| e.sl_trigger_type)),
+                        tp_trigger_type: (raw.profit_trend.map(|s| reference(Some(s))))
+                            .transpose()?
+                            .or_else(|| o.extra.as_ref().and_then(|e| e.tp_trigger_type)),
                         trigger_price: None,
                         trigger_type: None,
                         client_order_id: None,

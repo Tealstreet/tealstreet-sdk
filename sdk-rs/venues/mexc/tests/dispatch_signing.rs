@@ -540,7 +540,7 @@ fn native_amend_poll_re_signs_secondary_on_each_of_five_retries() {
     support::ws(
         &mut engine,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"123","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"123","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     engine.drain_actions().for_each(drop);
     engine.handle(
