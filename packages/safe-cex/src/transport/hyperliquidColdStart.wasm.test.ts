@@ -105,7 +105,7 @@ it.each<[number, number, boolean, boolean]>([
     let amendIndex = 0;
     let amendResult: unknown;
     // The stops the first account has open: a move keeps the old one until a list shows the new one (TEAL-1158).
-    const stops = new Map<number, string>();
+    const stops = new Map<number, { triggerPx: string; cloid?: string }>();
     let amendError: unknown;
     let candleError: unknown;
     let candleDone = false;
@@ -140,7 +140,10 @@ it.each<[number, number, boolean, boolean]>([
               at: Date.now() - startedAt,
               readClass: request.readClass,
             });
-            if (action.type === 'order') stops.set(10, action.orders[0].t.trigger.triggerPx);
+            if (action.type === 'order') {
+              const [{ c: cloid, t }] = action.orders;
+              stops.set(10, { triggerPx: t.trigger.triggerPx, cloid });
+            }
             if (action.type === 'cancel') action.cancels.forEach((row: { o: number }) => stops.delete(row.o));
             return {
               status: 200,
@@ -229,9 +232,10 @@ it.each<[number, number, boolean, boolean]>([
                   orderType: 'Limit',
                   tif: 'Gtc',
                 },
-                ...(account === 0 && !dex ? [...stops] : []).map(([oid, triggerPx]) => ({
+                ...(account === 0 && !dex ? [...stops] : []).map(([oid, { triggerPx, cloid }]) => ({
                   coin: 'BTC',
                   oid,
+                  cloid,
                   side: 'A',
                   limitPx: triggerPx,
                   triggerPx,
@@ -390,7 +394,7 @@ it.each<[number, number, boolean, boolean]>([
       }
       if (withAmend && elapsed === 20_000) {
         expect(completed.filter((row) => row.type === 'frontendOpenOrders').length).toBeLessThan(engineCount * 11);
-        stops.set(9, '80');
+        stops.set(9, { triggerPx: '80' });
         deliveries[0]({
           channel: 'orderUpdates',
           data: [
@@ -458,7 +462,8 @@ it.each<[number, number, boolean, boolean]>([
       expect(nextRead!.at - amendAt!).toBeLessThan(1500);
       expect(amendError).toBeUndefined();
       expect(amendResult).toBeDefined();
-      expect([...stops]).toEqual([[10, '75']]);
+      expect([...stops.keys()]).toEqual([10]);
+      expect(stops.get(10)!.triggerPx).toBe('75');
     }
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(
