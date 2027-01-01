@@ -826,12 +826,14 @@ fn native_early_reconciliation_does_not_mark_orders_loaded() {
     let (_, create) = h.lose("unlatched-a", OrderSide::Buy);
     h.discover(&create, &rows(vec![]), false);
     assert!(!h.e.store().loaded().orders);
+    h.e.look_beyond_own_orders(true);
     let (id, a) = h.cancel_all();
+    // Phemex's own cancel of the symbol needs no list of ours (TEAL-1215).
+    assert!(terminals(&a, id).is_empty());
     assert!(
-        terminals(&a, id)[0]
-            .as_ref()
-            .unwrap_err()
-            .contains("snapshot is not loaded")
+        requests(&a)
+            .iter()
+            .any(|r| r.url.contains("/g-orders/all?symbol=BTCUSDT"))
     );
 }
 #[test]

@@ -1506,6 +1506,9 @@ impl Okx {
                     self.account.unproven_census_streak = 0;
                 }
                 unproven.extend(refused.iter().cloned());
+                if clean {
+                    cx.orders_list_lacks_only(&unproven);
+                }
                 // A census sent after a write settles it whatever the stream missed since.
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {

@@ -1340,9 +1340,9 @@ pub fn cancel_all_after<V: Venue>(
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
     const COMMAND: crate::CommandId = 90_001;
-    let known = engine.store().orders().iter().map(|o| o.id.clone());
-    let known: Vec<String> = known.collect();
     engine.store_mut().set_orders(Vec::new());
+    let known = engine.store().lost_orders().map(|o| o.id.clone());
+    let known: Vec<String> = known.collect();
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     engine.store_mut().forget_lost_orders(&known);
     assert!(engine.store().loaded().orders, "the list must be loaded");

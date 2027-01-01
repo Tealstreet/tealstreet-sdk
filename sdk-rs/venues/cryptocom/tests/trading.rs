@@ -774,8 +774,12 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     let mut h = Harness::new();
     h.load();
     cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
-        let sweep = r.url.ends_with("private/cancel-all-orders");
-        sweep.then(|| r#"{"code":0}"#.to_owned())
+        Some(match r.url.rsplit('/').next()? {
+            "cancel-all-orders" => r#"{"code":0}"#.to_owned(),
+            "user-balance" => BALANCE.to_owned(),
+            "get-positions" => EMPTY.to_owned(),
+            _ => return None,
+        })
     })
     .asks_the_exchange("advanced/get-open-orders");
 }
@@ -787,8 +791,12 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     let mut h = Harness::new();
     h.load();
     cancel_all_with_an_empty_list(&mut h.engine, h.now, "BTCUSD-PERP", |r| {
-        let ours = r.url.contains("orders") || r.url.contains("get-positions");
-        ours.then(|| r#"{"code":0,"result":{"data":[]}}"#.to_owned())
+        Some(match r.url.rsplit('/').next()? {
+            "cancel-all-orders" => r#"{"code":0}"#.to_owned(),
+            "user-balance" => BALANCE.to_owned(),
+            "get-positions" | "get-open-orders" => EMPTY.to_owned(),
+            _ => return None,
+        })
     })
     .is_done_within(20.);
 }

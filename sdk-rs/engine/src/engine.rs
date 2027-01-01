@@ -4351,6 +4351,17 @@ impl<P> Cx<'_, P> {
         self.orders_reconciled_except(unproven, epoch);
     }
 
+    /// The order list committed in this response is whole but for `unproven`, though its commit named
+    /// more: the stream lost rows since, which says nothing of what the list showed when it was read.
+    pub fn orders_list_lacks_only(&mut self, unproven: &[String]) {
+        #[cfg(feature = "cancel-split")]
+        {
+            self.io.core.orders_read_short = unproven.to_vec();
+        }
+        #[cfg(not(feature = "cancel-split"))]
+        let _ = unproven;
+    }
+
     /// Tells a cancel-all that waits for it of this order list on `symbol` (`None`: the account) but
     /// `unproven`. What the commit of the same answer could not prove is left out too.
     #[cfg(feature = "cancel-split")]
@@ -14283,7 +14294,8 @@ mod streaming_tests {
         }
         let (reads, ends) = asked(&mut engine);
         let text = crate::error::unlisted_after_cancel_all("A", 3);
-        assert_eq!((reads, ends), (vec![], vec![(5, text)]));
+        // It ends here, whatever the engine reads to settle what it could not confirm.
+        assert_eq!(ends, [(5, text)], "{reads:?}");
     }
 
     /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left

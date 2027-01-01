@@ -875,7 +875,8 @@ fn settle_null_id(
         .iter()
         .find_map(|a| match a {
             Action::Http(r)
-                if r.url.contains("/tpsl/get_pending_orders?") && r.method == Method::Get =>
+                if r.url.contains("/tpsl/get_pending_orders?symbol=")
+                    && r.method == Method::Get =>
             {
                 Some(r)
             }
@@ -1094,7 +1095,7 @@ fn typeless_pending_shape_requires_released_private_full_position_proof() {
         reply(&mut e, write.id, NULL_ID_ACK);
         let read = requests(&mut e)
             .into_iter()
-            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?symbol="))
             .unwrap();
         if !before_ack {
             event(&mut e, socket, &private);
@@ -1120,7 +1121,7 @@ fn typed_pending_readback_cannot_override_private_close() {
         reply(&mut e, write.id, NULL_ID_ACK);
         let read = requests(&mut e)
             .into_iter()
-            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?symbol="))
             .unwrap();
         if let Some(update) = &update {
             event(&mut e, socket, update);
@@ -1245,7 +1246,7 @@ fn sparse_private_amend_update_vetoes_stale_typed_readback() {
         reply(&mut e, write.id, NULL_ID_ACK);
         let read = requests(&mut e)
             .into_iter()
-            .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+            .find(|r| r.url.contains("/tpsl/get_pending_orders?symbol="))
             .unwrap();
         event(
             &mut e,
@@ -1296,7 +1297,7 @@ fn last_leg_cancel_ack_blocks_stale_full_position_readback() {
     reply(&mut e, write.id, NULL_ID_ACK);
     let pending_read = requests(&mut e)
         .into_iter()
-        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?symbol="))
         .unwrap();
     e.handle(
         101.0,
@@ -1376,7 +1377,7 @@ fn full_position_placement_requires_native_identity_in_direct_ack() {
         );
         let actions = prepared_now(&mut e);
         assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 108, error }) if error.outcome == Some(safe_cex_engine::Outcome::Unknown))), "{actions:?}");
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Http(r) if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?symbol="))));
     }
 }
 
@@ -2014,7 +2015,7 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
         let read = prepared_now(&mut e)
             .into_iter()
             .find_map(|a| match a {
-                Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r),
+                Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?symbol=") => Some(r),
                 _ => None,
             })
             .expect("pending TP/SL read after null ID");
@@ -2044,7 +2045,7 @@ fn null_id_readback_is_one_bounded_read_and_its_failure_stays_unknown() {
         assert!(unknown(&actions, 134), "{failure}: {actions:?}");
         assert!(
             !actions.iter().any(|a| matches!(a, Action::Http(r)
-                if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?"))),
+                if r.method == Method::Post || r.url.contains("/tpsl/get_pending_orders?symbol="))),
             "{failure}: {actions:?}"
         );
     }
@@ -2118,7 +2119,7 @@ fn live_move(
     let read = actions
         .iter()
         .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?") => Some(r.id),
+            Action::Http(r) if r.url.contains("/tpsl/get_pending_orders?symbol=") => Some(r.id),
             _ => None,
         })
         .expect("pending TP/SL read after null IDs");
@@ -2176,7 +2177,7 @@ fn a_live_whole_position_move_is_confirmed() {
     reply(&mut e, write.id, NULL_ID_ACK);
     let read = requests(&mut e)
         .into_iter()
-        .find(|r| r.url.contains("/tpsl/get_pending_orders?"))
+        .find(|r| r.url.contains("/tpsl/get_pending_orders?symbol="))
         .unwrap();
     event(
         &mut e,
