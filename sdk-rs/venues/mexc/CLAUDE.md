@@ -14,3 +14,7 @@ row that fails to decode is dropped without a notice, so accept both.
 
 Book volumes, live and from `fetchOrderBook`, are plain contracts as MEXC sends them (TEAL-1400). Orders,
 positions, fills and tickers are still multiplied by `contractSize`; the book must not be.
+
+One MEXC stop order can hold a stop loss and a take profit. It shows as two rows of one order; map stop rows with
+`map_rows`, never `map_order`, and turn a row ID into MEXC's own with `protection::alias`. See `README.md` "One stop
+order with two prices" (TEAL-1549).

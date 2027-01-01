@@ -429,6 +429,10 @@ pub struct OrderRow<'a> {
     pub take_profit_price: Option<f64>,
     #[serde(default, deserialize_with = "optional_number")]
     pub stop_loss_price: Option<f64>,
+    #[serde(default, deserialize_with = "optional_number")]
+    pub take_profit_vol: Option<f64>,
+    #[serde(default, deserialize_with = "optional_number")]
+    pub stop_loss_vol: Option<f64>,
     #[serde(default, deserialize_with = "number")]
     pub update_time: f64,
     #[serde(default, deserialize_with = "number")]

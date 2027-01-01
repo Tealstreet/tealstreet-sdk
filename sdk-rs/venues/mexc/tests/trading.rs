@@ -1,4 +1,6 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+#[path = "trading/stop_pair.rs"]
+mod stop_pair;
 mod support;
 use safe_cex_engine::model::{BybitBbo, OrderStatus, PlaceOrderOpts};
 use safe_cex_engine::{Action, Command, Event, Notice, Response};
@@ -443,7 +445,7 @@ fn late_placement_response_preserves_the_newer_stream_order() {
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     reply(
         &mut e,
@@ -687,7 +689,7 @@ fn amend_recomputes_remaining_quantity_after_fills_during_cancel() {
         response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
     }
     e.drain_actions().for_each(drop);
-    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"state":2}}"#;
+    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
     ws(&mut e, socket, original);
     e.drain_actions().for_each(drop);
     e.handle(
@@ -730,7 +732,7 @@ fn stale_terminal_amend_read_cannot_erase_a_newer_partial_fill_or_replace_it() {
         response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
     }
     e.drain_actions().for_each(drop);
-    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"state":2}}"#;
+    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
     ws(&mut e, socket, original);
     e.drain_actions().for_each(drop);
     e.handle(
@@ -774,7 +776,7 @@ fn filled_order_is_neither_replaced_nor_changed_to_canceled_by_cancel_ack() {
         response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
     }
     e.drain_actions().for_each(drop);
-    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#;
+    let original = r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
     ws(&mut e, socket, original);
     e.drain_actions().for_each(drop);
     e.handle(
@@ -1099,7 +1101,7 @@ fn amend_reads_final_quantity_when_fill_frames_arrive_after_cancel_response() {
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     e.handle(
         300.0,
@@ -1184,7 +1186,7 @@ fn definitive_filled_amend_read_updates_local_state_and_withholds_replacement() 
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     e.handle(
         300.0,
@@ -1826,7 +1828,7 @@ fn failures_after_an_effective_step_are_never_rejected_or_not_sent() {
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     e.drain_actions().for_each(drop);
     e.handle(
@@ -1877,7 +1879,7 @@ fn amend_fixture() -> (TestEngine, safe_cex_engine::SocketId) {
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"one","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":10,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     e.drain_actions().for_each(drop);
     (e, socket)
@@ -1896,7 +1898,7 @@ fn amend_small_contract(amount: Option<f64>, expected_volume: f64) {
     ws(
         &mut e,
         socket,
-        r#"{"channel":"push.personal.order","data":{"orderId":"small","symbol":"XMR_USDT","side":1,"orderType":1,"vol":20,"dealVol":5,"price":300,"state":2}}"#,
+        r#"{"channel":"push.personal.order","data":{"orderId":"small","symbol":"XMR_USDT","side":1,"orderType":1,"vol":20,"dealVol":5,"price":300,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#,
     );
     e.drain_actions().for_each(drop);
     let existing = e.store().order("small").unwrap();
@@ -2632,7 +2634,7 @@ fn protective_cancel_refuses_changed_filled_missing_or_unprotected_original() {
         let (mut e, private, _) = guarded_fixture();
         let r = protective_amend(&mut e, Some(70.), 300.);
         let text=match mutation {
-            "filled"=>r#"{"channel":"push.personal.order","data":{"orderId":"guarded","symbol":"BTC_USDT","side":4,"orderType":5,"vol":60,"dealVol":1,"price":55000,"state":2}}"#.to_owned(),
+            "filled"=>r#"{"channel":"push.personal.order","data":{"orderId":"guarded","symbol":"BTC_USDT","side":4,"orderType":5,"vol":60,"dealVol":1,"price":55000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#.to_owned(),
             "changed"=>format!(r#"{{"channel":"push.personal.plan.order","data":{}}}"#,protective_plan_row(1).replace("55000","54500")),
             "gone"=>format!(r#"{{"channel":"push.personal.plan.order","data":{}}}"#,protective_plan_row(2)),
             _=>r#"{"channel":"push.personal.position","data":{"positionId":"pos","symbol":"BTC_USDT","positionType":1,"holdVol":0,"holdAvgPrice":60000}}"#.into(),
@@ -2906,17 +2908,10 @@ fn protective_restore_is_withheld_if_old_trigger_crossed_or_reference_expired() 
     }
 }
 #[test]
-fn protective_partial_or_paired_refusal_is_unprotected_without_guessing_restore() {
-    for grouped in [false, true] {
+fn protective_partial_refusal_is_unprotected_without_guessing_restore() {
+    {
         let (mut e, private, _) = guarded_fixture();
-        let row = if grouped {
-            // A sized pair still proves Unprotected after refusal; full-position resizing is vetoed earlier.
-            exact_stop_row()
-                .replace("\"volType\":2", "\"volType\":1")
-                .replace("\"takeProfitPrice\":0", "\"takeProfitPrice\":65000")
-        } else {
-            exact_stop_row().replace("\"volType\":2", "\"volType\":1")
-        };
+        let row = exact_stop_row().replace("\"volType\":2", "\"volType\":1");
         ws(
             &mut e,
             private,

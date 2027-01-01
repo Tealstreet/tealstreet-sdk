@@ -5,8 +5,8 @@ mod support;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Outcome, Response};
 use support::*;
 
-const BUY: &str = r#"{"channel":"push.personal.order","data":{"orderId":"buy","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#;
-const SELL: &str = r#"{"channel":"push.personal.order","data":{"orderId":"sell","symbol":"BTC_USDT","side":3,"orderType":1,"vol":60,"dealVol":0,"price":61000,"state":2}}"#;
+const BUY: &str = r#"{"channel":"push.personal.order","data":{"orderId":"buy","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
+const SELL: &str = r#"{"channel":"push.personal.order","data":{"orderId":"sell","symbol":"BTC_USDT","side":3,"orderType":1,"vol":60,"dealVol":0,"price":61000,"stopLossPrice":0,"takeProfitPrice":0,"state":2}}"#;
 const RATES: &str = r#""bidLimitPriceRate":0.1,"askLimitPriceRate":0.1"#;
 /// MEXC's live ticker reply, trimmed: index 59999 at a 0.1 rate.
 const BAND: &str = r#"{"success":true,"code":0,"data":{"symbol":"BTC_USDT","lastPrice":60000,"fairPrice":60001,"indexPrice":59999,"maxBidPrice":65998.9,"minAskPrice":53999.1}}"#;
@@ -209,7 +209,7 @@ fn without_a_published_rate_no_band_is_read() {
 
 fn bracketed(order: &str) -> String {
     order.replace(
-        "\"state\":2",
+        "\"stopLossPrice\":0,\"takeProfitPrice\":0,\"state\":2",
         "\"state\":2,\"stopLossPrice\":55000,\"takeProfitPrice\":70000,\"lossTrend\":3,\"profitTrend\":2",
     )
 }

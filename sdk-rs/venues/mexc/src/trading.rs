@@ -19,6 +19,10 @@ pub(crate) mod protection;
 
 const SUBMIT: &str = "/api/v1/private/order/submit";
 const BATCH: &str = "/api/v1/private/order/submit_batch";
+/// An edit waits for this read.
+pub(crate) const LEGS_READ_MS: u32 = 2_000;
+const LEGS_UNREAD: &str = "MEXC hasn’t confirmed this order’s stop loss and take profit yet, so it wasn’t changed. Try again in a moment.";
+const LEGS_FOUND: &str = "MEXC has only now confirmed this order’s stop loss and take profit, so it wasn’t changed. Please try again.";
 const PLAN: &str = "/api/v1/private/planorder/place/v2";
 const STOP: &str = "/api/v1/private/stoporder/place";
 const BAND: &str = "/api/v1/contract/ticker";
@@ -83,6 +87,12 @@ pub enum Call {
     /// The coin's own margin mode and leverage, which every order carries.
     SettingRead {
         symbol: String,
+    },
+    /// The coin's open orders, read before a waiting entry is cancelled whose stop loss and take
+    /// profit no row has named. MEXC documents them for this list, not for `order/get`.
+    LegsRead {
+        id: String,
+        market: String,
     },
     /// MEXC's live limit-price band, read just before an amend's cancel (TEAL-29).
     BandRead {
@@ -873,6 +883,7 @@ impl MexcFutures {
         }
     }
     fn cancel_steps(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<VecDeque<Step>, String> {
+        let mut stops: Vec<String> = Vec::new();
         let mut groups: [Vec<&Order>; 3] = Default::default();
         for id in ids {
             let o = cx
@@ -880,6 +891,12 @@ impl MexcFutures {
                 .order(id)
                 .ok_or_else(|| format!("MEXC order {id} not found"))?;
             let group = if self.account.stop_ids.contains(id) {
+                // Both sides of one order: MEXC has one ID for them.
+                let native = protection::alias(id).0;
+                if stops.iter().any(|known| known == native) {
+                    continue;
+                }
+                stops.push(native.to_owned());
                 0
             } else if self.account.plan_ids.contains(id) {
                 1
@@ -891,7 +908,7 @@ impl MexcFutures {
         let mut steps = VecDeque::new();
         for (group, orders) in groups.iter().enumerate() {
             for orders in orders.chunks(50) {
-                let ids: Vec<_> = orders.iter().map(|o| o.id.clone()).collect();
+                let mut ids: Vec<_> = orders.iter().map(|o| o.id.clone()).collect();
                 let (path, body) = match group {
                     0 => {
                         #[derive(Serialize)]
@@ -904,7 +921,7 @@ impl MexcFutures {
                             json(
                                 &ids.iter()
                                     .map(|id| C {
-                                        stop_plan_order_id: id,
+                                        stop_plan_order_id: protection::alias(id).0,
                                     })
                                     .collect::<Vec<_>>(),
                             )?,
@@ -932,6 +949,9 @@ impl MexcFutures {
                     }
                     _ => ("/api/v1/private/order/cancel", json(&ids)?),
                 };
+                if group == 0 {
+                    ids = self.listed_rows(cx, &ids);
+                }
                 steps.push_back(Step {
                     receipts: Vec::new(),
                     path,
@@ -1036,7 +1056,20 @@ impl MexcFutures {
                 let result = self.place_steps(cx, orders, multiple);
                 (command, result, if multiple { 1500.0 } else { 450.0 })
             }
-            Command::CancelOrders { command, ids } => (command, self.cancel_steps(cx, &ids), 0.0),
+            Command::CancelOrders { command, ids } => {
+                let result = match self.other_side_kept(cx, &ids) {
+                    Some(refusal) => {
+                        refusal_kind = Some(ErrorKind::Unsupported);
+                        Err(refusal)
+                    }
+                    None => self.cancel_steps(cx, &ids),
+                };
+                (command, result, 0.0)
+            }
+            // The trader's own "cancel anyway" after that refusal.
+            Command::CancelOrdersWithoutStop { command, ids } => {
+                (command, self.cancel_steps(cx, &ids), 0.0)
+            }
             Command::AmendOrder {
                 command,
                 id,
@@ -1045,9 +1078,19 @@ impl MexcFutures {
             } => {
                 let result = (|| {
                     let (native_id, leg) = protection::alias(&id);
-                    let o = cx
-                        .store
-                        .order(native_id)
+                    // One side of a stop order that holds both has a row of its own.
+                    let side = (cx.store.order(&id))
+                        .filter(|_| leg.is_some() && self.account.stop_ids.contains(&id));
+                    let same_size = side.is_some_and(|o| {
+                        amount == o.extra.as_ref().and_then(|extra| extra.remaining_native)
+                            || amount == Some(o.amount)
+                    });
+                    if side.is_some() && amount.is_some() && !same_size {
+                        return Err("The size was not changed: MEXC keeps this stop loss and take profit in one order. To change the size, cancel both and place them again".into());
+                    }
+                    let amount = amount.filter(|_| side.is_none());
+                    let o = side
+                        .or_else(|| cx.store.order(native_id))
                         .ok_or_else(|| format!("MEXC order {id} not found"))?;
                     if o.status != OrderStatus::Open {
                         return Err("MEXC only amends open orders".into());
@@ -1059,7 +1102,7 @@ impl MexcFutures {
                                     .into(),
                             );
                         }
-                        let scope = if self.account.stop_ids.contains(native_id) {
+                        let scope = if side.is_some() || self.account.stop_ids.contains(native_id) {
                             Scope::Stop
                         } else if self.account.plan_ids.contains(native_id) {
                             Scope::Plan
@@ -1192,6 +1235,22 @@ impl MexcFutures {
                     steps.push_back(replacement);
                     if let Some(band) = band {
                         steps.push_front(band);
+                    }
+                    // Not known is never "none": the replacement would go out without it.
+                    let known = (o.extra.as_ref())
+                        .is_some_and(|extra| extra.stop_loss_known && extra.take_profit_known);
+                    if o.kind == OrderType::Limit && !known {
+                        let market = (cx.store.market(&o.symbol))
+                            .ok_or_else(|| format!("Market {} not found", o.symbol))?;
+                        steps.push_front(Step {
+                            receipts: vec![],
+                            path: "",
+                            body: String::new(),
+                            call: Call::LegsRead {
+                                id: o.id.clone(),
+                                market: market.id.clone(),
+                            },
+                        });
                     }
                     Ok(steps)
                 })();
@@ -1443,7 +1502,7 @@ impl MexcFutures {
             self.send_protective_read(cx, command, page, after_cancel, attempt);
             return;
         }
-        if matches!(step.call, Call::BandRead { .. }) {
+        if matches!(step.call, Call::BandRead { .. } | Call::LegsRead { .. }) {
             self.read_amend(
                 cx,
                 Request {
@@ -1664,11 +1723,58 @@ impl MexcFutures {
         self.advance_trade(cx);
     }
     /// The trading reads that precede a write: an amended order, or MEXC's band before a cancel.
+    /// A waiting entry goes on to its cancel only once the list shows nothing attached to it.
+    fn legs_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let Call::LegsRead { id, .. } = &request.call else {
+            return;
+        };
+        let listed = (response.status == 200)
+            .then(|| Envelope::checked(response.body).ok())
+            .flatten()
+            .and_then(|envelope| envelope.payload().ok())
+            .and_then(|data| serde_json::from_str::<Vec<&serde_json::value::RawValue>>(data).ok())
+            .and_then(|rows| {
+                rows.iter().find_map(|row| {
+                    let raw: OrderRow<'_> = serde_json::from_str(row.get()).ok()?;
+                    self.map_order(cx, &raw, Scope::Regular)
+                        .filter(|order| order.id == *id)
+                })
+            });
+        let Some(listed) = listed else {
+            return self.trade_failed(cx, request.command, not_sent(LEGS_UNREAD));
+        };
+        cx.store.update_order(id, |order| {
+            order.stop_loss = listed.stop_loss;
+            order.take_profit = listed.take_profit;
+            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+            let named = listed.extra.unwrap_or_default();
+            extra.sl_trigger_type = named.sl_trigger_type;
+            extra.tp_trigger_type = named.tp_trigger_type;
+            extra.stop_loss_known = true;
+            extra.take_profit_known = true;
+        });
+        if listed.stop_loss.is_some() || listed.take_profit.is_some() {
+            return self.trade_failed(cx, request.command, not_sent(LEGS_FOUND));
+        }
+        self.trading.waiting = false;
+        self.advance_trade(cx);
+    }
+    pub(crate) fn legs_read_failed(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        self.trade_failed(cx, command, not_sent(LEGS_UNREAD));
+    }
     fn read_amend(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let path = match &request.call {
             Call::AmendRead { intent, .. } => format!("/api/v1/private/order/get/{}", intent.id),
             // A public read: its query rides in the path, so the signed payload stays empty.
             Call::BandRead { market, .. } => format!("{BAND}?symbol={market}"),
+            Call::LegsRead { market, .. } => {
+                format!("/api/v1/private/order/list/open_orders/{market}")
+            }
             _ => return,
         };
         self.trading.waiting = true;
@@ -1839,6 +1945,8 @@ impl MexcFutures {
                     if !extra.stop_loss_known {
                         o.stop_loss = o.stop_loss.or(opts.stop_loss);
                     }
+                    extra.take_profit_known = true;
+                    extra.stop_loss_known = true;
                     extra.tp_trigger_type = extra
                         .tp_trigger_type
                         .or(opts.tp_trigger_type.or(opts.trigger_type));
@@ -1895,6 +2003,9 @@ impl MexcFutures {
             take_profit: opts.take_profit,
             stop_loss: opts.stop_loss,
             extra: Some(OrderExtra {
+                // Our own entry: it has what was sent with it, and nothing else.
+                take_profit_known: scope == Scope::Regular,
+                stop_loss_known: scope == Scope::Regular,
                 tp_trigger_type: opts.tp_trigger_type.or(opts.trigger_type),
                 sl_trigger_type: opts.sl_trigger_type.or(opts.trigger_type),
                 remaining_native: Some(native),
@@ -1974,6 +2085,10 @@ impl MexcFutures {
             self.setting_response(cx, request, response);
             return;
         }
+        if let Call::LegsRead { .. } = &request.call {
+            self.legs_response(cx, request, response);
+            return;
+        }
         let envelope = serde_json::from_str::<Envelope<'_>>(response.body);
         if let (Call::Batch { orders }, Ok(e)) = (&request.call, &envelope)
             && (200..500).contains(&response.status)
@@ -2046,7 +2161,9 @@ impl MexcFutures {
                     let unchanged = cx.store.order(&id) == Some(&edit.observed);
                     if unchanged {
                         cx.store.update_order(&id, |o| {
-                            if let Some(take) = leg {
+                            if crate::stop_pair::is_side(&o.id) {
+                                o.price = price.unwrap_or(o.price);
+                            } else if let Some(take) = leg {
                                 if take {
                                     o.take_profit = price;
                                 } else {
@@ -2276,6 +2393,7 @@ impl MexcFutures {
                 Call::AmendRead { .. }
                 | Call::ProtectiveRead { .. }
                 | Call::SettingRead { .. }
+                | Call::LegsRead { .. }
                 | Call::BandRead { .. } => unreachable!(),
                 Call::Mode { hedged } => {
                     if self.account.mode_revision > request.revision {

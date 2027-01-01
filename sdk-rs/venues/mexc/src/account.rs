@@ -1,5 +1,7 @@
 //! Private stream and paged account reconciliation. Live revisions win over
 //! snapshots that started before them; failed pages never replace store data.
+use crate::stop_pair::rows_of;
+use crate::trading::protection::alias;
 use crate::{Connection, MexcFutures, Pending, WS, sign, wire::*};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
@@ -161,6 +163,11 @@ impl Account {
 }
 
 /// Ids (by `key`) of accepted rows whose identity no rejection protects: they recovered.
+/// Whether two rows are of one order, as the two sides of a stop order are.
+fn same_order(a: &str, b: &str) -> bool {
+    alias(a).0 == alias(b).0
+}
+
 fn mapped_ids<T>(builder: &SnapshotBuilder<String, T>, key: impl Fn(&T) -> &String) -> Vec<String> {
     builder
         .rows()
@@ -487,16 +494,17 @@ impl MexcFutures {
                 let error = raw.error_code;
                 // An ordinary order in state 1 is not decided yet; a plan in state 1 is waiting.
                 let undecided = scope == Scope::Regular && raw.state == 1.0;
-                if let Some(order) = self.map_order(cx, &raw, scope) {
+                if let Some(rows) = self.map_rows(cx, &raw, scope) {
+                    let order = &rows[0];
                     if order.status == OrderStatus::Canceled && error > 0.0 && order.filled == 0.0 {
-                        let (reason, error) = refusal(&order, error);
-                        cx.exchange_cancelled(&order, reason, &error);
+                        let (reason, error) = refusal(order, error);
+                        cx.exchange_cancelled(order, reason, &error);
                     } else if !undecided
                         && (order.status != OrderStatus::Canceled || order.filled > 0.0)
                     {
                         cx.order_accepted(&order.id);
                     }
-                    self.apply_order(cx, order, scope, revision);
+                    self.apply_rows(cx, rows, scope, revision);
                 }
             }
             "push.personal.position" => {
@@ -609,12 +617,12 @@ impl MexcFutures {
                 order.status = status;
                 return true;
             }
-            !self.account.terminal.contains_key(&order.id)
-                && self
-                    .account
-                    .order_updates
-                    .get(&order.id)
-                    .is_none_or(|&updated| updated <= revision)
+            // A stop order's rows can change their IDs, so what ended or changed one counts for all.
+            rows_of(&order.id).iter().all(|id| {
+                !self.account.terminal.contains_key(id)
+                    && (self.account.order_updates.get(id))
+                        .is_none_or(|&updated| updated <= revision)
+            })
         });
     }
     /// `whole` once every kind of order of every market was read.
@@ -1073,7 +1081,14 @@ impl MexcFutures {
             },
             scope => match serde_json::from_str::<OrderRow<'_>>(item) {
                 Ok(r) => {
-                    if let Some(o) = self.map_order(cx, &r, scope) {
+                    if let Some(mut rows) = self.map_rows(cx, &r, scope) {
+                        let o = &mut rows[0];
+                        // The list names an open order's stop loss and take profit.
+                        if scope == Scope::Regular {
+                            let extra = o.extra.get_or_insert_with(OrderExtra::default);
+                            extra.stop_loss_known = true;
+                            extra.take_profit_known = true;
+                        }
                         if snapshot
                             .symbol
                             .as_ref()
@@ -1081,7 +1096,9 @@ impl MexcFutures {
                         {
                             snapshot.bad = true;
                         } else {
-                            snapshot.orders.push(o);
+                            for row in rows {
+                                snapshot.orders.push(row);
+                            }
                         }
                     } else {
                         let id = if scope == Scope::Regular {
@@ -1130,7 +1147,13 @@ impl MexcFutures {
         } else {
             let message = format!("MEXC skipped unmappable order {id} on {symbol}");
             self.log_skip(cx, format!("order:{id}"), Level::Warn, message);
-            snapshot.orders.reject(Some(id.to_owned()));
+            if snapshot.scope == Scope::Stop {
+                for row in rows_of(id) {
+                    snapshot.orders.reject(Some(row));
+                }
+            } else {
+                snapshot.orders.reject(Some(id.to_owned()));
+            }
         }
     }
     /// Logs a skipped row once per `key` until it maps again; polls would otherwise repeat it.
@@ -1450,7 +1473,7 @@ impl MexcFutures {
                                     continue;
                                 }
                                 if o.status == OrderStatus::Open
-                                    && !rows.iter().any(|r| r.id == o.id)
+                                    && !rows.iter().any(|r| same_order(&r.id, &o.id))
                                     && ((s.symbol.is_some()
                                         && !self.account.plan_ids.contains(&o.id)
                                         && !self.account.stop_ids.contains(&o.id))
@@ -1471,7 +1494,7 @@ impl MexcFutures {
                                 let is_stop = self.account.stop_ids.contains(&o.id)
                                     || self.account.plan_ids.contains(&o.id);
                                 if o.status == OrderStatus::Open
-                                    && !rows.iter().any(|r| r.id == o.id)
+                                    && !rows.iter().any(|r| same_order(&r.id, &o.id))
                                     && (is_stop
                                         || cx.now - o.last_update <= 15_000.0
                                         || self
@@ -1786,6 +1809,13 @@ impl MexcFutures {
             Pending::Trade(request) => Some(request.command),
             _ => None,
         };
+        let limit = match &pending {
+            Pending::Trade(crate::trading::Request {
+                call: crate::trading::Call::LegsRead { .. },
+                ..
+            }) => Some(crate::trading::LEGS_READ_MS),
+            _ => None,
+        };
         let request = cx.request(
             method,
             url,
@@ -1799,6 +1829,9 @@ impl MexcFutures {
         );
         if let Some(command) = command {
             self.note_trading_request(command, request);
+        }
+        if let Some(limit) = limit {
+            cx.request_timeout(request, limit);
         }
         cx.sign_http(request, Box::new(step));
     }
