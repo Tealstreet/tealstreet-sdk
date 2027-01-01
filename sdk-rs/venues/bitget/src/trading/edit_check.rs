@@ -36,10 +36,12 @@ pub(super) struct Edited {
     dropped: Vec<OrderType>,
     /// Those to go on the position, until each is accepted.
     placing: Vec<OrderType>,
+    /// Those Bitget refused there.
+    unplaced: Vec<OrderType>,
     filled: f64,
     found: Found,
     sent_again: bool,
-    /// Bitget refused to set them again, so the command cannot end as a success.
+    /// Bitget refused to set them again.
     refused: bool,
     listed_twice: bool,
     /// The edit's own result; a stop placed here is not part of it.
@@ -140,6 +142,7 @@ impl BitgetFutures {
             legs,
             dropped: Vec::new(),
             placing: Vec::new(),
+            unplaced: Vec::new(),
             filled: 0.0,
             found: Found::Unconfirmed,
             sent_again: false,
@@ -433,11 +436,19 @@ impl BitgetFutures {
             .collect()
     }
 
-    /// Bitget refused to set them again. An order that filled meanwhile is why, more often than not.
-    pub(super) fn edit_restore_refused(&self, job: &mut Job) -> bool {
-        let Some(edited) = job.edited.as_mut().filter(|edited| edited.sent_again) else {
+    /// Bitget refused to put one back. On the order itself, that it filled meanwhile is why, more
+    /// often than not. The edit stands, so the command goes on and ends as the success it is.
+    pub(super) fn edit_stop_refused(&self, job: &mut Job) -> bool {
+        let Some(edited) = job.edited.as_mut() else {
             return false;
         };
+        if !edited.placing.is_empty() {
+            // The other one still goes out.
+            let refused = edited.placing.remove(0);
+            edited.unplaced.push(refused);
+            edited.found = Found::NotSet;
+            return true;
+        }
         edited.refused = true;
         job.calls.clear();
         let read = Planned::edit_read(EditRead::Detail, &edited.id, &edited.legs[0].symbol);
@@ -445,26 +456,18 @@ impl BitgetFutures {
         true
     }
 
-    /// Every call is done. An error when the command cannot end as a success.
-    pub(super) fn edit_settled(
-        &self,
-        cx: &mut Cx<'_, Pending>,
-        job: &mut Job,
-    ) -> Option<VenueError> {
-        let edited = job.edited.take()?;
+    /// Every call is done. Whether an order refresh is owed.
+    pub(super) fn edit_settled(&self, cx: &mut Cx<'_, Pending>, job: &mut Job) -> bool {
+        let Some(edited) = job.edited.take() else {
+            return false;
+        };
         job.ids.truncate(edited.ids);
-        let message = self.edit_message(cx, &edited, false)?;
+        let Some(message) = self.edit_message(cx, &edited, false) else {
+            return false;
+        };
         self.count_dropped(cx, &edited);
-        if edited.refused {
-            return Some(presented(
-                cx,
-                job,
-                VenueError::new(message.clone()),
-                message,
-            ));
-        }
         cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, message);
-        None
+        edited.found == Found::NotSet
     }
 
     /// A call failed: the edit itself stands, so its stops are what the trader must know about.
@@ -501,12 +504,11 @@ impl BitgetFutures {
 
     fn not_set(&self, _: &Cx<'_, Pending>, edited: &Edited, unknown: bool) -> String {
         let symbol = &edited.legs[0].symbol;
-        let kinds = if edited.placing.is_empty() {
-            &edited.dropped
-        } else {
-            &edited.placing
-        };
-        let (legs, it) = (edited.words(kinds), it(kinds));
+        let mut kinds = [&edited.unplaced[..], &edited.placing[..]].concat();
+        if kinds.is_empty() {
+            kinds.clone_from(&edited.dropped);
+        }
+        let (legs, it) = (edited.words(&kinds), it(&kinds));
         if unknown {
             format!(
                 "Your {symbol} order was changed, but Bitget dropped its {legs}, and we couldn’t confirm that {it} went back. Check your open orders and position, and add {it} if missing."
@@ -543,7 +545,7 @@ impl BitgetFutures {
                 };
                 let (_, unit) = self.stop_words(cx, symbol, &cover);
                 format!(
-                    "Bitget dropped the {dropped} of your {symbol} order when you changed it, and {} {unit} has filled. We placed {} on your position for that size.",
+                    "Your {symbol} order was changed, and {} {unit} of it has filled. Bitget dropped its {dropped} with the change, so we placed {} on your position for that size.",
                     num::format(edited.filled),
                     it(&edited.dropped)
                 )

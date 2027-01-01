@@ -1643,11 +1643,7 @@ impl BitgetFutures {
         mut job: Job,
         current: Option<(&Slot, &Context)>,
     ) {
-        if let Some(error) = self.edit_settled(cx, &mut job) {
-            self.end(cx, job, current, error);
-            self.refresh_orders(cx, false);
-            return;
-        }
+        let refresh = self.edit_settled(cx, &mut job);
         if let Some(error) = job.error.take().or_else(|| job.take_failures(None)) {
             let is_unknown = error.outcome == Some(Outcome::Unknown);
             self.end(cx, job, current, error);
@@ -1693,6 +1689,9 @@ impl BitgetFutures {
             }
         }
         self.next_job(cx);
+        if refresh {
+            self.refresh_orders(cx, false);
+        }
     }
 
     /// One `order.outcome_unknown` for the job unless the engine's seal hook owns
@@ -5205,8 +5204,11 @@ impl BitgetFutures {
             }
             if !native_unknown
                 && error.outcome == Some(Outcome::Rejected)
-                && matches!(request.call.effect, Effect::ProtectiveAmend { .. })
-                && self.edit_restore_refused(&mut job)
+                && matches!(
+                    request.call.effect,
+                    Effect::ProtectiveAmend { .. } | Effect::Place { .. }
+                )
+                && self.edit_stop_refused(&mut job)
             {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }

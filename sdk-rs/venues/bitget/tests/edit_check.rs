@@ -244,10 +244,7 @@ fn a_refusal_to_set_it_again_is_told_if_the_order_still_rests() {
     let (modify, _) = write(&mut h, "/modify-order");
     refuse(&mut h, &modify);
     detail(&mut h, "live", "0", stops("", ""));
-    failed(
-        &h,
-        "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.",
-    );
+    told(&h, Some(NOT_SET));
     assert_eq!(counted(&h), [count("absent")]);
 }
 
@@ -321,7 +318,7 @@ fn a_dropped_stop_of_an_order_that_has_filled_goes_on_the_position() {
     told(
         &h,
         Some(
-            "Bitget dropped the stop loss at 80 of your BTCUSDT order when you changed it, and 2 BTC has filled. We placed it on your position for that size.",
+            "Your BTCUSDT order was changed, and 2 BTC of it has filled. Bitget dropped its stop loss at 80 with the change, so we placed it on your position for that size.",
         ),
     );
     assert_eq!(counted(&h), [count("present")]);
@@ -337,7 +334,7 @@ fn an_order_that_fills_before_its_stop_is_set_again_gets_it_on_the_position() {
     plans(&mut h, vec![]);
     let (place, _) = write(&mut h, "/place-tpsl-order");
     accept(&mut h, &place, "50");
-    failed(&h, "We placed it on your position for that size.");
+    told(&h, Some(ON_POSITION));
     assert_eq!(counted(&h), [count("present")]);
 }
 
@@ -349,10 +346,7 @@ fn a_refused_position_stop_is_told_at_once() {
     plans(&mut h, vec![]);
     let (place, _) = write(&mut h, "/place-tpsl-order");
     refuse(&mut h, &place);
-    failed(
-        &h,
-        "Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.",
-    );
+    told(&h, Some(NOT_SET));
 }
 
 #[test]
@@ -366,7 +360,12 @@ fn only_the_one_that_was_not_placed_is_named() {
     let (place, body) = write(&mut h, "/place-tpsl-order");
     assert_eq!(body["planType"], "profit_plan");
     refuse(&mut h, &place);
-    failed(&h, "dropped its take profit at 120, and we couldn’t");
+    told(
+        &h,
+        Some(
+            "Your BTCUSDT order was changed, but Bitget dropped its take profit at 120, and we couldn’t set it again. Please add it now.",
+        ),
+    );
 }
 
 #[test]
@@ -384,7 +383,7 @@ fn what_had_filled_of_a_resting_order_gets_its_own_stop() {
     told(
         &h,
         Some(
-            "Bitget dropped the stop loss at 80 of your BTCUSDT order when you changed it, and 0.5 BTC has filled. We placed it on your position for that size.",
+            "Your BTCUSDT order was changed, and 0.5 BTC of it has filled. Bitget dropped its stop loss at 80 with the change, so we placed it on your position for that size.",
         ),
     );
 }
@@ -409,6 +408,8 @@ fn a_filled_order_that_does_not_say_is_told_and_not_guessed() {
     assert!(counted(&h).is_empty());
 }
 
+const NOT_SET: &str = "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t set it again. Please add it now.";
+const ON_POSITION: &str = "Your BTCUSDT order was changed, and 2 BTC of it has filled. Bitget dropped its stop loss at 80 with the change, so we placed it on your position for that size.";
 const UNCONFIRMED: &str = "Your BTCUSDT order was changed, but we couldn’t confirm that it still has its stop loss at 80. Check your open orders and position.";
 
 #[test]
@@ -528,4 +529,26 @@ fn a_read_without_an_answer_after_a_drop_leaves_it_open() {
         error: "timeout",
     });
     failed(&h, "we couldn’t confirm that it went back");
+}
+
+/// An edit Bitget refused says so, and nothing of stops.
+#[test]
+fn a_refused_edit_says_that_the_order_was_not_changed() {
+    let mut h = Harness::classic();
+    stream(
+        &mut h,
+        with(row("1", stops("80", "120")), json!({"price":"90"})),
+    );
+    h.requests.clear();
+    h.events.clear();
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: "1".into(),
+        price: Some(95.0),
+        amount: None,
+    });
+    let (modify, _) = write(&mut h, "/modify-order");
+    refuse(&mut h, &modify);
+    failed(&h, "Your BTCUSDT order was not changed: ");
+    assert!(counted(&h).is_empty());
 }
