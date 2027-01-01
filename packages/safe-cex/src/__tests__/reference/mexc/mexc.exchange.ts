@@ -175,7 +175,7 @@ export class MexcExchange extends BaseExchange {
   private accountPositionMode: PositionMode = PositionMode.Hedged;
   private symbolSettings = new Map<string, MexcSymbolConfig>();
   /** How often everything was cancelled, per symbol and (as '') for the account. */
-  private cancelAlls = new Map<string, number>();
+  private cancelAlls: Record<string, number> = {};
   private regularOrderSubmitQueue: Promise<void> = Promise.resolve();
   private lastRegularOrderSubmitAt = 0;
   private regularOrderSubmitCooldownUntil = 0;
@@ -796,10 +796,10 @@ export class MexcExchange extends BaseExchange {
 
   /** Changes when the trader cancels everything the symbol's orders belong to. */
   private cancelMark = (symbol: string): string =>
-    `${this.cancelAlls.get(symbol) ?? 0}/${this.cancelAlls.get('') ?? 0}`;
+    `${this.cancelAlls[symbol] ?? 0}/${this.cancelAlls[''] ?? 0}`;
 
   private noteCancelAll = (symbol: string): void => {
-    this.cancelAlls.set(symbol, (this.cancelAlls.get(symbol) ?? 0) + 1);
+    this.cancelAlls[symbol] = (this.cancelAlls[symbol] ?? 0) + 1;
   };
 
   /** An opening order that still waited when everything was cancelled. What closes or protects still goes out. */
