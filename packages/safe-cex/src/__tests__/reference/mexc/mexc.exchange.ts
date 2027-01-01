@@ -111,6 +111,7 @@ type MexcSymbolConfig = {
 
 const ORDER_NOT_SENT = "The order wasn't sent. Please try again.";
 const CHANGE_NOT_SENT = "The change wasn't sent. Please try again.";
+const ORDER_CANCELLED = 'The order wasn’t sent because you cancelled the orders.';
 const MEXC_TRIGGER_GTE = 1;
 const MEXC_TRIGGER_LTE = 2;
 const MEXC_EXECUTE_CYCLE_SEVEN_DAYS = 2;
@@ -173,6 +174,8 @@ export class MexcExchange extends BaseExchange {
 
   private accountPositionMode: PositionMode = PositionMode.Hedged;
   private symbolSettings = new Map<string, MexcSymbolConfig>();
+  /** How often everything was cancelled, per symbol and (as '') for the account. */
+  private cancelAlls = new Map<string, number>();
   private regularOrderSubmitQueue: Promise<void> = Promise.resolve();
   private lastRegularOrderSubmitAt = 0;
   private regularOrderSubmitCooldownUntil = 0;
@@ -791,7 +794,21 @@ export class MexcExchange extends BaseExchange {
     return { ...normalizeOrderBook(data), lastUpdateId: version };
   };
 
-  placeOrder = async (opts: PlaceOrderOpts): Promise<string[]> => {
+  /** Changes when the trader cancels everything the symbol's orders belong to. */
+  private cancelMark = (symbol: string): string =>
+    `${this.cancelAlls.get(symbol) ?? 0}/${this.cancelAlls.get('') ?? 0}`;
+
+  private noteCancelAll = (symbol: string): void => {
+    this.cancelAlls.set(symbol, (this.cancelAlls.get(symbol) ?? 0) + 1);
+  };
+
+  /** An opening order that still waited when everything was cancelled. What closes or protects still goes out. */
+  private isCancelledOpening = (opts: PlaceOrderOpts, mark: string): boolean => {
+    const protects = opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit;
+    return !opts.reduceOnly && !protects && this.cancelMark(opts.symbol) !== mark;
+  };
+
+  placeOrder = async (opts: PlaceOrderOpts, mark = this.cancelMark(opts.symbol)): Promise<string[]> => {
     // AGT-120: as the Rust engine, legs on an order that can only reduce are refused first.
     if (refusesReduceOnlyLegs(this, opts)) this.rejectPreflight(REDUCE_ONLY_LEGS_REFUSAL);
     this.resolveCallerClientOrderId(opts);
@@ -811,7 +828,10 @@ export class MexcExchange extends BaseExchange {
     const payload = this.formatRegularOrderPayload(opts);
 
     try {
-      const { data } = await this.enqueueRegularOrderSubmit(() => this.xhr.post(ENDPOINTS.ORDER_SUBMIT, payload));
+      const { data } = await this.enqueueRegularOrderSubmit(() => {
+        if (this.isCancelledOpening(opts, mark)) throw new Error(ORDER_CANCELLED);
+        return this.xhr.post(ENDPOINTS.ORDER_SUBMIT, payload);
+      });
       this.assertRegularOrderSubmitSucceeded(data);
       const orderId = toIntegerString(extractData(data)?.orderId ?? extractData(data));
       if (!orderId) throw new Error('MEXC order placement returned no order id');
@@ -1311,10 +1331,11 @@ export class MexcExchange extends BaseExchange {
       throw new Error('MEXC opening conditional and trailing-stop placement is not implemented');
     }
     if (!orders.length) return [];
+    const marks = orders.map((order) => this.cancelMark(order.symbol));
     if (orders.every(this.isRegularPlaceOrder)) {
       if (this.nativeBatchOrdersAvailable !== false) {
         try {
-          const orderIds = await this.placeRegularOrdersBatch(orders);
+          const orderIds = await this.placeRegularOrdersBatch(orders, marks);
           this.nativeBatchOrdersAvailable = true;
           return orderIds;
         } catch (err: any) {
@@ -1327,21 +1348,38 @@ export class MexcExchange extends BaseExchange {
           );
         }
       }
-      return await this.placeOrdersSequentially(orders, MEXC_SCALED_ORDER_SUBMIT_GAP_MS);
+      return await this.placeOrdersSequentially(orders, marks, MEXC_SCALED_ORDER_SUBMIT_GAP_MS);
     }
 
-    return await this.placeOrdersSequentially(orders);
+    return await this.placeOrdersSequentially(orders, marks);
   };
 
-  private placeOrdersSequentially = async (orders: PlaceOrderOpts[], gapMs = 0): Promise<string[]> => {
+  /** Says which of a call's orders the trader cancelled before they were sent. */
+  private cancelledUnsent = (ids: string[], orders: number, unsent: number): Error => {
+    if (orders === 1) return new Error(ORDER_CANCELLED);
+    const message = `Placed ${ids.length} of ${orders} orders. ${unsent} weren’t sent because you cancelled the orders.`;
+    const partial = { partialOrderIds: ids, partialOrderCount: ids.length, totalOrderCount: orders };
+    return Object.assign(new Error(message), ids.length ? partial : {});
+  };
+
+  private placeOrdersSequentially = async (orders: PlaceOrderOpts[], marks: string[], gapMs = 0): Promise<string[]> => {
     const ids: string[] = [];
+    let unsent = 0;
     for (let index = 0; index < orders.length; index += 1) {
+      if (this.isCancelledOpening(orders[index], marks[index])) {
+        unsent += 1;
+        continue;
+      }
       try {
-        ids.push(...(await this.placeOrder(orders[index])));
+        ids.push(...(await this.placeOrder(orders[index], marks[index])));
         if (gapMs > 0 && index < orders.length - 1) {
           await sleep(gapMs);
         }
       } catch (err: any) {
+        if (err?.message === ORDER_CANCELLED) {
+          unsent += 1;
+          continue;
+        }
         if (ids.length > 0 && err && typeof err === 'object') {
           err.partialOrderIds = [...ids];
           err.partialOrderCount = ids.length;
@@ -1351,14 +1389,18 @@ export class MexcExchange extends BaseExchange {
         throw err;
       }
     }
+    if (unsent) throw this.cancelledUnsent(ids, orders.length, unsent);
     return ids;
   };
 
   private isRegularPlaceOrder = (order: PlaceOrderOpts): boolean =>
     order.type === OrderType.Limit || order.type === OrderType.Market;
 
-  private placeRegularOrdersBatch = async (orders: PlaceOrderOpts[]): Promise<string[]> => {
-    for (const order of orders) await this.ensureOrderConfig(order);
+  private placeRegularOrdersBatch = async (asked: PlaceOrderOpts[], marks: string[]): Promise<string[]> => {
+    for (const order of asked) await this.ensureOrderConfig(order);
+    const orders = asked.filter((order, index) => !this.isCancelledOpening(order, marks[index]));
+    const unsent = asked.length - orders.length;
+    if (!orders.length) throw this.cancelledUnsent([], asked.length, unsent);
 
     const payload = orders.map((order) => ({
       ...this.formatRegularOrderPayload(order),
@@ -1389,6 +1431,7 @@ export class MexcExchange extends BaseExchange {
           })();
         }
       });
+      if (unsent) throw this.cancelledUnsent(ids, asked.length, unsent);
       return ids;
     } catch (err: any) {
       throw err;
@@ -1439,6 +1482,7 @@ export class MexcExchange extends BaseExchange {
   };
 
   updateOrder = async ({ order, update }: UpdateOrderOpts): Promise<string[]> => {
+    const mark = this.cancelMark(order.symbol);
     const nextOrder: Writable<PlaceOrderOpts> = {
       symbol: order.symbol,
       type: order.type,
@@ -1469,7 +1513,7 @@ export class MexcExchange extends BaseExchange {
         throw new Error('MEXC replacement requires positive remaining native volume');
       }
     }
-    return await replacing(this, () => this.placeOrder(nextOrder));
+    return await replacing(this, () => this.placeOrder(nextOrder, mark));
   };
 
   private readCanceledOrder = async (original: Order): Promise<Order> => {
@@ -1779,6 +1823,7 @@ export class MexcExchange extends BaseExchange {
   };
 
   cancelSymbolOrders = async (symbol: string): Promise<void> => {
+    this.noteCancelAll(symbol);
     const market = this.store.marketsBySymbol[symbol];
     for (const [endpoint, accepts] of [
       [ENDPOINTS.ORDER_CANCEL_ALL, (order: Order) => !this.isStopLikeOrder(order)],
@@ -1808,6 +1853,7 @@ export class MexcExchange extends BaseExchange {
   };
 
   cancelAllOrders = async (): Promise<void> => {
+    this.noteCancelAll('');
     await this.xhr.post(ENDPOINTS.ORDER_CANCEL_ALL, {});
     (() => {
       const targets: Array<Pick<StoreData['orders'][number], 'id'>> = this.store.orders.map((order) => ({

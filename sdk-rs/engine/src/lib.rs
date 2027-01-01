@@ -134,7 +134,10 @@ pub use error::{
 };
 pub use log::{Health, Level, LogEvent, Redacted, Value};
 pub use model::{OrderIdentityKind, OrderIdentityReceipt};
-pub use order_pace::{MAX_PLANNED_ORDERS, OrderLimit, OrderTurn, stopped_early, too_many_orders};
+pub use order_pace::{
+    MAX_PLANNED_ORDERS, OrderLimit, OrderTurn, cancelled_unsent, opens_on, stopped_early,
+    too_many_orders,
+};
 pub use store::{OrderSnapshotToken, Store};
 
 pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate};

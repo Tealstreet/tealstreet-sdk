@@ -118,6 +118,10 @@ pub struct Job {
     protection: Option<Box<protection::Edit>>,
     /// Coins whose setting this job has asked the account for.
     settings_asked: Vec<String>,
+    /// Coins (empty: the account) whose orders the trader cancelled since it was asked for.
+    cancelled: Vec<String>,
+    /// How many of its orders were not sent because of that.
+    dropped: usize,
     managed: Option<managed::Run>,
     telemetry_request: Option<RequestId>,
     telemetry_status: Option<u16>,
@@ -283,6 +287,55 @@ fn gets_out(opts: &PlaceOrderOpts) -> bool {
         OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
     );
     opts.reduce_only.unwrap_or(protects)
+}
+
+impl Job {
+    /// Takes out the orders that would open on a cancelled coin and have not been sent.
+    fn drop_cancelled(&mut self, store: &safe_cex_engine::Store) {
+        let Self {
+            cancelled,
+            steps,
+            dropped,
+            ..
+        } = self;
+        let opens = |opts: &PlaceOrderOpts| {
+            (cancelled.iter()).any(|symbol| safe_cex_engine::opens_on(store, opts, symbol))
+        };
+        // An edit whose own cancel is still to come has changed nothing: the whole of it stays out.
+        let cancels = |step: &Step| matches!(step.call, Call::Cancel { .. });
+        let replaces = |step: &Step| match &step.call {
+            Call::Place { opts, amend, .. } => amend.is_some() && opens(opts),
+            _ => false,
+        };
+        if steps.iter().any(cancels) && steps.iter().any(replaces) {
+            steps.clear();
+            *dropped = 1;
+            return;
+        }
+        steps.retain_mut(|step| match &mut step.call {
+            Call::Place {
+                opts, amend: None, ..
+            } => {
+                let drop = opens(opts);
+                *dropped += usize::from(drop);
+                !drop
+            }
+            // The body is written again when it goes out.
+            Call::Batch { orders } => {
+                let asked = orders.len();
+                orders.retain(|opts| !opens(opts));
+                *dropped += asked - orders.len();
+                !orders.is_empty()
+            }
+            _ => true,
+        });
+    }
+    fn cancelled_error(&self) -> VenueError {
+        if self.replaces.is_some() {
+            return not_sent("The change wasn’t sent because you cancelled the orders.");
+        }
+        safe_cex_engine::cancelled_unsent(self.ids.len(), self.total_orders, self.dropped)
+    }
 }
 
 impl MexcFutures {
@@ -525,6 +578,43 @@ impl MexcFutures {
             "The change wasn't sent. Please try again."
         };
         Self::job_failed(cx, job, not_sent(text).kind(kind));
+        self.advance_trade(cx);
+    }
+    /// The trader cancels everything on `symbol` (empty: the account): an opening order that waits
+    /// here never goes out. Closes, stops and cancels do.
+    pub(crate) fn drop_openings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        let cancel = |job: &mut Job| {
+            job.cancelled.push(symbol.to_owned());
+            job.drop_cancelled(cx.store);
+        };
+        let Trading { active, queue, .. } = &mut self.trading;
+        active.iter_mut().chain(queue).for_each(cancel);
+        let over = |job: &Job| job.dropped > 0 && job.steps.is_empty();
+        let mut ended = Vec::new();
+        // One whose request is on its way ends with that answer.
+        if !self.trading.waiting
+            && let Some(job) = self.trading.active.take_if(|job| over(job))
+        {
+            if let Some(timer) = self.trading.timer.take() {
+                cx.clear_timer(timer);
+            }
+            ended.push(job);
+        }
+        let queued = std::mem::take(&mut self.trading.queue);
+        let front = queued.front().map(|job| job.command);
+        let (gone, kept): (VecDeque<_>, _) = queued.into_iter().partition(over);
+        self.trading.queue = kept;
+        ended.extend(gone);
+        // The read belongs to the job in front: the next one asks for itself.
+        let still_reads = (self.trading.queue.front())
+            .is_some_and(|job| Some(job.command) == front && self.unread_setting(job).is_some());
+        if self.trading.reading && !still_reads {
+            self.end_setting_wait(cx);
+        }
+        for job in ended {
+            let error = job.cancelled_error();
+            Self::job_failed(cx, job, error);
+        }
         self.advance_trade(cx);
     }
     fn end_setting_wait(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1414,6 +1504,8 @@ impl MexcFutures {
                 replaces,
                 protection,
                 settings_asked: Vec::new(),
+                cancelled: Vec::new(),
+                dropped: 0,
                 managed,
                 telemetry_request: None,
                 telemetry_status: None,
@@ -1453,7 +1545,10 @@ impl MexcFutures {
         };
         let Some(next) = job.steps.front() else {
             let job = self.trading.active.take().unwrap();
-            if let Some(run) = job.managed {
+            if job.dropped > 0 {
+                let error = job.cancelled_error();
+                Self::job_failed(cx, job, error);
+            } else if let Some(run) = job.managed {
                 Self::finish_protective(cx, run, json(&job.ids).map_err(VenueError::new));
             } else {
                 let result: Result<String, String> = json(&job.ids);
@@ -2044,8 +2139,10 @@ impl MexcFutures {
             }
             match self.place_steps(cx, all, false) {
                 Ok(mut steps) => {
-                    steps.append(&mut self.trading.active.as_mut().unwrap().steps);
-                    self.trading.active.as_mut().unwrap().steps = steps;
+                    let job = self.trading.active.as_mut().unwrap();
+                    steps.append(&mut job.steps);
+                    job.steps = steps;
+                    job.drop_cancelled(cx.store);
                     self.advance_trade(cx);
                 }
                 Err(error) => self.trade_failed(cx, request.command, not_sent(error)),
@@ -2278,7 +2375,6 @@ impl MexcFutures {
                         r.short = leverage;
                     }
                     r.isolated = isolated;
-                    let rails = *r;
                     self.account.revision += 1;
                     let revision = self.account.revision;
                     self.account
@@ -2287,16 +2383,7 @@ impl MexcFutures {
                     self.account
                         .settings_revision
                         .insert(symbol.clone(), revision);
-                    cx.store.update_setting(&symbol, |s| {
-                        s.leverage = rails.long;
-                        s.buy_leverage = Some(rails.long);
-                        s.sell_leverage = Some(rails.short);
-                        s.margin_type = Some(if isolated {
-                            MarginType::Isolated
-                        } else {
-                            MarginType::Cross
-                        });
-                    });
+                    self.show_setting(cx, &symbol, PositionSide::Long);
                     let side = if position_type == 1 {
                         PositionSide::Long
                     } else {

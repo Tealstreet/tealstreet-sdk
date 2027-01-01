@@ -231,16 +231,7 @@ impl MexcFutures {
                 }
             }
             self.account.rails.insert(symbol.to_owned(), rails);
-            cx.store.update_setting(symbol, |s| {
-                s.leverage = rails.long;
-                s.buy_leverage = Some(rails.long);
-                s.sell_leverage = Some(rails.short);
-                s.margin_type = Some(if rails.isolated {
-                    MarginType::Isolated
-                } else {
-                    MarginType::Cross
-                });
-            });
+            self.show_setting(cx, symbol, PositionSide::Long);
             let cap = rows
                 .iter()
                 .filter_map(|r| r.max_leverage_view.or(r.max_leverage))
@@ -256,6 +247,34 @@ impl MexcFutures {
         }
         self.account.rails.get(symbol).copied().unwrap_or(rails)
     }
+    /// What the app shows of a coin: its row carries both sides, so it waits until both are known
+    /// rather than name one that nobody read.
+    pub(crate) fn show_setting(&self, cx: &mut Cx<'_, Pending>, symbol: &str, leads: PositionSide) {
+        let known = |side| {
+            let key = (symbol.to_owned(), side);
+            self.account.rail_revision.contains_key(&key)
+        };
+        let Some(rails) = self.account.rails.get(symbol).copied() else {
+            return;
+        };
+        if !known(PositionSide::Long) || !known(PositionSide::Short) {
+            return;
+        }
+        cx.store.update_setting(symbol, |s| {
+            s.leverage = if leads == PositionSide::Long {
+                rails.long
+            } else {
+                rails.short
+            };
+            s.buy_leverage = Some(rails.long);
+            s.sell_leverage = Some(rails.short);
+            s.margin_type = Some(if rails.isolated {
+                MarginType::Isolated
+            } else {
+                MarginType::Cross
+            });
+        });
+    }
     pub fn account_start(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.credentials.is_none() {
             return;
@@ -264,13 +283,9 @@ impl MexcFutures {
             self.account
                 .rails
                 .insert(m.symbol.clone(), Rails::initial());
-            cx.store.update_setting(&m.symbol, |s| {
-                s.leverage = 20.0;
-                s.buy_leverage = Some(20.0);
-                s.sell_leverage = Some(20.0);
-                // Not known until the coin's setting is read, or a position names it (TEAL-1489).
-                s.margin_type = None;
-            });
+            // Not known until the coin's setting is read, or a position names it (TEAL-1489).
+            cx.store
+                .update_setting(&m.symbol, |s| *s = Default::default());
         }
         cx.store.set_hedged(true);
         self.connect_private(cx);
@@ -697,12 +712,7 @@ impl MexcFutures {
             r.short = p.leverage;
         }
         r.isolated = p.margin_type == Some(MarginType::Isolated);
-        cx.store.update_setting(&p.symbol, |s| {
-            s.leverage = p.leverage;
-            s.buy_leverage = Some(r.long);
-            s.sell_leverage = Some(r.short);
-            s.margin_type = p.margin_type;
-        });
+        self.show_setting(cx, &p.symbol, p.side);
     }
     pub fn map_position(cx: &Cx<'_, Pending>, raw: &PositionRow<'_>) -> Option<Position> {
         let symbol = compact(&raw.symbol);

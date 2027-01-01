@@ -1839,8 +1839,10 @@ export const VENUES = {
     privateSocket: undefined,
     independentLeverage: true,
     tsSettings: (exchange, store) =>
-      store.markets.map((market) => {
+      store.markets.flatMap((market) => {
         const config = exchange.symbolSettings.get(market.symbol) ?? exchange.deriveSymbolConfig(market.symbol);
+        // A coin shows its setting once both sides were read; until then the port holds placeholders.
+        if (config.unread?.length) return [];
         return {
           symbol: market.symbol,
           marginType: config.marginType,

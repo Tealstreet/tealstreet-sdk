@@ -151,6 +151,59 @@ describe('MEXC trading reference safety', () => {
       expect(post).not.toHaveBeenCalled();
     });
 
+    describe('when everything is cancelled while the order waits', () => {
+      const waiting = (order: PlaceOrderOpts | PlaceOrderOpts[], cancel: (exchange: MexcExchange) => Promise<void>) => {
+        const { exchange } = setup(false);
+        let answer = (_value: unknown): void => {};
+        const get = vi.fn().mockReturnValue(new Promise((resolve) => (answer = resolve)));
+        const post = vi.fn().mockResolvedValue(ok('sent'));
+        exchange.xhr = { get, post } as any;
+        const placed = (Array.isArray(order) ? exchange.placeOrders(order) : exchange.placeOrder(order)).then(
+          (ids) => ids,
+          (error: Error) => error.message,
+        );
+        const sent = () => post.mock.calls.filter(([path]) => String(path).includes('/order/submit'));
+        return {
+          result: cancel(exchange)
+            .then(() => answer(ok(isolated)))
+            .then(() => placed),
+          sent,
+        };
+      };
+      const NOT_SENT = 'The order wasn’t sent because you cancelled the orders.';
+      const bySymbol = (exchange: MexcExchange) => exchange.cancelSymbolOrders('BTCUSDT');
+
+      it.each([
+        ['a limit order', opts(), bySymbol],
+        ['a market order', { ...opts(), type: OrderType.Market }, bySymbol],
+        ['an order, by the whole account', opts(), (exchange: MexcExchange) => exchange.cancelAllOrders()],
+      ])('never sends %s that opens', async (_name, order, cancel) => {
+        const { result, sent } = waiting(order, cancel);
+        await expect(result).resolves.toBe(NOT_SENT);
+        expect(sent()).toEqual([]);
+      });
+
+      it('still sends a close', async () => {
+        const { result, sent } = waiting({ ...opts(), side: OrderSide.Sell, reduceOnly: true }, bySymbol);
+        await expect(result).resolves.toEqual(['sent']);
+        expect(sent()).toHaveLength(1);
+      });
+
+      it('sends the close of a batch alone', async () => {
+        const close = { ...opts(), side: OrderSide.Sell, reduceOnly: true };
+        const { sent, result } = waiting([opts(), close], bySymbol);
+        await result;
+        expect(sent()).toHaveLength(1);
+        expect(sent()[0][1]).toEqual([expect.objectContaining({ reduceOnly: true })]);
+      });
+
+      it('leaves an order of another symbol alone', async () => {
+        const { result, sent } = waiting(opts(), (exchange) => exchange.cancelSymbolOrders('ETHUSDT'));
+        await expect(result).resolves.toEqual(['sent']);
+        expect(sent()).toHaveLength(1);
+      });
+    });
+
     it('shows nothing after a failed read', async () => {
       const { exchange } = unread(new Error('down'));
       await expect(exchange.fetchLeverageForSymbol('BTCUSDT')).resolves.toBeNull();

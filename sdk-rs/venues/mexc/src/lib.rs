@@ -835,6 +835,9 @@ impl Venue for MexcFutures {
         true
     }
 
+    fn drop_unsent_openings(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        self.drop_openings(cx, symbol);
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

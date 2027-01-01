@@ -14,7 +14,10 @@ const NOW: f64 = 1_000.;
 
 /// An account whose reads have landed, with `positions`; no coin's setting was read.
 fn unread(positions: &str) -> TestEngine {
-    let (mut e, socket, reads) = private_started_unread();
+    unread_with(MARKETS, positions)
+}
+fn unread_with(markets: &str, positions: &str) -> TestEngine {
+    let (mut e, socket, reads, ..) = private_start(markets, false);
     for r in reads {
         let rows = if r.url.contains("open_positions") {
             positions
@@ -272,25 +275,197 @@ fn another_opening_order_keeps_its_place_behind_one_that_waits() {
     assert!(http(&next).is_empty());
 }
 
-/// The engine cancels what rests at once, and everything on the coin once the waiting order is placed.
+/// Getting out never waits. An order that only reduces can take no more than the position of that
+/// moment, so what waited still opens afterwards: twice the long, sold first, doesn't end flat.
 #[test]
-fn cancelling_a_coins_orders_covers_the_order_that_waits() {
+fn an_oversized_close_ahead_of_a_waiting_opening_closes_only_what_is_open() {
+    let mut e = hedged(HEDGED_LONG);
+    let read = setting_read(&act(&mut e, NOW, place(1, vec![order("sell")])));
+    assert!(http(&act(&mut e, NOW + 5., place(2, vec![order("buy")]))).is_empty());
+    let twice = PlaceOrderOpts {
+        amount: 120.,
+        ..close_long()
+    };
+    let close = act(&mut e, NOW + 10., place(3, vec![twice]));
+    assert_eq!(write(&close, "/order/submit")["side"], 4);
+    let late = answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+    let mut sent = settle(&mut e, NOW + 100., close);
+    sent.extend(settle(&mut e, NOW + 100., late));
+    let side = |r: &HttpRequest| -> Value {
+        serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap()["side"].clone()
+    };
+    let submits: Vec<_> = (sent.iter().filter(|r| r.url.ends_with("/submit")))
+        .map(side)
+        .collect();
+    assert_eq!(submits, [json!(4), json!(3), json!(1)]);
+}
+
+fn cancel_all(command: u32, symbol: &str) -> Command {
+    Command::CancelSymbolOrders {
+        command,
+        symbol: symbol.into(),
+    }
+}
+fn urls(actions: &[Action]) -> Vec<String> {
+    http(actions).into_iter().map(|r| r.url).collect()
+}
+/// Answers every request and fires every short timer; returns all that was sent.
+fn settle(e: &mut TestEngine, now: f64, first: Vec<Action>) -> Vec<HttpRequest> {
+    let (mut sent, mut actions) = (vec![], first);
+    while !actions.is_empty() {
+        let mut next = vec![];
+        for action in actions {
+            match action {
+                Action::Http(r) => {
+                    let body = if r.url.contains("/position/leverage") {
+                        ISOLATED
+                    } else {
+                        r#"{"success":true,"code":0,"data":"done"}"#
+                    };
+                    next.extend(answer(e, now, &r, 200, body));
+                    sent.push(r);
+                }
+                Action::SetTimer { timer, at_ms } if at_ms <= now + 1_000. => {
+                    e.handle(at_ms.max(now), Event::TimerFired { timer });
+                    next.extend(prepared(e, at_ms.max(now)));
+                }
+                _ => {}
+            }
+        }
+        actions = next;
+    }
+    sent
+}
+fn opens(sent: &[HttpRequest]) -> bool {
+    sent.iter().any(|r| {
+        r.url.contains("/order/submit") && !r.body.as_deref().unwrap().contains("reduceOnly")
+    })
+}
+const CANCELLED: &str = "The order wasn’t sent because you cancelled the orders.";
+
+#[test]
+fn cancelling_everything_drops_an_opening_order_that_waits() {
+    let market = PlaceOrderOpts {
+        kind: safe_cex_engine::model::OrderType::Market,
+        price: None,
+        ..order("buy")
+    };
+    for opening in [order("buy"), market] {
+        for symbol in ["BTCUSDT", ""] {
+            let mut e = unread("[]");
+            let read = setting_read(&act(&mut e, NOW, place(1, vec![opening.clone()])));
+            let out = act(&mut e, NOW + 10., cancel_all(2, symbol));
+            let error = refusal(&out, 1).expect("the trader is told at once");
+            assert_eq!(error.message, CANCELLED);
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            // The cancel waits for nothing.
+            if !symbol.is_empty() {
+                let urls = urls(&out);
+                assert!(urls.iter().any(|url| url.contains("cancel")), "{urls:?}");
+            }
+            let mut sent = settle(&mut e, NOW + 20., out);
+            let late = answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+            sent.extend(settle(&mut e, NOW + 100., late));
+            assert!(!opens(&sent));
+        }
+    }
+}
+
+#[test]
+fn a_batch_keeps_what_closes_when_its_openings_are_cancelled() {
+    let mut e = hedged(HEDGED_LONG);
+    let both = place(1, vec![order("sell"), close_long()]);
+    setting_read(&act(&mut e, NOW, both));
+    let out = act(&mut e, NOW + 10., cancel_all(2, "BTCUSDT"));
+    let sent = settle(&mut e, NOW + 10., out);
+    let closes: Vec<_> = sent.iter().filter(|r| r.url.contains("submit")).collect();
+    assert_eq!(closes.len(), 1, "the close alone");
+    let rows: Value = serde_json::from_str(closes[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(rows.as_array().map_or(0, Vec::len), 1);
+    assert!(!opens(&sent));
+}
+
+#[test]
+fn a_close_behind_the_order_being_sent_still_goes_out() {
+    let mut e = hedged(HEDGED_LONG);
+    let first = http(&act(&mut e, NOW, place(1, vec![order("buy")]))).remove(0);
+    assert!(http(&act(&mut e, NOW + 5., place(2, vec![close_long()]))).is_empty());
+    let out = act(&mut e, NOW + 10., cancel_all(3, "BTCUSDT"));
+    assert!(refusal(&out, 2).is_none());
+    let mut sent = settle(&mut e, NOW + 10., out);
+    let placed = r#"{"success":true,"code":0,"data":"placed"}"#;
+    let out = answer(&mut e, NOW + 100., &first, 200, placed);
+    sent.extend(settle(&mut e, NOW + 100., out));
+    let closes = |r: &HttpRequest| r.url.ends_with("/submit");
+    assert_eq!(sent.iter().filter(|r| closes(r)).count(), 1, "{sent:?}");
+    assert!(!opens(&sent));
+}
+
+#[test]
+fn another_coins_order_keeps_waiting_and_goes_out() {
+    let row = MARKETS.split_once('[').unwrap().1.trim_end_matches("]}");
+    let eth = row.replace("BTC", "ETH");
+    let mut e = unread_with(&MARKETS.replace(row, &format!("{row},{eth}")), "[]");
+    let eth = PlaceOrderOpts {
+        symbol: "ETHUSDT".into(),
+        ..order("buy")
+    };
+    let first = act(&mut e, NOW, place(1, vec![order("buy")]));
+    let second = act(&mut e, NOW + 5., place(3, vec![eth]));
+    assert!(http(&second).is_empty());
+    drop(first);
+    let out = act(&mut e, NOW + 10., cancel_all(2, "BTCUSDT"));
+    assert!(refusal(&out, 1).is_some() && refusal(&out, 3).is_none());
+    let sent = settle(&mut e, NOW + 10., out);
+    let submits: Vec<_> = sent.iter().filter(|r| r.url.ends_with("/submit")).collect();
+    assert_eq!(submits.len(), 1);
+    assert!(submits[0].body.as_deref().unwrap().contains("ETH_USDT"));
+}
+
+#[test]
+fn an_edit_that_waits_is_dropped_and_its_order_cancelled() {
+    let mut e = unread("[]");
+    let amend = Command::AmendOrder {
+        command: 1,
+        id: "resting".into(),
+        price: Some(58_000.),
+        amount: None,
+    };
+    setting_read(&act(&mut e, NOW, amend));
+    let out = act(&mut e, NOW + 10., cancel_all(2, "BTCUSDT"));
+    let error = refusal(&out, 1).expect("the trader is told");
+    assert_eq!(
+        error.message,
+        "The change wasn’t sent because you cancelled the orders."
+    );
+    let sent = settle(&mut e, NOW + 10., out);
+    assert!(sent.iter().any(|r| r.url.contains("cancel")) && !opens(&sent));
+}
+
+#[test]
+fn an_order_already_sent_is_cancelled_as_before() {
     let mut e = unread("[]");
     let read = setting_read(&act(&mut e, NOW, place(1, vec![order("buy")])));
-    let cancel = Command::CancelSymbolOrders {
-        command: 2,
-        symbol: "BTCUSDT".into(),
-    };
-    let ids = |r: &HttpRequest| r.body.clone().unwrap();
-    let resting = http(&act(&mut e, NOW + 10., cancel)).remove(0);
-    assert!(resting.url.ends_with("/order/cancel") && ids(&resting).contains("resting"));
-    let done = r#"{"success":true,"code":0,"data":[{"orderId":"resting","errorCode":0}]}"#;
-    answer(&mut e, NOW + 20., &resting, 200, done);
     let sent = http(&answer(&mut e, NOW + 100., &read, 200, ISOLATED)).remove(0);
-    assert!(sent.url.ends_with("/order/submit"));
+    let out = act(&mut e, NOW + 110., cancel_all(2, "BTCUSDT"));
+    assert!(refusal(&out, 1).is_none());
+    settle(&mut e, NOW + 110., out);
     let placed = r#"{"success":true,"code":0,"data":"placed"}"#;
-    let last = http(&answer(&mut e, NOW + 200., &sent, 200, placed)).remove(0);
-    assert!(last.url.ends_with("/order/cancel_all") && ids(&last).contains("BTC_USDT"));
+    let out = answer(&mut e, NOW + 200., &sent, 200, placed);
+    let later = settle(&mut e, NOW + 200., out);
+    let whole = |r: &HttpRequest| r.url.ends_with("/order/cancel_all");
+    assert!(later.iter().any(whole), "it ends with the coin's orders");
+}
+
+#[test]
+fn an_order_placed_after_the_cancel_still_goes_out() {
+    let mut e = unread("[]");
+    let out = act(&mut e, NOW, cancel_all(1, "BTCUSDT"));
+    let later = act(&mut e, NOW + 5., place(2, vec![order("buy")]));
+    assert!(refusal(&later, 2).is_none());
+    let mut sent = settle(&mut e, NOW + 10., later);
+    sent.extend(settle(&mut e, NOW + 10., out));
+    assert!(opens(&sent));
 }
 
 #[test]
@@ -310,13 +485,19 @@ fn hedge_mode_never_takes_one_sides_leverage_for_the_other() {
 }
 
 #[test]
-fn a_coin_shows_no_margin_mode_until_it_is_read() {
+fn a_coin_shows_no_margin_mode_or_leverage_until_it_is_read() {
     let mut e = unread("[]");
     let mode = |e: &TestEngine| e.store().setting("BTCUSDT").unwrap().margin_type;
     assert_eq!(mode(&e), None);
+    let leverage = |e: &TestEngine| e.store().setting("BTCUSDT").unwrap().leverage;
+    assert!(leverage(&e).is_nan(), "20x was never read");
     let read = setting_read(&act(&mut e, NOW, place(1, vec![order("buy")])));
     answer(&mut e, NOW + 100., &read, 200, ISOLATED);
     assert_eq!(mode(&e), Some(safe_cex_engine::model::MarginType::Isolated));
-    // A position names it as well.
-    assert!(mode(&hedged(HEDGED_LONG)).is_some());
+    assert!(leverage(&e).is_finite());
+    // A position names its own side; the other one is still a guess.
+    assert!(leverage(&hedged(HEDGED_LONG)).is_nan());
+    let oneway = HEDGED_LONG.replace(r#""positionMode":1"#, r#""positionMode":2"#);
+    let e = unread(&oneway);
+    assert!(mode(&e).is_some() && leverage(&e) == 10.);
 }

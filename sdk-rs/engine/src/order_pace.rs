@@ -36,6 +36,25 @@ pub fn stopped_early(placed: usize, orders: usize, unsent: usize, reason: &str) 
     error
 }
 
+/// Ends a placement whose last `unsent` of `orders` never left, as the trader cancelled them
+/// (`Venue::drop_unsent_openings`).
+pub fn cancelled_unsent(placed: usize, orders: usize, unsent: usize) -> VenueError {
+    if orders != 1 {
+        return stopped_early(placed, orders, unsent, CANCELLED);
+    }
+    let text = format!("The order wasn’t sent because {CANCELLED}.");
+    let mut error = VenueError::new(text).outcome(Outcome::NotSent);
+    error.presents = true;
+    error
+}
+
+/// Whether a cancel of everything on `symbol` (empty: the account) covers this unsent order. One
+/// that only closes or protects a position still goes out.
+pub fn opens_on(store: &crate::Store, order: &PlaceOrderOpts, symbol: &str) -> bool {
+    (symbol.is_empty() || order.symbol == symbol)
+        && !crate::order_minimum::closing(order, store.market(&order.symbol))
+}
+
 /// How fast one exchange takes a placement's orders: `free` at once, then one per `gap_ms`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderLimit {
