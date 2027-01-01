@@ -112,6 +112,19 @@ describe('MarginModeCommand', () => {
       expect(adapter.printInfo).toHaveBeenCalledWith('ETHUSDT: cross');
     });
 
+    it('reads the mode of a coin whose leverage is known before its mode', async () => {
+      const adapter = makeAdapter();
+      const ex = makeExchange();
+      const rails = { buyLeverage: 20, sellLeverage: 20 };
+      (ex.fetchLeverageForSymbol as ReturnType<typeof vi.fn>).mockResolvedValue(rails);
+      ex.updateSymbolMetadata = vi.fn(async (symbol: string) => {
+        ex.store!.fetchedLeverage = { [symbol]: { ...rails, marginType: MarginType.Isolated } };
+      });
+      await cmd.execute(ctx(['marginmode'], ex, adapter));
+      expect(ex.updateSymbolMetadata).toHaveBeenCalledWith('BTCUSDT');
+      expect(adapter.printInfo).toHaveBeenCalledWith('BTCUSDT: isolated');
+    });
+
     it('says unknown rather than guessing', async () => {
       const adapter = makeAdapter();
       const r = await cmd.execute(ctx(['marginmode'], makeExchange(), adapter));

@@ -276,6 +276,10 @@ impl Lighter {
     pub fn skip_builder_fee(&self) -> bool {
         self.options.skip_builder_fee
     }
+    /// Whether the venue refuses cross margin on the market.
+    pub(crate) fn isolated_only(&self, symbol: &str) -> bool {
+        (self.metadata.get(symbol)).is_some_and(|meta| meta.margin_mode == 1)
+    }
     /// What the venue applies to `market` until the account sets a leverage.
     pub(crate) fn default_leverage(&self, market: &Market) -> f64 {
         self.metadata
@@ -1213,6 +1217,7 @@ impl Venue for Lighter {
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.ingest_frame_originals(cx.store);
+        self.trade_setting_ingested(cx);
     }
     /// Data source: re-read the account snapshot, which carries each market's
     /// leverage and margin type. Never a write; the tier is the source's own

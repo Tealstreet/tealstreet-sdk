@@ -720,7 +720,7 @@ export class BitunixExchange extends BaseExchange {
             ? MarginType.Cross
             : marginModeStr === 'ISOLATION' || marginModeStr === 'ISOLATED'
               ? MarginType.Isolated
-              : symbolSettings?.marginType || MarginType.Cross;
+              : symbolSettings?.marginType;
 
         // Bitunix API may return side as BUY/SELL or LONG/SHORT depending on endpoint version
         const sideStr = String(this.getFirstValue(p, ['side', 'positionSide']) || '').toUpperCase();
@@ -778,7 +778,7 @@ export class BitunixExchange extends BaseExchange {
           leverage: symbolSettings?.leverage || 10,
           liquidationPrice: null,
           positionMode,
-          marginType: symbolSettings?.marginType || MarginType.Cross,
+          marginType: symbolSettings?.marginType,
         };
       };
 

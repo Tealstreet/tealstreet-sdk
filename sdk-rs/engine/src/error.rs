@@ -148,6 +148,9 @@ pub enum ErrorCause {
     /// Tealstreet's own proxy refused our login before it forwards anything, so nothing was
     /// sent. The SDK never resends the order on its own.
     ProxyAuthorization,
+    /// The account's saved setup lets nothing be sent, so every other order is refused the same way
+    /// until it changes. Nothing went out.
+    AccountSetup,
     /// The Phemex trading table is full. The refused write was never dispatched.
     #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
     PhemexTradingCapacity,

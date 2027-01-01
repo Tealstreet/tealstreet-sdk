@@ -427,7 +427,7 @@ Extracted from market data during `fetchMarketsHelper()`:
 - `limits.amount.min` — From `min_base_amount`
 - `limits.amount.max` — From `order_quote_limit`
 - `limits.leverage.max` — Derived from market metadata `min_initial_margin_fraction` when available; do not tighten this from account position `initial_margin_fraction`, which represents current leverage/margin state and can be much lower than the market cap
-- `market.info.market_config.market_margin_mode` — Used as the flat-position display/default risk mode when no live position row has confirmed account state
+- `market.info.market_config.market_margin_mode` — `1` means the market takes isolated margin only. It never stands in for the account's own mode
 
 `/api/v1/orderBookDetails` is the preferred source and `/api/v1/orderBooks` is only a fallback. Some active markets expose `market_config.market_margin_mode: 1` and reject cross-mode risk transactions. Keep `market_config.market_margin_mode` in `market.info`, but remember it is market configuration, not proof that the user's account has already applied that mode. If order placement later returns `invalid margin mode`, refresh position/account state and make the UI require an explicit re-apply of the intended mode instead of silently auto-switching or retrying.
 
@@ -489,7 +489,8 @@ The tick loop uses a time-based invalidation strategy:
 
 - Uses `PositionMode.OneWay`; Lighter positions are net per symbol.
 - Placeholder (zero-size) one-way positions are created for all active markets.
-- Placeholder margin type uses confirmed cached/position state first, then `market_config.market_margin_mode`, then cross as the last fallback. Do not treat market config as confirmed account mode.
+- **A coin's margin mode is empty until the account snapshot is read** (TEAL-1489), except on isolated-only markets and where there is no account. Lighter lists every coin whose setting was ever changed, also without a position (checked live 2027-01-01), so a coin a complete snapshot leaves out is on the default, cross.
+- **A leverage or margin mode change made while the coin's mode is empty waits for the account read** (up to 5 s), then goes out with the account's own other half: one transaction carries both. It is refused only when that read fails or does not come. A frame-fed page waits for its data source's frame.
 - Isolated liquidation prices are sanity-checked. If Lighter reports a liquidation price on the profit side of entry for an isolated position, derive a safer display value from entry, size, allocated/fallback margin, and maintenance margin fraction.
 - `uniqBy([...positions, ...fakePositions], 'id')` ensures real positions override placeholders
 - Position IDs generated via `createPositionId(symbol, side, PositionMode.OneWay)`

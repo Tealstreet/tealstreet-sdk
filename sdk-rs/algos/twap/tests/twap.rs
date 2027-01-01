@@ -748,6 +748,7 @@ fn settle_chaser(
             stopped: true,
             ended: true,
             order_may_be_open: false,
+            account_refused: false,
         },
     );
     env.advance(250.0);
@@ -790,6 +791,7 @@ fn a_timed_out_slice_sends_no_market_if_its_order_may_still_be_open() {
             stopped: true,
             ended: true,
             order_may_be_open: true,
+            account_refused: false,
         },
     );
     env.advance(250.0);
@@ -2169,6 +2171,65 @@ fn refused_chaser_slices_also_pause() {
         logs(&all)
     );
     assert_eq!(book.serialize_state()[&id]["state"]["status"], "paused");
+}
+
+/// The account's setup refuses every slice, so the first one pauses the plan.
+#[test]
+fn a_slice_the_account_setup_refuses_pauses_at_once() {
+    let view = View::default();
+    let mut env = Env::new();
+    let mut book = owned_book();
+    let (id, effects) = start(&mut book, &mut env, &view, json!({ "ordersCount": 10 }));
+    let refusal = SliceFailure::new("Check your main wallet")
+        .outcome(safe_cex_engine::error::Outcome::NotSent)
+        .cause_code(safe_cex_engine::ErrorCause::AccountSetup);
+    let all = settle_all(&mut book, &mut env, &id, &effects, Err(refusal));
+    assert!(
+        logs(&all).contains(&"TWAP BTCUSDT paused: Check your main wallet"),
+        "{:?}",
+        logs(&all)
+    );
+    assert_eq!(book.serialize_state()[&id]["state"]["status"], "paused");
+    assert_eq!(book.wake_at(), None);
+}
+
+#[test]
+fn a_chase_the_account_setup_refused_pauses_once() {
+    let mut view = View::default();
+    let mut env = Env::new();
+    let mut book = owned_book();
+    let (id, _) = start(
+        &mut book,
+        &mut env,
+        &view,
+        json!({ "ordersCount": 10, "useChaserOrders": true }),
+    );
+    let status = |book: &TwapBook| book.serialize_state()[&id]["state"]["status"].clone();
+    let chase = chaser_ids(&view).remove(0);
+    view.chasers.insert(
+        chase,
+        ChaserProgress {
+            remaining_size: 1.0,
+            stopped: true,
+            ended: true,
+            account_refused: true,
+            ..ChaserProgress::default()
+        },
+    );
+    env.advance(book.wake_at().unwrap() - env.now);
+    let effects = book.wake(&mut env, &view);
+    assert_eq!(
+        logs(&effects),
+        ["TWAP BTCUSDT paused: this account can't send orders"]
+    );
+    assert_eq!(status(&book), "paused");
+    // Once the trader resumes, the chase that ended does not pause it again.
+    book.handle("twap:resume", &json!(id), &mut env, &view);
+    let next = book.wake_at().unwrap();
+    env.advance(next - env.now);
+    let effects = book.wake(&mut env, &view);
+    assert!(logs(&effects).is_empty(), "{:?}", logs(&effects));
+    assert_eq!(status(&book), "running");
 }
 
 #[test]
