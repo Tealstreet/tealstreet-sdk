@@ -617,6 +617,14 @@ fn bounded(text: &str) -> String {
     text[..end].to_owned()
 }
 
+impl Job {
+    /// What its proof reads are told by.
+    fn proof_token(&self) -> Option<u64> {
+        let sweep = self.sweep.as_ref().map(cancel::Sweep::proof_token);
+        sweep.or_else(|| self.proof.as_ref().map(|proof| proof.token))
+    }
+}
+
 impl Lighter {
     fn proof_mut(&mut self, token: u64) -> Option<&mut Proof> {
         self.trading
@@ -785,6 +793,13 @@ impl Lighter {
     }
 
     pub(crate) fn proof_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let owns = |parked: &Parked| parked.timer == Some(timer);
+        let attend = |own: &mut Self, cx: &mut Cx<'_, Pending>| {
+            own.proof_timer(cx, timer);
+        };
+        if self.trade_attend_to(cx, owns, attend) {
+            return true;
+        }
         if self.trading.proof_timer != Some(timer) {
             return false;
         }
@@ -798,7 +813,10 @@ impl Lighter {
             .and_then(|job| job.proof.as_ref())
             .is_some_and(|p| p.outcome.is_some())
         {
-            if let Some(wait) = job.and_then(|job| job.condition.as_ref()) {
+            // A parked placement's next order waits for its place (`trade_unpark`).
+            if self.trading.aside.is_none()
+                && let Some(wait) = job.and_then(|job| job.condition.as_ref())
+            {
                 let _ = cx.release_condition_wait(wait);
             }
         } else {
@@ -817,6 +835,11 @@ impl Lighter {
         response: Response<'_>,
     ) {
         let token = read.token();
+        let owns = |parked: &Parked| parked.job.proof_token() == Some(token);
+        if self.trading.parked.iter().any(owns) {
+            self.trade_attend_to(cx, owns, |own, cx| own.proof_response(cx, read, response));
+            return;
+        }
         if matches!(read, ProofRead::Cancels { .. }) {
             self.sweep_response(cx, token, Some(response));
             return;
@@ -954,7 +977,7 @@ impl Lighter {
                             }
                             // A failed tx may not consume its nonce; the next write
                             // reads the venue's own (AGT-77).
-                            self.trading.next_nonce.invalidate();
+                            self.trading.doubt_nonce();
                         }
                     }
                     // A placement's executed tx can still cancel its order; a modify's has moved it.
@@ -989,7 +1012,7 @@ impl Lighter {
 
     /// A reduce-only leg next may need a fresh account read. Only the parked
     /// proof can wait for it: a released settle has no call left to park on.
-    fn proof_hold_for_position(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+    pub(super) fn proof_hold_for_position(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
         let Some(job) = self.trading.active.as_mut() else {
             return false;
         };
@@ -1022,11 +1045,16 @@ impl Lighter {
     }
 
     pub(crate) fn proof_failed(&mut self, cx: &mut Cx<'_, Pending>, read: ProofRead) {
+        let token = read.token();
+        let owns = |parked: &Parked| parked.job.proof_token() == Some(token);
+        if self.trading.parked.iter().any(owns) {
+            self.trade_attend_to(cx, owns, |own, cx| own.proof_failed(cx, read));
+            return;
+        }
         if let ProofRead::Cancels { token } = read {
             self.sweep_response(cx, token, None);
             return;
         }
-        let token = read.token();
         self.proof_read_ended(cx, &read);
         self.proof_retry(cx, token);
     }
@@ -1297,7 +1325,7 @@ impl Lighter {
         let job = self.trading.active.as_mut().unwrap();
         let paced = outcome.is_ok() && !job.steps.is_empty();
         job.proof.as_mut().unwrap().outcome = Some(outcome);
-        if paced && self.proof_hold_for_position(cx) {
+        if paced && self.trading.aside.is_none() && self.proof_hold_for_position(cx) {
             return true;
         }
         let job = self.trading.active.as_mut().unwrap();

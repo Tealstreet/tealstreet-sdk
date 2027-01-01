@@ -59,7 +59,7 @@ import {
   sendableOrderSize,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
-import { attachedStopLegOf } from '../order/attachedLegs';
+import { attachedStopLegOf, namesOrder } from '../order/attachedLegs';
 import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
@@ -393,7 +393,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const updateOrder = requireMethod(exchange, 'updateOrder', account);
     const summary = `updateOrder ${orderId}`;
     try {
-      const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
+      const order = (host.getStore(account)?.orders ?? []).find((candidate) => namesOrder(orderId, candidate));
       if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
       const market = requireMarket(order.symbol, account);
       // A new size follows the placement rule (TEAL-1400): on an opening order it rounds
@@ -688,7 +688,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         // snapshot, and several venues cancel-and-replace from the object they
         // are handed.
         const order = (host.getStore(account)?.orders ?? []).find(
-          (candidate) => candidate.id === orderId && (symbol === undefined || candidate.symbol === symbol),
+          (candidate) => namesOrder(orderId, candidate) && (symbol === undefined || candidate.symbol === symbol),
         );
         if (!order) throw new Error(`cancelOrder: no order with id '${orderId}' on account '${account}'`);
         await cancelOrders([order]);
@@ -707,8 +707,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       // REPLACES them — a caller that enumerated 25 of 40 resting orders must
       // not have symbol/side widen that back to 40.
       if (filter.ids !== undefined) {
-        const wanted = new Set(filter.ids);
-        candidates = candidates.filter((order) => wanted.has(order.id));
+        const wanted = filter.ids;
+        candidates = candidates.filter((order) => wanted.some((id) => namesOrder(id, order)));
       } else {
         if (filter.symbol !== undefined) candidates = candidates.filter((o) => o.symbol === filter.symbol);
         if (filter.side !== undefined) candidates = candidates.filter((o) => o.side === filter.side);

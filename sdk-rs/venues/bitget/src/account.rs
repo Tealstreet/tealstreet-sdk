@@ -233,6 +233,8 @@ pub struct Account {
     pub plans: HashMap<String, String>,
     pub trailing: HashMap<String, (String, f64)>,
     pub execution_prices: HashMap<String, f64>,
+    /// UTA stops and take profits whose own row says they can only close. An order's life never changes that.
+    pub closing: HashSet<String>,
     ws_order_clock: u64,
     ws_order_revisions: HashMap<String, u64>,
     executed: HashSet<String>,
@@ -1041,7 +1043,11 @@ impl BitgetFutures {
                             }
                         }
                         if self.account.uta && snapshot.source != OrderSource::Normal {
+                            let closes = closes_only(&row, cx.store.hedged());
                             for order in &orders {
+                                if closes {
+                                    self.account.closing.insert(order.id.clone());
+                                }
                                 snapshot
                                     .plans
                                     .push((order.id.clone(), "uta_tpsl".to_owned()));
@@ -2802,6 +2808,9 @@ impl BitgetFutures {
                             self.account.trailing.insert(order.id.clone(), state);
                         }
                         if self.account.uta && channel == "strategy-order" {
+                            if closes_only(&raw, cx.store.hedged()) {
+                                self.account.closing.insert(order.id.clone());
+                            }
                             self.account
                                 .plans
                                 .insert(order.id.clone(), "uta_tpsl".to_owned());
@@ -3328,6 +3337,9 @@ impl BitgetFutures {
             self.account
                 .execution_prices
                 .retain(|id, _| cx.store.order(id).is_some());
+            self.account
+                .closing
+                .retain(|id| cx.store.order(id).is_some());
             self.account.ws_order_revisions.retain(|id, _| {
                 cx.store.order(id).is_some() || self.account.terminal.contains_key(id)
             });
@@ -4089,6 +4101,26 @@ fn unsupported_trailing_exposure(raw: &OrderRow<'_>) -> bool {
     }
 }
 
+/// Whether a UTA strategy row itself says it can only close: in hedge mode by the side it names, in
+/// one-way mode, where `posSide` says nothing, by Bitget's own `reduceOnly`.
+fn closes_only(raw: &OrderRow<'_>, hedged: bool) -> bool {
+    let mode = first_text(&[&raw.pos_mode, &raw.hold_mode]);
+    if if mode.is_empty() {
+        hedged
+    } else {
+        is_hedged(mode)
+    } {
+        matches!(
+            (
+                raw.side.as_ref(),
+                first_text(&[&raw.hold_side, &raw.pos_side])
+            ),
+            ("sell", "long") | ("buy", "short")
+        )
+    } else {
+        raw.reduce_only.0
+    }
+}
 fn trailing_state(raw: &OrderRow<'_>) -> Option<(String, f64)> {
     if let Some(params) = &raw.trailing_stop_params {
         let value = params.trail_variance.0.filter(|v| *v > 0.0)?;

@@ -733,6 +733,269 @@ fn cancelling_both_full_legs_cancels_the_order() {
     );
 }
 
+fn cancel(h: &mut Harness, command: u32, ids: &[&str]) {
+    h.command(Command::CancelOrders {
+        command,
+        ids: ids.iter().map(|id| (*id).into()).collect(),
+    });
+}
+
+fn asks(h: &Harness, path: &str) -> usize {
+    h.requests.iter().filter(|r| r.url.contains(path)).count()
+}
+
+/// TEAL-1540: the pair one entry brings has that entry's size, and is one order on Bitget too.
+#[test]
+fn cancelling_one_leg_of_a_sized_pair_keeps_the_other() {
+    for (target, price, sl, tp, left) in [
+        ("pair__take_profit", 80.0, "80", "0", OrderType::StopLoss),
+        ("pair__stop_loss", 120.0, "0", "120", OrderType::TakeProfit),
+    ] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size, "80", "120");
+        cancel(&mut h, 910, &[target]);
+        assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert_eq!(
+            (&body["orderId"], &body["stopLoss"], &body["takeProfit"]),
+            (&json!("pair"), &json!(sl), &json!(tp))
+        );
+        assert!(body.get("qty").is_none(), "{body}");
+        accept(&mut h, request, "pair");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), [(left, price, size)]);
+        // A row from before the change does not bring the cancelled leg back.
+        row(&mut h, "pair", "pair", size, "80", "120");
+        assert_eq!(legs(&h), [(left, price, size)]);
+        let only = |value: &str| if value == "0" { "" } else { value }.to_owned();
+        row(&mut h, "pair", "pair", size, &only(sl), &only(tp));
+        assert_eq!(legs(&h), [(left, price, size)]);
+    }
+}
+
+const LARGER: &str = r#"{"code":"25157","msg":"quantity exceeds the position","data":null}"#;
+const HELD: &str = "/current-position?category=USDT-FUTURES&symbol=BTCUSDT";
+
+fn holds(h: &mut Harness, long: f64) {
+    let request = h.take(HELD).id;
+    let row =
+        |side: &str, size: f64| json!({"symbol":"BTCUSDT","posSide":side,"total":size.to_string()});
+    let list = json!({"code":"00000","data":{"list":[row("short", 900.0), row("long", long)]}});
+    h.reply(request, 200, &list.to_string());
+}
+
+/// Bitget takes no change to a pair larger than the position, unless the position's size comes with it.
+#[test]
+fn a_sized_pair_larger_than_the_position_takes_its_size_with_the_change() {
+    for listed_before_the_answer in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size * 4.0, "80", "120");
+        cancel(&mut h, 911, &["pair__take_profit"]);
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert!(body.get("qty").is_none(), "{body}");
+        h.reply(request, 400, LARGER);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        // The size Bitget holds now, not the smaller one the store still shows.
+        holds(&mut h, size * 2.0);
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert_eq!(
+            (&body["stopLoss"], &body["takeProfit"], &body["qty"]),
+            (&json!("80"), &json!("0"), &json!((size * 2.0).to_string()))
+        );
+        if listed_before_the_answer {
+            row(&mut h, "pair", "pair", size * 2.0, "80", "");
+        }
+        accept(&mut h, request, "pair");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size * 2.0)]);
+    }
+}
+
+/// The trader added and the store does not show it yet: the stop that stays keeps its size.
+#[test]
+fn a_position_the_store_shows_too_small_never_makes_the_stop_that_stays_smaller() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size * 2.0, "80", "120");
+    cancel(&mut h, 921, &["pair__take_profit"]);
+    let (request, body) = sent(&mut h, "/modify-strategy-order");
+    assert!(body.get("qty").is_none(), "{body}");
+    accept(&mut h, request, "pair");
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size * 2.0)]);
+}
+
+/// Nothing is sent for a half that is gone already, so its stop is not sent again either.
+#[test]
+fn a_second_cancel_of_the_same_half_sends_nothing() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    cancel(&mut h, 922, &["pair__take_profit"]);
+    cancel(&mut h, 923, &["pair__take_profit"]);
+    let (request, _) = sent(&mut h, "/modify-strategy-order");
+    accept(&mut h, request, "pair");
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+}
+
+#[test]
+fn cancelling_both_legs_of_a_sized_pair_leaves_nothing() {
+    // In one command, and as "cancel all" for the symbol.
+    for all in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size, "80", "120");
+        if all {
+            h.command(Command::CancelSymbolOrders {
+                command: 912,
+                symbol: "BTCUSDT".into(),
+            });
+        } else {
+            cancel(&mut h, 912, &["pair__stop_loss", "pair__take_profit"]);
+        }
+        let (request, body) = sent(&mut h, "/cancel-strategy-order");
+        assert_eq!(body["clientOid"], "pair");
+        assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+        accept(&mut h, request, "pair");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), []);
+    }
+    // Two quick clicks: the second is sent once the first is answered, and ends the order.
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    cancel(&mut h, 913, &["pair__take_profit"]);
+    cancel(&mut h, 914, &["pair__stop_loss"]);
+    assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+    let (request, _) = sent(&mut h, "/modify-strategy-order");
+    accept(&mut h, request, "pair");
+    let (request, body) = sent(&mut h, "/cancel-strategy-order");
+    assert_eq!(body["clientOid"], "pair");
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    accept(&mut h, request, "pair");
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), []);
+    // Rows from before either cancel bring nothing back.
+    row(&mut h, "pair", "pair", size, "80", "");
+    assert_eq!(legs(&h), []);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    assert_eq!(legs(&h), []);
+}
+
+/// Bitget lists the half that stayed under the order's own id, and a second click can name it as it was.
+#[test]
+fn the_other_half_is_cancelled_by_the_id_it_had_in_the_pair() {
+    for named in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size, "80", "120");
+        cancel(&mut h, 916, &["pair__take_profit"]);
+        let (request, _) = sent(&mut h, "/modify-strategy-order");
+        accept(&mut h, request, "pair");
+        row(&mut h, "pair", "pair", size, "80", "");
+        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+        if named {
+            // The half that is gone already never stands for the one that stayed.
+            cancel(&mut h, 917, &["pair__take_profit"]);
+            assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+            assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+            assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+            continue;
+        }
+        cancel(&mut h, 917, &["pair__stop_loss"]);
+        let (request, body) = sent(&mut h, "/cancel-strategy-order");
+        assert_eq!(body["clientOid"], "pair");
+        accept(&mut h, request, "pair");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), []);
+    }
+}
+
+#[test]
+fn the_other_half_is_edited_by_the_id_it_had_in_the_pair() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "");
+    h.command(Command::AmendOrder {
+        command: 920,
+        id: "pair__stop_loss".into(),
+        price: Some(85.0),
+        amount: None,
+    });
+    let (request, body) = sent(&mut h, "/modify-strategy-order");
+    assert_eq!(
+        (&body["orderId"], &body["stopLoss"]),
+        (&json!("pair"), &json!("85"))
+    );
+    accept(&mut h, request, "pair");
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 85.0, size)]);
+}
+
+/// The first cancel may have gone through, so sending its half again could put it back.
+#[test]
+fn cancelling_the_other_half_after_an_unanswered_cancel_ends_the_order() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    cancel(&mut h, 918, &["pair__take_profit"]);
+    cancel(&mut h, 919, &["pair__stop_loss"]);
+    let (request, _) = sent(&mut h, "/modify-strategy-order");
+    h.reply(request, 502, "");
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    let (request, body) = sent(&mut h, "/cancel-strategy-order");
+    assert_eq!(body["clientOid"], "pair");
+    accept(&mut h, request, "pair");
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+    assert_eq!(legs(&h), []);
+}
+
+#[test]
+fn a_refused_leg_cancel_never_cancels_the_pair() {
+    use safe_cex_engine::error::Outcome;
+    const REFUSED: &str = r#"{"code":"40762","msg":"refused","data":null}"#;
+    // The position read after 25157 can fail, show none, or show one the pair is not larger than.
+    for (status, reply, position, outcome) in [
+        (200, REFUSED, None, Outcome::Rejected),
+        (400, LARGER, Some((500, 0.0)), Outcome::Rejected),
+        (400, LARGER, Some((200, 0.0)), Outcome::Rejected),
+        (400, LARGER, Some((200, 1000.0)), Outcome::Rejected),
+        (502, "", None, Outcome::Unknown),
+    ] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size, "80", "120");
+        cancel(&mut h, 915, &["pair__take_profit"]);
+        let (request, _) = sent(&mut h, "/modify-strategy-order");
+        h.reply(request, status, reply);
+        match position {
+            Some((200, held)) => holds(&mut h, held),
+            Some((status, _)) => {
+                let request = h.take(HELD).id;
+                h.reply(request, status, "");
+            }
+            None => assert_eq!(asks(&h, HELD), 0),
+        }
+        let error = h.failures.last().expect("the cancel did not go through");
+        assert_eq!(error.outcome, Some(outcome), "{error:?}");
+        assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+        assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+        assert_eq!(
+            legs(&h),
+            [
+                (OrderType::StopLoss, 80.0, size),
+                (OrderType::TakeProfit, 120.0, size)
+            ]
+        );
+    }
+}
+
 /// The leg that stayed can change while the other one is being sized. A put-back keeps that change.
 #[test]
 fn a_refused_size_puts_its_leg_back_beside_the_other_as_it_is_now() {

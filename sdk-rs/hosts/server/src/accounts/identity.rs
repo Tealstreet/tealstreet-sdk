@@ -158,6 +158,15 @@ pub(super) fn prefixed(text: &str) -> String {
     }
 }
 
+/// The account whose streams Hyperliquid counts: the vault, else the main account, else
+/// `key`. `key` is always a public address, never a secret: admission (`key_id`) refused
+/// any other before this, so it may be kept in memory and compared as it is.
+pub(super) fn hyperliquid_stream_account(init: &InitPayload) -> String {
+    let named = [init.vault.as_deref(), init.application_id.as_deref()];
+    let account = (named.into_iter().flatten()).find(|address| !address.is_empty());
+    prefixed(account.unwrap_or(&init.key))
+}
+
 fn stark_address(text: Option<&str>) -> Result<String, String> {
     let bytes = hex(text.ok_or(INVALID)?, 32, true)?;
     let mut prime = [0u8; 32];

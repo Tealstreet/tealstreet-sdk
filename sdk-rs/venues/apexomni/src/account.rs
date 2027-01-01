@@ -306,17 +306,14 @@ impl Account {
             self.leg_clients.remove(&raw.id);
             return;
         }
-        let client = |leg: Option<&wire::Leg>| {
-            leg.map(|leg| leg.client_order_id.clone())
-                .filter(|id| !id.is_empty())
-        };
-        let clients = [
-            client(raw.open_sl_params.as_ref().or(raw.open_sl_param.as_ref())),
-            client(raw.open_tp_params.as_ref().or(raw.open_tp_param.as_ref())),
-        ];
+        let clients = row_leg_clients(raw);
         if clients.iter().any(Option::is_some) {
             self.leg_clients.insert(raw.id.clone(), clients);
         }
+    }
+    /// Whether ApeX made this stop or take profit itself, for an order that filled whole.
+    pub(crate) fn is_position_leg(&self, id: &str) -> bool {
+        self.position_legs.contains(id)
     }
     fn note_position_leg(&mut self, raw: &wire::OrderRow<'_>) {
         if raw.is_position_tpsl && matches!(raw.status.as_ref(), "PENDING" | "OPEN" | "UNTRIGGERED")
@@ -438,6 +435,18 @@ fn unknown_order_status(status: &str) -> String {
         status.len(),
         safe_cex_crypto::hex(&safe_cex_crypto::sha256(status.as_bytes())),
     )
+}
+
+/// The client ids this order's own legs carry once ApeX makes orders of them, stop first.
+pub(crate) fn row_leg_clients(raw: &wire::OrderRow<'_>) -> [Option<String>; 2] {
+    let client = |leg: Option<&wire::Leg>| {
+        leg.map(|leg| leg.client_order_id.clone())
+            .filter(|id| !id.is_empty())
+    };
+    [
+        client(raw.open_sl_params.as_ref().or(raw.open_sl_param.as_ref())),
+        client(raw.open_tp_params.as_ref().or(raw.open_tp_param.as_ref())),
+    ]
 }
 
 pub(crate) fn map_order(
@@ -2004,6 +2013,14 @@ impl ApexOmni {
         // `PENDING` is the answer again; the next status is the decision.
         if order.filled > 0.0 || order.status != OrderStatus::Canceled && raw.status != "PENDING" {
             cx.order_accepted(&raw.id);
+        }
+        // A socket that just opened may replay earlier orders.
+        if !snapshot
+            && raw.status == "CANCELED"
+            && (raw.updated_at.or(raw.updated_time))
+                .is_some_and(|at| cx.now - execution_milliseconds(at) <= 5000.0)
+        {
+            self.note_cut_order(cx, &rows);
         }
         if raw.status == "FILLED" {
             for text in self.trading.left_after_fill(&raw.id) {
