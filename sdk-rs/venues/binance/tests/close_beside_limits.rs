@@ -102,7 +102,7 @@ fn refused(orders: &[String]) -> (Harness, String) {
 
 fn cancelled(id: u64) -> String {
     format!(
-        r#"{{"orderId":{id},"symbol":"BTCUSDT","clientOrderId":"x{id}","status":"CANCELED","executedQty":"0"}}"#
+        r#"{{"orderId":{id},"symbol":"BTCUSDT","clientOrderId":"x{id}","status":"CANCELED","origQty":"0.010","executedQty":"0"}}"#
     )
 }
 

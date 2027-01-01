@@ -3156,7 +3156,22 @@ impl BinanceFutures {
                     .get(&command)
                     .and_then(|job| job.still_open_text(Some(&reporting_call), refused))
                 {
-                    safe_cex_engine::error::with_detail(&open, &detail)
+                    let told = safe_cex_engine::error::with_detail(&open, &detail);
+                    // Shown instead of the first refusal, which the journal holds too.
+                    let mut shown = VenueError::new(told.clone()).outcome(if refused {
+                        Outcome::Rejected
+                    } else {
+                        Outcome::Unknown
+                    });
+                    shown.presents = true;
+                    shown.kind = refused.then_some(ErrorKind::Rejected);
+                    if code != 0 {
+                        shown = shown.venue_code(code.to_string());
+                    }
+                    if let Some(job) = self.trading.jobs.get_mut(&command) {
+                        job.planning_error = Some(shown);
+                    }
+                    told
                 } else if conflict && let Some(reserved) = self.reserved_text(cx.store, command) {
                     reserved
                 } else if refused && code == WHOLE_STOP_EXISTS {
