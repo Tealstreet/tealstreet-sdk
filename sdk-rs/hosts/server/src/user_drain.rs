@@ -475,6 +475,31 @@ impl Users {
             .expect("an unprotected operator drain cannot refuse a resident")
     }
 
+    /// A latch of its own, or `None` while another one is installed: a move or an operator owns that.
+    pub(crate) fn start_stop(&self, user: &str) -> Option<String> {
+        let entry = self.get(user);
+        let mut state = entry.state.lock().unwrap();
+        expire_idle(&mut state);
+        if state.drain.is_some() {
+            return None;
+        }
+        state.rebalance_start_token = None;
+        let id = crate::accounts::resume_id();
+        state.drain = Some(Drain {
+            id: id.clone(),
+            started: Instant::now(),
+            cap_ms: DEFAULT_CAP_MS,
+            capped: false,
+            ready: false,
+            forcing: false,
+            forced: false,
+            protect_residents: false,
+            rebalance_intent: None,
+            idle: None,
+        });
+        Some(id)
+    }
+
     pub(crate) fn start_guarded(
         &self,
         user: &str,
