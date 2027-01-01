@@ -508,6 +508,24 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
 
+## A close beside resting closing limits
+
+In one-way mode Binance refuses a reduce-only order with `-4118` while resting reduce-only
+limits already reserve the position. Measured on Portfolio Margin USD-M on 2027-01-01 with a
+limit for the whole size; plain USD-M and COIN-M take the same code path but are not measured.
+
+- **A market close of the whole position** (sent alone, as every close button, hotkey, script,
+  CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
+  never a stop or take profit, and the close is sent once more with the same client order ID.
+  The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
+  and no other. An `orders.replaced` notice says how many limits went.
+- A cancel that is refused or unanswered ends the command: the close is not sent again and the
+  error says that the position is still open. So does a second refusal. An unanswered close,
+  first or second, is never repeated. A limit that is already gone does not hold the close.
+- **Any other reduce-only order** is refused, never cut, and the error names the limits.
+- Without a closing limit in the store, and for a close split over the market's maximum size or
+  sent in a batch, Binance's own refusal stands.
+
 ## Bounded fill and order history
 
 Bounded userTrades and allOrders reads treat limit as a physical page size.
