@@ -403,3 +403,57 @@ fn a_refused_write_asks_again_and_trading_resumes() {
         assert_eq!(rig.asked.len(), 6);
     }
 }
+
+/// After a mismatch only a clear answer lifts the refusal.
+#[test]
+fn an_unclear_answer_after_a_mismatch_lifts_nothing() {
+    let agent = ok(agent_of(OTHER));
+    for (case, role, shared, lifted) in [
+        (
+            "an unknown role",
+            ok(r#"{"role":"new"}"#),
+            NOT_SHARED,
+            false,
+        ),
+        ("no user", ok(r#"{"role":"agent"}"#), NOT_SHARED, false),
+        ("a bad user", ok(agent_of("0x22")), NOT_SHARED, false),
+        ("an unreadable body", ok("{"), NOT_SHARED, false),
+        ("an empty body", ok("null"), NOT_SHARED, false),
+        ("a vault", ok(VAULT), NOT_SHARED, false),
+        ("a sub-account", ok(sub_account_of(MAIN)), NOT_SHARED, false),
+        ("unreadable signers", agent.clone(), "{", false),
+        ("an empty object", agent.clone(), "{}", false),
+        (
+            "no signers",
+            agent.clone(),
+            r#"{"authorizedUsers":[]}"#,
+            false,
+        ),
+        (
+            "a bad signer",
+            agent.clone(),
+            r#"{"authorizedUsers":["x"]}"#,
+            false,
+        ),
+        ("its own API wallet", ok(agent_of(MAIN)), NOT_SHARED, true),
+        ("a multi-signature account", agent.clone(), SHARED, true),
+        ("a removed API wallet", ok(MISSING), NOT_SHARED, true),
+    ] {
+        let mut rig = Rig::new(options(MAIN, None), agent.clone(), (200, NOT_SHARED), false);
+        rig.until(20_000.);
+        rig.role = role;
+        rig.shared = ok(shared);
+        let asked = rig.asked.len();
+        assert!(!rig.sends(), "{case}: refused, and asks");
+        assert!(rig.asked.len() > asked, "{case}");
+        assert_eq!(rig.sends(), lifted, "{case}");
+        if lifted {
+            continue;
+        }
+        // The refusal that stays is asked about again.
+        rig.role = ok(agent_of(MAIN));
+        rig.until(40_000.);
+        rig.sends();
+        assert!(rig.sends(), "{case}");
+    }
+}

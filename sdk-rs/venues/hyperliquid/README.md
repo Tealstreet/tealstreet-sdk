@@ -58,8 +58,10 @@ An order that went out before the answer is named with its coin and side (`order
 20. Its bracket legs go with it.
 
 **A refused write has it asked again, at most every ten seconds**, because the trader can put it right on the exchange
-itself. The refused write is over and is never sent by itself; once the answer no longer proves a mismatch, the next one
-goes out without a reload. A failed read leaves the last answer standing. These reads count in the budget, unlike the
+itself. The refused write is over and is never sent by itself. Only a clear answer lifts the refusal, and then the next
+write goes out without a reload: the API wallet belongs to the main wallet, the main wallet's signers are listed (a
+multi-signature account), or the role is `missing` (Hyperliquid refuses such a key itself). Any other answer, or none,
+keeps the refusal. These reads count in the budget, unlike the
 first ones. Another signer or main wallet always comes with another engine, which asks for itself.
 
 **A sent leverage or margin change holds only the orders that could open its coin**

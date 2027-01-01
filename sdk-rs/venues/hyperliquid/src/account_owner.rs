@@ -38,15 +38,39 @@ fn is_address(text: &str) -> bool {
         .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The account that owns `signer`; `None` where the answer names none.
-fn owner_of(raw: &str, signer: &str) -> Option<String> {
-    let role = serde_json::from_str::<Role>(raw).ok()?;
+enum Answer {
+    /// The account that owns the signer.
+    Owner(String),
+    /// No key Hyperliquid knows: it refuses such a write itself.
+    Missing,
+    Unclear,
+}
+
+fn owner_of(raw: &str, signer: &str) -> Answer {
+    let Ok(role) = serde_json::from_str::<Role>(raw) else {
+        return Answer::Unclear;
+    };
     match role.role.as_ref() {
         "user" => Some(signer.to_owned()),
         "agent" => role.data.user.map(|user| user.into_owned()),
+        "missing" => return Answer::Missing,
         _ => None,
     }
     .filter(|owner| is_address(owner))
+    .map_or(Answer::Unclear, Answer::Owner)
+}
+
+/// Whether the answer names the signers of a multi-signature account.
+fn names_signers(raw: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shared {
+        authorized_users: Vec<String>,
+    }
+    serde_json::from_str::<Shared>(raw).is_ok_and(|shared| {
+        !shared.authorized_users.is_empty()
+            && shared.authorized_users.iter().all(|user| is_address(user))
+    })
 }
 
 impl Account {
@@ -54,6 +78,13 @@ impl Account {
         self.owner = Owner::Settled;
         self.owner_again = false;
         self.sent_unchecked = Vec::new();
+    }
+    /// Holds nothing before the first certain answer, and lifts nothing after a mismatch: the next
+    /// refused write asks again.
+    fn owner_unclear(&mut self) {
+        if !std::mem::take(&mut self.owner_again) {
+            self.owner_settled();
+        }
     }
 }
 
@@ -109,19 +140,23 @@ impl Hyperliquid {
     }
     pub(crate) fn owner_answered(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
         let Some((signer, wallet)) = self.signer_and_wallet() else {
-            return self.account.owner_settled();
+            return self.account.owner_unclear();
         };
         match owner_of(raw, &signer) {
             // A multi-signature account reads as an ordinary one, so it is asked for by name.
-            Some(owner) if !owner.eq_ignore_ascii_case(&wallet) => {
+            Answer::Owner(owner) if !owner.eq_ignore_ascii_case(&wallet) => {
                 self.read_owner(cx, "userToMultiSigSigners", &wallet, Request::OwnerShared);
             }
-            _ => self.account.owner_settled(),
+            Answer::Owner(_) | Answer::Missing => self.account.owner_settled(),
+            Answer::Unclear => self.account.owner_unclear(),
         }
     }
     pub(crate) fn shared_wallet_answered(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
-        if raw.trim() != "null" {
+        if names_signers(raw) {
             return self.account.owner_settled();
+        }
+        if raw.trim() != "null" {
+            return self.account.owner_unclear();
         }
         self.account.owner = Owner::Other;
         // The refusal that asked again has said it.
