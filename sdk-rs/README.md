@@ -943,7 +943,8 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
 - **A plain cancel-all on the account keeps new stops, a nuke doesn't.** The op `cancelAccountOrders` with
   `keepNewStops` (`VenueAction::CancelLeftOrders`) always works from the exchange's list, by the rules above, as
   an exchange's own account-wide cancel would take a new stop too. Where no list shows the whole account
-  (`Venue::lists_whole_account`: Phemex, Coinbase's derivatives gateway) it sends nothing. A nuke sends the op alone.
+  (`Venue::lists_whole_account`: Phemex, Coinbase's derivatives gateway) it sends nothing,
+  and the hosted session reports a cancel-all there as not confirmed once it knows that it left out a symbol. A nuke sends the op alone.
 - **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
   could not prove (`unproven`, refused symbols) counts for it as well, and a venue whose list may have been
   cut short reports `orders_reconciled_cut`. A page engine has its source read and takes only a read

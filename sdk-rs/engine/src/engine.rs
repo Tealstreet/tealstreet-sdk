@@ -7802,6 +7802,11 @@ impl<V: Venue> Engine<V> {
         V::reports_unreadable_orders()
     }
 
+    /// `Venue::lists_whole_account`.
+    pub fn lists_whole_account(&self) -> bool {
+        self.venue.lists_whole_account()
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         self.assert_retirement_safe();
         self.assert_command_entry_safe();
