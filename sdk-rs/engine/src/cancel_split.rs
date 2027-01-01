@@ -384,6 +384,8 @@ struct Sweep {
     looks: u8,
     /// When the user is told that it still looks, once.
     say_at: Option<f64>,
+    /// When the list is asked for again: the last one was not whole, or a page's source said nothing.
+    again_at: Option<f64>,
     stage: Stage,
 }
 
@@ -406,6 +408,8 @@ pub(crate) enum Look {
 pub(crate) const LIST_WAIT_MS: f64 = 5_000.;
 /// After this long the user is told that the cancel still looks.
 pub(crate) const SAY_AFTER_MS: f64 = 1_000.;
+/// An exchange's list may still show an order for a moment after its cancel: it is read again.
+pub(crate) const AGAIN_AFTER_MS: f64 = 500.;
 /// Each look follows cancels that the one before called for; the last finds nothing new.
 const LOOKS: u8 = 3;
 
@@ -947,6 +951,7 @@ impl Splits {
         for own in self.sweeps.iter_mut().filter(owed) {
             own.looks += 1;
             own.look = look;
+            own.again_at = None;
             if own.looks == 1 {
                 own.say_at = Some(now + SAY_AFTER_MS);
             }
@@ -963,19 +968,42 @@ impl Splits {
 
     /// The exchange answered a list asked for in epoch `at`. `whole` says of a symbol (empty: the
     /// account) whether that list shows all its orders: no page is missing and no row unreadable.
-    pub(crate) fn lists_read(&mut self, at: u64, whole: impl Fn(&str) -> bool) {
-        for own in &mut self.sweeps {
-            if matches!(own.look, Look::Asked(since, _) if since <= at) && whole(&own.symbol) {
-                own.look = Look::Seen;
+    pub(crate) fn lists_read(&mut self, at: u64, now: f64, whole: impl Fn(&str) -> bool) {
+        let asked = |own: &&mut Sweep| matches!(own.look, Look::Asked(since, _) if since <= at);
+        for own in self.sweeps.iter_mut().filter(asked) {
+            match whole(&own.symbol) {
+                true => own.look = Look::Seen,
+                false => own.again_at = own.again_at.or(Some(now + AGAIN_AFTER_MS)),
             }
         }
+    }
+
+    /// The symbols (empty: the account) whose list is due to be asked for again. A page hears of whole
+    /// lists only, so there `repeats` keeps asking.
+    pub(crate) fn lists_again(&mut self, now: f64, repeats: bool) -> Vec<String> {
+        let mut due = Vec::new();
+        for own in &mut self.sweeps {
+            if !matches!(own.look, Look::Asked(..)) {
+                continue;
+            }
+            if own.again_at.take_if(|at| *at <= now).is_some() {
+                due.push(own.symbol.clone());
+            }
+            if repeats && own.again_at.is_none() {
+                own.again_at = Some(now + 2. * AGAIN_AFTER_MS);
+            }
+        }
+        due
     }
 
     /// When the next list is given up or the user is told that one is waited for.
     pub(crate) fn lists_due(&self) -> Option<f64> {
         (self.sweeps.iter())
             .filter_map(|own| match own.look {
-                Look::Asked(_, until) => Some(own.say_at.map_or(until, |at| at.min(until))),
+                Look::Asked(_, until) => {
+                    let first = [own.say_at, own.again_at].into_iter().flatten();
+                    Some(first.fold(until, f64::min))
+                }
                 _ => None,
             })
             .min_by(f64::total_cmp)
@@ -1177,6 +1205,16 @@ impl Splits {
         if own.stage == Stage::Last && !own.wide {
             let asked = std::mem::take(&mut own.asked);
             own.hear(&asked, &result);
+            // An accepted order without a row had its own cancel: now the list tells the rest.
+            let goes_on = result
+                .as_ref()
+                .err()
+                .is_none_or(|error| !stops_the_rest(error));
+            if own.look == Look::Owed && goes_on {
+                own.begun |= result.is_ok();
+                own.stage = Stage::Waiting;
+                return Terminal::Held;
+            }
             // What was cancelled since the list was read may have hidden nothing, but only a newer
             // list says so.
             if own.look == Look::Seen && !asked.is_empty() && result.is_ok() {
@@ -1475,6 +1513,7 @@ impl Sweep {
             held: Vec::new(),
             looks: 0,
             say_at: None,
+            again_at: None,
             stage: Stage::Whole,
         }
     }
@@ -1644,11 +1683,21 @@ impl Sweep {
     }
 
     fn due(&self, locks: &OrderLocks) -> bool {
-        self.turn(locks) && !matches!(self.look, Look::Owed | Look::Asked(..))
+        let looks = matches!(self.look, Look::Owed | Look::Asked(..));
+        self.turn(locks) && (!looks || self.names_unlisted())
     }
 
     fn owes_list(&self, locks: &OrderLocks) -> bool {
-        self.look == Look::Owed && self.turn(locks)
+        self.look == Look::Owed && self.turn(locks) && !self.names_unlisted()
+    }
+
+    /// Before the first list, an accepted order without a row is cancelled by its ID: a list may not
+    /// show it yet, and would then wrongly say that it has ended.
+    fn names_unlisted(&self) -> bool {
+        let asks = |id: &String| {
+            self.covers.contains(id) && !self.settled.contains(id) && self.may_ask(id)
+        };
+        self.look == Look::Owed && self.unlisted.iter().any(asks)
     }
 
     /// Nothing it runs beside is left.

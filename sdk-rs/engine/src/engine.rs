@@ -4375,7 +4375,7 @@ impl<P> Cx<'_, P> {
                     && !short().any(|name| name.is_empty() || name == own)
             }
         };
-        core.cancel_splits.lists_read(at, whole);
+        core.cancel_splits.lists_read(at, self.now, whole);
     }
 
     /// Commit the rows of the order read this response answers, atomically with
@@ -7262,7 +7262,7 @@ impl<V: Venue> Engine<V> {
                     Some(covers) => {
                         self.lift_on_read_covers(covers, host_time, now);
                         #[cfg(feature = "cancel-split")]
-                        self.note_lists_read(covers);
+                        self.note_lists_read(now, covers);
                     }
                     // A hold older than the first snapshot could not be asked for before it.
                     None => self.announce_orders_held(now),
@@ -8456,7 +8456,7 @@ impl<V: Venue> Engine<V> {
 
     /// Frame-fed: the source's reads that answer what a cancel-all asked for.
     #[cfg(feature = "cancel-split")]
-    fn note_lists_read(&mut self, covers: &crate::ingest::ReadCovers) {
+    fn note_lists_read(&mut self, now: f64, covers: &crate::ingest::ReadCovers) {
         let Some(offset) = self.source_clock_offset else {
             return;
         };
@@ -8469,7 +8469,7 @@ impl<V: Venue> Engine<V> {
             .map(|(symbol, since, _)| (symbol.to_owned(), since))
             .collect();
         for (symbol, since) in read {
-            splits.lists_read(since, |own| own == symbol);
+            splits.lists_read(since, now, |own| own == symbol);
         }
     }
 
@@ -8481,6 +8481,19 @@ impl<V: Venue> Engine<V> {
             let splits = &mut self.io.core.cancel_splits;
             splits.expire_lists(now);
             let slow = splits.slow_lists(now);
+            let paged = self.io.core.frame_fed;
+            let splits = &mut self.io.core.cancel_splits;
+            for symbol in splits.lists_again(now, paged) {
+                let scope = (!symbol.is_empty()).then(|| vec![symbol]);
+                match self.io.core.frame_fed {
+                    true => (self.io.core).ask_source_orders(
+                        scope,
+                        "A cancel of every order asks again what is open",
+                    ),
+                    false => self.io.queue_reconcile(scope, now),
+                }
+            }
+            let splits = &self.io.core.cancel_splits;
             let due = splits.lists_due();
             for symbol in slow {
                 Cx {
@@ -12356,6 +12369,8 @@ mod streaming_tests {
         passes_cancelled: bool,
         names_accepted: bool,
         needs_list: bool,
+        /// Its list misses something it knows to be there.
+        short: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12508,6 +12523,9 @@ mod streaming_tests {
         ) {
             #[cfg(feature = "order-locks")]
             if let Some(symbol) = pending.first().and_then(|s| s.strip_prefix("reconcile:")) {
+                if self.short {
+                    _cx.orders_list_lacks_only(&[symbol.to_owned()]);
+                }
                 _cx.orders_reconciled(Some(symbol));
                 return;
             }
@@ -14347,6 +14365,59 @@ mod streaming_tests {
         }
     }
 
+    /// An order the exchange accepted and no list shows yet is cancelled by its ID before the list is
+    /// read: that list may not have it either, and would wrongly say that it has ended.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_cancels_an_accepted_order_that_no_list_shows_yet() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
+        place(&mut engine, 4, r#""type":"stop_market","side":"sell""#);
+        answer(&mut engine, 4, "now 10");
+        asked(&mut engine);
+        sent(&mut engine);
+        cancel_all(&mut engine, 5);
+        assert_eq!(sent(&mut engine), ["s5:A"]);
+        answer(&mut engine, 5, "ok");
+        assert_eq!(asked(&mut engine), (vec![], vec![]));
+        assert_eq!(sent(&mut engine), ["c5:10"]);
+        answer(&mut engine, 5, "ok");
+        let (reads, ends) = asked(&mut engine);
+        assert!(reads.len() == 1 && ends.is_empty(), "{ends:?}");
+        lists(&mut engine, reads[0], &[]);
+        assert_eq!(asked(&mut engine), (vec![], vec![(5, "done".into())]));
+    }
+
+    /// The exchange's list may lag: while it is not whole it is read again, within the same 5 s.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_reads_a_lagging_list_again() {
+        let mut engine = listing(&["1"]);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        engine.venue.short = true;
+        lists(&mut engine, reads[0], &[]);
+        let _ = engine.has_actions();
+        let timer = (engine.drain_actions()).filter_map(|action| match action {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        });
+        let (timer, at) = timer.last().expect("a timer for the next read");
+        assert_eq!(at, 2. + crate::cancel_split::AGAIN_AFTER_MS);
+        engine.venue.short = false;
+        engine.handle(at, Event::TimerFired { timer });
+        let (mut reads, mut ends) = asked(&mut engine);
+        // The engine's own timer may fire once more before the read leaves.
+        if reads.is_empty() {
+            engine.handle(at, Event::TimerFired { timer });
+            (reads, ends) = asked(&mut engine);
+        }
+        assert!(reads.len() == 1 && ends.is_empty(), "{ends:?}");
+        lists(&mut engine, reads[0], &[]);
+        assert_eq!(asked(&mut engine).1, [(5, "done".into())]);
+    }
+
     /// The second list may show a stop placed since: it protects a position, so it stays.
     #[cfg(feature = "cancel-split")]
     #[test]
@@ -15899,6 +15970,7 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
+            short: false,
             full: false,
             commands: Vec::new(),
         });
@@ -15943,6 +16015,7 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
+            short: false,
             full: false,
             commands: Vec::new(),
         })

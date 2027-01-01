@@ -936,7 +936,8 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   nothing ends it as done. A closing order that only a later list shows may be new, so it stays
   (`KEPT_AFTER_CANCEL_ALL`). One in the first list stays as well if an order filled since the cancel began (its
   row, its cancel's answer or the position says so): it may be that entry's stop. Without such a sign, a stop
-  placed between the press and the first list, usually 100 to 200 ms, is cancelled too. Without a whole list within 5 s, or when three lists in a row each showed another
+  placed between the press and the first list, usually 100 to 200 ms, is cancelled too. An accepted order without a row is cancelled by its ID before the first list, which
+  may not show it yet. A list that is not whole is read again after 500 ms. Without a whole list within 5 s, or when three lists in a row each showed another
   order, it ends `unknown` (`unlisted_after_cancel_all`). After 1 s of looking the `orders.checking` notice says
   so once. The end names the symbol and how many orders it did cancel.
 - **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
