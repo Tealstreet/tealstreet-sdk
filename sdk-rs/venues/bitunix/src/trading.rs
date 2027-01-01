@@ -2184,10 +2184,8 @@ impl BitunixFutures {
         }
         Self::cleanup(cx, &live.job);
         self.reread_held(cx);
-        let places = |step: &Step| matches!(step.call, Call::ReconcileReplacement { .. });
-        let places = live.job.steps.iter().any(places);
         if let Some(report) = &mut live.job.cancel_report {
-            if places {
+            if replacing.is_some() {
                 report.stop_the_rest();
             }
             error = report.journal.attach(error);

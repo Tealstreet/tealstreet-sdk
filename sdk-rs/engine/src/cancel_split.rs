@@ -2462,6 +2462,8 @@ impl Split {
     fn failed(&self, at: usize, mut error: VenueError) -> Ending {
         error.elements = None;
         let why = match error.outcome {
+            // The one answer for a part of one order.
+            Some(Outcome::Unknown) if found_gone(&error) => Why::Gone(error.message.clone()),
             Some(Outcome::NotSent) if error.message == PART_FILLED_LEG => {
                 Why::Held(kept_leg(&self.targets[at].id, PART_FILLED_LEG))
             }

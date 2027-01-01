@@ -1092,7 +1092,13 @@ fn an_unknown_503_cancel_does_not_block_the_next_linked_entry() {
         503,
         r#"{"success":false,"code":-1000,"message":"The server encountered an internal error"}"#,
     );
-    assert!(done(&a).is_none());
+    if done(&a).is_some() {
+        let error = failure(&a);
+        panic!(
+            "{:?} {:?} {} {:?}",
+            error.kind, error.outcome, error.message, error.elements
+        );
+    }
     let next = only(&a, Method::Delete, "/v1/order");
     assert!(next.body.as_deref().unwrap().contains(SECOND));
     let a = answer(&mut e, &next, 200, CANCEL_SENT);
