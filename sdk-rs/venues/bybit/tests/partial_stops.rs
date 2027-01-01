@@ -36,6 +36,9 @@ mod part_filled_entry;
 #[path = "partial_stops/unanswered_write.rs"]
 mod unanswered_write;
 
+#[path = "partial_stops/paired.rs"]
+mod paired;
+
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
 use safe_cex_venue_bybit::{Endpoints, Variant};

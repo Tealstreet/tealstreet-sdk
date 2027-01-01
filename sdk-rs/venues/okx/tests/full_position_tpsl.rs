@@ -531,6 +531,36 @@ fn a_full_stop_takes_the_margin_mode_of_the_position_it_closes() {
     }
 }
 
+/// TEAL-1317: with both positions known, every close and stop is for the listed one, also after refusals:
+/// the other mode would name the other position.
+#[test]
+fn a_close_or_stop_beside_a_second_position_acts_on_the_listed_one() {
+    const CLOSE: &str =
+        r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true}"#;
+    for (listed, other, mode) in [
+        (MarginType::Isolated, MarginType::Cross, "isolated"),
+        (MarginType::Cross, MarginType::Isolated, "cross"),
+    ] {
+        let mut e = trading_engine();
+        hold(&mut e, PositionSide::Long, listed, false);
+        let second = safe_cex_engine::model::SecondPosition {
+            id: e.store().positions()[0].id.clone(),
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            margin_type: other,
+            contracts: 0.02,
+        };
+        e.store_mut().set_second_positions(vec![second]);
+        for _ in 0..4 {
+            assert_eq!(refused_stop_mode(&mut e), mode);
+        }
+        let out = place(&mut e, &[CLOSE]);
+        let sent = body(writes(&out)[0]);
+        assert_eq!(sent[0]["tdMode"], mode);
+        assert_eq!(sent[0]["reduceOnly"], true);
+    }
+}
+
 /// A new entry is cross, so its own stop is too, whatever position is held beside it.
 #[test]
 fn an_entrys_own_stop_stays_cross_beside_an_isolated_position() {

@@ -122,11 +122,9 @@ fn a_close_passes_only_for_a_position_that_is_shown_and_large_enough() {
         &shown(&[(PositionSide::Short, 30.)])
     ));
     // The same position in a list that is not loaded yet.
-    assert!(!passes(
-        &close(1.),
-        &other,
-        &held(None, &[(PositionSide::Long, 30.)])
-    ));
+    let mut loading = long();
+    loading.set_loaded(|loaded| loaded.positions = false);
+    assert!(!passes(&close(1.), &other, &loading));
     // A stop above the position could open the other side, unless the exchange clips it.
     assert!(!passes(&places(vec![stop(60.)], false), &other, &long()));
     assert!(passes(&places(vec![stop(60.)], true), &other, &long()));

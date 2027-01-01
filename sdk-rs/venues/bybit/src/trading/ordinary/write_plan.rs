@@ -56,7 +56,10 @@ fn effects(leg: &Leg, wire: &MutationWire) -> Result<Vec<EffectTarget>, VenueErr
         Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. } => {
             return amend();
         }
-        Call::TradingStop | Call::PartialStop { .. } | Call::RestorePartialStop { .. } => {
+        Call::TradingStop
+        | Call::KeepPaired { .. }
+        | Call::PartialStop { .. }
+        | Call::RestorePartialStop { .. } => {
             vec![scoped(AppliedEffect::TradingStop)?]
         }
         Call::Leverage { .. } | Call::MarginMode { .. } | Call::PositionMode { .. } => {

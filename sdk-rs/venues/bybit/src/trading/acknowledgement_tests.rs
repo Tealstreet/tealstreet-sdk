@@ -150,7 +150,7 @@ fn cancelled(
     targets: &[&str],
 ) -> Result<Vec<Row>, Malformed> {
     cancelled_rows(result, ext, targets).map(|cancelled| {
-        assert_eq!(cancelled.foreign, 0);
+        assert_eq!(cancelled.foreign.len(), 0);
         cancelled.rows
     })
 }
@@ -954,7 +954,7 @@ fn a_foreign_success_beside_a_confirmed_target_is_counted_not_trusted() {
         ),
         Ok(Cancelled {
             rows: vec![Row::Accepted("a".into())],
-            foreign: 1,
+            foreign: vec!["child".into()],
         })
     );
     // Targets are judged from their own rows only, twins and refusals included.
@@ -972,7 +972,7 @@ fn a_foreign_success_beside_a_confirmed_target_is_counted_not_trusted() {
                 },
                 Row::Accepted("b".into()),
             ],
-            foreign: 2,
+            foreign: vec!["child".into(), "leg".into()],
         })
     );
 }

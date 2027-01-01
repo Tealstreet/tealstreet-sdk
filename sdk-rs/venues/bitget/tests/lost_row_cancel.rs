@@ -388,6 +388,7 @@ fn another_nuke_preempts_an_unanswered_extra_cancel() {
     for (command, id) in [(92, "second"), (93, "third"), (94, "queued")] {
         let mut another = visible.clone();
         another.id = id.into();
+        another.client_order_id = Some(id.into());
         visible_cancel(&mut h, command, &another);
     }
     let extra = h.take("/batch-cancel-orders");
@@ -398,6 +399,7 @@ fn another_nuke_preempts_an_unanswered_extra_cancel() {
     assert!(!(h.requests.iter()).any(|r| r.url.contains("/batch-cancel-orders")));
     let mut current = visible.clone();
     current.id = "2".into();
+    current.client_order_id = Some("2".into());
     h.engine.store_mut().set_orders(vec![current]);
     h.command(Command::CancelSymbolOrders {
         command: 91,
