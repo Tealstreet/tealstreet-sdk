@@ -420,7 +420,7 @@ check became configurable, a 3bp user would sign `0.01%`, the venue would record
 10, the check would demand 30, and the approval prompt would reappear forever
 with no way out.
 
-**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink turns that into the `/api/logger/builder-fee` POST.
+**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink only logs it, without the wallet.
 
 `HyperliquidExchange.getBuilderInfo()` is the only order-path builder-info gate. Keep it tied to the live `maxBuilderFee` approval state; do not reintroduce environment-based signing helpers.
 

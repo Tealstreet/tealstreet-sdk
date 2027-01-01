@@ -2170,7 +2170,7 @@ safe-cex reports to nothing by default. `setTelemetrySink({ event, captureExcept
 is how a host opts in; the web main thread registers one in
 `apps/web/src/utils/telemetry/safeCexTelemetrySink.ts` (imported from
 `instrumentation-client.ts`) that forwards exceptions to Sentry and the
-`hyperliquid.builder-fee-approved` event to `/api/logger/builder-fee`. **Never
+`hyperliquid.builder-fee-approved` event to the log only. **Never
 import a telemetry client or POST to a Tealstreet route from this package** —
 call `reportException` / `reportEvent` and let the host decide. Workers still
 ship errors through the `sendToSentry` op, not the sink. `emitAndLogError` (the path every command rejection takes,
