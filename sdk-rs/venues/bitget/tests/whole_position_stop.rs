@@ -867,6 +867,27 @@ fn the_other_half_is_cancelled_by_the_id_it_had_in_the_pair() {
     }
 }
 
+#[test]
+fn the_other_half_is_edited_by_the_id_it_had_in_the_pair() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "");
+    h.command(Command::AmendOrder {
+        command: 920,
+        id: "pair__stop_loss".into(),
+        price: Some(85.0),
+        amount: None,
+    });
+    let (request, body) = sent(&mut h, "/modify-strategy-order");
+    assert_eq!(
+        (&body["orderId"], &body["stopLoss"]),
+        (&json!("pair"), &json!("85"))
+    );
+    accept(&mut h, request, "pair");
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 85.0, size)]);
+}
+
 /// The first cancel may have gone through, so sending its half again could put it back.
 #[test]
 fn cancelling_the_other_half_after_an_unanswered_cancel_ends_the_order() {

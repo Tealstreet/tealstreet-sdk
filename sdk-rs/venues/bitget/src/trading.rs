@@ -986,7 +986,10 @@ impl BitgetFutures {
         Ok(())
     }
 
-    fn start_job(&mut self, cx: &mut Cx<'_, Pending>, preflight: Preflight, intent: Command) {
+    fn start_job(&mut self, cx: &mut Cx<'_, Pending>, preflight: Preflight, mut intent: Command) {
+        if let Command::AmendOrder { id, .. } = &mut intent {
+            *id = self.row_now(cx.store, id).to_owned();
+        }
         // Frame-fed: settings and hedge mode arrive as frames, never read here.
         let metadata = symbols(cx, &intent)
             .into_iter()
