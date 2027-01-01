@@ -14786,6 +14786,47 @@ mod streaming_tests {
         assert_eq!(sent(&mut engine), ["c5:7"]);
     }
 
+    /// Bitget lists what stays of a pair under the order's own ID (TEAL-1540). A cancel-all that began
+    /// while the other half was being cancelled still takes it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_takes_the_other_half_of_a_pair_under_its_new_id() {
+        let mut engine = with_orders(&[]);
+        engine.venue.needs_list = true;
+        engine.look_beyond_own_orders(true);
+        let stop = |id: &str| -> crate::model::Order {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "status": "open", "symbol": "A", "type": "stop_market", "side": "sell",
+                "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": true,
+                "lastUpdate": 0
+            }))
+            .unwrap()
+        };
+        let pair = ["1__stop_loss", "1__take_profit"];
+        engine.store.set_orders(pair.map(stop).to_vec());
+        cancel(&mut engine, 1, &pair[1..]);
+        assert_eq!(sent(&mut engine), ["c1:1__take_profit"]);
+        cancel_all(&mut engine, 5);
+        assert!(sent(&mut engine).is_empty());
+        engine.store.set_orders(vec![stop("1")]);
+        answer(&mut engine, 1, "ok");
+        let (mut named, mut ends) = (Vec::new(), Vec::new());
+        for _ in 0..8 {
+            let (reads, ended) = asked(&mut engine);
+            ends.extend(ended);
+            for cancel in sent(&mut engine) {
+                named.push(cancel);
+                engine.store.remove_orders(&["1"]);
+                answer(&mut engine, 5, "ok");
+            }
+            for read in reads {
+                lists(&mut engine, read, &[]);
+            }
+        }
+        assert_eq!(named, ["c5:1"], "{ends:?}");
+        assert_eq!(ends, [(1, "done".into()), (5, "done".into())]);
+    }
+
     /// Two kept ones are counted, and the next press takes what the first one left.
     #[cfg(feature = "cancel-split")]
     #[test]

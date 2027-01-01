@@ -2061,6 +2061,19 @@ impl Sweep {
             }
         }
         self.unlisted.retain(|id| store.order(id).is_none());
+        // Once one half of a pair is gone, a venue may list the other under the order's bare ID.
+        for at in 0..self.covers.len() {
+            let id = &self.covers[at];
+            let bare = crate::order_locks::native(id);
+            if bare != id
+                && store.order(id).is_none()
+                && !self.settled.contains(id)
+                && !self.covers.iter().any(|own| own == bare)
+                && (store.order(bare)).is_some_and(|row| closing_row(row, store))
+            {
+                self.covers[at] = bare.to_owned();
+            }
+        }
     }
 
     /// The open orders nothing here has named: placed by someone else meanwhile, or by an answer that
