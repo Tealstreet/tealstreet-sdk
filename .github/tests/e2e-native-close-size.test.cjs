@@ -22,7 +22,7 @@ const position = (contractsNative) => ({
   extra: { contractsNative },
   market: { contractSize: 0.01, isInverse: false, precision: { amount: 1 } },
 });
-const exchange = (contractsNative) => ({ store: { displayedPositions: [position(contractsNative)] } });
+const exchange = (contractsNative) => ({ store: { positions: [position(contractsNative)] } });
 const nativeSize = (exch) =>
   runInNewContext(`${sizeHelper}; nativeCloseSize(exch, 'BTCUSDT', 'long')`, {
     exch,
@@ -32,9 +32,9 @@ const nativeSize = (exch) =>
 test('close size is the exact native value, independent of derived size, precision and market metadata', () => {
   const exch = exchange(1.375);
   assert.equal(nativeSize(exch), 1.375);
-  exch.store.displayedPositions[0].market.isInverse = true;
+  exch.store.positions[0].market.isInverse = true;
   assert.equal(nativeSize(exch), 1.375);
-  delete exch.store.displayedPositions[0].market;
+  delete exch.store.positions[0].market;
   assert.equal(nativeSize(exch), 1.375);
 });
 
@@ -42,10 +42,10 @@ test('unknown or invalid native sizes refuse even when base and notional sizes a
   for (const value of [undefined, null, 0, -1, NaN, Infinity, -Infinity, '2', '']) {
     assert.equal(nativeSize(exchange(value)), undefined, `native size ${String(value)}`);
   }
-  assert.equal(nativeSize({ store: { displayedPositions: [] } }), undefined);
+  assert.equal(nativeSize({ store: { positions: [] } }), undefined);
   assert.equal(nativeSize({ store: {} }), undefined);
   const otherSide = exchange(2);
-  otherSide.store.displayedPositions[0].side = 'short';
+  otherSide.store.positions[0].side = 'short';
   assert.equal(nativeSize(otherSide), undefined);
 });
 
@@ -55,6 +55,7 @@ function runClose(name, contractsNative, options = {}) {
   const pending = [];
   const exch = exchange(contractsNative);
   exch.placeOrder = async (order) => {
+    options.events?.push('submit');
     orders.push(order);
     return ['synthetic-order'];
   };
@@ -68,7 +69,8 @@ function runClose(name, contractsNative, options = {}) {
         name,
         {
           orders: data.orders,
-          displayedPositions: data.positions,
+          positions: data.positions,
+          displayedPositions: options.displayed ?? [],
           loaded: { orders: true, positions: true, positionsComplete: true, ...options.loaded },
         },
       ]),
@@ -101,8 +103,17 @@ function runClose(name, contractsNative, options = {}) {
     wait() {},
     window: () => ({ then: enqueue, should: enqueue }),
     wrap: (value) => Promise.resolve(value),
-    task: (_name, message) => {
-      logs.push(message);
+    task: (_name, message) =>
+      enqueue(() => {
+        logs.push(message);
+        if (message.includes('[flatten:foreign]')) options.events?.push('audit');
+      }),
+    then: (_options, callback) => {
+      let value;
+      enqueue(async () => {
+        value = await callback();
+      });
+      return { then: (next) => enqueue(() => next(value)) };
     },
   };
   const guard = source.slice(
@@ -238,19 +249,19 @@ test('a change during asynchronous close preparation prevents submission', async
       loaded.positionsStale = true;
     },
   });
-  await result.done;
+  await assert.rejects(result.done, /stale or incomplete/);
   assert.equal(result.orders.length, 0);
-  assert.ok(result.logs.some((message) => message.includes('stale or incomplete')));
 });
 
 for (const action of ['flattenOrders', 'flattenPositions']) {
   test(action + ' stops when the account changes between retry scheduling and execution', async () => {
     let reads = 0;
+    const changedAt = action === 'flattenOrders' ? 3 : 4;
     const result = runClose(action, 1, {
-      snapshot: () => (++reads <= 2 ? snapshot() : { other: snapshot()['synthetic-account'] }),
+      snapshot: () => (++reads < changedAt ? snapshot() : { other: snapshot()['synthetic-account'] }),
     });
     await assert.rejects(result.done, /Refusing cleanup/);
-    assert.equal(reads, 3);
+    assert.equal(reads, changedAt);
     assert.equal(result.orders.length, 1);
   });
 
@@ -270,12 +281,15 @@ for (const action of ['flattenOrders', 'flattenPositions']) {
 }
 
 test('maintenance logs a foreign close to the task log and uses the exact native size', async () => {
+  const events = [];
   const result = runClose('closeAllPositionsViaController', 1, {
+    events,
     snapshot: () => snapshot({ orders: [], positions: [{ ...position(2), symbol: 'OTHER' }] }),
     maintenance: 'true',
   });
   await result.done;
   assert.equal(result.orders.length, 1);
+  assert.deepEqual(events, ['audit', 'submit']);
   assert.equal(result.orders[0].symbol, 'OTHER');
   assert.equal(result.orders[0].amount, 2);
   assert.ok(result.logs.some((message) => message.includes('[flatten:foreign]') && message.includes('OTHER')));
@@ -292,5 +306,38 @@ test('missing controllers and mismatched exchanges cannot mutate accounts', asyn
       await assert.rejects(result.done, /Cleanup controller unavailable|Refusing cleanup/);
       assert.equal(result.orders.length, 0);
     }
+  }
+});
+
+test('raw exposure blocks cancellation and convergence even with an empty display', async () => {
+  for (const action of ['cancelAllOrdersViaController', 'flattenPositions']) {
+    for (const row of [
+      { ...position(1), symbol: 'OTHER' },
+      { ...position(undefined), contracts: 0, notional: 100 },
+      { ...position(1), contracts: 0, notional: 0 },
+      { ...position(undefined), contracts: 0, notional: null },
+    ]) {
+      const result = runClose(action, 1, { snapshot: () => snapshot({ positions: [row] }), displayed: [] });
+      await assert.rejects(result.done, /Refusing cleanup/);
+      assert.equal(result.orders.length, 0);
+    }
+  }
+});
+
+test('a stale first preparation aborts the whole batch and the in-test Paradex close', async () => {
+  for (const action of ['closeAllPositionsViaController', 'closePositionWithMarketOrderForE2E']) {
+    const loaded = {};
+    let preparations = 0;
+    const result = runClose(action, 1, {
+      loaded,
+      snapshot: () => snapshot({ positions: [position(1), { ...position(1), side: 'short' }] }),
+      prepare: async () => {
+        preparations++;
+        loaded.positionsStale = true;
+      },
+    });
+    await assert.rejects(result.done, /stale or incomplete/);
+    assert.equal(preparations, 1);
+    assert.equal(result.orders.length, 0);
   }
 });
