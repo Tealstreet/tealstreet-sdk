@@ -776,17 +776,22 @@ fn cancelling_one_leg_of_a_sized_pair_keeps_the_other() {
 
 #[test]
 fn a_sized_pair_larger_than_the_position_takes_its_size_with_the_change() {
-    let mut h = uta();
-    let size = held(&h);
-    row(&mut h, "pair", "pair", size * 2.0, "80", "120");
-    cancel(&mut h, 911, &["pair__take_profit"]);
-    let (request, body) = sent(&mut h, "/modify-strategy-order");
-    assert_eq!(
-        (&body["stopLoss"], &body["takeProfit"], &body["qty"]),
-        (&json!("80"), &json!("0"), &json!(size.to_string()))
-    );
-    accept(&mut h, request, "pair");
-    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+    for listed_before_the_answer in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size * 2.0, "80", "120");
+        cancel(&mut h, 911, &["pair__take_profit"]);
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert_eq!(
+            (&body["stopLoss"], &body["takeProfit"], &body["qty"]),
+            (&json!("80"), &json!("0"), &json!(size.to_string()))
+        );
+        if listed_before_the_answer {
+            row(&mut h, "pair", "pair", size, "80", "");
+        }
+        accept(&mut h, request, "pair");
+        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+    }
 }
 
 #[test]

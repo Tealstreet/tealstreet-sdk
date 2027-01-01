@@ -5106,6 +5106,8 @@ impl BitgetFutures {
                 for (source, row) in sources.iter().zip(updated) {
                     if self.order_revision(&row.id) <= request.stream_revision
                         && !self.order_terminal(&row.id)
+                        // Bitget can list the half that stayed under its new id before it answers.
+                        && self.row_now(cx.store, &row.id) == row.id
                     {
                         let mut row = row.clone();
                         row.last_update = cx.now;
