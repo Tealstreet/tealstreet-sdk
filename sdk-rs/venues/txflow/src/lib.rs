@@ -745,8 +745,8 @@ impl Venue for TxFlow {
     fn splits_cancels() -> bool {
         true
     }
-    /// One request takes 200 orders and has one answer for all of them: a refusal cancelled none, so
-    /// `trade_response` calls it unsent and the engine looks for the order it is about, in halves.
+    /// One request takes 200 orders and has one answer for all of them, so the engine looks for the
+    /// order a refusal is about in halves.
     fn cancel_group(
         &self,
         _order: &safe_cex_engine::model::Order,
@@ -758,6 +758,9 @@ impl Venue for TxFlow {
         }
     }
     fn halves_unsent_cancels() -> bool {
+        true
+    }
+    fn cancels_all_or_none() -> bool {
         true
     }
     /// Every command write is a managed request its command owns (TEAL-872).

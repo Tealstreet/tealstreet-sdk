@@ -540,10 +540,10 @@ fn unsuccessful_http_write_preserves_native_rejection_details() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn a_cancel_of_one_missing_order_sends_nothing() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
+    {
         let mut h = Harness::new();
         h.load();
         h.engine.store_mut().set_orders(vec![Order {
@@ -572,11 +572,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             2000.0,
             Event::Command(Command::CancelOrders {
                 command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
+                ids: vec!["456".into()],
             }),
         );
         h.collect();
@@ -781,7 +777,7 @@ mod several_cancelled {
         let ours = r.url.contains("cancel-order");
         let refuses = !refused.is_empty() && named.contains(refused);
         ours.then(|| match refuses {
-            true => r#"{"code":40003,"message":"Invalid request"}"#.to_owned(),
+            true => r#"400 {"code":40003,"message":"Invalid request"}"#.to_owned(),
             false => r#"{"code":0,"result":{"order_id":"1"}}"#.to_owned(),
         })
     }

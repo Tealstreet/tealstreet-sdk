@@ -2454,7 +2454,7 @@ mod several_cancelled {
         let ours = r.method == Method::Delete;
         let refuses = !refused.is_empty() && named.contains(refused);
         ours.then(|| match refuses {
-            true => r#"{"code":"INVALID_CLIENT_REQUEST","message":"no"}"#.to_owned(),
+            true => r#"400 {"code":"INVALID_CLIENT_REQUEST","message":"no"}"#.to_owned(),
             false => r#"{}"#.to_owned(),
         })
     }

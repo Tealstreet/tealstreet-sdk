@@ -296,16 +296,25 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
             ids: vec!["protect__position-1__tp".into(), "one".into()],
         }),
     );
-    let first = requests(&mut e).remove(0);
-    assert!(first.url.ends_with("/tpsl/modify_order"));
+    let entry = requests(&mut e).remove(0);
+    assert!(entry.url.ends_with("/trade/cancel_orders"));
     event(
         &mut e,
         socket,
         r#"{"ch":"order","data":{"event":"CLOSE","symbol":"BTCUSDT","orderId":"one","orderStatus":"FILLED","dealAmount":"3","averagePrice":"100"}}"#,
     );
+    assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
     reply(
         &mut e,
-        first.id,
+        entry.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+    );
+    assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
+    let leg = requests(&mut e).remove(0);
+    assert!(leg.url.ends_with("/tpsl/modify_order"));
+    reply(
+        &mut e,
+        leg.id,
         r#"{"code":0,"data":{"orderId":"protect","clientId":null}}"#,
     );
     let read = requests(&mut e).remove(0);
@@ -314,14 +323,6 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
         &mut e,
         read.id,
         r#"{"code":0,"data":[{"symbol":"BTCUSDT","id":"protect","positionId":"position-1","tpPrice":null,"slPrice":"100000"}]}"#,
-    );
-    let second = requests(&mut e).remove(0);
-    assert!(second.url.ends_with("/trade/cancel_orders"));
-    assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
-    reply(
-        &mut e,
-        second.id,
-        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
     );
     assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Closed);
     // Only the TP leg was asked for: the shared order's SL never left the venue.

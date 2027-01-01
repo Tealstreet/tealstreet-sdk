@@ -487,8 +487,8 @@ fn after_failure_unsupported_amend_enters_fallback_but_cancel_refusal_stops() {
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
-    for mixed in [false, true] {
+fn a_cancel_of_one_missing_order_sends_nothing() {
+    {
         let (mut e, _) = startup();
         assert!(e.store().loaded().orders);
         assert_eq!(e.store().order("one").unwrap().status, OrderStatus::Open);
@@ -499,11 +499,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             2000.0,
             Event::Command(Command::CancelOrders {
                 command: 991,
-                ids: if mixed {
-                    vec!["one".into(), "missing-native-order".into()]
-                } else {
-                    vec!["missing-native-order".into()]
-                },
+                ids: vec!["missing-native-order".into()],
             }),
         );
         let actions: Vec<_> = safe_cex_engine::test_support::prepared_now(&mut e)
@@ -2367,12 +2363,10 @@ fn a_leg_of_an_entry_listed_part_filled_is_not_cancelled() {
             })
             .expect("refused");
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
-        assert_eq!(
-            error.legacy_text(),
-            format!(
-                "1 of 3 of your BTCUSDT order has filled, so its {leg} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then."
-            )
+        let why = format!(
+            "1 of 3 of your BTCUSDT order has filled, so its {leg} was not cancelled. Bitunix puts it on the position once the order finishes or is cancelled. Cancel it on the position then."
         );
+        assert!(error.message.contains(&why), "{}", error.message);
         for id in ["one", "one__tp", "one__sl"] {
             assert_eq!(e.store().order(id).unwrap().status, OrderStatus::Open);
         }

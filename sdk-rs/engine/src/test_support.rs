@@ -1334,14 +1334,16 @@ pub fn rest_orders<V: Venue>(engine: &mut Engine<V>, symbol: &str, ids: &[&str])
     let rows = ids.iter().map(|id| {
         serde_json::from_value(serde_json::json!({
             "id": id, "status": "open", "symbol": symbol, "type": "limit", "side": "buy",
-            "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false, "lastUpdate": 0
+            "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false, "lastUpdate": 0,
+            "clientOrderId": "42"
         }))
         .unwrap()
     });
     engine.store_mut().set_orders(rows.collect());
 }
 
-/// Cancels `ids` in one command. `answer` answers what leaves; `None` leaves that request open.
+/// Cancels `ids` in one command. `answer` answers what leaves, one that starts with "400 " with that
+/// status; `None` leaves that request open.
 pub fn cancel_several<V: Venue>(
     engine: &mut Engine<V>,
     now: f64,
@@ -1429,10 +1431,14 @@ fn run_cancel<V: Venue>(
         }
         for (request, body) in answers {
             at += 50.;
+            let (status, body) = match body.strip_prefix("400 ") {
+                Some(body) => (400, body),
+                None => (200, &*body),
+            };
             let response = crate::Response {
-                status: 200,
+                status,
                 headers: "",
-                body: &body,
+                body,
             };
             engine.handle(at, Event::HttpResponse { request, response });
         }

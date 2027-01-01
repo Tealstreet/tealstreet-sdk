@@ -798,6 +798,9 @@ impl Venue for Backpack {
     fn splits_cancels() -> bool {
         true
     }
+    fn unclear_cancel_stops_the_rest() -> bool {
+        true
+    }
     fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
         self.bracket_stem(order)
     }

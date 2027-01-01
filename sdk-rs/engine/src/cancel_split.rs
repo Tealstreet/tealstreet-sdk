@@ -223,6 +223,8 @@ struct Split {
     halts_unclear: bool,
     /// `Venue::halves_unsent_cancels`.
     halves: bool,
+    /// `Venue::cancels_all_or_none`.
+    all_or_none: bool,
     /// `Venue::splits_cancels`: else its free orders stay one request.
     parts: bool,
     /// What went wrong beside the orders it names, such as a cancelled entry's stop that may
@@ -484,6 +486,8 @@ pub(crate) struct Shape {
     pub(crate) halts_unclear: bool,
     /// `Venue::halves_unsent_cancels`.
     pub(crate) halves: bool,
+    /// `Venue::cancels_all_or_none`.
+    pub(crate) all_or_none: bool,
     /// `Venue::splits_cancels`.
     pub(crate) parts: bool,
     /// `Venue::symbol_cancel_passes_cancelled`.
@@ -908,6 +912,7 @@ impl Splits {
             stopped: None,
             halts_unclear: shape.halts_unclear,
             halves: shape.halves,
+            all_or_none: shape.all_or_none,
             parts: shape.parts,
             asides: Vec::new(),
             shared: None,
@@ -2205,11 +2210,24 @@ impl Split {
         error
     }
 
+    /// What one part answered: the IDs of the orders its venue placed again go to the caller together.
+    fn hear(&mut self, data: String) {
+        use crate::exchange_cancel::venue_ids;
+        let mut ids = self.done.as_deref().map_or_else(Vec::new, venue_ids);
+        self.done = Some(match ids.is_empty() {
+            true => data,
+            false => {
+                ids.extend(venue_ids(&data));
+                serde_json::Value::from(ids).to_string()
+            }
+        });
+    }
+
     fn settle(&mut self, result: Result<String, VenueError>) {
         let part = std::mem::take(&mut self.running);
         let mut error = match result {
             Ok(data) => {
-                self.done = Some(data);
+                self.hear(data);
                 for at in part {
                     self.targets[at].ending = Some(Ending::Cancelled);
                 }
@@ -2253,8 +2271,11 @@ impl Split {
             let whole = (whole && unclear(&error)).then(|| error.clone());
             row.or(whole).filter(|_| self.halts_unclear)
         });
-        if self.parts && error.outcome == Some(Outcome::NotSent) && stops.is_none() {
-            // Nothing went out, so the refusal may be about any one of them.
+        let refused = self.all_or_none && rows.is_empty();
+        let refused = refused && error.outcome == Some(Outcome::Rejected);
+        let none = error.outcome == Some(Outcome::NotSent) || refused;
+        if self.parts && none && stops.is_none() {
+            // Nothing was cancelled, so the refusal may be about any one of them.
             let mut families = families(&self.targets, part.iter().copied());
             if families.len() > 1 && !self.halves {
                 for family in families.into_iter().rev() {

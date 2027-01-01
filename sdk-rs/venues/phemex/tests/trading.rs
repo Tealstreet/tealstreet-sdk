@@ -1089,15 +1089,16 @@ fn cancel_deduplicates_children_and_chunks_ten() {
     let a = command(&mut e, Command::CancelOrders { command: 1, ids });
     let r = &writes(&a)[0];
     assert!(r.url.contains("/g-orders?"));
-    assert_eq!(p(r, "orderID").unwrap().split(',').count(), 10);
+    // `order-0` and its leg share one of the ten places less.
+    assert_eq!(p(r, "orderID").unwrap().split(',').count(), 9);
     let a = respond(
         &mut e,
         r,
-        json!({"code":0,"data":(0..10).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
+        json!({"code":0,"data":(0..9).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
     );
     let r = &writes(&a)[0];
     assert!(r.url.contains("/g-orders?"));
-    assert_eq!(p(r, "orderID").as_deref(), Some("order-10"));
+    assert_eq!(p(r, "orderID").as_deref(), Some("order-9,order-10"));
     let a = respond(
         &mut e,
         r,

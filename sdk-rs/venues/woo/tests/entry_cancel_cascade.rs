@@ -652,7 +652,11 @@ fn a_link_this_client_placed_survives_a_row_without_its_client_id() {
 fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     let mut e = linked();
     let mut orders = vec![entry(Some(ENTRY_LINK))];
-    orders.push(leg("13093754", OrderType::TakeProfit));
+    // Its pair's row, read before, says which entry it belongs to.
+    orders.push(Order {
+        client_order_id: Some("8000000000004562".into()),
+        ..leg("13093754", OrderType::TakeProfit)
+    });
     e.store_mut().set_orders(orders);
     let a = cancel(&mut e, &[ENTRY, "13093754"]);
     let r = only(&a, Method::Delete, "/v1/order");

@@ -256,7 +256,8 @@ fn unknown_and_notional_margin_modes_still_allow_cancelling_native_ids() {
 }
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
-    for ids in [vec!["77"], vec!["99", "77"], vec!["77", "99"]] {
+    // Beside a listed order only the missing one is refused (`several_cancelled`).
+    for ids in [vec!["77"]] {
         let mut e = engine();
         resting_order(&mut e);
         e.handle(

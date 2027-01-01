@@ -151,6 +151,12 @@ impl Trading {
         self.links.remove(id);
         self.identified.remove(id);
     }
+    /// A leg's row lacks its link; its pair's own row has it as client ID.
+    pub(crate) fn link_leg(&mut self, id: &str, client: &str) {
+        if let Some(stem) = cascade::stem(client) {
+            self.links.insert(id.to_owned(), stem);
+        }
+    }
     pub(crate) fn identified(&mut self, id: &str) {
         self.identified.insert(id.to_owned());
     }
