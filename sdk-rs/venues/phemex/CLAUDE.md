@@ -174,6 +174,7 @@ No replay tape reproduces it, so `harness/accepted-differences.json`, which pins
 has no entry.
 
 **A row that leaves out `stopLossRp` or `takeProfitRp` says nothing; "0" says none (TEAL-1560).** Every live row seen names
-both. An order no row has named them for is in `State::legs_unread`, which `VENUE_STATE` version 2 passes on to a page. An
-edit that cancels and places again is refused for it, and the refusal asks for the symbol's `/g-orders/activeList`, whose
-row fills them in. An in-place move never needs them.
+both. After a row without them the store keeps the stop loss, take profit and legs it has (`with_held_legs`), and the order
+goes into `State::legs_unread`, even if it was known to have none: one may have been added elsewhere. That reads the symbol's
+`/g-orders/activeList` at once, whose row settles it. Until then an edit that cancels and places again is refused. A page reads
+nothing: `VENUE_STATE` version 2 tells it, and its source reads. An in-place move never needs them.

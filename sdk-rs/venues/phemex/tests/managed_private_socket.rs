@@ -2040,7 +2040,7 @@ fn a_released_symbol_keeps_no_order_cancelled_during_the_disconnect() {
     );
 }
 
-/// TEAL-992: a kept order read again ends the attached legs its new row leaves out, so its symbol
+/// TEAL-992: a kept order read again ends the attached legs its new row no longer has, so its symbol
 /// is not released with a stop removed while it could not be read.
 #[test]
 fn an_order_read_again_ends_the_legs_it_no_longer_has() {
@@ -2069,7 +2069,10 @@ fn an_order_read_again_ends_the_legs_it_no_longer_has() {
     ));
     assert_only_btc_is_held(&h);
     assert!(open_leg(&h), "kept with its order while it can't be read");
-    let read = at_version(ORDER, 3);
+    let read = at_version(ORDER, 3).replace(
+        r#""priceRp""#,
+        r#""stopLossRp":"0","takeProfitRp":"0","priceRp""#,
+    );
     h.message(&format!(
         r#"{{"type":"incremental","sequence":2,"orders_p":[{read}]}}"#
     ));

@@ -269,7 +269,7 @@ fn an_unknown_replace_rereads_its_open_orders() {
 /// The amended order as `/g-orders/activeList` lists it.
 fn listed(price: &str) -> String {
     rows(vec![json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
         "leavesQtyRq":"0.1","priceRp":price,"timeInForce":"GoodTillCancel",
         "transactTimeNs":1_950_000_100_u64
@@ -470,7 +470,7 @@ fn an_accepted_replace_reports_the_order_it_kept() {
 fn replace_rows(old_price: &str, new_price: &str) -> [Value; 2] {
     let row = |status: &str, exec: &str, price: &str, leaves: &str| {
         json!({
-            "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+            "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
             "ordType":"Limit","ordStatus":status,"execStatus":exec,"action":"Replace",
             "tradeType":"Replace","execID":"00000000-0000-0000-0000-000000000000",
             "execQty":"0.1","execPriceRp":old_price,"orderQty":"0.1","cumQty":"0",
@@ -1004,7 +1004,7 @@ fn a_census_listing_a_row_older_than_its_frame_keeps_the_frame_price() {
     );
     assert_open_at(&e, 67900.);
     let lagging = rows(vec![json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
         "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
         "transactTimeNs":1_900_000_000_u64
@@ -1159,7 +1159,7 @@ fn an_amend_on_an_abandoned_symbol_is_reported_once() {
 /// The replace frame's census row once 0.04 of the order filled before the replace.
 fn listed_after_fill() -> String {
     rows(vec![json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "orderType":"Limit","ordStatus":"PartiallyFilled","orderQtyRq":"0.1","cumQtyRq":"0.04",
         "leavesQtyRq":"0.06","priceRp":"67900","timeInForce":"GoodTillCancel",
         "transactTimeNs":1_950_000_300_u64
@@ -1179,7 +1179,7 @@ fn a_census_holding_the_row_version_moves_its_fill_quantities() {
     let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
     reply(&mut e, 1300., &read[0], 200, &listed_after_fill());
     let fill = json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "ordType":"Limit","ordStatus":"PartiallyFilled","execStatus":"MakerFill",
         "action":"New","tradeType":"Trade","execID":"fill-1","execQty":"0.04",
         "execPriceRp":"69000","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06",
@@ -1397,7 +1397,7 @@ fn an_omitted_amend_whose_order_a_frame_ends_is_settled() {
                 e,
                 socket,
                 vec![json!({
-                    "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy",
+                    "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy",
                     "posSide":"Merged","ordType":"Limit","ordStatus":"Canceled",
                     "execStatus":"Canceled","action":"Cancel","orderQty":"0.1","cumQty":"0",
                     "leavesQty":"0","priceRp":"69000","timeInForce":"GoodTillCancel",
@@ -1434,7 +1434,7 @@ fn private_snapshot(e: &mut Engine<PhemexPerpetuals>, socket: SocketId, now: f64
 fn census_before_reconnect_snapshot(census: &str) -> Engine<PhemexPerpetuals> {
     let (mut e, socket) = authenticated("Merged");
     let pre_replace = json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "ordType":"Limit","ordStatus":"New","execStatus":"New","orderQty":"0.1","cumQty":"0",
         "leavesQty":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
         "transactTimeNs":1_900_000_000_u64
@@ -1495,7 +1495,7 @@ fn a_snapshot_older_than_the_census_row_keeps_the_amended_order() {
 #[test]
 fn a_snapshot_matching_the_census_row_keeps_the_order() {
     let lagging = rows(vec![json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
         "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
         "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
         "transactTimeNs":1_900_000_000_u64
@@ -1562,7 +1562,7 @@ fn blank_ack() -> Value {
 
 fn listed_stop(trigger: &str) -> String {
     rows(vec![json!({
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged",
         "orderType":"Stop","ordStatus":"Untriggered","execStatus":"Registered","orderQtyRq":"0.1",
         "cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":trigger,
         "stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger",
@@ -1573,7 +1573,7 @@ fn listed_stop(trigger: &str) -> String {
 /// The live frame a refused replace sends: the same id, Rejected, with no order type.
 fn replace_rejected(socket: SocketId, e: &mut Engine<PhemexPerpetuals>) -> Vec<Action> {
     let text = json!({"type":"incremental","timestamp":1_960_000_000_u64,"orders_p":[{
-        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"None","posSide":"Merged",
+        "stopLossRp":"0","takeProfitRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"None","posSide":"Merged",
         "ordStatus":"Rejected","execStatus":"ReplaceRejected","action":"Replace","code":11044,
         "orderQty":"0","cumQty":"0","leavesQty":"0","execQty":"0","execPriceRp":"0",
         "priceRp":"0","stopPxRp":"70000",

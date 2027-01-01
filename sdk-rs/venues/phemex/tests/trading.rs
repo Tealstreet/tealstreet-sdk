@@ -1861,8 +1861,9 @@ fn ws_orders(e: &mut Engine<PhemexPerpetuals>, socket: SocketId, rows: Vec<Value
     e.drain_actions().for_each(drop);
 }
 
+/// Every live row seen names both, "0" for none.
 fn live_row(id: &str) -> Value {
-    json!({"orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"New","orderQty":"0.1","cumQty":"0","leavesQty":"0.1","priceRp":"69000"})
+    json!({"stopLossRp":"0","takeProfitRp":"0","orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"New","orderQty":"0.1","cumQty":"0","leavesQty":"0.1","priceRp":"69000"})
 }
 
 #[test]
