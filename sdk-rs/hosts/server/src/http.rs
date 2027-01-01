@@ -214,6 +214,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     let (connections, inits, disposes) = app.metrics.snapshot();
     let draining = app.registry.drain_state() != crate::accounts::Drain::Off;
     let (chases, twaps) = app.registry.running_algos();
+    let streams = app.registry.hyperliquid_streams();
     let body = json!({
         // A draining box takes no new users: its load balancer pool fails over.
         "ok": !draining,
@@ -226,6 +227,12 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "region": app.config.region,
         "connections": connections,
         "accounts": app.registry.account_count(),
+        "hyperliquidStreams": {
+            "accounts": streams.accounts,
+            "perProxy": streams.per_proxy,
+            "free": streams.free,
+            "refusals": streams.refusals,
+        },
         "engineThreads": app.registry.threads().thread_count(),
         "accountStartPanics": app.registry.threads().panics(),
         "inits": inits,

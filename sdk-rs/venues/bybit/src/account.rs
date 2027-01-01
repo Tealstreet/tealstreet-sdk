@@ -25,6 +25,8 @@ const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
 /// Code-less auth refusals in a row after which the stream is reported at error,
 /// as the key's only for unrecognised words: a private stream is never silent.
 const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
+/// A request signed too long ago, by its REST code.
+const LAPSED_CODE: &str = "10002";
 const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
@@ -2975,8 +2977,15 @@ impl BybitLinear {
                 if op == "auth" {
                     // Each refusal's own clock read decides the next one.
                     let verified = std::mem::take(&mut self.account.auth_clock_verified);
-                    let refusal = AuthRefusal::of(message);
-                    if let Some(code) = frame.venue_code() {
+                    let venue_code = frame.venue_code();
+                    // Tealstreet's demo exchange gives the lapse its REST code (TEALSTREET-NEXT-FR9).
+                    let lapsed = venue_code.as_deref() == Some(LAPSED_CODE);
+                    let refusal = if lapsed {
+                        AuthRefusal::Lapsed
+                    } else {
+                        AuthRefusal::of(message)
+                    };
+                    if let Some(code) = venue_code.clone().filter(|_| !lapsed) {
                         error = error.venue_code(code);
                         cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
                     } else {
@@ -3006,6 +3015,9 @@ impl BybitLinear {
                         let mut fields = vec![("authRefusal", refusal.as_str().into())];
                         if matches!(refusal, AuthRefusal::KeyInvalid) {
                             fields.push(("kind", ErrorKind::AuthInvalid.as_str().into()));
+                        }
+                        if let Some(code) = venue_code {
+                            fields.push(("venueCode", code.into()));
                         }
                         cx.event(level, code, error.message, fields);
                     }

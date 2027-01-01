@@ -77,6 +77,30 @@ fn every_documented_account_level_with_a_position_mode_starts_its_private_reads(
     }
 }
 
+/// TEAL-1409: OKX promises `reduceOnly` in futures and multi-currency mode only, so elsewhere, and
+/// before it said which mode an account is in, no order counts as one that can only close.
+#[test]
+fn closing_orders_are_proven_at_the_account_levels_okx_promises_them() {
+    for (level, proven) in [
+        (r#""acctLv":"1","#, false),
+        (r#""acctLv":"2","#, true),
+        (r#""acctLv":"3","#, true),
+        (r#""acctLv":"4","#, false),
+        ("", false),
+    ] {
+        for mode in ["net_mode", "long_short_mode"] {
+            let (e, actions) =
+                answer_config(&format!(r#"{{"uid":"1",{level}"posMode":"{mode}"}}"#));
+            assert!(private_reads_started(&actions), "{level} {mode}");
+            assert_eq!(
+                e.capabilities().closing_orders_only_close,
+                proven,
+                "{level} {mode}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_simple_mode_account_without_a_position_mode_trades_one_way_and_says_so_once() {
     for config in [

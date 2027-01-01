@@ -3040,10 +3040,10 @@ fn a_final_nonce_refusal_after_an_acknowledged_cancel_never_says_try_again() {
     );
 }
 
-/// A write queued behind an unproven placement waits for it and takes the next
-/// local nonce: one engine never signs two transactions concurrently.
+/// A cancel waits for the placement's answer, as one engine never signs two transactions at once, but
+/// not for its proof (TEAL-1284). It takes the next local nonce.
 #[test]
-fn a_cancel_issued_during_a_placement_waits_and_takes_the_next_nonce() {
+fn a_cancel_issued_during_a_placement_goes_out_after_its_answer_with_the_next_nonce() {
     let (mut e, _) = ready_unattributed();
     let placement = begin(&mut e, vec![limit()]);
     assert_eq!(wire(&placement)["Nonce"], 10);
@@ -3058,24 +3058,16 @@ fn a_cancel_issued_during_a_placement_waits_and_takes_the_next_nonce() {
         !requests(&mut e).iter().any(|r| r.url.contains("sendTx")),
         "the cancel waits for the placement's reply"
     );
-    ack(&mut e, &placement);
-    let mut timers = Timers::new();
-    let actions = advance(&mut e, &mut timers, NOW + 1_000.0);
-    let cancel = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("sendTx") => Some(r.clone()),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no cancel: {actions:?}"));
+    let accepted = r#"{"code":200,"tx_hash":"transaction-hash"}"#;
+    reply_at(&mut e, NOW, &placement, 200, accepted);
+    let sent = requests(&mut e);
+    let cancel = (sent.iter().find(|r| r.url.contains("sendTx"))).expect("the cancel goes out");
     assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.contains("nextNonce"))),
+        !sent.iter().any(|r| r.url.contains("nextNonce")),
         "the local sequence continues"
     );
-    assert_eq!(param(&cancel, "tx_type"), "15");
-    assert_eq!(wire(&cancel)["Nonce"], 11);
+    assert_eq!(param(cancel, "tx_type"), "15");
+    assert_eq!(wire(cancel)["Nonce"], 11);
 }
 
 /// A modify answered 21104 is never resent; its journal keeps Lighter's own words

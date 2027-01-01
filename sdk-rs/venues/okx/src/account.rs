@@ -1939,7 +1939,7 @@ impl Okx {
             return;
         }
         cx.store.set_hedged(hedged);
-        self.account.account_level = level.unwrap_or(2);
+        self.account.account_level = level.unwrap_or(0);
         self.account.configured = true;
         self.ensure_feed(cx, PRIVATE);
         self.account_refresh(cx);
@@ -2357,7 +2357,8 @@ impl Okx {
     }
 
     fn publish_currencies(&self, cx: &mut Cx<'_, Pending>) {
-        let currencies = if self.account.account_level == 2 {
+        // A level OKX did not say is shown as the common one.
+        let currencies = if matches!(self.account.account_level, 0 | 2) {
             self.account
                 .equity
                 .iter()

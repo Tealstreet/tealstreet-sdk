@@ -518,6 +518,24 @@ describe('createCoreAdapter', () => {
     );
   });
 
+  it('edits and cancels the stop of a pair by the id it had before its take profit went', async () => {
+    const stop = { ...order(), id: '7', type: OrderType.StopLoss } as never;
+    const updateOrder = vi.fn(async () => undefined);
+    const cancelOrders = vi.fn(async () => undefined);
+    const { host } = fakeHost({
+      getExchange: fixedExchange({ name: 'bitget', updateOrder, cancelOrders, store: { orders: [stop] } } as never),
+      getStore: () => ({ orders: [stop], markets: [market()] }) as never,
+    });
+    const adapter = createCoreAdapter(host);
+    await adapter.updateOrder('7__stop_loss', { update: { price: 58_000 } } as never, 'main');
+    expect(updateOrder.mock.calls[0]).toMatchObject([{ order: { id: '7' }, update: { price: 58_000 } }]);
+    await adapter.cancelOrder('7__stop_loss', { account: 'main' });
+    expect(cancelOrders).toHaveBeenCalledWith([stop]);
+    await expect(adapter.cancelOrder('7__take_profit', { account: 'main' })).rejects.toThrow(/no order with id/);
+    expect(await adapter.cancelOrders({ ids: ['7__stop_loss'] } as never, 'main')).toMatchObject({ canceled: 1 });
+    expect(await adapter.cancelOrders({ ids: ['7__take_profit'] } as never, 'main')).toEqual({ canceled: 0 });
+  });
+
   it('lets a zero-size stop through as a Full (infinity) TP/SL where supported', async () => {
     const { host, placeOrder } = fakeHost({ exchangeName: 'bybit' });
     await createCoreAdapter(host).placeOrder(
