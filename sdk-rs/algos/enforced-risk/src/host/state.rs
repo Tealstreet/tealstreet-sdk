@@ -465,6 +465,13 @@ pub fn pairs_share_one_size(exchange_name: &str) -> bool {
     resizes_resting_stops(exchange_name) || exchange_name == "blofin"
 }
 
+/// TS: mayLeaveStopsAfterClose. Where nothing proves that the exchange removes our stops with the position
+/// in every mode: BloFin does in hedge mode, and one-way mode is not tried (TEAL-1571). Bitget removes them
+/// on a close and a flip (tried 2027-01-01).
+pub fn may_leave_stops_after_close(exchange_name: &str) -> bool {
+    exchange_name == "blofin"
+}
+
 /// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order
 /// (`<order>__stop_loss` beside `<order>__take_profit`), as an entry can bring them where
 /// `pairs_share_one_size`. The take profit is the trader's, and a new size for the stop is its too

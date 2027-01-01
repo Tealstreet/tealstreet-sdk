@@ -4888,6 +4888,49 @@ fn blofin_keeps_a_shared_stop_beside_its_own_whole_one() {
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
 
+/// A pair, a stop of our own and the trader's, all seen beside a position that then closed.
+fn blofin_closed_world() -> World {
+    let mut orders = pair(0.001, 58_000.0);
+    orders.push(sized("9", 0.002, 58_000.0));
+    let mut world = blofin_pair_world(0.003, orders);
+    world.pass();
+    world.positions = Vec::new();
+    world.pass();
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    world
+}
+
+#[test]
+fn blofin_cancels_its_own_stops_left_after_a_close() {
+    let mut world = blofin_closed_world();
+    settle(&mut world);
+    let mut cancelled = world.cancelled();
+    cancelled.sort();
+    assert_eq!(cancelled, ["7__stop_loss", "9"]);
+    settle(&mut world);
+    assert_eq!(world.cancelled().len(), 2);
+    assert!(world.placed().is_empty() && world.amends().is_empty());
+}
+
+#[test]
+fn blofin_cancels_nothing_after_a_close_it_need_not() {
+    // BloFin removed them itself
+    let mut world = blofin_closed_world();
+    world.set_orders(Vec::new());
+    settle(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    // open again at once
+    let mut world = blofin_closed_world();
+    world.positions = vec![long(0.003)];
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+    // the stop of another entry, never seen beside the position that closed
+    let mut world = blofin_closed_world();
+    world.set_orders(vec![sized("11", 0.002, 58_000.0)]);
+    settle_often(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
 #[test]
 fn blofin_moves_a_shared_stop_by_its_price_alone() {
     let mut world = blofin_pair_world(0.002, pair(0.002, 57_500.0));

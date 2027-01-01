@@ -20,9 +20,9 @@ use super::saved_max_loss::SavedMaxLoss;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, gathers_own_stops,
     holds_one_whole_stop, is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on,
-    may_be_placed_again, pairs_by_replacement, pairs_share_one_size, replaces_sized_stop,
-    resizes_resting_stops, shares_size_with_target, splits_sized_stops, stop_guards_side,
-    stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
+    may_be_placed_again, may_leave_stops_after_close, pairs_by_replacement, pairs_share_one_size,
+    replaces_sized_stop, resizes_resting_stops, shares_size_with_target, splits_sized_stops,
+    stop_guards_side, stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
 };
 use super::telemetry::{
     AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
@@ -767,6 +767,9 @@ pub struct MaintainerState {
     seen_open: BTreeSet<String>,
     /// TS: leftoverSeen. A flat side's leftover stops, and since when.
     leftover_seen: BTreeMap<String, (Vec<String>, f64)>,
+    /// TS: besideOpen. The side's own stops this host saw beside its open position, where the exchange may leave
+    /// them resting once it closes: one would close the next position at the old price (TEAL-1571).
+    beside_open: BTreeMap<String, BTreeSet<String>>,
     /// TS: leftoverRetry. A refused cancel's delay, and when it is sent again.
     leftover_retry: BTreeMap<String, (f64, f64)>,
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
@@ -4413,6 +4416,7 @@ impl SidePass {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
             ctx.maintainer.seen_open.remove(&k);
+            ctx.maintainer.beside_open.remove(&k);
             ctx.maintainer.forget_move_retry(&k);
             ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop(&m);
@@ -4586,9 +4590,17 @@ impl SidePass {
         if let Some(step) = self.cancel_outlived(ctx, &plan) {
             return Some(step);
         }
+        let leaves = may_leave_stops_after_close(view.exchange_name);
+        if leaves && plan.open == Some(true) {
+            let entry_stop =
+                |o: &Rc<Order>| (ctx.state).is_resting_entry_stop(o, view.orders, &account);
+            let own = plan.stops.iter().filter(|o| !entry_stop(o));
+            let beside = ctx.maintainer.beside_open.entry(k.clone()).or_default();
+            beside.extend(own.map(|o| o.id.clone()));
+        }
         if plan.open != Some(false) {
             ctx.maintainer.forget_leftovers(&k);
-        } else if places_before_cancel(view.exchange_name)
+        } else if (leaves || places_before_cancel(view.exchange_name))
             && let Some(step) = self.clear_leftovers(ctx, &plan)
         {
             return Some(step);
@@ -4769,8 +4781,8 @@ impl SidePass {
     }
 
     /// TS: clearLeftoverStops. Auto stop loss's own standalone stops on a flat side, where one could
-    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`]. `None` once none rests; else the pass
-    /// says and does nothing more.
+    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`] or left from the position that closed
+    /// (`beside_open`). `None` once none rests; else the pass says and does nothing more.
     fn clear_leftovers(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
@@ -4788,7 +4800,11 @@ impl SidePass {
                 !ctx.state
                     .is_resting_entry_stop(o, view.orders, &self.account)
                     && !maintainer.consolidate_cancelled.contains(&key)
-                    && (may_open || maintainer.owed_cancel(&key, &view))
+                    && (may_open
+                        || maintainer.owed_cancel(&key, &view)
+                        || !view.positions_stale
+                            && (maintainer.beside_open.get(&k))
+                                .is_some_and(|stops| stops.contains(&o.id)))
             })
             .cloned()
             .collect();
