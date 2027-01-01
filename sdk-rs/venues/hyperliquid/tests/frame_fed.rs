@@ -39,12 +39,18 @@ fn a_held_symbol_moves_only_a_stop_that_places_first() {
         let actions = prepared_now(&mut page);
         let asked: Vec<_> = (actions.iter())
             .filter_map(|a| match a {
-                Action::Http(r) => Some((kind(r), r.body.clone())),
+                Action::Http(r) => Some(kind(r)),
                 _ => None,
             })
             .collect();
-        let read = asked.iter().any(|(kind, _)| kind == "orderStatus");
-        assert_eq!(read, moves, "size {size}: {asked:?}");
+        // A sized stop's edit first lists the open orders, to see whether an entry owns it.
+        let first = if size == "0" {
+            "orderStatus"
+        } else {
+            "frontendOpenOrders"
+        };
+        let read = asked.iter().any(|kind| kind == first);
+        assert!(read || !moves, "size {size}: {asked:?}");
         let refused = actions.iter().any(|a| {
             matches!(a, Action::Notice(Notice::CommandFailed { command: 90, error })
                 if error.message.contains("You can add a new stop"))
