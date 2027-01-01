@@ -919,7 +919,7 @@ impl KrakenSpot {
         if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
-        let Kind::Trade(_) = request.kind else {
+        let Kind::Trade(step) = &request.kind else {
             match request.kind {
                 Kind::Balance { revision } => {
                     self.account.balance_flight.remove(&revision);
@@ -945,6 +945,7 @@ impl KrakenSpot {
             return;
         }
         cx.notice(Level::Warn, code::ORDER_REJECTED, &error.message);
+        self.note_gone(step, &error);
         self.trade_failed(cx, error);
     }
     pub(super) fn private_network_failed(

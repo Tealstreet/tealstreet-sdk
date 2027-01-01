@@ -1102,7 +1102,7 @@ fn cancel_deduplicates_children_and_chunks_ten() {
     let a = respond(
         &mut e,
         r,
-        json!({"code":0,"data":{"orderID":"order-10","ordStatus":"Canceled","bizError":0}}),
+        json!({"code":0,"data":(9..11).map(|i|json!({"orderID":format!("order-{i}"),"ordStatus":"Canceled","bizError":0})).collect::<Vec<_>>()}),
     );
     assert_eq!(done(&a).unwrap(), "[]");
     assert!(

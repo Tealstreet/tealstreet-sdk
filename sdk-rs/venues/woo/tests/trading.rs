@@ -132,13 +132,11 @@ fn reply(e: &mut TestEngine, r: &HttpRequest, now: f64, body: &str) -> Vec<Actio
 fn tick(e: &mut TestEngine, actions: &[Action]) -> Vec<Action> {
     let (timer, at) = actions
         .iter()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, at_ms } = a {
-                Some((*timer, *at_ms))
-            } else {
-                None
-            }
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
         })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
         .unwrap();
     e.handle(at, Event::TimerFired { timer });
     e.drain_actions().collect()

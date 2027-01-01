@@ -374,7 +374,7 @@ fn uncertain_write_is_never_replayed_but_signature_rejection_resigns_once() {
     );
 }
 #[test]
-fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
+fn a_cancel_of_a_gone_order_goes_on_and_does_not_remove_store_orders() {
     let (mut e, _, _) = ready(false);
     e.handle(
         NOW,
@@ -389,17 +389,14 @@ fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
         &r,
         r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
     );
-    let actions = e.drain_plain().collect::<Vec<_>>();
-    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    let second = requests(&mut e).pop().unwrap();
+    assert!(second.body.as_deref().unwrap().contains("txid=O-200"));
     assert!(e.store().order("O-100").is_some());
 }
 #[test]
 fn rowless_named_cancel_requires_algo_ownership_before_any_write() {
-    for ids in [
-        vec!["O-777"],
-        vec!["O-100", "O-777"],
-        vec!["O-777", "O-100"],
-    ] {
+    // Beside a listed order only the missing one is refused (`several_cancelled`).
+    for ids in [vec!["O-777"]] {
         let (mut e, _, _) = ready(false);
         e.handle(
             NOW,
@@ -1175,7 +1172,7 @@ fn beta_an_old_inflight_read_cannot_clear_a_new_uncertain_write() {
 }
 
 #[test]
-fn beta_cancel_prefix_survives_a_later_refusal() {
+fn a_cancel_of_several_goes_on_after_a_gone_order() {
     let (mut e, _, _) = ready(false);
     e.handle(
         NOW,
@@ -1188,6 +1185,8 @@ fn beta_cancel_prefix_survives_a_later_refusal() {
     reply(&mut e, &first, r#"{"error":[],"result":{"count":1}}"#);
     let second = requests(&mut e).pop().unwrap();
     reply(&mut e, &second, r#"{"error":["EOrder:Unknown order"]}"#);
+    let third = requests(&mut e).pop().unwrap();
+    reply(&mut e, &third, r#"{"error":[],"result":{"count":1}}"#);
     let actions = e.drain_plain().collect::<Vec<_>>();
     let error = actions
         .iter()
@@ -1196,13 +1195,9 @@ fn beta_cancel_prefix_survives_a_later_refusal() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["a"]);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert!(
-        !actions
-            .iter()
-            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("CancelOrder")))
-    );
+    let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+    let rows: Vec<_> = (0..3).map(|at| rows[at]["status"].clone()).collect();
+    assert_eq!(rows, ["applied", "unknown", "applied"]);
 }
 
 #[test]

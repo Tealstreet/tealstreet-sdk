@@ -798,6 +798,7 @@ impl Venue for Backpack {
     fn splits_cancels() -> bool {
         true
     }
+    /// Stop after an unclear answer (Sean/daxx, 2026-11-08).
     fn unclear_cancel_stops_the_rest() -> bool {
         true
     }

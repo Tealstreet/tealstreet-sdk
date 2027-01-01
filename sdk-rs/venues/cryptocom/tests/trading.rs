@@ -777,7 +777,7 @@ mod several_cancelled {
         let ours = r.url.contains("cancel-order");
         let refuses = !refused.is_empty() && named.contains(refused);
         ours.then(|| match refuses {
-            true => r#"400 {"code":40003,"message":"Invalid request"}"#.to_owned(),
+            true => r#"400 {"code":213,"message":"INVALID_ORDER"}"#.to_owned(),
             false => r#"{"code":0,"result":{"order_id":"1"}}"#.to_owned(),
         })
     }

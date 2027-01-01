@@ -536,7 +536,8 @@ impl Venue for BitunixFutures {
             return CancelGroup::ALONE;
         }
         CancelGroup {
-            key: 1,
+            // An entry that loses only its stops is placed again, and the next one waits for that.
+            key: 1 + u8::from(order.attached_to().is_some()),
             max: usize::MAX,
             one_symbol: true,
         }

@@ -178,11 +178,11 @@ fn unknown_stop(path: &str) -> Result {
         );
         let error = failure(&out)?;
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-        assert!(
-            error.message.contains(ENGINE_UNKNOWN_TEXT),
-            "{}",
-            error.message
-        );
+        let said = match path {
+            "cancel" => "We couldn’t confirm the cancel",
+            _ => ENGINE_UNKNOWN_TEXT,
+        };
+        assert!(error.message.contains(said), "{}", error.message);
         let elements = error.elements.as_ref().ok_or("missing journal")?;
         assert_eq!(elements.len(), count);
         assert!(
@@ -191,7 +191,7 @@ fn unknown_stop(path: &str) -> Result {
         assert!(
             elements[unknown + 1..]
                 .iter()
-                .all(|element| matches!(element.result, ElementResult::NotSent { error: None }))
+                .all(|element| matches!(&element.result, ElementResult::NotSent { error } if error.is_none() || path == "cancel"))
         );
         let ids = error
             .partial

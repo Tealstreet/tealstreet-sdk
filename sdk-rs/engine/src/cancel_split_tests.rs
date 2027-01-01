@@ -43,6 +43,7 @@ fn begin(
         fenced,
         halts_unclear,
         halves,
+        all_or_none: false,
         parts: true,
         names_accepted: false,
         passes_cancelled: true,

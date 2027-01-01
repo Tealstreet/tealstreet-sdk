@@ -1393,9 +1393,11 @@ fn run_cancel<V: Venue>(
         ended: None,
     };
     let (mut at, mut timers) = (now, Vec::new());
+    let mut routes = Routes::new();
+    engine.space_orders(false);
     for _ in 0..200 {
         let mut answers = Vec::new();
-        for action in prepared_actions(engine, at) {
+        for action in routed_actions(engine, at, &mut routes) {
             match action {
                 Action::Http(request) | Action::BoundedHttp { request, .. } => {
                     if let Some(body) = answer(&request) {
