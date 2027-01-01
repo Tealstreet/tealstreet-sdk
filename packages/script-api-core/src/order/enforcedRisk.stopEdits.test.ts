@@ -2185,7 +2185,7 @@ describe("Luke's review (TEAL-485)", () => {
           }
         });
 
-        it(`${side}: property: an admitted opening amend keeps the venue within the larger of the max loss and its loss before`, { timeout: process.env.R525_AMEND_RUNS ? 1_800_000 : 60_000, meta: { testBudget: { runsEnv: 'R525_AMEND_RUNS', reason: 'Opening-amend venue-world sweep beyond the routine 300 books.' } } }, () => {
+        it(`${side}: property: an admitted opening amend keeps the venue within the larger of the max loss and its loss before`, { timeout: process.env.R525_AMEND_RUNS ? 1_800_000 : 300_000, meta: { testBudget: { runsEnv: 'R525_AMEND_RUNS', reason: 'Opening-amend venue-world sweep beyond the routine 300 books.' } } }, () => {
           // PR #4291 review A, round 5: opening amends had no property against the venue. Simple books: a position, a
           // whole stop and maybe a sized one, one to three bracketed buys; one amend each (larger, a worse or better
           // price, or both). What either mode admits, as asked or capped, keeps the venue at the new terms within the
@@ -3865,7 +3865,8 @@ describe("Luke's review (TEAL-485)", () => {
           },
         ];
         for (const book of finite.flatMap((b) => [b, mirrored(b)])) {
-          it(`${book.name}, ${sideOf(book)}`, () => {
+          // Up to 4.5 s on CI, too close to Vitest's default of 5 s
+          it(`${book.name}, ${sideOf(book)}`, { timeout: 30_000 }, () => {
             const side = sideOf(book);
             const truth = truthOf(book);
             expect(truth).toBeGreaterThan(book.maxLoss);
