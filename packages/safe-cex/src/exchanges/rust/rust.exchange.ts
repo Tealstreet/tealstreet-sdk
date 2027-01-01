@@ -5097,16 +5097,21 @@ export class RustEngineExchange extends BaseExchange {
 
   private cancelEachSymbol = async (assertCurrent: () => void, symbols: Set<string>, known: boolean) => {
     const failures: Array<{ symbol: string; error: unknown }> = [];
-    for (const symbol of symbols) {
+    const cancel = async (symbol: string) => {
       assertCurrent();
-      if (this.isDisposed) continue;
+      if (this.isDisposed) return;
       try {
         await (known ? this.cancelSymbolOrders(symbol, known) : this.cancelSymbolOrders(symbol));
       } catch (error) {
         // A rejected scope must not prevent cancellation of later live orders.
         failures.push({ symbol, error });
       }
-    }
+    };
+    // All at once, as on a hosted account: one read of the exchange's own list then serves every coin (TEAL-1215).
+    if (known) for (const symbol of symbols) await cancel(symbol);
+    else await Promise.all([...symbols].map(cancel));
+    const order = [...symbols];
+    failures.sort((a, b) => order.indexOf(a.symbol) - order.indexOf(b.symbol));
     if (!failures.length) return;
     const outcomes = failures.map(({ error }) => classifiedError(error)?.outcome);
     // Nothing failed: every order known was cancelled, and the one reason why it is not confirmed says it all.
