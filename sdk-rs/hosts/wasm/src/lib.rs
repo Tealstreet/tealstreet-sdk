@@ -181,6 +181,10 @@ trait AnyEngine {
     fn stale_tickers(&self, _now: f64) -> Vec<String> {
         Vec::new()
     }
+    #[cfg(feature = "ticker-interest")]
+    fn ticker_stale(&self, _symbol: &str, _now: f64) -> bool {
+        false
+    }
     /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
     #[cfg(feature = "algos")]
     fn order_minimum(
@@ -203,6 +207,10 @@ trait AnyEngine {
     }
     /// `Engine::unanswered_orders`: what the engine replacing this one must hold.
     fn unanswered_orders(&self) -> Option<String> {
+        None
+    }
+    /// `Engine::unconfirmed_orders`, as `unconfirmedOrders` names them.
+    fn unconfirmed_orders(&self) -> Option<String> {
         None
     }
     /// `Engine::stops_apart`: the stops on `symbol` that are none of those orders.
@@ -416,6 +424,10 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn stale_tickers(&self, now: f64) -> Vec<String> {
         Engine::stale_tickers(self, now)
     }
+    #[cfg(feature = "ticker-interest")]
+    fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        Engine::ticker_stale(self, symbol, now)
+    }
     #[cfg(feature = "algos")]
     fn order_minimum(
         &self,
@@ -452,6 +464,21 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn unanswered_orders(&self) -> Option<String> {
         Engine::unanswered_orders(self)
+    }
+    fn unconfirmed_orders(&self) -> Option<String> {
+        let mut named = String::new();
+        for (symbol, side) in Engine::unconfirmed_orders(self)? {
+            if !named.is_empty() {
+                named.push(',');
+            }
+            named.push(match side {
+                Some(safe_cex_engine::model::OrderSide::Buy) => '+',
+                Some(safe_cex_engine::model::OrderSide::Sell) => '-',
+                None => '=',
+            });
+            named.push_str(&symbol);
+        }
+        Some(named)
     }
     fn stops_apart(&self, symbol: &str) -> String {
         Engine::stops_apart(self, symbol)
@@ -1621,6 +1648,13 @@ impl WasmEngine {
         self.inner.unanswered_orders()
     }
 
+    /// Symbols (`""`: the account) with an order that has no answer yet or lost it, comma-joined,
+    /// each after its side: `+` buy, `-` sell, `=` not known. `undefined` when this cannot tell.
+    #[wasm_bindgen(js_name = unconfirmedOrders)]
+    pub fn unconfirmed_orders(&self) -> Option<String> {
+        self.inner.unconfirmed_orders()
+    }
+
     /// Hold one symbol an earlier engine's `unansweredOrders` named (`""`: the account) until
     /// the data source sends orders from a read made after this call and after `landsBy`, or
     /// until `endsAt`. All three on the host clock. `apart` is that engine's `stopsApart`; an
@@ -1673,6 +1707,14 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = restartLinksDropped)]
     pub fn restart_links_dropped(&self) -> Option<u32> {
         self.inner.restart_links_dropped()
+    }
+
+    /// Whether the stored price of `symbol` may be old because nothing streams it, so an
+    /// order must not be priced from it before `readTicker`.
+    #[cfg(feature = "ticker-interest")]
+    #[wasm_bindgen(js_name = tickerStale)]
+    pub fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        self.inner.ticker_stale(symbol, now)
     }
 
     #[wasm_bindgen(js_name = applyFrame)]
@@ -3118,7 +3160,7 @@ mod tests {
                     venue,
                 ) || any(&OKX, venue),
                 refuses_resting_entry_legs: any(&["paradex", "binancespot", "krakenspot"], venue),
-                attached_stop_starts_when_whole: any(&["blofin", "hyperliquid"], venue),
+                attached_stop_starts_when_whole: any(&["bitunix", "blofin", "hyperliquid"], venue),
                 linked_sell_exits: any(&["okxspot", "okxdemospot"], venue),
                 links_resting_exits: any(&["okxspot", "okxdemospot"], venue),
                 reduce_only_market: any(

@@ -25,6 +25,7 @@ import { FrameApplyError, FrameStore } from '../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../types';
 import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { CallMethodHandler } from '../webworker/handlers/CallMethodHandler';
+import { PageTickerInterest } from '../webworker/handlers/UiStateHandler';
 import { consumerFrame } from './cutover/consumerFrame';
 import { nativeFixture, nativeStoreFrame } from './cutover/nativeFixture';
 import { engineCapabilities } from './fixtures/engineCapabilities';
@@ -51,6 +52,8 @@ type Fake = {
   heldFails?: boolean;
   /** Coins with an order in flight or without an answer, as the engine names them. */
   unanswered?: string;
+  /** `unconfirmedOrders` as the build answers it; absent on an older one. */
+  unconfirmed?: () => unknown;
   /** The coins each new engine was told to hold; undefined on a build that cannot. */
   taken?: string[];
   /** For each: how long its order may still land, and when its hold ends without a read. */
@@ -59,6 +62,8 @@ type Fake = {
   apart?: string;
   /** What each new engine was told of that, per coin it took. */
   takenApart: Array<string | undefined>;
+  /** What the page engine answers when asked whether a stored price may be old. */
+  tickerStale?: (symbol: string) => boolean;
   onCommand?: (op: string) => void;
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
@@ -101,6 +106,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
   const engine = {
     syncHostTime: () => true,
     httpCommandOwner: () => undefined,
+    tickerStale: (symbol: string) => fake.tickerStale?.(symbol) ?? false,
     capabilities: () => engineCapabilities(venue),
     construction: () => JSON.stringify({ frameFed, canSign: true, publicDataOnly: false }),
     start: () => {
@@ -161,6 +167,9 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     unansweredOrders: () => {
       if (fake.unanswered === 'throws') throw new Error('engine busy');
       return fake.unanswered;
+    },
+    get unconfirmedOrders() {
+      return fake.unconfirmed;
     },
     get stopsApart() {
       return fake.apart === undefined ? undefined : () => fake.apart;
@@ -248,6 +257,37 @@ describe('frame-fed main-thread mirror', () => {
     exchange?.dispose();
     exchange = undefined;
     vi.restoreAllMocks();
+  });
+
+  it('a page that never named its tickers takes an old price for old when another page narrowed their worker', async () => {
+    const fake = fakeEngine();
+    const worker = new PageTickerInterest();
+    // As the engine does, by what its worker streams
+    // (`a_page_engine_agrees_with_its_worker_on_which_prices_are_live`).
+    fake.tickerStale = (symbol) => {
+      const [streamed] = worker.union() ?? ['all'];
+      return streamed !== 'all' && !streamed.includes(symbol);
+    };
+    const read = { symbol: 'ETHUSDT', last: 5 };
+    const narrowing = mirrorWith(fake);
+    const silent = mirrorWith(fake, undefined, { fetchTicker: read });
+    exchange = silent.exchange;
+    try {
+      for (const page of [narrowing, silent]) {
+        page.exchange.on('ui:state', (data: Parameters<PageTickerInterest['record']>[0]) => void worker.record(data));
+        expect(await page.exchange.frameFedReady).toBe(true);
+        expect(page.exchange.isTickerStale('ETHUSDT'), 'every ticker streams').toBe(false);
+      }
+      narrowing.exchange.setTickerInterest(['BTCUSDT']);
+      for (const page of [narrowing, silent]) {
+        expect(page.exchange.isTickerStale('ETHUSDT')).toBe(true);
+        expect(page.exchange.isTickerStale('BTCUSDT')).toBe(false);
+      }
+      expect(await silent.exchange.fetchTicker('ETHUSDT')).toEqual(read);
+      expect(silent.calls).toContain('fetchTicker');
+    } finally {
+      narrowing.exchange.dispose();
+    }
   });
 
   it.each([false, true])(
@@ -1044,6 +1084,96 @@ describe('frame-fed main-thread mirror', () => {
       mirror.exchange.dispose();
       await vi.advanceTimersByTimeAsync(60_000);
       expect(mirror.calls).not.toContain('refreshAccountOrders');
+    });
+  });
+
+  describe('which orders are not confirmed', () => {
+    const coins = (...held: { symbol: string; side?: string }[]) => ({ kind: 'coins', coins: held });
+    const cannotTell = { kind: 'cannotTell' };
+    const btc = { symbol: 'BTCUSDT', side: 'buy' };
+    const refusal = { name: 'UnsupportedMethod', message: 'fetchUnconfirmedOrders is not supported' };
+
+    it('merges the answer of the page engine with that of its worker or server, which sends the algos', async () => {
+      const fake = fakeEngine();
+      const results: Record<string, unknown> = {};
+      exchange = mirrorWith(fake, undefined, results).exchange;
+      await exchange.frameFedReady;
+      for (const [page, source, answer] of [
+        ['', coins(), coins()],
+        ['+BTCUSDT', coins(), coins(btc)],
+        ['', coins(btc), coins(btc)],
+        ['-BTCUSDT', coins(btc), coins({ symbol: 'BTCUSDT' })],
+        ['=', coins(btc), { kind: 'account' }],
+        ['+BTCUSDT', cannotTell, { kind: 'account' }],
+        ['', cannotTell, cannotTell],
+      ] as const) {
+        fake.unconfirmed = () => page;
+        results.fetchUnconfirmedOrders = source;
+        expect(await exchange.fetchUnconfirmedOrders()).toEqual(answer);
+      }
+      // An older page engine, or one that fails, leaves it untold as well.
+      results.fetchUnconfirmedOrders = coins();
+      fake.unconfirmed = undefined;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
+      fake.unconfirmed = () => {
+        throw new Error('engine busy');
+      };
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
+    });
+
+    it('names the account for what it knows itself when an older worker or server refuses or gives no answer', async () => {
+      const fake = fakeEngine();
+      fake.unconfirmed = () => '+BTCUSDT';
+      exchange = mirrorWith(fake, refusal).exchange;
+      await exchange.frameFedReady;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual({ kind: 'account' });
+      fake.unconfirmed = () => '';
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
+      exchange.dispose();
+
+      exchange = mirrorWith(fake).exchange;
+      await exchange.frameFedReady;
+      exchange.emitter.off('callMethod');
+      const asked = vi.fn();
+      exchange.on('callMethod', asked);
+      vi.useFakeTimers();
+      try {
+        const answer = exchange.fetchUnconfirmedOrders();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(asked).toHaveBeenCalledOnce();
+        expect(await answer).toEqual(cannotTell);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('waits after a reload for the page engine, which holds what earlier ones left', async () => {
+      const fake = fakeEngine();
+      fake.unconfirmed = () => '+BTCUSDT';
+      const module = lastModule!;
+      let release!: (module: WasmEngineModule) => void;
+      const startup = new Promise<WasmEngineModule>((resolve) => (release = resolve));
+      setWasmEngineLoader(() => startup);
+      exchange = mirrorWith(fake, undefined, { fetchUnconfirmedOrders: coins() }).exchange;
+      let answered = false;
+      const answer = exchange.fetchUnconfirmedOrders().finally(() => (answered = true));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(answered).toBe(false);
+      release(module);
+      expect(await answer).toEqual(coins(btc));
+    });
+
+    it('asks only the worker or server where the page engine sends nothing', async () => {
+      const results = { fetchUnconfirmedOrders: coins(btc) };
+      exchange = mirrorWith(fakeEngine({ supported: false }), undefined, results).exchange;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(coins(btc));
+      exchange.dispose();
+      const delegated = { signingMode: 'delegated' };
+      exchange = mirrorWith(fakeEngine(), undefined, results, delegated).exchange;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(coins(btc));
+      exchange.dispose();
+      exchange = mirrorWith(fakeEngine(), refusal, {}, delegated).exchange;
+      expect(await exchange.fetchUnconfirmedOrders()).toEqual(cannotTell);
     });
   });
 

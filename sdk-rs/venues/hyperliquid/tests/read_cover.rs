@@ -114,6 +114,7 @@ fn spot_source() -> Engine<Hyperliquid> {
                         "spotMetaAndAssetCtxs" => SPOT_META,
                         "frontendOpenOrders" => "[]",
                         "spotClearinghouseState" => SPOT_STATE,
+                        "userRole" => r#"{"role":"missing"}"#,
                         other => panic!("unexpected read {other}"),
                     };
                     support::reply(&mut e, &r, 200, body);

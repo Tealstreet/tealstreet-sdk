@@ -1012,6 +1012,10 @@ impl Venue for BitgetFutures {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.protective_release_veto(store, pending, release)
     }
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
@@ -1067,8 +1071,8 @@ impl Venue for BitgetFutures {
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
-    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        self.stale_symbols(store, now)
+    fn ticker_stale(&self, store: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        self.ticker_stale(store, symbol, now)
     }
     fn on_ticker_interest(
         &mut self,
@@ -1077,14 +1081,18 @@ impl Venue for BitgetFutures {
     ) {
         self.set_ticker_interest(cx, interest);
     }
-    fn export_venue_state(&self) -> Option<Vec<u8>> {
-        Some(venue_state::encode(
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = venue_state::encode(
             self.account.detected,
             self.account.uta,
             &self.account.plans,
             &self.account.trailing,
             &self.account.execution_prices,
-        ))
+        );
+        if let Some(streams) = self.streamed_tickers(store) {
+            venue_state::encode_streams(&mut state, &streams);
+        }
+        Some(state)
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account_mode_event(cx);
@@ -1101,6 +1109,7 @@ impl Venue for BitgetFutures {
         self.account.plans = state.plans;
         self.account.trailing = state.trailing;
         self.account.execution_prices = state.execution_prices;
+        cx.store.set_source_streams(state.streams);
         // Writes waiting on detection may now plan.
         self.wake_trading(cx);
     }

@@ -32,6 +32,10 @@ pub fn reply(e: &mut Engine<Hyperliquid>, r: &HttpRequest, status: u16, body: &s
         answer_listing(e, &row["oid"].to_string(), size("origSz"), size("sz"));
     }
 }
+/// `userRole` of the tests' signer: an API wallet of the tests' main wallet.
+#[allow(dead_code)]
+pub const OWNER: &str =
+    r#"{"role":"agent","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325"}}"#;
 pub fn kind(r: &HttpRequest) -> String {
     serde_json::from_str::<serde_json::Value>(r.body.as_deref().unwrap()).unwrap()["type"]
         .as_str()
@@ -308,7 +312,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),"userRole"=>OWNER.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {
@@ -540,6 +544,22 @@ pub fn prepared_now<V: safe_cex_engine::Venue>(engine: &mut Engine<V>) -> Vec<Ac
     output
 }
 
+/// Whether this is a read of one coin's leverage and margin mode.
+#[allow(dead_code)]
+pub fn reads_setting(r: &HttpRequest) -> bool {
+    r.url.ends_with("/info") && kind(r) == "activeAssetData"
+}
+/// The account's answer to `reads_setting` when it agrees with the store.
+#[allow(dead_code)]
+pub fn unchanged_setting<V: safe_cex_engine::Venue>(e: &Engine<V>, r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    let coin = body["coin"].as_str().unwrap();
+    let symbol = format!("{}-PERP", coin.to_uppercase().replace(':', "|"));
+    let own = e.store().setting(&symbol).expect("a known coin");
+    let isolated = own.margin_type == Some(safe_cex_engine::model::MarginType::Isolated);
+    let kind = if isolated { "isolated" } else { "cross" };
+    serde_json::json!({"coin":coin,"leverage":{"type":kind,"value":own.leverage}}).to_string()
+}
 /// Deliver only emitted timers through the supplied horizon; never invent a wake.
 pub fn advance_packet_timers<V: safe_cex_engine::Venue>(
     engine: &mut Engine<V>,
@@ -847,4 +867,10 @@ pub fn subscribe_amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: 
 }
 pub fn amend_quote(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64) {
     message(e, socket, at, &serde_json::json!({"channel":"bbo","data":{"coin":"BTC","time":at,"bbo":[{"px":"99","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}).to_string());
+}
+/// The coin a read names.
+#[allow(dead_code)]
+pub fn coin(r: &HttpRequest) -> String {
+    let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    body["coin"].as_str().unwrap().to_owned()
 }

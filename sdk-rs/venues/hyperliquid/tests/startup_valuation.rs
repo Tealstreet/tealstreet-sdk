@@ -158,6 +158,7 @@ fn cold_portfolio_wallet_does_not_load_a_fabricated_zero_collateral_balance() {
                         "perpDexs" => "[null]",
                         "userAbstraction" => "\"portfolioMargin\"",
                         "maxBuilderFee" => "30",
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "clearinghouseState" => STATE,
                         "frontendOpenOrders" => "[]",

@@ -1,5 +1,6 @@
 //! Hyperliquid perpetuals: typed, deterministic state machines without I/O.
 mod account;
+mod account_owner;
 mod candle_read;
 mod exchange_cancel;
 mod history;
@@ -28,6 +29,7 @@ use wire::*;
 
 pub use setup_problem::{
     CHANGE_NOT_SENT, INVALID_API_WALLET, INVALID_PRIVATE_KEY, INVALID_VAULT, ORDER_NOT_SENT,
+    WRONG_MAIN_WALLET,
 };
 
 #[derive(Clone, Default)]
@@ -1686,7 +1688,10 @@ impl Venue for Hyperliquid {
                 request.amend_read().is_some()
                     || matches!(
                         request,
-                        account::Request::Builder { .. } | account::Request::CancelCheck { .. }
+                        account::Request::Builder { .. }
+                            | account::Request::CancelCheck { .. }
+                            | account::Request::ChangeSetting { .. }
+                            | account::Request::ChangeRole { .. }
                     )
             }
             Pending::Trade(_) => true,
@@ -2397,6 +2402,7 @@ impl Venue for Hyperliquid {
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_setting(cx);
         self.resume_after_retirement(cx);
+        self.resume_setting_read(cx);
         self.referrer_sealed(cx);
         self.resume_candle_reads(cx);
     }

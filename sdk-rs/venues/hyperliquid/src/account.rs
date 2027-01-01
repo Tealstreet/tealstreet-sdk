@@ -92,6 +92,10 @@ pub enum Request {
     Fees,
     /// The master account's `referral` record: whether a referrer is already set.
     Referral,
+    /// The account that owns the signer.
+    Owner,
+    /// Whether the saved main wallet is a multi-signature account.
+    OwnerShared,
     AmendSource {
         id: String,
         amend: crate::trading::AmendRead,
@@ -132,6 +136,16 @@ pub enum Request {
         id: String,
         check: crate::trading::AmendRead,
     },
+    /// The setting a leverage or margin change leaves as it is.
+    ChangeSetting {
+        symbol: String,
+        read: crate::trading::AmendRead,
+    },
+    /// The account that read needs, on a page that never looked it up.
+    ChangeRole {
+        symbol: String,
+        read: crate::trading::AmendRead,
+    },
     /// A protective amend's mark, read on demand when the stream's is too old.
     AmendMark {
         id: String,
@@ -163,6 +177,8 @@ impl Request {
             // A settings check's live approval read skips staging. An amend issues its own,
             // Foreground through `fence_read`, or raises a queued startup read (TEAL-797).
             Self::Builder { startup: false } => (ReadPriority::Background, false),
+            // A page's own engine asks too, and has no shared issuance to wait for.
+            Self::Owner | Self::OwnerShared => (ReadPriority::Background, false),
             Self::Asset { .. }
             | Self::AmendSource { .. }
             | Self::AmendQuote { .. }
@@ -172,6 +188,8 @@ impl Request {
             | Self::AmendFinal { .. }
             | Self::Cover { .. }
             | Self::CancelCheck { .. }
+            | Self::ChangeSetting { .. }
+            | Self::ChangeRole { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
         };
         ReadClass { priority, staged }
@@ -188,6 +206,8 @@ impl Request {
             Self::Builder { .. } => "builder",
             Self::Fees => "fees",
             Self::Referral => "referral",
+            Self::Owner => "owner",
+            Self::OwnerShared => "ownerShared",
             Self::AmendSource { .. } => "amendSource",
             Self::AmendQuote { .. } => "amendQuote",
             Self::AmendRole { .. } => "amendRole",
@@ -196,6 +216,8 @@ impl Request {
             Self::AmendFinal { .. } => "amendFinal",
             Self::Cover { .. } => "cancelStop",
             Self::CancelCheck { .. } => "cancelCheck",
+            Self::ChangeSetting { .. } => "changeSetting",
+            Self::ChangeRole { .. } => "changeRole",
             Self::AmendMark { .. } => "amendMark",
         }
     }
@@ -307,7 +329,7 @@ const CENSUS_AFTER_MS: f64 = 60_000.0;
 fn coin_dex(coin: &str) -> &str {
     coin.split_once(':').map_or("", |(dex, _)| dex)
 }
-fn backoff_ms(tries: u32) -> f64 {
+pub(crate) fn backoff_ms(tries: u32) -> f64 {
     2_000.0 * f64::from(1u32 << tries.min(4).saturating_sub(1))
 }
 
@@ -330,6 +352,10 @@ pub(crate) struct AttachedOrder {
 }
 
 impl Account {
+    /// Whether Hyperliquid confirmed a change of this setting in the last `ms`.
+    pub(crate) fn setting_changed_within(&self, symbol: &str, now: f64, ms: f64) -> bool {
+        (self.settings_barriers.get(symbol)).is_some_and(|barrier| now - barrier.at < ms)
+    }
     /// A refused or ended entry frees its client ID, and the next one may have no stop.
     pub(crate) fn forget_minted_stop(&mut self, entry: &str) {
         self.minted_stops.retain(|(kept, _)| kept != entry);
@@ -357,6 +383,14 @@ pub struct Account {
     role_pending: bool,
     // A failed lookup is retried with backoff; its timer and the tries so far.
     role_retry: Option<TimerId>,
+    /// Whether the signer belongs to the main wallet (`account_owner.rs`).
+    pub(crate) owner: crate::account_owner::Owner,
+    pub(crate) owner_asked_at: f64,
+    /// A refused write had it asked about again.
+    pub(crate) owner_again: bool,
+    pub(crate) owner_tries: u32,
+    /// Orders sent before that was known, by coin and side.
+    pub(crate) sent_unchecked: Vec<(String, OrderSide)>,
     role_attempts: u32,
     mode_retry: Option<TimerId>,
     mode_attempts: u32,
@@ -576,7 +610,7 @@ impl Hyperliquid {
         .unwrap();
         self.queue_read(cx, body, request, streamed);
     }
-    fn read_body(&mut self, cx: &mut Cx<'_, Pending>, body: String, request: Request) {
+    pub(crate) fn read_body(&mut self, cx: &mut Cx<'_, Pending>, body: String, request: Request) {
         self.queue_read(cx, body, request, false);
     }
     fn queue_read(
@@ -588,10 +622,12 @@ impl Hyperliquid {
     ) {
         // Frame-fed: account state arrives as frames; only the builder approval
         // a cancel-then-replace amend needs, that amend's own reads, and the settings of a
-        // coin whose change got no answer are read.
+        // coin that is changed, or whose change got no answer, are read.
         if cx.frame_fed() {
             match &account_request {
                 Request::Builder { .. }
+                | Request::Owner
+                | Request::OwnerShared
                 | Request::AmendSource { .. }
                 | Request::AmendQuote { .. }
                 | Request::AmendRole { .. }
@@ -601,13 +637,21 @@ impl Hyperliquid {
                 | Request::Cover { .. }
                 | Request::CancelCheck { .. }
                 | Request::AmendMark { .. }
+                | Request::ChangeSetting { .. }
+                | Request::ChangeRole { .. }
                 | Request::Asset { .. } => {}
                 _ => return,
             }
         }
         let weight = match &account_request {
+            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // hands out, so they take nothing from the reads an order waits on.
+            Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
+            Request::Owner => 60,
+            Request::OwnerShared => 20,
             Request::Role
             | Request::AmendRole { .. }
+            | Request::ChangeRole { .. }
             | Request::Cover {
                 read: crate::trading::CoverRead::Role,
                 ..
@@ -756,7 +800,11 @@ impl Hyperliquid {
                 let ancillary = matches!(
                     &read.continuation,
                     ReadContinuation::Account(
-                        Request::Fees | Request::Referral | Request::Builder { startup: true }
+                        Request::Fees
+                            | Request::Referral
+                            | Request::Owner
+                            | Request::OwnerShared
+                            | Request::Builder { startup: true }
                     )
                 );
                 // Startup-only work follows the financial census before its 20 s
@@ -1014,9 +1062,8 @@ impl Hyperliquid {
         self.spot || m.is_spot != Some(true)
     }
     pub(crate) fn seed_setting(&self, m: &Market) -> MarketSetting {
-        // HIP-3 assets get no activeAssetData, so this seed is what writes start from;
-        // TS writes every HIP-3 asset isolated.
-        let isolated = self.isolated_only.contains(&m.symbol) || m.id.contains(':');
+        // Hyperliquid's own default, builder exchanges included, until the coin's setting is read.
+        let isolated = self.isolated_only.contains(&m.symbol);
         MarketSetting {
             leverage: if self.spot || m.is_spot == Some(true) {
                 1.0
@@ -1073,6 +1120,8 @@ impl Hyperliquid {
                 self.account.mode_resolved = true;
                 self.account.builder_approved = Some(false);
             }
+            // It signs writes of its own, so it asks for itself.
+            self.check_owner(cx);
             return;
         }
         // Partial discovery may start real account reads, not an empty snapshot.
@@ -1111,6 +1160,7 @@ impl Hyperliquid {
             if !self.options.public_data_only && self.user().is_some() {
                 self.refresh_spot(cx, true);
                 self.refresh_orders_scope(cx, "");
+                self.check_owner(cx);
                 self.account.sync_timer = Some(cx.set_poll_timer_with_bounds(
                     10_000.0,
                     safe_cex_engine::PollTimerBounds {
@@ -1233,9 +1283,13 @@ impl Hyperliquid {
     pub(crate) fn read_referral(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.referrer_eligible(cx) {
             self.account_read(cx, "referral", None, Request::Referral, false);
-        } else if self.referrer_master().is_some() && !cx.frame_fed() {
+            return;
+        }
+        if self.referrer_master().is_some() && !cx.frame_fed() {
             self.account.referral = crate::trading::Referral::Deferred;
         }
+        // Last of the startup's small reads, one after the other.
+        self.check_owner(cx);
     }
     fn request_builder(&mut self, cx: &mut Cx<'_, Pending>, startup: bool, critical: bool) -> bool {
         let user = self.options.application_id.as_deref();
@@ -2037,6 +2091,23 @@ impl Hyperliquid {
                     );
                 }
             }
+            Request::ChangeRole { symbol, read } => {
+                if self.user().is_none() {
+                    self.apply_role(raw);
+                }
+                if self.user().is_some() {
+                    self.read_change_setting(cx, &symbol, read);
+                } else {
+                    self.change_setting_read(cx, read, None);
+                }
+            }
+            Request::ChangeSetting { symbol, read } => {
+                let row = serde_json::from_str::<ActiveAsset>(raw)
+                    .ok()
+                    .filter(|row| self.symbol(&row.coin) == Some(symbol.as_str()))
+                    .map(|row| (row.leverage.value, row.leverage.kind != "cross"));
+                self.change_setting_read(cx, read, row);
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, Some(raw));
             }
@@ -2202,7 +2273,10 @@ impl Hyperliquid {
             }
             Request::Referral => {
                 self.account.referral = crate::trading::Referral::answered(raw, cx.now);
+                self.check_owner(cx);
             }
+            Request::Owner => self.owner_answered(cx, raw),
+            Request::OwnerShared => self.shared_wallet_answered(cx, raw),
             Request::Fees => {
                 #[derive(serde::Deserialize)]
                 #[serde(rename_all = "camelCase")]
@@ -2657,6 +2731,9 @@ impl Hyperliquid {
             Request::CancelCheck { id, check } => {
                 self.cancel_check_read(cx, &id, check, Err(error))
             }
+            Request::ChangeSetting { read, .. } | Request::ChangeRole { read, .. } => {
+                self.change_setting_read(cx, read, None);
+            }
             Request::AmendQuote { id, amend, symbol } => {
                 self.amend_quote_answered(cx, &id, amend, &symbol, None);
             }
@@ -2670,8 +2747,10 @@ impl Hyperliquid {
                     error,
                     vec![("readKind", read_kind.into())],
                 );
+                self.check_owner(cx);
                 return;
             }
+            Request::Owner | Request::OwnerShared => self.owner_failed(cx),
         }
         if let Some(kind) = kind {
             self.private_read_failed(cx, kind, error);
@@ -2854,6 +2933,7 @@ impl Hyperliquid {
             self.account.role_retry = None;
             self.send_role(cx);
         }
+        self.owner_timer(cx, timer);
         if self.account.refresh_timer == Some(timer) {
             self.account.refresh_timer = None;
             self.account.last_order_refresh = cx.now;
@@ -2932,6 +3012,53 @@ impl Hyperliquid {
             self.account.state_refresh_timer = Some(cx.set_timer(350.0));
         }
         self.refresh_asset_setting(cx, symbol);
+    }
+    /// Asks for the setting `symbol` has now, for the change `read` belongs to.
+    pub(crate) fn read_change_setting(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        read: crate::trading::AmendRead,
+    ) {
+        #[derive(Serialize)]
+        struct Read<'a> {
+            r#type: &'static str,
+            user: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            coin: Option<&'a str>,
+        }
+        let symbol = symbol.to_owned();
+        let (body, request) = match (self.user(), self.coin(cx, &symbol)) {
+            (Some(user), Some(coin)) => (
+                Read {
+                    r#type: "activeAssetData",
+                    user,
+                    coin: Some(coin),
+                },
+                Request::ChangeSetting {
+                    symbol: symbol.clone(),
+                    read,
+                },
+            ),
+            // Elsewhere the start already looks the account up.
+            (None, Some(_)) if cx.frame_fed() && self.options.key.is_some() => (
+                Read {
+                    r#type: "userRole",
+                    user: self.options.key.as_deref().unwrap_or_default(),
+                    coin: None,
+                },
+                Request::ChangeRole {
+                    symbol: symbol.clone(),
+                    read,
+                },
+            ),
+            _ => {
+                self.change_setting_read(cx, read, None);
+                return;
+            }
+        };
+        let body = serde_json::to_string(&body).unwrap();
+        self.read_body(cx, body, request);
     }
     fn refresh_asset_setting(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         #[derive(Serialize)]
@@ -4226,6 +4353,7 @@ impl Hyperliquid {
             let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
             self.account.stops.remove(&id);
             cx.store.remove_orders(&[&id]);
+            cx.order_ended(&id);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
                     // No oid yet, or an oid-less trigger whose pending id is its cloid.
@@ -4839,6 +4967,8 @@ mod read_class_tests {
             (orders("xyz"), Financial, true),
             (Request::Fees, Background, true),
             (Request::Referral, Background, true),
+            (Request::Owner, Background, false),
+            (Request::OwnerShared, Background, false),
             (Request::Builder { startup: true }, Background, true),
             (Request::Builder { startup: false }, Background, false),
             (

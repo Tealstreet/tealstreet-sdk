@@ -93,6 +93,7 @@ impl Harness {
                             "perpDexs" if self.hip => r#"[null,{"name":"xyz"}]"#,
                             "perpDexs" => "[null]",
                             "userAbstraction" => &mode,
+                            "userRole" => r#"{"role":"missing"}"#,
                             "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                             "clearinghouseState" => support::STATE,
                             "spotClearinghouseState" => {

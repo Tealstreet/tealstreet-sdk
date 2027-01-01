@@ -16,17 +16,7 @@ const BUILDER = '0x2222222222222222222222222222222222222222';
 const NONCE = 1_750_000_000_000;
 const SIGNATURE = `0x${'11'.repeat(32)}${'22'.repeat(32)}1b`;
 const CANCELLED = { success: false, message: 'Builder fee approval stopped because the account connection changed' };
-const stages = [
-  'switch',
-  'switch-failed',
-  'add',
-  'add-failed',
-  'switch-again',
-  'accounts',
-  'signer',
-  'address',
-  'sign',
-] as const;
+const stages = ['accounts', 'signer', 'address', 'network', 'sign'] as const;
 type Stage = (typeof stages)[number] | 'submit';
 
 const deferred = () => {
@@ -56,14 +46,8 @@ function approval(
     if (fails) throw new Error('wallet request failed');
     return value;
   };
-  let switches = 0;
-  const needsAdd = ['switch-failed', 'add', 'add-failed', 'switch-again'].includes(stage);
-  const request = vi.fn(async ({ method }: { method: string }) => {
-    if (method === 'wallet_addEthereumChain')
-      return step(stage === 'add-failed' ? stage : 'add', null, stage === 'add-failed');
-    expect(method).toBe('wallet_switchEthereumChain');
-    return ++switches === 1 ? step(needsAdd ? 'switch-failed' : 'switch', null, needsAdd) : step('switch-again', null);
-  });
+  // Beside the provider, only this question may reach the wallet: no request to switch or add a chain.
+  const request = vi.fn(async (_question: { method: string }) => '0x2105');
   const signer = {
     getAddress: vi.fn(() => step('address', ADDRESS)),
     signTypedData: vi.fn(() => step('sign', SIGNATURE)),
@@ -71,6 +55,7 @@ function approval(
   const provider = {
     send: vi.fn(() => step('accounts', [ADDRESS])),
     getSigner: vi.fn(() => step('signer', signer)),
+    getNetwork: vi.fn(() => step('network', { chainId: 8453n })),
     destroy: vi.fn(),
   };
   vi.mocked(ethers.BrowserProvider).mockImplementation(function () {
@@ -140,12 +125,7 @@ describe.each(stages)('builder approval deferred at %s', (stage) => {
     await h.entered.promise;
     h.release.resolve();
     const result = await h.result;
-    if (stage === 'add-failed') {
-      expect(result.success).toBe(false);
-      expect(result.message).toContain('Please manually switch');
-      expect(h.fetch).not.toHaveBeenCalled();
-      return;
-    }
+    expect(h.request).toHaveBeenCalledExactlyOnceWith({ method: 'eth_chainId' });
     expect(result).toEqual({ success: true, message: 'Builder fee approved successfully' });
     expect(h.fetch).toHaveBeenCalledExactlyOnceWith('https://api.hyperliquid.xyz/exchange', {
       method: 'POST',
@@ -154,7 +134,7 @@ describe.each(stages)('builder approval deferred at %s', (stage) => {
         action: {
           type: 'approveBuilderFee',
           hyperliquidChain: 'Mainnet',
-          signatureChainId: '0xa4b1',
+          signatureChainId: '0x2105',
           builder: BUILDER,
           maxFeeRate: '0.03%',
           nonce: NONCE,
@@ -216,20 +196,17 @@ it('still refuses the wrong connected wallet before signing or submitting', asyn
   expect(h.fetch).not.toHaveBeenCalled();
 });
 
-it('keeps testnet signing and submission on the configured chain', async () => {
+it('signs and submits for testnet on the chain that the wallet is on', async () => {
   const h = approval('sign', true, true);
   await h.entered.promise;
   h.release.resolve();
   expect((await h.result).success).toBe(true);
-  expect(h.request).toHaveBeenCalledExactlyOnceWith({
-    method: 'wallet_switchEthereumChain',
-    params: [{ chainId: '0x66eee' }],
-  });
+  expect(h.request).toHaveBeenCalledExactlyOnceWith({ method: 'eth_chainId' });
   expect(h.signer.signTypedData).toHaveBeenCalledWith(
     {
       name: 'HyperliquidSignTransaction',
       version: '1',
-      chainId: 421614,
+      chainId: 8453,
       verifyingContract: '0x0000000000000000000000000000000000000000',
     },
     {
@@ -249,7 +226,7 @@ it('keeps testnet signing and submission on the configured chain', async () => {
         action: {
           type: 'approveBuilderFee',
           hyperliquidChain: 'Testnet',
-          signatureChainId: '0x66eee',
+          signatureChainId: '0x2105',
           builder: BUILDER,
           maxFeeRate: '0.03%',
           nonce: NONCE,

@@ -1,4 +1,5 @@
 import type { EngineEvent } from '@tealstreet/safe-cex-wasm/host';
+import type { UnconfirmedOrders } from '../unconfirmedOrders';
 import type { EngineCapabilities } from '@tealstreet/safe-cex-wasm/wire';
 import type { Axios, AxiosInstance } from 'axios';
 import type { TinyEmitter } from 'tiny-emitter';
@@ -440,12 +441,16 @@ export const WORKER_OPTIONAL_METHODS = [
   // A mirror answers these from its frame-fed rails and asks the worker only for a venue read.
   'fetchSymbolMaxLeverage',
   'fetchLeverageForSymbol',
+  // Bybit and Bitget: a price their engine does not stream, read before an order uses it.
+  'fetchTicker',
   // A frame-fed main engine runs a nuke's legs itself, after the data source stops its algos.
   'stopAccountAlgos',
   // ...and asks it to re-read the settings that engine just changed.
   'refreshAccountSettings',
   // ...and, while it holds an uncertain write, for orders from a fresh read.
   'refreshAccountOrders',
+  // Which coins have an order the exchange has not confirmed; an older worker or server refuses it.
+  'fetchUnconfirmedOrders',
   // Account shutdown closes order admission on the engine that sends the writes.
   'stopAcceptingNewOrders',
 ] as const;
@@ -455,6 +460,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   // Refresh RPCs re-read venue state; reconciliation does not authorize a venue write.
   'refreshAccountSettings',
   'refreshAccountOrders',
+  'fetchUnconfirmedOrders',
   'fetchPositions',
   'readPositions',
   'fetchBalance',
@@ -473,6 +479,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'getAccount',
   'fetchStpMode',
   'fetchLeverageForSymbol',
+  'fetchTicker',
   'fetchSymbolMaxLeverage',
   'updateSymbolMetadata',
   'fetchOrderBook',
@@ -598,6 +605,11 @@ export interface Exchange {
   cancelOrders: (orders: Order[], telemetry?: CancelTelemetry | null, options?: CancelOrdersOptions) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
+  /**
+   * Rust engines only. Asks after a cancel; it cancels nothing and never rejects. It covers this page and its worker
+   * or server, not other open tabs: never read an empty answer as nothing anywhere.
+   */
+  fetchUnconfirmedOrders?: () => Promise<UnconfirmedOrders>;
   scheduleCancel: (time?: number | null) => Promise<void>;
   fetchOHLCV: (opts: OHLCVOptions) => Promise<Candle[]>;
   fetchHistoricalFills: (opts: ExecutionsOptions) => Promise<Execution[]>;
@@ -626,6 +638,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the stored price may be old, so `fetchTicker` it before an order uses it (TEAL-943). */
+  isTickerStale?: (symbol: string) => boolean;
+  /** Rust engines only: a current price, read from the venue when nothing streams it; rejects when unreadable. */
+  fetchTicker?: (symbol: string) => Promise<Ticker>;
   /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
   setBuilderFeeBps?: (bps: number | null) => void;
   /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */

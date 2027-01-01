@@ -21,6 +21,7 @@ const ATTACHED_STOP_ON_RESTING: Readonly<Partial<Record<ExchangeName, RestingKin
   // part-filled one (2026-12-27, TEAL-1267): the engine then gives the filled part a stop of its own first.
   hyperliquid: { limit: true, trigger: false },
   // 2026-12-09: DOGEUSDT 120@0.0438 + 130@0.0457 left two TP/SL rows, slQty 120 and 130.
+  // Listed only once the entry has ended (2026-12-24, TEAL-1292): the lease holder gives a filled part its own stop.
   bitunix: { limit: true, trigger: false },
   // 2026-12-09: DOGE-USDT 0.2@0.04381 + 0.1@0.04573 left two tpsl orders. Split lots each carry the legs.
   // The stop exists only once the entry has filled whole (2026-12-27, TEAL-1292), as on Hyperliquid above.

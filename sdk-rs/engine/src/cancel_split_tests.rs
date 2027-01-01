@@ -44,6 +44,7 @@ fn begin(
         halts_unclear,
         halves,
         parts: true,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
@@ -839,6 +840,7 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             halts_unclear: false,
             halves: false,
             parts,
+            names_accepted: false,
             passes_cancelled,
             needs_row: false,
         };
@@ -894,6 +896,7 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
             halts_unclear: false,
             halves: false,
             parts: false,
+            names_accepted: false,
             passes_cancelled: false,
             needs_row: false,
         };
@@ -949,6 +952,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
         halts_unclear: false,
         halves: false,
         parts: true,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
@@ -996,6 +1000,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
         halts_unclear: false,
         halves: false,
         parts: false,
+        names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
     };
@@ -1027,4 +1032,57 @@ fn a_request_that_could_not_leave_is_halved() {
     };
     assert_eq!(sent, ["ab", "d", "efgh"]);
     assert_eq!(ends(&result), "yynyyyyy");
+}
+
+/// With writes that overlap, there is always one under way. What the venue said has ended is kept just
+/// for those under way when it said so, an edit as well as a placement.
+#[test]
+fn an_ended_order_is_kept_only_for_the_writes_beside_it() {
+    let (store, locks) = (Store::default(), OrderLocks::default());
+    let mut splits = Splits::default();
+    let begin = |splits: &mut Splits, command: CommandId| {
+        let write = if command.is_multiple_of(2) {
+            let order = serde_json::json!({"symbol": "A", "type": "limit", "side": "buy",
+                "price": 1, "amount": 1});
+            let orders = vec![serde_json::from_value(order).unwrap()];
+            Command::PlaceOrders { command, orders }
+        } else {
+            Command::AmendOrder {
+                command,
+                id: format!("source-{command}"),
+                price: Some(2.),
+                amount: None,
+            }
+        };
+        splits.admitted(&write, &store);
+    };
+    let end = |splits: &mut Splits, command: CommandId| {
+        let answer = Ok(format!(r#"["new-{command}"]"#));
+        splits.ended(command, &[], &answer, &store, &locks);
+        assert!(
+            splits.landed.is_empty(),
+            "{command}: told before its answer"
+        );
+    };
+    let kept =
+        |splits: &Splits| -> Vec<String> { splits.over.iter().map(|(_, id)| id.clone()).collect() };
+    begin(&mut splits, 1);
+    splits.over("new-1");
+    for command in 2..200 {
+        begin(&mut splits, command);
+        splits.over(&format!("new-{command}"));
+        end(&mut splits, command - 1);
+        assert_eq!(kept(&splits), [format!("new-{command}")]);
+    }
+    // One that stays under way keeps what was told beside it, until it is answered.
+    for command in 200..205 {
+        begin(&mut splits, command);
+        splits.over(&format!("new-{command}"));
+    }
+    for command in 200..205 {
+        end(&mut splits, command);
+    }
+    assert_eq!(kept(&splits).len(), 6);
+    end(&mut splits, 199);
+    assert!(kept(&splits).is_empty());
 }

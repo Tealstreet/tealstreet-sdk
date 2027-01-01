@@ -47742,7 +47742,7 @@
     },
     {
       "venue": "paradex",
-      "tapeSha256": "1fe909038ebd1f53b516425279e200946c0f0b640a594e69d3268fa0c5bc5153",
+      "tapeSha256": "8d3828729ce7422f00367441bfdea671f9abb7e967e0090c3bfe8160ff1ee17e",
       "tape": "sdk-rs/harness/tapes/paradex-private.jsonl",
       "diagnostics": [
         {

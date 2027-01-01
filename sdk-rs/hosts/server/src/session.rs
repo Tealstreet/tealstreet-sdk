@@ -3442,6 +3442,31 @@ impl Session {
                         out.send(envelope::msg(&name, "callMethod:done", data));
                     });
                 }
+                Plan::Unconfirmed => {
+                    // Behind every order command already sent, and as bounded as any other read:
+                    // asks can never fill the queue those commands need.
+                    let Ok(permit) = account.reads.clone().try_acquire_owned() else {
+                        self.reply_failure(
+                            name,
+                            &request_id,
+                            "Error",
+                            "too many account reads in flight; retry shortly",
+                            None,
+                        );
+                        continue;
+                    };
+                    let (handle, out) = (account.handle.clone(), self.account_out(name));
+                    let (name, request_id) = (name.to_owned(), request_id.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let result = methods::unconfirmed_orders(handle.unconfirmed_orders().await);
+                        out.send(envelope::msg(
+                            &name,
+                            "callMethod:done",
+                            json!({"requestId": request_id, "success": true, "result": result}),
+                        ));
+                    });
+                }
                 Plan::AfterLoad { command, reply } => self.send_command(
                     name,
                     &request_id,
@@ -4045,7 +4070,14 @@ fn reply(out: &Out, name: &str, pending: Pending, outcome: Result<Value, Value>)
             }
             data
         }
-        Err(detail) => json!({"requestId": pending.request_id, "success": false, "result": detail}),
+        Err(mut detail) => {
+            if !pending.sent_sizes.is_empty()
+                && let Some(detail) = detail.as_object_mut()
+            {
+                detail.insert("sentSizes".into(), Value::Array(pending.sent_sizes));
+            }
+            json!({"requestId": pending.request_id, "success": false, "result": detail})
+        }
     };
     out.send(envelope::msg(name, "callMethod:done", data))
 }
@@ -5475,6 +5507,47 @@ mod tests {
                     "A output survived replacement: {queued:?}"
                 );
                 assert!(queued.contains(&new_update), "B output must still reach B");
+            })
+            .await;
+    }
+
+    /// Asked over the socket, a server answers from the account's own engine.
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_orders_answer_over_the_socket() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = acct_init();
+                let account = crate::accounts::testing::trading_account(&registry, "u", &init);
+                let (mut session, mut sent) = user_session(registry, "u");
+                session.init(init).await.unwrap();
+                // Past the account's read permits it is refused at once, never queued.
+                let mut held = Some(
+                    (account.reads.clone())
+                        .acquire_many_owned(crate::accounts::MAX_READS as u32)
+                        .await
+                        .unwrap(),
+                );
+                for answer in ["too many account reads in flight", "\"kind\":"] {
+                    let ask =
+                        json!({"requestId": "ask", "method": "fetchUnconfirmedOrders", "args": []});
+                    session.call("acct", ask).await;
+                    let reply = async {
+                        loop {
+                            let text = sent.recv().await.unwrap();
+                            if text.contains("callMethod:done") {
+                                return text;
+                            }
+                        }
+                    };
+                    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+                        .await
+                        .unwrap();
+                    assert!(reply.contains(answer), "{reply}");
+                    let success = format!("\"success\":{}", held.is_none());
+                    assert!(reply.contains(&success), "{reply}");
+                    held = None;
+                }
             })
             .await;
     }
@@ -8563,6 +8636,33 @@ mod tests {
                 "roundedSizes":[{"index":1,"symbol":"DOGEUSDT","entered":1.5,"rounded":1.0}],
                 "sentSizes":[{"index":0,"symbol":"BTCUSD","unit":"quote","sent":500.0}]})
         );
+    }
+
+    #[test]
+    fn a_failed_placement_answers_with_the_sizes_that_were_sent() {
+        let (out, mut sent, _) = Out::channel(16);
+        let size = json!({"index":1,"symbol":"BTCUSD","unit":"quote","sent":500.0});
+        for (sizes, wanted) in [(vec![size.clone()], Some(json!([size]))), (vec![], None)] {
+            let pending = Pending {
+                request_id: "r5".into(),
+                method: "placeOrders".into(),
+                reply: methods::Reply::Result,
+                group: None,
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: sizes,
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            };
+            let detail = json!({"message":"Too small.","partialOrderIds":["a"]});
+            super::reply(&out, "acct", pending, Err(detail));
+            let reply: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            let data = &reply["d"]["data"];
+            assert_eq!(data["success"], false);
+            assert_eq!(data["result"]["partialOrderIds"], json!(["a"]));
+            assert_eq!(data["result"].get("sentSizes"), wanted.as_ref());
+        }
     }
 
     #[test]

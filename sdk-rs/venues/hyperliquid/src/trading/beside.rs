@@ -259,6 +259,7 @@ impl Hyperliquid {
     }
     /// The next job for an empty active place.
     pub(super) fn next_trade(&mut self, cx: &mut Cx<'_, Pending>) -> Option<Job> {
+        self.read_next_setting(cx);
         if self.trading.beside.is_empty() {
             // A grid's write stays queued until it can leave: what the trader asks for until
             // then goes first.

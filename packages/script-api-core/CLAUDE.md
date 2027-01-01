@@ -37,7 +37,8 @@ DOWN to the step on every venue, one that can only reduce (`reduceOnly`, `close`
 nearest. On Spot only a stop, take profit or trailing stop that sells is one (`canOnlyReduce` in `packages/math`). `roundOrderSize` and `roundMarketOrderSize` do not know the direction and keep rounding to nearest: use
 `roundOpeningSizeDown` only for a size that opens, never for a stop or a close. Compare it with the entered size to tell the trader. An amend used to round to nearest so that it never
 shrank an order nobody asked to shrink; but only a NEW size is rounded, a price-only amend carries none, and
-rounding a new size up made the order larger than typed. The engine applies the same rule and tolerance again, so a
+rounding a new size up made the order larger than typed. `updateOrder` answers with the size it sent
+(`sentSize`), and with none for a price-only amend. The engine applies the same rule and tolerance again, so a
 size rounded here goes out unchanged. A dollar or coin amount converts with `convertFromQuoteSizeToNative` or
 `convertFromBaseSizeToNative` and `'down'`; without it they round to nearest, for closes.
 
@@ -171,8 +172,13 @@ before editing:
   inputs (leg sizes, entries, working-row prices, a stop's trigger or size, a
   quanto BTC price, fee or buffer) refuse rather than price as zero or drop the
   row. A native remaining of 0 means nothing is left, never "unknown". `enforcedRisk.fixtures.ts` is not a test file on
-  purpose: mobile's sync ships it, and mobile runs `enforcedRisk.test.ts`
-  against its synced copy.
+  purpose: mobile's sync ships it, and mobile runs the shared suite
+  (`enforcedRisk.*.test.ts`) against its synced copy.
+- **The shared suite is split by topic because one file runs on one core
+  (TEAL-1497).** As one file it took 385 s on a fast Mac and 20 minutes on a slow
+  CI machine, and held up every release. Put a new slow test in the part with
+  the shortest time, and a helper two parts need in
+  `enforcedRisk.testHelpers.ts`.
 - **A sized trailing stop protects only its native size.** Only `close: true`
   or amount 0 makes any stop, trailing or not, a whole-position stop. The gate
   hands every stop to the walk as `StopLoss`, because the walk (and the chart,
@@ -1554,7 +1560,7 @@ account, symbol, { at, hedged })` reserves each working opening row no
   `priorFill?`, `settledUnaccepted?` and `olderRest?`. A
   journal per trade leg carries `baseline` (null while blind), `baselineAt`
   and the unabsorbed fills (`sendId?`, `clearedSide?`, `signedNative`,
-  `price`, `heardAt`). `enforcedRisk.test.ts` checks, over
+  `price`, `heardAt`). `enforcedRisk.reservationLedger.test.ts` checks, over
   a bounded seeded sample (`RISK_LEDGER_RUNS=40000` for the full sweep), that the
   gate's book covers what the venue may still put on the trade on each side:
   in size after every step, and in committed loss at a random quarter of them

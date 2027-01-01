@@ -133,6 +133,8 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   getOptionInterest: 'mirror',
   setTickerInterest: 'mirror',
   getTickerInterest: 'mirror',
+  isTickerStale: 'mirror',
+  fetchTicker: 'mirror', // the stored row while it is live, else the worker's read
   setBuilderFeeBps: 'mirror',
   setTickerReceipts: 'mirror',
   getTickerReceipts: 'mirror',
@@ -164,6 +166,7 @@ const ROUTE: Record<PublicMethod, 'worker' | 'mirror' | 'unsupported' | 'writer'
   refreshAccountSettings: 'worker',
   refreshAccountOrders: 'worker',
   requestOrdersRead: 'worker',
+  fetchUnconfirmedOrders: 'worker',
   stopAcceptingNewOrders: 'worker', // the worker's engine sends the writes, so its admission closes
   ingestSourceFrame: 'mirror',
   setWorkerOwner: 'mirror',

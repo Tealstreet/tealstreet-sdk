@@ -3,18 +3,35 @@ import { resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { PUBLIC_CORS_HOSTS, PUBLIC_PROXY_READ_HOSTS, readsViaPublicProxy } from './publicCorsAllowlist';
+import { proxyFleetForwards } from './proxyFleetAllowlist';
+import {
+  KEYLESS_DIRECT_READ_HOSTS,
+  PUBLIC_CORS_HOSTS,
+  PUBLIC_PROXY_READ_HOSTS,
+  readsViaPublicProxy,
+} from './publicCorsAllowlist';
 
 const PUBLIC_CORS_CONFIG = resolve(__dirname, '../../../../../terraform/exchange-proxy-haproxy-tokyo.cfg');
 const VENUES = resolve(__dirname, '../../../../../sdk-rs/venues');
 const CRATE: Record<string, string> = {
+  binanceinverse: 'binance',
+  binancespot: 'binance',
   bingxspot: 'bingx',
   bitgetinverse: 'bitget',
   bitgetusdc: 'bitget',
+  bybitdemo: 'bybit',
   bybitinverse: 'bybit',
   bybitspot: 'bybit',
   coinbasespot: 'coinbase',
+  krakenspot: 'kraken',
+  kucoinspot: 'kucoin',
+  okxdemo: 'okx',
+  okxdemospot: 'okx',
+  okxeu: 'okx',
+  okxeudemo: 'okx',
 };
+
+const KEYLESS_READ_HOSTS = [...Object.entries(PUBLIC_PROXY_READ_HOSTS), ...Object.entries(KEYLESS_DIRECT_READ_HOSTS)];
 
 const crateSource = (crate: string): string => {
   const dir = resolve(VENUES, crate, 'src');
@@ -25,6 +42,17 @@ const crateSource = (crate: string): string => {
 };
 
 describe('public CORS proxy allowlist', () => {
+  it('admits the Coinbase derivatives public origin without widening other venues or hosts', () => {
+    const catalogue = 'https://drb.coinbase.com/api/v2/public/get_instruments';
+    expect(PUBLIC_CORS_HOSTS).toContain('drb.coinbase.com');
+    expect(readsViaPublicProxy('coinbase', catalogue)).toBe(true);
+    expect(readsViaPublicProxy('coinbasespot', catalogue)).toBe(false);
+    expect(readsViaPublicProxy('coinbase', catalogue.replace('drb.coinbase.com', 'drb.coinbase.com.invalid'))).toBe(
+      false,
+    );
+    expect(readsViaPublicProxy('coinbase', catalogue.replace('drb.coinbase.com', 'drb.coinbase.com:444'))).toBe(false);
+  });
+
   // The proxy config lives in tealstreet-next; the SDK mirror carries only this list.
   it.skipIf(!existsSync(PUBLIC_CORS_CONFIG))('equals the hosts public-cors.tf derives for PUBLIC_HOSTS', () => {
     const config = readFileSync(PUBLIC_CORS_CONFIG, 'utf8');
@@ -38,7 +66,17 @@ describe('public CORS proxy allowlist', () => {
     for (const host of hosts!) expect(PUBLIC_CORS_HOSTS, host).toContain(host);
   });
 
-  it.skipIf(!existsSync(VENUES)).each(Object.entries(PUBLIC_PROXY_READ_HOSTS))(
+  it.each(Object.entries(KEYLESS_DIRECT_READ_HOSTS))(
+    '%s is read directly only from hosts the public proxy lacks and the exchange proxy can take over',
+    (_venue, hosts) => {
+      for (const host of hosts!) {
+        expect(PUBLIC_CORS_HOSTS, host).not.toContain(host);
+        expect(proxyFleetForwards(`https://${host}/`), host).toBe(true);
+      }
+    },
+  );
+
+  it.skipIf(!existsSync(VENUES)).each(KEYLESS_READ_HOSTS)(
     "%s's hosts are ones its venue crate reads",
     (venue, hosts) => {
       const source = crateSource(CRATE[venue] ?? venue);
@@ -51,7 +89,8 @@ describe('public CORS proxy allowlist', () => {
     expect(readsViaPublicProxy('blofin', 'https://demo-trading-openapi.blofin.com/api/v1/market/candles')).toBe(false);
     expect(readsViaPublicProxy('okx', 'https://www.okx.com/api/v5/market/candles')).toBe(false);
     expect(readsViaPublicProxy('bybit', 'https://api-demo.bybit.com/v5/market/kline')).toBe(false);
-    expect(readsViaPublicProxy('bybitdemo', 'https://api-demo.bybit.com/v5/market/kline')).toBe(false);
+    // Opened for guests (TEAL-1483): the public proxy forwards this host, and a signed-out page has no other way.
+    expect(readsViaPublicProxy('bybitdemo', 'https://api-demo.bybit.com/v5/market/kline')).toBe(true);
     expect(readsViaPublicProxy('blofin', 'https://openapi.blofin.com/api/v1/market/candles')).toBe(true);
     expect(readsViaPublicProxy('bingx', 'https://open-api.bingx.com.evil.invalid/openApi/swap/v3/quote/klines')).toBe(
       false,
