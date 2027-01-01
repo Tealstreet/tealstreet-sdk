@@ -520,7 +520,8 @@ limit for the whole size; plain USD-M and COIN-M take the same code path but are
   The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
   and no other. An `orders.replaced` notice says how many limits went.
 - A cancel that is refused or unanswered ends the command: the close is not sent again and the
-  error says that the position is still open. So does a second refusal. An unanswered close,
+  error says that the position is still open (on a 5xx the engine's `UNKNOWN_AFTER_REFUSAL`
+  stands, and the caller reads the position). So does a second refusal. An unanswered close,
   first or second, is never repeated; after the second the error says that the position may
   still be open. A limit that is already gone does not hold the close.
 - **Any other reduce-only order** is refused, never cut, and the error names the limits.

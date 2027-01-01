@@ -127,12 +127,20 @@ fn nothing_more(h: &Harness) {
 fn a_whole_close_cancels_the_reserving_limit_and_goes_once_more() {
     let (mut h, client) = refused(&reserving());
     let cancel = take_cancel(&mut h, 71);
+    let told = "Binance refused to close your BTCUSDT position, because 1 closing limit order(s) reserve it";
+    assert!(h.logs.iter().any(|message| message.starts_with(told)));
     assert!(!h.has_request(ORDER), "the close waits for the cancel");
     h.reply(cancel.id, 200, "", &cancelled(71));
     let (again, same) = sent(&mut h, "0.01");
     assert_eq!(same, client, "the refused ID was never used");
     h.reply(again.id, 200, "", PLACED);
     assert!(h.failures.is_empty(), "{:?}", h.failures);
+    // The refusal that the second close made good is no error to the trader.
+    assert!(
+        h.errors.is_empty() && h.command_errors.is_empty(),
+        "{:?}",
+        h.errors
+    );
     assert!(
         h.engine.store().order("2146760").is_some(),
         "the stop stays"
@@ -204,17 +212,23 @@ fn unanswered(h: &mut Harness, request: &HttpRequest, lost: bool) {
 
 #[test]
 fn an_unanswered_cancel_sends_no_second_close() {
-    for lost in [true, false] {
+    for (lost, says) in [
+        (
+            true,
+            "Your BTCUSDT position is still open. We couldn’t confirm that its closing limits were cancelled, so the close was not sent again",
+        ),
+        // On a 5xx after a refusal the engine shows its own words on every exchange.
+        (
+            false,
+            safe_cex_engine::request_context::UNKNOWN_AFTER_REFUSAL,
+        ),
+    ] {
         let (mut h, _) = refused(&reserving());
         let cancel = take_cancel(&mut h, 71);
         unanswered(&mut h, &cancel, lost);
         let error = failure(&h);
         assert_eq!(error.outcome, Some(Outcome::Unknown), "{lost}");
-        assert!(
-            error.message.contains("Your BTCUSDT position is still open. We couldn’t confirm that its closing limits were cancelled, so the close was not sent again"),
-            "{lost} {}",
-            error.message
-        );
+        assert!(error.message.contains(says), "{lost} {}", error.message);
         nothing_more(&h);
     }
 }

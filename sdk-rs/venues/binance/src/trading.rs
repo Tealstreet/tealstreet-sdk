@@ -5580,9 +5580,9 @@ impl BinanceFutures {
             return None;
         }
         let notice = format!(
-            "Canceling {} closing limit order(s) on {}, so that the whole position can close",
-            limits.len(),
-            closing.symbol
+            "Binance refused to close your {} position, because {} closing limit order(s) reserve it. Canceling them, then closing again",
+            closing.symbol,
+            limits.len()
         );
         Some((job.steps, notice))
     }
