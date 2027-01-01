@@ -163,6 +163,10 @@ struct OrderRow<'a> {
     #[serde(default)]
     close_order: Option<bool>,
     #[serde(default)]
+    stop_triggered: Option<bool>,
+    #[serde(default)]
+    cancel_exist: Option<bool>,
+    #[serde(default)]
     time_in_force: Option<&'a str>,
     #[serde(default)]
     post_only: Option<bool>,
@@ -227,6 +231,16 @@ impl OrderRow<'_> {
             && self.close_order.is_some()
             && self.time_in_force.is_some()
             && self.post_only.is_some()
+    }
+
+    /// KuCoin lists a resting `closeOrder` stop or take profit as `done` with size 0.
+    fn rests_for_position(&self) -> bool {
+        self.status == "done"
+            && self.close_order == Some(true)
+            && self.size.get() == 0.0
+            && self.filled_size.get() == 0.0
+            && self.stop_triggered == Some(false)
+            && self.cancel_exist == Some(false)
     }
 
     fn merge(&self, order: &mut Order, old: &Order) {
@@ -430,12 +444,17 @@ impl OrderRow<'_> {
         orders
     }
 }
-pub(crate) fn map_order(store: &Store, raw: &RawValue, now: f64) -> Result<Vec<Order>, String> {
+/// Maps a row of the open orders; `stops` is the list of open stop orders.
+fn map_order(store: &Store, raw: &RawValue, now: f64, stops: bool) -> Result<Vec<Order>, String> {
     let row: OrderRow = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
     if row.id.is_empty() && row.order_id.is_empty() {
         return Err("KuCoin order missing id".into());
     }
-    Ok(row.orders(store, now))
+    let mut orders = row.orders(store, now);
+    if stops && row.rests_for_position() {
+        orders[0].status = OrderStatus::Open;
+    }
+    Ok(orders)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -910,9 +929,9 @@ impl Kucoin {
                     }
                 },
             },
-            Read::Orders(_) => match serde_json::from_str::<&RawValue>(item)
+            Read::Orders(stops) => match serde_json::from_str::<&RawValue>(item)
                 .map_err(|e| e.to_string())
-                .and_then(|r| map_order(cx.store, r, cx.now))
+                .and_then(|r| map_order(cx.store, r, cx.now, stops))
             {
                 Ok(orders) => {
                     let uncatalogued = orders
