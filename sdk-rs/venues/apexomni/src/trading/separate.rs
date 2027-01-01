@@ -1274,7 +1274,7 @@ impl ApexOmni {
 }
 
 /// What `/v3/account` holds on one side of a market. `None` unless every row can be read.
-fn held_of(body: &str, market: &str, side: &str) -> Option<f64> {
+pub(super) fn held_of(body: &str, market: &str, side: &str) -> Option<f64> {
     use crate::private_wire::{Envelope, Metadata, PositionRow};
     let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
     let account = serde_json::from_str::<Metadata<'_>>(envelope.data.get()).ok()?;
