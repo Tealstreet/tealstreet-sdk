@@ -287,6 +287,8 @@ pub struct NativeOrder {
 pub struct LegHints {
     pub tp: bool,
     pub sl: bool,
+    /// An update names a type for both as soon as the order has one of them, so only one need show.
+    pub either: bool,
 }
 /// The legs an entry of this session was sent with.
 #[derive(Clone, Default)]
@@ -2201,6 +2203,7 @@ impl BitunixFutures {
             .then(|| LegHints {
                 tp: o.tp_price.is_none() && names_tp,
                 sl: o.sl_price.is_none() && names_sl,
+                either: false,
             })
             .filter(|_| o.tp_price.is_none() || o.sl_price.is_none());
         let legs = legs.unwrap_or_default();
@@ -2495,8 +2498,23 @@ impl BitunixFutures {
                         .order(raw)
                         .filter(|row| row.symbol == o.symbol.as_ref())
                         .map(|row| (row.side, row.price > 0.0));
+                    // A change made outside this engine arrives like this, never with a leg's price (live
+                    // 2027-01-01): a leg may have been added, moved or removed. A fill changes none.
+                    let named = !o.tp_stop_type.is_empty() || !o.sl_stop_type.is_empty();
+                    let unread = (!tpsl
+                        && o.event == "UPDATE"
+                        && !advancing_execution
+                        && (o.tp_price.is_none() || o.sl_price.is_none())
+                        && (named
+                            || (self.account.native.values())
+                                .any(|n| n.raw_id == raw && (n.tp.is_some() || n.sl.is_some()))))
+                    .then_some(LegHints {
+                        either: named && o.tp_price.is_none() && o.sl_price.is_none(),
+                        ..LegHints::default()
+                    });
                     if !stale_timestamp {
                         for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
+                            n.legs_unread = unread.or(n.legs_unread);
                             if let Some(p) = o.tp_price {
                                 n.tp = Some(p.0);
                             }

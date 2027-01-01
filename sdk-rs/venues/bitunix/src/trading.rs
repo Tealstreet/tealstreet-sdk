@@ -1373,6 +1373,7 @@ impl BitunixFutures {
             row.order_id == entry.as_str()
                 && (!hints.tp || row.tp_price.is_some())
                 && (!hints.sl || row.sl_price.is_some())
+                && (!hints.either || row.tp_price.is_some() || row.sl_price.is_some())
         });
         let Some(row) = row else {
             return self.end(cx, command, legs_unread());

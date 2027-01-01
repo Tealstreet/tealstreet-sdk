@@ -949,7 +949,7 @@ fn native_amend_accepts_limit_protection_and_targeted_standalone_leg() {
     event(
         &mut e,
         s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
     );
     safe_cex_engine::test_support::prepared_now(&mut e)
         .into_iter()
@@ -1155,7 +1155,7 @@ fn cancelling_every_leg_of_an_entry_places_it_again_without_them() {
             event(
                 &mut e,
                 socket,
-                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
+                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpPrice":"120","slPrice":"80","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
             );
             after_failure_actions(&mut e);
         }
@@ -2886,7 +2886,7 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
     event(
         &mut e,
         socket,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
     list_entry_unfilled(&mut e);
@@ -2936,7 +2936,7 @@ fn parity_amend_fallback_sends_the_rounded_payload() {
     event(
         &mut e,
         socket,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
     let replacement = fallback_to_replacement(&mut e, 1103);

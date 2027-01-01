@@ -662,7 +662,7 @@ fn missing_timestamps_keep_cumulative_fills_and_terminal_state_monotonic() {
     event(
         &mut e,
         s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","price":"106","tpPrice":"82"}}"#,
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","price":"106","tpPrice":"82","slPrice":"111"}}"#,
     );
     e.handle(
         100.0,

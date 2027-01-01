@@ -260,9 +260,9 @@ const TARGET_HERE: &str =
 const BOTH_HERE: &str =
     r#","tpStopType":"Last","tpPrice":"120000","tpOrderType":"Market","slStopType":"Last""#;
 
-/// Each change of the entry in Bitunix's app repeats its create message.
+/// Should a change made outside this engine repeat the create message.
 #[test]
-fn a_stop_removed_in_the_app_is_not_brought_back_from_our_placement() {
+fn a_stop_removed_from_outside_is_not_brought_back_from_our_placement() {
     let (mut e, socket, client) = placed_here(Some(80_000.0), Some(120_000.0));
     created_here(&mut e, socket, &client, BOTH_HERE);
     assert_eq!(e.store().order("fresh__sl").unwrap().price, 80_000.0);
@@ -274,7 +274,7 @@ fn a_stop_removed_in_the_app_is_not_brought_back_from_our_placement() {
 }
 
 #[test]
-fn a_stop_moved_in_the_app_is_not_moved_back_to_our_placement() {
+fn a_stop_moved_from_outside_is_not_moved_back_to_our_placement() {
     let (mut e, socket, client) = placed_here(Some(80_000.0), Some(120_000.0));
     created_here(&mut e, socket, &client, BOTH_HERE);
     created_here(&mut e, socket, &client, TARGET_HERE);
@@ -286,7 +286,7 @@ fn a_stop_moved_in_the_app_is_not_moved_back_to_our_placement() {
 
 /// The message names the stop's type and not its price, so the entry has a stop we don't know.
 #[test]
-fn a_leg_added_in_the_app_is_read_before_an_edit() {
+fn a_leg_added_from_outside_is_read_before_an_edit() {
     let target = r#","tpStopType":"Last","tpOrderType":"Market","slOrderType":"Market""#;
     for (hints, tp, sl) in [
         (STOP_ONLY, None, Some("80000")),
@@ -434,4 +434,78 @@ fn a_repeated_first_message_keeps_only_the_legs_it_names() {
     reply(&mut e, read.id, &listed(Some("120"), None));
     let next = requests(&mut e).remove(0);
     assert!(!next.url.contains("/get_pending_orders"), "{}", next.url);
+}
+
+/// What Bitunix sends for a change made outside this engine, and for our own edits: an UPDATE that never has a
+/// leg's price. While the order has any leg it names both types. As sent on 2027-01-01, with made-up values.
+fn changed(e: &mut TestEngine, socket: SocketId, filled: &str, has_leg: bool) {
+    let legs = if has_leg {
+        r#","tpStopType":"Last","tpOrderType":"Market","slStopType":"Last""#
+    } else {
+        ""
+    };
+    let message = format!(
+        r#"{{"ch":"order","data":{{"event":"UPDATE","symbol":"BTCUSDT","orderId":"{ENTRY}","positionType":"CROSS","positionMode":"HEDGE","side":"Buy","effect":"GTC","type":"Limit","qty":"3","price":"91","ctime":"1970-01-01T00:00:00.100Z","mtime":"1970-01-01T00:00:00.200Z","leverage":"5","orderStatus":"NEW","fee":"0","averagePrice":"91","dealAmount":"{filled}","clientId":"elsewhere"{legs}}}}}"#
+    );
+    event(e, socket, &message);
+    prepared_now(e);
+}
+
+#[test]
+fn a_change_from_outside_is_read_before_the_next_edit() {
+    // (legs before, has one after, what the list then shows)
+    for (before, has_leg, tp, sl) in [
+        (None, true, None, Some("82")),              // added beside none
+        (Some("80"), true, None, Some("82")),        // moved
+        (Some("80"), false, None, None),             // removed
+        (Some("80"), true, Some("120"), Some("80")), // a take profit added beside it
+    ] {
+        let (mut e, socket) = with_entry_on(if before.is_some() { STOP_ONLY } else { "" });
+        edit(&mut e, ENTRY, Some(91.0), None);
+        let read = read_of_entry(&mut e);
+        reply(&mut e, read.id, &listed(None, before));
+        let write = requests(&mut e).remove(0);
+        reply(&mut e, write.id, EDITED);
+        prepared_now(&mut e);
+        changed(&mut e, socket, "0", has_leg);
+        edit(&mut e, ENTRY, Some(92.0), None);
+        let read = read_of_entry(&mut e);
+        reply(&mut e, read.id, &listed(tp, sl));
+        let sent = body(&requests(&mut e).remove(0));
+        assert_eq!(sent["tpPrice"].as_str(), tp, "{sent}");
+        assert_eq!(sent["slPrice"].as_str(), sl, "{sent}");
+    }
+}
+
+/// The message says that there is a leg: a list that shows none is behind, and nothing is sent on its word.
+#[test]
+fn an_edit_is_refused_while_the_list_lacks_the_leg_an_update_told_of() {
+    let (mut e, socket) = with_known_legs(None);
+    changed(&mut e, socket, "0", true);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, None));
+    assert_eq!(refusal(&mut e).outcome, Some(Outcome::NotSent));
+}
+
+/// Neither a fill nor a change of an order without legs costs a read.
+#[test]
+fn a_fill_and_an_order_without_legs_need_no_read() {
+    let (mut e, socket) = with_known_legs(None);
+    changed(&mut e, socket, "1", true);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let write = requests(&mut e).remove(0);
+    assert!(write.url.ends_with("/modify_order"), "{}", write.url);
+    assert_eq!(body(&write)["slPrice"], "80");
+
+    let (mut e, socket) = with_entry_on("");
+    edit(&mut e, ENTRY, Some(91.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, None));
+    let write = requests(&mut e).remove(0);
+    reply(&mut e, write.id, EDITED);
+    prepared_now(&mut e);
+    changed(&mut e, socket, "0", false);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    assert!(requests(&mut e)[0].url.ends_with("/modify_order"));
 }

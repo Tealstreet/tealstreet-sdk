@@ -23,7 +23,13 @@ Never use `get_order_detail` for this: it answers without the legs even when the
 are remembered by client ID (`AccountState::legs`), so they need no read. That memory serves only the order's first
 report, and only the legs it names; then it is removed, or it would bring back a stop the trader has since removed or moved.
 A repeated create message keeps a known price only for a leg whose stop type it names. If it leaves out a leg we know, or
-names one we don't (added in Bitunix's app) without its price, the entry is `legs_unread` again. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
+names one we don't (added outside this engine) without its price, the entry is `legs_unread` again.
+
+**A change made outside this engine (a leg added, moved or removed) arrives as an UPDATE without any leg price (live
+2027-01-01, changed through Bitunix's API).** While the order has any leg it names both `tpStopType` and `slStopType`,
+whichever leg it is; once the last one is gone it names neither. So after an UPDATE that is no fill, an entry that has
+or is named as having legs is `legs_unread` until the next list, about 1.2 s. Our own edits cause the same message. The
+list has the change within about 150 ms of Bitunix's answer. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
 
 While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
 decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are
