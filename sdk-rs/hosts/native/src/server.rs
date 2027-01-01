@@ -1003,6 +1003,10 @@ fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
     id.as_str()
 }
 
+/// How often the page sections are brought up to date while no page hears them: the unrealized PnL
+/// windows a later page shows take one sample a second.
+const UNHEARD_SECTIONS_EVERY: Duration = Duration::from_secs(1);
+
 enum Control {
     /// Some client provably received the standing notice of this order.
     NoticeHeard(String),
@@ -1173,6 +1177,8 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    /// When `store_frames` last ran.
+    sections_made: Option<tokio::time::Instant>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
@@ -1204,6 +1210,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            sections_made: None,
             placements: Arc::default(),
             managed_orders: Arc::default(),
         }
@@ -1373,7 +1380,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         // Snapshot and registration share this actor turn. Existing peers
         // establish the same baseline before a new peer takes its snapshot.
-        self.flush();
+        self.flush_for(self.hearing_of(client) != Hearing::Never);
         let snapshot = self
             .host
             .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
@@ -1984,6 +1991,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn flush(&mut self) {
+        let page = (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never);
+        self.flush_for(page);
+    }
+
+    /// `page`: a client outside this process hears this frame, or joins right after it. Without
+    /// one the sections made for pages are brought up to date once a second, not on every frame:
+    /// each time copies the account's rows and the exchange's whole ticker table.
+    fn flush_for(&mut self, page: bool) {
         if self
             .startup_failure
             .as_ref()
@@ -2001,7 +2016,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .unwrap_or_else(|| safe_cex_store_frames::empty(now))
         });
         if let Some(frame) = frame {
-            let frame = self.decorate_store_frame(frame, false);
+            let now = tokio::time::Instant::now();
+            let due = |at| now.duration_since(at) >= UNHEARD_SECTIONS_EVERY;
+            let frame = if page || self.sections_made.is_none_or(due) {
+                self.sections_made = Some(now);
+                let unheard = (!page).then(|| frame.clone());
+                let made = self.decorate_store_frame(frame, false);
+                unheard.unwrap_or(made)
+            } else {
+                self.store_frames.miss(&frame);
+                frame
+            };
             if frame.len() > 16 {
                 self.broadcast(Outgoing::Frame(Arc::from(frame)));
             }
@@ -5508,6 +5533,47 @@ mod tests {
         let now = (actor.host.clock)();
         actor.host.engine.start(now);
         actor.execute();
+    }
+
+    /// TEAL-1575: sections made for pages are not built while only the algo host listens, and a
+    /// page that joins gets them all.
+    #[tokio::test(start_paused = true)]
+    async fn page_sections_are_built_for_pages_and_once_a_second_without_one() {
+        const ACTIVE_CHASERS: u16 = 27;
+        fn with_sections(messages: &mut mpsc::Receiver<Outgoing>) -> usize {
+            std::iter::from_fn(|| messages.try_recv().ok())
+                .filter(|message| {
+                    matches!(message, Outgoing::Frame(frame)
+                        if safe_cex_engine::wire::sections(frame)
+                            .any(|(kind, _)| kind == ACTIVE_CHASERS))
+                })
+                .count()
+        }
+        let mut actor = small_stop_actor();
+        actor
+            .store_inputs
+            .lock()
+            .unwrap()
+            .configure("account-1", "bybit");
+        let mut algos = hears(&mut actor, 1, Hearing::Never);
+        with_sections(&mut algos);
+        let mut built = 0;
+        let mut last = actor.sections_made;
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(60)).await;
+            actor.flush();
+            built += usize::from(actor.sections_made != last);
+            last = actor.sections_made;
+        }
+        assert!((5..=6).contains(&built), "{built} times in 6 seconds");
+        assert_eq!(with_sections(&mut algos), 0, "nobody here reads them");
+
+        let mut page = hears(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(with_sections(&mut page), 1, "its snapshot has them");
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_millis(60)).await;
+        actor.flush();
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
     }
 
     /// TEAL-1424: told with nobody there, or only the algos, it waits for the first client.

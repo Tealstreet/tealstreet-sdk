@@ -192,6 +192,15 @@ peak=P peakAt=ms; ...`. It stops on shutdown and does not catch up missed interv
 Both the route and log are counts-only: never add user IDs, account names, topic
 keys, symbol lists, request payloads, credentials, or per-user breakdowns.
 
+## Accounts nobody has open
+
+Most accounts have no page open, only the algo host as a listener (`Hearing::Never`). For those the
+native host builds the sections made for pages (displayed positions, risk, algo rows) once a second
+instead of with every frame, and the algo host gets the plain engine frame, which carries the fills.
+Never skip them for good: the unrealized PnL windows take one sample a second, and a TWAP keeps the
+market it last saw. A page that joins catches up first, so its snapshot is the same as if it had
+listened all along (TEAL-1575).
+
 ## DELEGATED construction
 
 DELEGATED is available on every venue admitted by the shared hosted server gate,
