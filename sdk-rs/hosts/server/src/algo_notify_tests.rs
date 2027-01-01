@@ -1585,6 +1585,247 @@ fn a_risk_event_outlives_a_full_queue_of_fills() {
     ));
 }
 
+const AUTO_STOP: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A marked notice as the engine raises it.
+fn refused_notice(id: &str, client: Option<&str>, kind: &str, why: TriggerRefusal) -> LogEvent {
+    let mut fields = vec![
+        ("symbol", "BTCUSDT".into()),
+        ("orderId", id.into()),
+        ("orderType", kind.into()),
+        ("side", "sell".into()),
+        ("status", "venueWords".into()),
+    ];
+    fields.extend(safe_cex_engine::refused_trigger::mark(why, true));
+    fields.extend(client.map(|client| ("clientOrderId", client.into())));
+    LogEvent {
+        level: safe_cex_engine::Level::Warn,
+        code: "child_leg.failed",
+        message: "Your BTCUSDT stop loss was triggered, but the venue refused it.".into(),
+        fields,
+    }
+}
+
+/// An account whose lists are current: a long of `contracts`, and `orders`.
+fn current(contracts: f64, orders: Vec<Order>) -> AlgoStore {
+    let position = safe_cex_engine::model::Position {
+        id: "p".into(),
+        symbol: "BTCUSDT".into(),
+        side: Held::Long,
+        entry_price: 60_000.0,
+        notional: 0.0,
+        leverage: 1.0,
+        margin_type: None,
+        position_mode: None,
+        unrealized_pnl: 0.0,
+        realized_pnl: None,
+        contracts,
+        liquidation_price: 0.0,
+        margin_size: None,
+        last_update: None,
+    };
+    AlgoStore {
+        positions: if contracts == 0.0 {
+            Vec::new()
+        } else {
+            vec![position]
+        },
+        loaded: Some(safe_cex_engine::model::Loaded {
+            balance: true,
+            orders: true,
+            markets: true,
+            tickers: true,
+            positions: true,
+            positions_complete: true,
+            orders_stale: false,
+            positions_stale: false,
+        }),
+        ..store(orders)
+    }
+}
+
+fn auto_stop_order(id: &str) -> Order {
+    Order {
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        client_order_id: Some(AUTO_STOP.into()),
+        ..order(id, 1.0, 0.0)
+    }
+}
+
+/// TEAL-1318: a refused stop is told after its wait, once, in our words and without the venue's.
+#[tokio::test(start_paused = true)]
+async fn a_stop_refused_as_it_triggered_is_told_once() {
+    let (tap, notifier) = tap(true, false);
+    let open = current(1.0, Vec::new());
+    let below = TriggerRefusal::BelowMinimum(Some(10.0));
+    let small = refused_notice("7", None, "stop_market", below);
+    tap.hear(&small);
+    tap.hear(&refused_notice(
+        "8",
+        None,
+        "take_profit_market",
+        TriggerRefusal::InsufficientMargin,
+    ));
+    tap.hear(&refused_notice(
+        "9",
+        None,
+        "stop_market",
+        TriggerRefusal::Other,
+    ));
+    tokio::time::advance(REFUSED_STOP_WAIT - Duration::from_millis(1)).await;
+    tap.flush(&open, false);
+    assert!(sent(&notifier).is_empty(), "the position may still close");
+    assert_eq!(
+        tap.next_due(),
+        Some(Instant::now() + Duration::from_millis(1))
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tap.flush(&open, false);
+    tap.flush(&open, true);
+    assert_eq!(tap.next_due(), None);
+
+    let told = sent(&notifier);
+    let t0: Vec<&Value> = told.iter().map(|event| &event["t0"]).collect();
+    let expected = |stop: &str, reason: &str| json!({"symbol": "BTCUSDT", "side": "long", "stop": stop, "reason": reason, "autoStop": false});
+    let mut first = expected("stopLoss", "belowMinimum");
+    first["minimumValue"] = json!(10.0);
+    assert_eq!(
+        t0,
+        [
+            &first,
+            &expected("takeProfit", "insufficientMargin"),
+            &expected("stopLoss", "other")
+        ]
+    );
+    for event in &told {
+        assert_eq!(event["kind"], "stop.refused");
+        let text = event.to_string();
+        assert!(
+            !text.contains("venueWords") && !text.contains("orderId"),
+            "{text}"
+        );
+    }
+    // The same order keeps its event id, so a repeat is told once; another order has its own.
+    let (again, repeated) = super::tests::tap(true, false);
+    again.hear(&small);
+    again.flush(&open, true);
+    assert_eq!(sent(&repeated)[0]["id"], told[0]["id"]);
+    assert_ne!(told[0]["id"], told[2]["id"]);
+}
+
+/// Silence needs proof: a current, complete list without the position. Anything less is told.
+#[tokio::test(start_paused = true)]
+async fn a_refused_stop_is_silent_only_when_the_position_is_proven_closed() {
+    let flat = || current(0.0, Vec::new());
+    let changed = |change: fn(&mut safe_cex_engine::model::Loaded)| {
+        let mut store = flat();
+        change(store.loaded.as_mut().unwrap());
+        store
+    };
+    let mut short = current(1.0, Vec::new());
+    short.positions[0].side = Held::Short;
+    for (case, store, told) in [
+        ("open", current(1.0, Vec::new()), true),
+        ("closed", flat(), false),
+        ("only the other side is open", short, false),
+        ("nothing read yet", store(Vec::new()), true),
+        (
+            "not loaded",
+            changed(|loaded| loaded.positions = false),
+            true,
+        ),
+        (
+            "incomplete",
+            changed(|loaded| loaded.positions_complete = false),
+            true,
+        ),
+        (
+            "stale",
+            changed(|loaded| loaded.positions_stale = true),
+            true,
+        ),
+    ] {
+        let (tap, notifier) = tap(true, false);
+        tap.hear(&refused_notice(
+            "7",
+            None,
+            "stop_market",
+            TriggerRefusal::Other,
+        ));
+        tokio::time::advance(REFUSED_STOP_WAIT).await;
+        tap.flush(&store, false);
+        assert_eq!(sent(&notifier).len(), usize::from(told), "{case}");
+    }
+}
+
+/// Auto SL gets longer to replace its own stop. One it did not replace is told as Auto SL's.
+#[tokio::test(start_paused = true)]
+async fn a_refused_auto_stop_is_told_unless_another_took_its_place() {
+    let with = |order: Order| current(1.0, vec![order]);
+    let mut cancelled = auto_stop_order("new");
+    cancelled.status = OrderStatus::Canceled;
+    let mut traders = auto_stop_order("new");
+    traders.client_order_id = Some("mine".into());
+    let mut stale = with(auto_stop_order("new"));
+    stale.loaded.as_mut().unwrap().orders_stale = true;
+    for (case, store, told) in [
+        ("none", current(1.0, Vec::new()), true),
+        ("replaced", with(auto_stop_order("new")), false),
+        ("the refused one itself", with(auto_stop_order("7")), true),
+        ("another that ended", with(cancelled), true),
+        ("the trader's own", with(traders), true),
+        ("a list that may be old", stale, true),
+    ] {
+        let (tap, notifier) = tap(true, false);
+        tap.hear(&refused_notice(
+            "7",
+            Some(AUTO_STOP),
+            "stop_market",
+            TriggerRefusal::Other,
+        ));
+        tokio::time::advance(REFUSED_STOP_WAIT).await;
+        tap.flush(&store, false);
+        assert!(
+            sent(&notifier).is_empty(),
+            "{case}: Auto SL may still place one"
+        );
+        tokio::time::advance(REFUSED_AUTO_STOP_WAIT - REFUSED_STOP_WAIT).await;
+        tap.flush(&store, false);
+        let told_as = sent(&notifier);
+        assert_eq!(told_as.len(), usize::from(told), "{case}");
+        assert!(told_as.iter().all(|event| event["t0"]["autoStop"] == true));
+    }
+    // Auto SL's stop does not make up for the trader's own.
+    let (tap, notifier) = tap(true, false);
+    let traders = refused_notice("7", Some("mine"), "stop_market", TriggerRefusal::Other);
+    tap.hear(&traders);
+    tap.flush(&with(auto_stop_order("new")), true);
+    assert_eq!(sent(&notifier)[0]["t0"]["autoStop"], false);
+}
+
+/// Only the venue's own refusal counts, and only for a DELEGATED account.
+#[tokio::test(start_paused = true)]
+async fn an_unmarked_end_an_entry_and_a_cosigned_account_raise_no_alert() {
+    let marked = refused_notice("7", None, "stop_market", TriggerRefusal::Other);
+    let mut unmarked = marked.clone();
+    unmarked.fields.retain(|(name, _)| *name != "fired");
+    let mut entry = marked.clone();
+    entry.fields.retain(|(name, _)| *name != "reduceOnly");
+    entry.fields.push(("reduceOnly", false.into()));
+    for (notice, delegated, told) in [
+        (&unmarked, true, 0),
+        (&entry, true, 0),
+        (&marked, false, 0),
+        (&marked, true, 1),
+    ] {
+        let (tap, notifier) = tap(delegated, false);
+        tap.hear(notice);
+        tap.flush(&current(1.0, Vec::new()), true);
+        assert_eq!(sent(&notifier).len(), told);
+    }
+}
+
 /// TEAL-1287: an algo's placement goes through the port that waits for the venue's decision, and
 /// its late refusal is reported like any other.
 #[tokio::test(start_paused = true)]

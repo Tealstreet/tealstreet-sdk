@@ -8,9 +8,12 @@ use crate::host_notify::{Draft, Scope, plain_symbol};
 use safe_cex_algo_grid::factory::GridJob;
 use safe_cex_algo_grid::{GridSide, StopReason};
 use safe_cex_algos::{AccountPort, AlgoStore, Change, CommandFuture};
+use safe_cex_enforced_risk::host::client_order_id::is_auto_stop_client_order_id;
+use safe_cex_engine::LogEvent;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::Outcome;
-use safe_cex_engine::model::OrderSide;
+use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType, PositionSide as Held};
+use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal};
 use safe_cex_native::own_placements::{Placements, Resolved};
 use serde_json::Value;
 use std::cell::{Cell, Ref, RefCell};
@@ -21,7 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tealstreet_events::v1::{
     AccountBody, AlgoStopCause, AlgoStoppedT0, AlgoType, EpochEnd, EpochJob, FillPush, FillT0,
-    FillT1, FillVerb, OrderRejectedT0, OrderSide as Side, OrderT1, Source, StepSide, T1,
+    FillT1, FillVerb, OrderRejectedT0, OrderSide as Side, OrderT1, PositionSide,
+    STOP_BELOW_MINIMUM, STOP_INSUFFICIENT_MARGIN, STOP_REFUSED_OTHER, Source, StepSide, StopKind,
+    StopRefusedT0, T1,
 };
 use tokio::time::Instant;
 
@@ -30,6 +35,10 @@ pub const FILL_DEBOUNCE: Duration = Duration::from_secs(2);
 /// One `orderRejected` per algo, symbol and side in this window: a retrying
 /// chase must not page the user once per attempt.
 pub const REJECT_REPEAT: Duration = Duration::from_secs(60);
+/// A refused stop waits this long for the position list to show that the position is closed.
+pub const REFUSED_STOP_WAIT: Duration = Duration::from_secs(3);
+/// Auto SL's own waits longer: Auto SL first gets to put another in its place.
+pub const REFUSED_AUTO_STOP_WAIT: Duration = Duration::from_secs(10);
 /// Past this many orders waiting out the debounce, the earliest is sent now.
 const MAX_PENDING_FILLS: usize = 512;
 
@@ -198,6 +207,33 @@ impl PendingFill {
     }
 }
 
+/// Whether a current, complete position list shows that what this stop was to close is gone.
+fn closed(store: &AlgoStore, refused: &RefusedTrigger) -> bool {
+    let held = match refused.side {
+        OrderSide::Sell => Held::Long,
+        OrderSide::Buy => Held::Short,
+    };
+    store.loaded.is_some_and(|loaded| !loaded.positions_stale)
+        && store.positions_complete_for(&refused.symbol)
+        && !store.positions.iter().any(|position| {
+            position.symbol == refused.symbol && position.side == held && position.contracts != 0.0
+        })
+}
+
+/// Whether a current order list shows another stop of Auto SL's for the same position.
+fn replaced(store: &AlgoStore, refused: &RefusedTrigger) -> bool {
+    store.loaded.is_some_and(|loaded| loaded.orders)
+        && !store.orders_stale_for(&refused.symbol)
+        && store.orders.iter().any(|order| {
+            order.symbol == refused.symbol
+                && order.side == refused.side
+                && order.kind == OrderType::StopLoss
+                && order.status == OrderStatus::Open
+                && order.id != refused.order_id
+                && is_auto_stop_client_order_id(order.client_order_id.as_deref())
+        })
+}
+
 /// The order's own record proves its size was met; fill amounts never do.
 fn size_met((amount, filled): (f64, f64)) -> bool {
     amount > 0.0 && filled >= amount - amount * 1e-9
@@ -230,6 +266,8 @@ pub(crate) struct Tap {
     /// By (symbol, native order id): venue order ids can repeat across
     /// symbols, and on a client-keyed venue two orders can share a client id.
     fills: RefCell<HashMap<(String, String), PendingFill>>,
+    /// Stops the venue refused as they triggered, oldest first, and when each is decided.
+    refused_stops: RefCell<Vec<(RefusedTrigger, Instant)>>,
     pub(crate) wake: tokio::sync::Notify,
     twaps: RefCell<HashMap<String, TwapSeen>>,
     /// Each grid by id, and whether it was last seen paused.
@@ -405,6 +443,7 @@ impl Tap {
             placements,
             ended: Cell::new(false),
             fills: RefCell::default(),
+            refused_stops: RefCell::default(),
             wake: tokio::sync::Notify::new(),
             twaps: RefCell::default(),
             grids: RefCell::default(),
@@ -543,12 +582,125 @@ impl Tap {
         self.wake.notify_one();
     }
 
-    pub(crate) fn next_fill_due(&self) -> Option<Instant> {
+    /// A notice the venue's own refusal marked (`AccountHandle::take_refused_triggers`, TEAL-1318).
+    pub(crate) fn hear(&self, notice: &LogEvent) {
+        let Some(refused) = RefusedTrigger::read(notice).filter(|_| self.delegated()) else {
+            return;
+        };
+        // The phone gets our reason alone, so the venue's own words are kept here.
+        let status = notice.fields.iter().find(|(name, _)| *name == "status");
+        let status = status.and_then(|(_, value)| value.as_str());
+        let venue = [Some(notice.message.as_str()), status];
+        let venue: Vec<&str> = venue.into_iter().flatten().collect();
+        crate::state::Log::info(&format!(
+            "stop refused as it triggered: {} {:?} on {}: {}",
+            self.account_tag(),
+            refused.refusal,
+            refused.symbol,
+            safe_cex_engine::diagnostic::scrub(&venue.join("; status ")).as_str()
+        ));
+        let wait = if is_auto_stop_client_order_id(refused.client_order_id.as_deref()) {
+            REFUSED_AUTO_STOP_WAIT
+        } else {
+            REFUSED_STOP_WAIT
+        };
+        let due = Instant::now() + wait;
+        self.refused_stops.borrow_mut().push((refused, due));
+        self.wake.notify_one();
+    }
+
+    fn account_tag(&self) -> &str {
+        let digest = &self.notify.scope.account_digest;
+        digest.get(..12).unwrap_or(digest)
+    }
+
+    /// Tells every refused stop whose wait is over, or all of them, unless the account proves that
+    /// nobody is left without one. What it cannot prove it tells.
+    fn flush_refused_stops(&self, store: &AlgoStore, all: bool) {
+        let now = Instant::now();
+        let ready: Vec<RefusedTrigger> = {
+            let mut waiting = self.refused_stops.borrow_mut();
+            let (ready, rest) = waiting.drain(..).partition(|(_, due)| all || *due <= now);
+            *waiting = rest;
+            let ready: Vec<(RefusedTrigger, Instant)> = ready;
+            ready.into_iter().map(|(refused, _)| refused).collect()
+        };
+        for refused in ready {
+            let auto_stop = is_auto_stop_client_order_id(refused.client_order_id.as_deref());
+            let silent = if closed(store, &refused) {
+                Some("the position is closed")
+            } else if auto_stop && replaced(store, &refused) {
+                Some("Auto SL placed another")
+            } else {
+                None
+            };
+            if let Some(why) = silent {
+                crate::state::Log::info(&format!(
+                    "refused stop not told: {} on {}: {why}",
+                    self.account_tag(),
+                    refused.symbol
+                ));
+                continue;
+            }
+            if !self.delegated() {
+                continue;
+            }
+            self.tell_refused(&refused, auto_stop);
+        }
+    }
+
+    fn tell_refused(&self, refused: &RefusedTrigger, auto_stop: bool) {
+        let (reason, minimum_value) = match refused.refusal {
+            TriggerRefusal::BelowMinimum(minimum) => (STOP_BELOW_MINIMUM, minimum),
+            TriggerRefusal::InsufficientMargin => (STOP_INSUFFICIENT_MARGIN, None),
+            TriggerRefusal::Other => (STOP_REFUSED_OTHER, None),
+        };
+        let body = AccountBody::StopRefused {
+            t0: StopRefusedT0 {
+                symbol: refused.symbol.clone(),
+                side: match refused.side {
+                    OrderSide::Sell => PositionSide::Long,
+                    OrderSide::Buy => PositionSide::Short,
+                },
+                stop: if refused.take_profit {
+                    StopKind::TakeProfit
+                } else {
+                    StopKind::StopLoss
+                },
+                reason: reason.into(),
+                minimum_value,
+                auto_stop,
+            },
+        };
+        let natural_key = format!("{}\0{}", refused.symbol, refused.order_id);
+        self.notify.emit(Draft {
+            collapse: Some(crate::host_notify::opaque_key(
+                &self.notify.scope.account_digest,
+                &format!("stopRefused\0{natural_key}"),
+            )),
+            ..Draft::new(body, natural_key, Source::Venue)
+        });
+    }
+
+    /// When a fill or a refused stop is next decided.
+    pub(crate) fn next_due(&self) -> Option<Instant> {
+        let stops = self.refused_stops.borrow();
+        let stops = stops.iter().map(|(_, due)| *due).min();
+        self.next_fill_due().into_iter().chain(stops).min()
+    }
+
+    /// Sends what is due, or everything that waits.
+    pub(crate) fn flush(&self, store: &AlgoStore, all: bool) {
+        self.flush_refused_stops(store, all);
+        self.flush_fills(store, all);
+    }
+
+    fn next_fill_due(&self) -> Option<Instant> {
         self.fills.borrow().values().map(|fill| fill.due).min()
     }
 
     /// Sends every order whose debounce has elapsed, or all of them.
-    pub(crate) fn flush_fills(&self, store: &AlgoStore, all: bool) {
+    fn flush_fills(&self, store: &AlgoStore, all: bool) {
         let now = Instant::now();
         let mut ready: Vec<((String, String), PendingFill)> = {
             let mut pending = self.fills.borrow_mut();
