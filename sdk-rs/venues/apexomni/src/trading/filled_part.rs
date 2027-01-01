@@ -30,8 +30,8 @@ pub(super) enum Call {
     /// Every open order, then the own row of one that is not among them.
     Orders,
     Entry(String),
-    /// The stop ApeX makes of an order that filled whole: the order, and that stop's client ID.
-    Own(String, String),
+    /// The stop ApeX makes of an order that filled whole, by its client ID.
+    Own(String),
     /// One market's past stops, then all positions.
     History(String),
     Positions,
@@ -85,7 +85,7 @@ impl Call {
                     pair("limit", PAGE.to_string()),
                 ],
             ),
-            Self::Own(_, client) => sign::Request::get(
+            Self::Own(client) => sign::Request::get(
                 "/v3/order-by-client-order-id",
                 vec![pair("id", client.clone())],
             ),
@@ -199,7 +199,7 @@ impl FilledPart {
         if whole || matches!(row.status.as_ref(), "CANCELED" | "EXPIRED") {
             self.over.push((rows.swap_remove(0), whole));
             if let Some(client) = self.own_ids.get(id).filter(|_| whole && self.plan.keeps()) {
-                (self.reads).push_back(Call::Own(id.to_owned(), client.clone()));
+                (self.reads).push_back(Call::Own(client.clone()));
             }
         } else {
             self.listed.extend(rows);
@@ -642,8 +642,10 @@ impl ApexOmni {
         let settled = match call {
             Call::Orders => part.read_orders(cx, body),
             Call::Entry(id) => part.read_entry(cx, id, body),
-            Call::Own(entry, _) if judging => {
-                part.own.extend(own_guard(entry, body));
+            Call::Own(client) if judging => {
+                let entry = part.own_ids.iter().find(|(_, own)| *own == client);
+                let own = entry.and_then(|(entry, _)| own_guard(entry, body));
+                part.own.extend(own);
                 true
             }
             Call::History(_) => self.read_history(cx, part, body),
@@ -969,7 +971,7 @@ impl ApexOmni {
         });
         match closed {
             Closed::Whole => match part.own_ids.get(&entry) {
-                Some(client) => (job.steps).push_back(Call::Own(entry, client.clone()).step()),
+                Some(client) => (job.steps).push_back(Call::Own(client.clone()).step()),
                 None => {
                     part.plan.whole(false);
                 }
