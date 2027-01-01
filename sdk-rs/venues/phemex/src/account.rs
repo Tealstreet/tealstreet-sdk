@@ -280,6 +280,8 @@ pub struct State {
     contexts: HashMap<String, Context>,
     confirmed_modes: HashMap<String, PositionMode>,
     order_sides: HashMap<String, String>,
+    /// Orders whose last row did not say whether they have a stop loss and take profit.
+    legs_unread: HashSet<String>,
     feed: Option<FeedId>,
     open: bool,
     authenticated: bool,
@@ -394,6 +396,7 @@ impl State {
                 .iter()
                 .map(|(i, s)| (i.clone(), s.clone()))
                 .collect(),
+            legs_unread: self.legs_unread.iter().cloned().collect(),
             lost: self
                 .reconcile
                 .values()
@@ -483,6 +486,7 @@ impl State {
         self.contexts = state.contexts.into_iter().collect();
         self.confirmed_modes = state.confirmed.into_iter().collect();
         self.order_sides = state.sides.into_iter().collect();
+        self.legs_unread = state.legs_unread.into_iter().collect();
         self.source_lost = state.lost.into_iter().collect();
         self.source_unreconciled_fills = state.unreconciled_fills;
     }
@@ -555,6 +559,18 @@ impl State {
                     order == id || filled_symbol.eq_ignore_ascii_case(symbol)
                 })
     }
+    /// `seen`: what the store holds stays true though this row leaves them out, as in the answer to
+    /// a write of ours. Returns whether the order is not known since this row.
+    fn note_legs(&mut self, row: &OrderRow<'_>, seen: bool) -> bool {
+        if row.names_legs() {
+            self.legs_unread.remove(row.order_id.as_ref());
+            return false;
+        }
+        !seen && !row.terminal() && self.legs_unread.insert(row.order_id.to_string())
+    }
+    pub(crate) fn legs_unread(&self, id: &str) -> bool {
+        self.legs_unread.contains(id)
+    }
     pub fn order_pos_side(&self, id: &str) -> Option<&str> {
         self.order_sides
             .get(id.split("__").next().unwrap_or(id))
@@ -573,6 +589,7 @@ impl State {
             return;
         }
         self.order_sides.remove(&id);
+        self.legs_unread.remove(&id);
         self.terminals.insert(id.clone(), version);
         self.terminal_queue.push_back((id, version));
         while self.terminal_queue.len() > RETAINED_EVENTS {
@@ -643,6 +660,35 @@ fn optional_integer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64
     struct Number(#[serde(deserialize_with = "integer")] u64);
     Ok(Option::<Number>::deserialize(d)?.map(|n| n.0))
 }
+/// A row that leaves out the stop loss or take profit says nothing of it: the one the store holds
+/// stays, leg and all.
+fn with_held_legs(
+    store: &safe_cex_engine::Store,
+    row: &OrderRow<'_>,
+    mut orders: Vec<Order>,
+) -> Vec<Order> {
+    let held = (store.order(&row.order_id)).filter(|order| order.status == OrderStatus::Open);
+    let (Some(held), false) = (held, row.terminal() || row.names_legs()) else {
+        return orders;
+    };
+    for (named, suffix) in [
+        (row.stop_loss_rp, "__stop_loss"),
+        (row.take_profit_rp, "__take_profit"),
+    ] {
+        if named.is_some() {
+            continue;
+        }
+        if suffix == "__stop_loss" {
+            orders[0].stop_loss = held.stop_loss;
+        } else {
+            orders[0].take_profit = held.take_profit;
+        }
+        let leg = store.order(&format!("{}{suffix}", row.order_id));
+        orders.extend(leg.filter(|leg| leg.status == OrderStatus::Open).cloned());
+    }
+    orders
+}
+
 impl PhemexPerpetuals {
     pub(crate) fn start_account(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.started || cx.frame_fed() {
@@ -1372,7 +1418,8 @@ impl PhemexPerpetuals {
         currencies.sort_by(|a, b| a.currency.cmp(&b.currency));
         cx.store.set_currency_balances(currencies);
     }
-    fn record_write_order(&mut self, row: &OrderRow<'_>) {
+    fn record_write_order(&mut self, row: &OrderRow<'_>, seen: bool) {
+        self.account.note_legs(row, seen);
         if matches!(row.pos_side.as_ref(), "Long" | "Short" | "Merged") {
             self.account
                 .order_sides
@@ -1389,10 +1436,17 @@ impl PhemexPerpetuals {
         }
         self.account.order_revision += 1;
     }
-    pub(crate) fn accept_write_order(&mut self, cx: &mut Cx<'_, Pending>, row: &OrderRow<'_>) {
-        self.record_write_order(row);
+    /// The answer to a placement of ours. `plain`: placed without a stop loss or take profit, so an
+    /// answer that leaves them out needs no read.
+    pub(crate) fn accept_write_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+        plain: bool,
+    ) {
+        self.record_write_order(row, plain);
         if let Some(orders) = row.orders(cx.now) {
-            for order in orders {
+            for order in with_held_legs(cx.store, row, orders) {
                 cx.store.upsert_order(order);
             }
         }
@@ -1943,6 +1997,7 @@ impl PhemexPerpetuals {
             };
             let safe_snapshot = snapshot && settled_list && (!unproven_orders || !held.is_empty());
             let mut staged = Vec::new();
+            let mut legs_owed = Vec::new();
             for (index, row) in rows.iter().enumerate() {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
                     continue;
@@ -1982,6 +2037,7 @@ impl PhemexPerpetuals {
                     continue;
                 }
                 let mapped = row.orders(cx.now).expect("validated order row");
+                let mapped = with_held_legs(cx.store, row, mapped);
                 if snapshot && !safe_snapshot && cx.store.order(&row.order_id).is_some() {
                     continue;
                 }
@@ -2068,6 +2124,10 @@ impl PhemexPerpetuals {
                         .order_sides
                         .insert(row.order_id.to_string(), row.pos_side.to_string());
                 }
+                // It may have gained or lost one since: only the list can tell.
+                if self.account.note_legs(row, false) {
+                    legs_owed.push(row.symbol.to_ascii_uppercase());
+                }
                 if row.terminal() {
                     self.account
                         .remember_terminal(row.order_id.to_string(), version);
@@ -2136,6 +2196,9 @@ impl PhemexPerpetuals {
                 self.account
                     .order_sides
                     .retain(|id, _| active.contains(id.as_str()));
+                self.account
+                    .legs_unread
+                    .retain(|id| active.contains(id.as_str()));
                 cx.store.set_orders(staged);
                 if let Some(timer) = self.account.snapshot_retry.take() {
                     cx.clear_timer(timer);
@@ -2187,6 +2250,7 @@ impl PhemexPerpetuals {
             for symbol in owed {
                 self.cancel_landed(cx, &symbol);
             }
+            self.owe_order_reads(cx, &legs_owed);
             self.retire_late_subjects(cx, None);
             if (self.account.reconcile.values()).any(|entry| entry.landed(cx.store)) {
                 self.orders_reconcile(cx);
@@ -2664,6 +2728,10 @@ impl PhemexPerpetuals {
             {
                 amended_prices.insert(order.id.clone(), (order.clone(), row.version()));
             }
+            // A list older than the row that left them out may not show what changed.
+            if !outran && self.account.legs_unread(&row.order_id) && row.names_legs() {
+                self.fill_legs(cx, &row, &orders);
+            }
             // The private stream stays authoritative for every order it already reported.
             if cx.store.order(&row.order_id).is_some()
                 || published
@@ -2674,7 +2742,7 @@ impl PhemexPerpetuals {
                 continue;
             }
             published.extend(orders);
-            self.record_write_order(&row);
+            self.record_write_order(&row, false);
         }
         let receipt = if self.has_late_subjects(&read.symbol) && cx.store.loaded().orders {
             read.snapshot.take().and_then(|token| {
@@ -2844,6 +2912,28 @@ impl PhemexPerpetuals {
             &unproven,
         )
         .is_some_and(|refused| refused.is_empty())
+    }
+    /// The stop loss and take profit of a listed order whose own rows left them out.
+    fn fill_legs(&mut self, cx: &mut Cx<'_, Pending>, row: &OrderRow<'_>, orders: &[Order]) {
+        let Some((listed, legs)) = orders.split_first() else {
+            return;
+        };
+        if !(cx.store.order(&listed.id)).is_some_and(|order| order.status == OrderStatus::Open) {
+            return;
+        }
+        cx.store.update_order(&listed.id, |order| {
+            order.stop_loss = listed.stop_loss;
+            order.take_profit = listed.take_profit;
+        });
+        for suffix in ["__stop_loss", "__take_profit"] {
+            let id = format!("{}{suffix}", listed.id);
+            if let Some(leg) = legs.iter().find(|leg| leg.id == id) {
+                cx.store.upsert_order(leg.clone());
+            } else if (cx.store.order(&id)).is_some_and(|leg| leg.status == OrderStatus::Open) {
+                cx.store.set_order_status(&id, OrderStatus::Canceled);
+            }
+        }
+        self.account.note_legs(row, true);
     }
     /// A refresh ask: each named symbol owes a read, paced as any other. One already
     /// owed is read after the ask anyway; one out when asked, the engine asks again.

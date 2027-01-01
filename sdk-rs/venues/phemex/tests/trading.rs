@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
+#[path = "trading/legs_unread.rs"]
+mod legs_unread;
 #[path = "trading/long_ladder.rs"]
 mod long_ladder;
 #[path = "trading/native_amend.rs"]
@@ -1379,7 +1381,7 @@ fn a_hedged_close_amended_stays_on_its_position_side() {
         &mut e,
         socket,
         vec![json!({
-            "orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Long","ordType":"Limit",
+            "takeProfitRp":"0","stopLossRp":"0","orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Long","ordType":"Limit",
             "ordStatus":"PartiallyFilled","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06","priceRp":"69000",
             "timeInForce":"PostOnly","transactTimeNs":1_900_000_000_u64,"reduceOnly":false
         })],
@@ -1859,8 +1861,9 @@ fn ws_orders(e: &mut Engine<PhemexPerpetuals>, socket: SocketId, rows: Vec<Value
     e.drain_actions().for_each(drop);
 }
 
+/// Every live row seen names both, "0" for none.
 fn live_row(id: &str) -> Value {
-    json!({"orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"New","orderQty":"0.1","cumQty":"0","leavesQty":"0.1","priceRp":"69000"})
+    json!({"stopLossRp":"0","takeProfitRp":"0","orderID":id,"symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"New","orderQty":"0.1","cumQty":"0","leavesQty":"0.1","priceRp":"69000"})
 }
 
 #[test]
@@ -4322,7 +4325,7 @@ fn a_resized_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
         &mut e,
         socket,
         vec![
-            json!({"orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}),
+            json!({"takeProfitRp":"0","stopLossRp":"0","orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}),
         ],
     );
     protected_long(&mut e);
@@ -5157,7 +5160,11 @@ fn a_leg_crossed_on_the_mark_but_not_the_last_cancels_nothing() {
         },
     ));
     assert_eq!(p(&sent[0], "slTrigger").as_deref(), Some("ByMarkPrice"));
-    assert!(done(&respond(&mut e, &sent[0], ack(&sent[0], "entry"))).is_ok());
+    // Phemex's answers name both, as its rows do.
+    let mut body = ack(&sent[0], "entry");
+    body["data"]["stopLossRp"] = json!("68000");
+    body["data"]["takeProfitRp"] = json!("0");
+    assert!(done(&respond(&mut e, &sent[0], body)).is_ok());
     e.store_mut().update_order("entry", |o| {
         o.filled = 0.004;
         o.stop_loss = Some(68000.);

@@ -172,3 +172,10 @@ Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`)
 but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
 No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
 has no entry.
+
+**A row that leaves out `stopLossRp` or `takeProfitRp` says nothing; "0" says none.** Every live row seen names
+both. After a row without them the store keeps the stop loss, take profit and legs it has (`with_held_legs`), and the order
+goes into `State::legs_unread`, even if it was known to have none: one may have been added elsewhere. That reads the symbol's
+`/g-orders/activeList` at once, whose row settles it. Until then an edit that cancels and places again is refused. The answer to our own
+placement without any may leave them out; no row of the stream may. A page reads
+nothing: `VENUE_STATE` version 2 tells it, and its source reads. An in-place move never needs them.

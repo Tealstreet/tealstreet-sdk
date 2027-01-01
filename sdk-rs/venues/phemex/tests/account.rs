@@ -153,7 +153,7 @@ fn timer(actions: &[Action], at: f64) -> TimerId {
 }
 fn order(status: &str, time: u64) -> String {
     format!(
-        r#"{{"orderID":"one","symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"{status}","orderQty":"0.3","cumQty":"0","leavesQty":"0.3","priceRp":"69000","timeInForce":"PostOnly","transactTimeNs":{time}}}"#
+        r#"{{"takeProfitRp":"0","stopLossRp":"0","orderID":"one","symbol":"BTCUSDT","side":"Buy","posSide":"Merged","ordType":"Limit","ordStatus":"{status}","orderQty":"0.3","cumQty":"0","leavesQty":"0.3","priceRp":"69000","timeInForce":"PostOnly","transactTimeNs":{time}}}"#
     )
 }
 fn push_orders(
@@ -2786,10 +2786,9 @@ fn review_b_c_a_lost_bracket_finished_on_a_discarded_snapshot_forgets_its_legs()
     seed(&mut e, &a);
     authenticate(&mut e, s);
     let bracket = |status: &str, time: u64| {
-        order(status, time).replace(
-            r#""priceRp":"69000""#,
-            r#""priceRp":"69000","stopLossRp":"68000","takeProfitRp":"70000""#,
-        )
+        order(status, time)
+            .replace(r#""stopLossRp":"0""#, r#""stopLossRp":"68000""#)
+            .replace(r#""takeProfitRp":"0""#, r#""takeProfitRp":"70000""#)
     };
     push_orders(&mut e, s, "snapshot", 1, &bracket("New", 1));
     assert!(e.store().order("one__stop_loss").is_some());
