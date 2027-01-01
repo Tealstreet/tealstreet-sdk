@@ -172,3 +172,8 @@ Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`)
 but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
 No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
 has no entry.
+
+**A row that leaves out `stopLossRp` or `takeProfitRp` says nothing; "0" says none (TEAL-1560).** Every live row seen names
+both. An order no row has named them for is in `State::legs_unread`, which `VENUE_STATE` version 2 passes on to a page. An
+edit that cancels and places again is refused for it, and the refusal asks for the symbol's `/g-orders/activeList`, whose
+row fills them in. An in-place move never needs them.

@@ -489,7 +489,7 @@ fn resting(e: &mut Engine<PhemexPerpetuals>, socket: SocketId) {
         e,
         socket,
         vec![json!({
-            "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+            "takeProfitRp":"0","stopLossRp":"0","orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
             "ordType":"Limit","ordStatus":"New","execStatus":"New","orderQty":"0.1","cumQty":"0",
             "leavesQty":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
             "transactTimeNs":1_900_000_000_u64

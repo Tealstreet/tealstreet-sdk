@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
+#[path = "trading/legs_unread.rs"]
+mod legs_unread;
 #[path = "trading/long_ladder.rs"]
 mod long_ladder;
 #[path = "trading/native_amend.rs"]
@@ -1379,7 +1381,7 @@ fn a_hedged_close_amended_stays_on_its_position_side() {
         &mut e,
         socket,
         vec![json!({
-            "orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Long","ordType":"Limit",
+            "takeProfitRp":"0","stopLossRp":"0","orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Long","ordType":"Limit",
             "ordStatus":"PartiallyFilled","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06","priceRp":"69000",
             "timeInForce":"PostOnly","transactTimeNs":1_900_000_000_u64,"reduceOnly":false
         })],
@@ -4322,7 +4324,7 @@ fn a_resized_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
         &mut e,
         socket,
         vec![
-            json!({"orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}),
+            json!({"takeProfitRp":"0","stopLossRp":"0","orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}),
         ],
     );
     protected_long(&mut e);

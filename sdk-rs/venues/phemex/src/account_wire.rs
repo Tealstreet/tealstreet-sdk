@@ -214,10 +214,11 @@ pub struct OrderRow<'a> {
     pub price_rp: f64,
     #[serde(default, deserialize_with = "number")]
     pub stop_px_rp: f64,
-    #[serde(default, deserialize_with = "number")]
-    pub stop_loss_rp: f64,
-    #[serde(default, deserialize_with = "number")]
-    pub take_profit_rp: f64,
+    /// "0" says the order has none; a row without the field says nothing.
+    #[serde(default, deserialize_with = "optional_number")]
+    pub stop_loss_rp: Option<f64>,
+    #[serde(default, deserialize_with = "optional_number")]
+    pub take_profit_rp: Option<f64>,
     #[serde(default, borrow)]
     pub stop_direction: Str<'a>,
     #[serde(default, borrow)]
@@ -271,6 +272,10 @@ impl OrderRow<'_> {
         self.leaves_qty.or(self.leaves_qty_rq)
     }
 
+    /// Whether the row says which stop loss and take profit the order has, or that it has none.
+    pub fn names_legs(&self) -> bool {
+        self.stop_loss_rp.is_some() && self.take_profit_rp.is_some()
+    }
     pub fn version(&self) -> u64 {
         self.transact_time_ns.max(self.action_time_ns)
     }
@@ -433,8 +438,8 @@ impl OrderRow<'_> {
             } else {
                 None
             },
-            take_profit: (self.take_profit_rp > 0.).then_some(self.take_profit_rp),
-            stop_loss: (self.stop_loss_rp > 0.).then_some(self.stop_loss_rp),
+            take_profit: self.take_profit_rp.filter(|price| *price > 0.),
+            stop_loss: self.stop_loss_rp.filter(|price| *price > 0.),
             extra: (extra != OrderExtra::default()).then_some(extra),
         };
         let mut orders = vec![primary];
@@ -462,7 +467,7 @@ impl OrderRow<'_> {
                 self.tp_trigger.as_ref(),
             ),
         ] {
-            if price > 0. {
+            if let Some(price) = price.filter(|price| *price > 0.) {
                 let mut child = orders[0].clone();
                 child.id = format!("{}__{suffix}", self.order_id);
                 child.parent_id = Some(self.order_id.to_string());

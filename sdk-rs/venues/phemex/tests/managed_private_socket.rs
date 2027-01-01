@@ -1431,7 +1431,7 @@ fn an_unsafe_rejoin_snapshot_recovers_after_a_pending_cancel_finishes() {
 /// it. Taken as the truth, it would undo the cancel, and a stop being moved would be lost.
 #[test]
 fn a_list_asked_for_behind_an_unfinished_write_never_overrules_its_answer() {
-    const STOP: &str = r#"{"orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}"#;
+    const STOP: &str = r#"{"takeProfitRp":"0","stopLossRp":"0","orderID":"one","symbol":"BTCUSDT","side":"Sell","posSide":"Merged","orderType":"Stop","ordStatus":"Untriggered","orderQtyRq":"0.5","cumQtyRq":"0","leavesQtyRq":"0","priceRp":"0","stopPxRp":"68000","stopDirection":"Falling","trigger":"ByMarkPrice","execInst":"CloseOnTrigger"}"#;
     for (moved, listed) in [(false, true), (true, true), (true, false)] {
         let mut h = Harness::new();
         h.advance(NOW + 4_000.);

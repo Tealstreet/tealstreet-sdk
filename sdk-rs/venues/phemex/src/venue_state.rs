@@ -8,12 +8,15 @@
 //! symbol, u8 mode, u8 margin, f64 long and f64 short leverage; u32 confirmed
 //! count, then symbol and u8 mode; u32 side count, then order id and posSide;
 //! u32 lost count, then clOrdID; u8 unreconciled fills. Text is a u16 length
-//! and its UTF-8 bytes; numbers are little-endian.
+//! and its UTF-8 bytes; numbers are little-endian. Version 2 appends the orders
+//! whose stop loss and take profit no row has named: u32 count, then order id. It
+//! goes out only while there is one, so an older page reads every other state.
 use crate::account_wire::Context;
 use safe_cex_engine::model::{MarginType, PositionMode};
 use std::collections::{BTreeMap, BTreeSet};
 
 const VERSION: u8 = 1;
+const WITH_LEGS_UNREAD: u8 = 2;
 
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct VenueState {
@@ -22,6 +25,7 @@ pub(crate) struct VenueState {
     pub sides: BTreeMap<String, String>,
     pub lost: BTreeSet<String>,
     pub unreconciled_fills: bool,
+    pub legs_unread: BTreeSet<String>,
 }
 
 fn mode_code(mode: PositionMode) -> u8 {
@@ -81,7 +85,11 @@ impl<'a> Reader<'a> {
 
 impl VenueState {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![VERSION];
+        let mut out = vec![if self.legs_unread.is_empty() {
+            VERSION
+        } else {
+            WITH_LEGS_UNREAD
+        }];
         out.extend_from_slice(&(self.contexts.len() as u32).to_le_bytes());
         for (symbol, context) in &self.contexts {
             text(&mut out, symbol);
@@ -105,13 +113,20 @@ impl VenueState {
             text(&mut out, id);
         }
         out.push(u8::from(self.unreconciled_fills));
+        if !self.legs_unread.is_empty() {
+            out.extend_from_slice(&(self.legs_unread.len() as u32).to_le_bytes());
+            for id in &self.legs_unread {
+                text(&mut out, id);
+            }
+        }
         out
     }
 
     /// `None` for another version or malformed bytes: the caller keeps its state.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader { bytes, at: 0 };
-        if r.u8()? != VERSION {
+        let version = r.u8()?;
+        if version != VERSION && version != WITH_LEGS_UNREAD {
             return None;
         }
         let mut state = Self::default();
@@ -137,6 +152,11 @@ impl VenueState {
             state.lost.insert(r.text()?);
         }
         state.unreconciled_fills = r.u8()? != 0;
+        if version == WITH_LEGS_UNREAD {
+            for _ in 0..r.u32()? {
+                state.legs_unread.insert(r.text()?);
+            }
+        }
         (r.at == bytes.len()).then_some(state)
     }
 }
@@ -166,11 +186,19 @@ mod tests {
         let bytes = state.encode();
         assert_eq!(VenueState::decode(&bytes), Some(state));
         let mut other = bytes.clone();
-        other[0] = 2;
+        other[0] = 3;
         assert_eq!(VenueState::decode(&other), None);
         assert_eq!(VenueState::decode(&bytes[..bytes.len() - 1]), None);
         let mut longer = bytes.clone();
         longer.push(0);
         assert_eq!(VenueState::decode(&longer), None);
+
+        // The unread orders add a second version, sent only while there is one.
+        let mut unread = VenueState::decode(&bytes).unwrap();
+        unread.legs_unread.insert("o-2".into());
+        let bytes = unread.encode();
+        assert_eq!(bytes[0], 2);
+        assert_eq!(VenueState::decode(&bytes), Some(unread));
+        assert_eq!(VenueState::decode(&bytes[..bytes.len() - 1]), None);
     }
 }

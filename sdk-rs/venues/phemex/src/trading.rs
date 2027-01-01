@@ -770,6 +770,7 @@ fn native_kind(kind: OrderType, limited: bool) -> &'static str {
         (_, true) => "StopLimit",
     }
 }
+const LEGS_UNREAD: &str = "Phemex hasn’t confirmed this order’s stop loss and take profit yet, so it wasn’t changed. Try again in a moment.";
 fn plain(o: &PlaceOrderOpts) -> bool {
     matches!(o.kind, OrderType::Limit | OrderType::Market)
         && o.stop_loss.is_none()
@@ -1426,6 +1427,17 @@ impl PhemexPerpetuals {
         {
             return self.native_replace(cx, parent, position_side, price);
         }
+        // Cancelled and placed again: a stop not known yet would be left out.
+        // Where no row has named it, our own placement says which ones there are.
+        let placed = self.trading.brackets.get(&base);
+        if self.account.legs_unread(&base)
+            && !placed.is_some_and(|placed| {
+                placed.tp.is_some() == original_tp.is_some()
+                    && placed.sl.is_some() == original_sl.is_some()
+            })
+        {
+            return Err(LEGS_UNREAD.into());
+        }
         let opts = PlaceOrderOpts {
             symbol: parent.symbol.clone(),
             kind: parent.kind,
@@ -1990,6 +2002,7 @@ impl PhemexPerpetuals {
             Command::CancelSymbolOrders { symbol, .. } => Some(symbol.clone()),
             _ => None,
         };
+        let mut legs_read = None;
         let (id, planned) = match command {
             Command::FetchStpMode { command }
             | Command::SetStpMode { command, .. }
@@ -2080,7 +2093,14 @@ impl PhemexPerpetuals {
                 id,
                 price,
                 amount,
-            } => (command, self.amend_plan(cx, id, price, amount)),
+            } => {
+                let symbol = cx.store.order(&id).map(|order| order.symbol.clone());
+                let plan = self.amend_plan(cx, id, price, amount);
+                let unread = plan.as_ref().is_err_and(|error| error == LEGS_UNREAD);
+                // Frame-fed, the source reads for itself.
+                legs_read = symbol.filter(|_| unread && !cx.frame_fed());
+                (command, plan)
+            }
             Command::SetLeverage {
                 command,
                 symbol,
@@ -2214,11 +2234,17 @@ impl PhemexPerpetuals {
             return None;
         }
         match planned {
-            Err(error) => reject(
-                cx,
-                &preflight,
-                not_sent(error).kind(ErrorKind::InvalidInput),
-            ),
+            Err(error) => {
+                reject(
+                    cx,
+                    &preflight,
+                    not_sent(error).kind(ErrorKind::InvalidInput),
+                );
+                // So the next try knows; asked for before, it would hold this command back.
+                if let Some(symbol) = legs_read {
+                    self.owe_order_reads(cx, &[symbol]);
+                }
+            }
             Ok(steps) => {
                 if steps.is_empty() {
                     if let Some(symbol) = cancel_all {
