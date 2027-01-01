@@ -459,10 +459,16 @@ pub fn resizes_resting_stops(exchange_name: &str) -> bool {
     matches!(exchange_name, "bitget" | "bitgetusdc" | "bitgetinverse")
 }
 
-/// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order with one
-/// size (`<order>__stop_loss` beside `<order>__take_profit`), as an entry on Bitget can bring them. The
-/// take profit is the trader's, and a new size for the stop is its too, while a cancel of the stop
-/// removes both (TEAL-1535, proven 2027-01-01).
+/// TS: pairsShareOneSize. Where a stop and a take profit placed together are one order with one size:
+/// Bitget (TEAL-1535) and BloFin (TEAL-1571), each proven 2027-01-01.
+pub fn pairs_share_one_size(exchange_name: &str) -> bool {
+    resizes_resting_stops(exchange_name) || exchange_name == "blofin"
+}
+
+/// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order
+/// (`<order>__stop_loss` beside `<order>__take_profit`), as an entry can bring them where
+/// `pairs_share_one_size`. The take profit is the trader's, and a new size for the stop is its too
+/// (TEAL-1535).
 pub fn shares_size_with_target(stop: &Order, orders: &[Rc<Order>]) -> bool {
     let Some(native) = stop.id.strip_suffix("__stop_loss") else {
         return false;

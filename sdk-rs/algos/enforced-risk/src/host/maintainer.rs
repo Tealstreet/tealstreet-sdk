@@ -20,9 +20,9 @@ use super::saved_max_loss::SavedMaxLoss;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, gathers_own_stops,
     holds_one_whole_stop, is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on,
-    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, resizes_resting_stops,
-    shares_size_with_target, splits_sized_stops, stop_guards_side, stop_row_id, stop_trigger_of,
-    whole_stop_replaces_take_profit,
+    may_be_placed_again, pairs_by_replacement, pairs_share_one_size, replaces_sized_stop,
+    resizes_resting_stops, shares_size_with_target, splits_sized_stops, stop_guards_side,
+    stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
 };
 use super::telemetry::{
     AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
@@ -3767,9 +3767,16 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
 const GROWTH_TRIES: u32 = 2;
 
 /// TS: sharesSize. A new size for this stop would be the trader's take profit's too, so it keeps the one it
-/// has (TEAL-1535).
+/// has and is never cancelled (TEAL-1535, TEAL-1571).
 fn shares_size(view: &StoreView<'_>, stop: &Order) -> bool {
-    resizes_resting_stops(view.exchange_name) && shares_size_with_target(stop, view.orders)
+    pairs_share_one_size(view.exchange_name) && shares_size_with_target(stop, view.orders)
+}
+
+/// TS: countsParts. Whether the side's own sized stops cover it together: the kept one follows no position,
+/// or one of them shares its size with a take profit, so the missing part gets a stop of its own.
+fn counts_parts(view: &StoreView<'_>, plan: &SidePlan) -> bool {
+    let shared = |o: &Rc<Order>| !is_full_stop(o) && shares_size(view, o);
+    rests_sized(plan, view.exchange_name) || plan.stops.iter().any(shared)
 }
 
 /// TS: restsSized. The side's stop has a size of its own where a whole one was expected, so it follows
@@ -7525,7 +7532,7 @@ impl SidePass {
     ) -> Option<PartGroup> {
         let venue = ctx.view.exchange_name;
         let one_stop =
-            splits_sized_stops(venue) || cannot_amend_stops(venue) || rests_sized(plan, venue);
+            splits_sized_stops(venue) || cannot_amend_stops(venue) || counts_parts(&ctx.view, plan);
         if !(sized > 0.0 && !is_full_stop(kept) && one_stop) {
             return None;
         }
@@ -7675,7 +7682,7 @@ impl SidePass {
             own.iter()
                 .any(|o| self.is_left_behind(&view, plan, o, price))
         };
-        let says_part = no_amend || (rests_sized(plan, view.exchange_name) && !left_behind());
+        let says_part = no_amend || (counts_parts(&view, plan) && !left_behind());
         self.uncovered = says_part.then_some((sized - group.covered, sized));
         Ok(Some(self.place_side_stop(ctx, price, amount, true)))
     }
