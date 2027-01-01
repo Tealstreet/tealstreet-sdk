@@ -672,6 +672,32 @@ fn a_change_of_one_half_keeps_the_other_as_the_account_has_it() {
     }
 }
 
+/// A mode nobody has read yet is never filled in: the change waits for the account's own, or ends.
+#[test]
+fn a_change_on_a_coin_whose_mode_is_unknown_waits_for_the_account() {
+    for page in [false, true] {
+        for answered in [true, false] {
+            let mut run = if page { Run::page() } else { Run::own() };
+            (run.e.store_mut()).update_setting("BTC-PERP", |s| s.margin_type = None);
+            run.account = None;
+            run.leverage(1, 5.);
+            run.until(2_100.);
+            assert!(run.sent().is_empty() && run.result(1).is_none());
+            let read = run.setting_read();
+            if answered {
+                run.answer_read(&read, 200, ISOLATED);
+                run.until(3_000.);
+                assert_eq!(run.sent(), ["leverage 5 isolated"]);
+            } else {
+                run.answer_read(&read, 500, "down");
+                run.until(3_000.);
+                assert_eq!(run.outcome(1), Some(Outcome::NotSent));
+                assert!(run.sent().is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn a_change_is_not_sent_when_the_account_cannot_be_read() {
     for (status, body) in [

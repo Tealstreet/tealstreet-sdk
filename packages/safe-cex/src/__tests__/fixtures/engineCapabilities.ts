@@ -91,7 +91,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       ? 'onReadAndMetadata'
       : is('asterdex', 'blofin', 'bitrue', 'grvt', 'paradex', 'txflow', 'coinbase', 'coinbasespot', 'polymarket', ...OKX, ...ORDERLY)
         ? 'onRead'
-        : is('mexc', 'woo', 'kraken', 'hyperliquid')
+        : is('mexc', 'woo', 'kraken', 'hyperliquid', 'bitunix')
           ? 'onMetadata'
           : 'settings',
     maxLeverage: is('bitrue') ? 'query' : is('polymarket') ? 'rails' : 'market',
