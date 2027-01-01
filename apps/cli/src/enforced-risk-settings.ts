@@ -101,8 +101,11 @@ let required: { revision: number; afterSeq: number } | null = null;
 let resyncAfterSeq: number | null = null;
 /** When the server last answered, or a live link last stood in for its answer (`confirmEnforcedRiskSettings`). */
 let confirmedAt = -Infinity;
-/** The installed read when the server did not answer a stop's last check: nothing is written until a newer one. */
+/** The installed read when the server did not answer a stop's last check: Auto SL's own stops wait for a newer one.
+ * Nothing else does, or a failed check would refuse the trader's openings. */
 let unansweredAfterSeq: number | null = null;
+/** The check now waiting for its answer. */
+let confirming: Promise<void> | null = null;
 /** Why the last read failed; null once one lands. */
 let lastFailure: string | null = null;
 const changeListeners = new Set<() => void>();
@@ -324,26 +327,40 @@ export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
     now - stored.readAt > (linkUp ? ENFORCED_RISK_CURRENT_MS : ENFORCED_RISK_LINK_DOWN_CURRENT_MS)
   )
     return false;
-  return required === null && resyncAfterSeq === null && unansweredAfterSeq === null;
+  return required === null && resyncAfterSeq === null;
 };
 
 /** The last check before a stop is placed or moved (TEAL-1054): a push can be lost, and a stop then follows the off. */
 export const enforcedRiskSettingsConfirmed = (now = Date.now()): boolean =>
-  enforcedRiskSettingsCurrent(now) && now >= confirmedAt && now - confirmedAt <= ENFORCED_RISK_CONFIRMED_MS;
+  enforcedRiskSettingsCurrent(now) &&
+  unansweredAfterSeq === null &&
+  now >= confirmedAt &&
+  now - confirmedAt <= ENFORCED_RISK_CONFIRMED_MS;
 
 /**
  * Asks the server, `ENFORCED_RISK_CONFIRM_TIMEOUT_MS` at most. With no answer, a live link vouches for a read still
- * current, so an outage never leaves a position without its stop at once; otherwise nothing is written until a read
- * lands.
+ * current, so an outage never leaves a position without its stop at once; otherwise no stop is placed or moved until a
+ * read lands, and asking again meanwhile waits for nothing.
  */
-export const confirmEnforcedRiskSettings = async (): Promise<void> => {
-  if (enforcedRiskSettingsConfirmed()) return;
+export const confirmEnforcedRiskSettings = (): Promise<void> => {
+  if (enforcedRiskSettingsConfirmed()) return Promise.resolve();
+  if (unansweredAfterSeq !== null) {
+    void refreshEnforcedRiskSettings();
+    return Promise.resolve();
+  }
+  // one wait for everyone who asks meanwhile: an opening starts it, and the stop it needs moved joins it
+  confirming ??= askOnce().finally(() => (confirming = null));
+  return confirming;
+};
+
+const askOnce = async (): Promise<void> => {
   const epoch = getStorageEpoch();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     refreshEnforcedRiskSettings(),
     new Promise<void>((resolve) => {
       deadline = setTimeout(resolve, ENFORCED_RISK_CONFIRM_TIMEOUT_MS);
+      deadline.unref?.();
     }),
   ]);
   clearTimeout(deadline);

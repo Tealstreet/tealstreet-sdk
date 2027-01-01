@@ -178,14 +178,19 @@ describe('enforced risk setting', () => {
       fetchMock.mockImplementation(() => new Promise(() => undefined));
       expect(await check()).toBeLessThanOrEqual(1_000);
       expect(enforcedRiskSettingsConfirmed()).toBe(allowed);
-      expect(enforcedRiskSettingsCurrent()).toBe(allowed);
+      // what openings and spike rules go by is as it was: their own age limit, never this check
+      expect(enforcedRiskSettingsCurrent()).toBe(age <= 60_000);
     });
 
     it('a read that lands after that lifts the hold', async () => {
       await readThen(5_000);
       fetchMock.mockRejectedValueOnce(new Error('offline'));
       await check();
-      expect(enforcedRiskSettingsCurrent()).toBe(false);
+      expect(enforcedRiskSettingsConfirmed()).toBe(false);
+      // asking again while held waits for nothing
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      expect(await check()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10);
       fetchMock.mockResolvedValueOnce(Response.json(body));
       await refreshEnforcedRiskSettings();
       expect(enforcedRiskSettingsConfirmed()).toBe(true);

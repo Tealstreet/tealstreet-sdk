@@ -349,7 +349,9 @@ and `settings.*` (a second socket beside the webhook relay's, which cli-core own
   answers the crate `accountChanged` and the round ends.
 - **A stop is placed or moved only on a setting read within the last 2 s (TEAL-1054)**, as on web: the drive loop asks
   first, 1 s at most (`confirmEnforcedRiskSettings`), and looks at Auto SL's switch again. With no answer a live link
-  vouches for a read under 60 s old; with the link down nothing is written until a read lands.
+  vouches for a read under 60 s old; with the link down no stop goes until a read lands, and the trader is told once. That
+  holds the background rounds alone: openings and spike rules go by `settingsCurrent` as before. An opening starts the read
+  as it begins and waits for it only where a stop has to move first; that move goes even if it is not answered.
 - **Simulation sends nothing** (`simulation on`, persisted in `simulation.json`; `repl.ts` passes
   `preprocessStore.getSimulation`): the driver's sync stands down and releases every lease, and the drive loop checks
   it again immediately before every place, amend and cancel, so turning it on stops a round already running. A
