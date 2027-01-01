@@ -40,7 +40,9 @@ mod tests {
         let never_ended = Up {
             since: f64::NEG_INFINITY,
         };
-        let came_back = Up { since: now - 1_000.0 };
+        let came_back = Up {
+            since: now - 1_000.0,
+        };
         for (state, moving, standing) in [
             (never_ended, true, true),
             (Down, true, false),

@@ -60,8 +60,8 @@ impl PriceSockets {
 
     pub fn state(&self, now: u64) -> PriceState {
         let let_go = now.saturating_sub(self.last_try) >= LET_GO_MS;
-        let silent = (self.sockets.values().flatten())
-            .any(|heard| now.saturating_sub(*heard) >= SILENT_MS);
+        let silent =
+            (self.sockets.values().flatten()).any(|heard| now.saturating_sub(*heard) >= SILENT_MS);
         let unheard = !self.any_heard && !self.sockets.is_empty();
         if silent || unheard || self.lost > 0 && !let_go {
             return PriceState::Down;

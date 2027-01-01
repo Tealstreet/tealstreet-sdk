@@ -5030,14 +5030,22 @@ mod tests {
         store.set_tickers(vec![priced("BTC", 99., 100.)]);
         store.set_clock(20_000.);
         store.set_tickers(store.tickers().to_vec());
-        assert_eq!(store.quoted_at("BTC"), Some(1_000.), "carried over, not new");
+        assert_eq!(
+            store.quoted_at("BTC"),
+            Some(1_000.),
+            "carried over, not new"
+        );
         store.update_ticker("BTC", |ticker| ticker.mark = 102.);
         store.observe_ticker_fields("BTC", 1 << 3);
         assert_eq!(store.quoted_at("BTC"), Some(1_000.), "a mark is no quote");
         let mark = store.read_mark();
         store.observe_ticker_fields("BTC", 1 << 2);
         assert_eq!(store.quoted_at("BTC"), Some(20_000.));
-        assert_eq!(store.tickers_since(Some(mark)).1.len(), 1, "told though unchanged");
+        assert_eq!(
+            store.tickers_since(Some(mark)).1.len(),
+            1,
+            "told though unchanged"
+        );
         store.show_ticker(priced("BTC", 98., 100.));
         assert_eq!(store.quoted_at("BTC"), Some(f64::NEG_INFINITY));
         assert_eq!(store.quoted_at("ETH"), None);
