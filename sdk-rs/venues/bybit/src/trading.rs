@@ -8,6 +8,7 @@ pub(crate) mod codes;
 #[cfg(test)]
 mod lot_tests;
 pub(crate) mod ordinary;
+mod pair;
 mod partial;
 
 use crate::sign::Body;
@@ -54,6 +55,10 @@ enum Call {
         fallback: Vec<(String, Vec<OrderIdentityReceipt>)>,
     },
     TradingStop,
+    /// Adds the half of a pair that stays, before the other one is cancelled (`pair.rs`).
+    KeepPaired {
+        order: Box<Order>,
+    },
     PartialStop {
         /// The stop its cancel removed, named if this write then fails.
         stop: (
@@ -312,6 +317,8 @@ pub struct TradingState {
     /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
     price_reads: Vec<ordinary::price::PriceRead>,
     gone_before_cancel: std::collections::HashSet<String>,
+    /// Halves of a pair added again, whose old orders Bybit now ends (`pair.rs`).
+    kept_pairs: std::collections::HashSet<String>,
 }
 
 fn side_text(side: OrderSide) -> &'static str {
@@ -552,7 +559,7 @@ impl BybitLinear {
                         .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
                 .collect::<Result<Vec<Order>, String>>()
-                .map(|orders| self.plan_cancel(&orders))
+                .map(|orders| self.plan_cancel_keeping_pairs(cx, &orders))
                 .map_err(not_sent),
             // An algo's own lost order is still cancelled by its id and symbol. Any other
             // caller's rowless id needs its row or kept copy: 110001 on the wrong symbol
@@ -567,7 +574,7 @@ impl BybitLinear {
                     None => Err(unreconciled_cancel(cx.store, &named.id)),
                 })
                 .collect::<Result<Vec<Order>, String>>()
-                .map(|orders| self.plan_cancel(&orders))
+                .map(|orders| self.plan_cancel_keeping_pairs(cx, &orders))
                 .map_err(not_sent),
             Command::AmendOrder {
                 id, price, amount, ..
@@ -1344,7 +1351,10 @@ impl BybitLinear {
             && !is_virtual(&order.id)
             && self.category_for(&order.symbol) != Category::Spot
             && self.category_for(&order.symbol) != Category::Option
-            && self.account.position_bound.contains(&order.id)
+            && self
+                .account_of(&order.symbol)
+                .position_bound
+                .contains(&order.id)
             && order.amount != 0.0
     }
 
@@ -1519,6 +1529,7 @@ impl BybitLinear {
                 order.amount,
                 limit,
             );
+            let paired = !self.paired_with(cx, order).is_empty();
             let mut job = self.plan_cancel(std::slice::from_ref(order));
             for planned in job.steps.iter_mut().flat_map(|step| &mut step.requests) {
                 planned.call = Call::CancelPartialStop {
@@ -1574,6 +1585,9 @@ impl BybitLinear {
                     .str("orderId", &order.id)
                     .str("triggerPrice", &number(native_price))
                     .finish();
+                if paired {
+                    return Ok(single("/v5/order/amend", native, Call::Amend));
+                }
                 job.steps.push_front(Step {
                     delay_ms: 0.0,
                     requests: vec![Planned {
@@ -1585,6 +1599,11 @@ impl BybitLinear {
                         },
                     }],
                 });
+            }
+            if paired {
+                return Err(safe_cex_engine::protective_amend::refused(Some(
+                    self.paired_edit_refusal(order),
+                )));
             }
             return Ok(job);
         }
@@ -1776,11 +1795,23 @@ impl BybitLinear {
         if !self.paths.batch_orders || is_virtual(&order.id) {
             return CancelGroup::ALONE;
         }
+        if let Some(pair) = self.pair_group(order) {
+            return pair;
+        }
         CancelGroup {
             key: self.category_for(&order.symbol) as u8 + 1,
             max: CANCEL_BATCH_LIMIT,
             one_symbol: false,
         }
+    }
+
+    /// A cancel of `orders` that ends no other order with them (`pair.rs`).
+    fn plan_cancel_keeping_pairs(&self, cx: &Cx<'_, Pending>, orders: &[Order]) -> Job {
+        let mut job = self.plan_cancel(orders);
+        for step in self.keep_paired(cx, orders).into_iter().rev() {
+            job.steps.push_front(step);
+        }
+        job
     }
 
     fn plan_cancel(&self, orders: &[Order]) -> Job {

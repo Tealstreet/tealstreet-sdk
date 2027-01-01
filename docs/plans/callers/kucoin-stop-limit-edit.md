@@ -8,11 +8,11 @@ limit type, native lots, time in force, trigger source and explicit close flag.
 A definitive replacement refusal puts back the original type, execution price,
 trigger and original native lots once. An edit of a native `closeOrder: true` remains a
 full-position close even when the venue row reports a nonzero size; its request
-omits size. New placements keep the house sizing contract: an explicit nonzero
-amount stays sized even with `close: true`. New SL/TP orders remain stop-market,
+omits size. A new stop keeps an explicit nonzero amount, even with `close: true`,
+unless it covers the whole position, which is sent as `closeOrder` (TEAL-1543). New SL/TP orders remain stop-market,
 including the app convention `triggerPrice == price`; only proven native
-execution-price metadata on an edit or put-back selects stop-limit. A full-position size edit is refused before cancellation. Invalid
-or sub-tick limit prices also refuse before cancellation.
+execution-price metadata on an edit or put-back selects stop-limit. A size edit of a
+full-position stop-limit is refused before cancellation. Invalid or sub-tick limit prices also refuse before cancellation.
 
 KuCoin documents limit and market as independent from the stop direction and
 trigger, and requires price for limit orders. Its closeOrder flag grants the

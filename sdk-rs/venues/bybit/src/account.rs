@@ -217,6 +217,8 @@ pub struct Mapped {
     /// A position TP/SL (`tpslMode` Full or Partial), rather than an
     /// opening trigger. Full stops have zero amount in the store.
     pub position_bound: bool,
+    /// When Bybit created it. The stop and the take profit one fill creates share it.
+    pub created: Option<u64>,
     /// A futures trailing take-profit (`TrailingProfit`): shown as a take
     /// profit at its trigger, but Bybit offers no way to edit it in place.
     pub trailing_profit: bool,
@@ -489,6 +491,8 @@ pub struct AccountState {
     /// Bybit permits different position modes on different symbols.
     pub position_modes: HashMap<String, bool>,
     pub position_bound: HashSet<String>,
+    /// Creation times of position TP/SL rows, by ID (`trading/pair.rs`).
+    pub created: HashMap<String, u64>,
     /// Ids of futures trailing take-profits, which amends refuse.
     pub trailing_profit: HashSet<String>,
     /// Frame-fed: the mode this engine switched to, held over the data source
@@ -1159,6 +1163,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     Some(Mapped {
         orders,
         position_bound,
+        created: present(&o.created_time).and_then(|time| time.parse().ok()),
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
         price_typed,
@@ -3173,8 +3178,12 @@ impl BybitLinear {
         let id = &mapped.orders[0].id;
         if mapped.position_bound {
             self.account.position_bound.insert(id.clone());
+            if let Some(created) = mapped.created {
+                self.account.created.insert(id.clone(), created);
+            }
         } else if !self.account.position_bound.is_empty() {
             self.account.position_bound.remove(id);
+            self.account.created.remove(id);
         }
         if mapped.trailing_profit {
             self.account.trailing_profit.insert(id.clone());
@@ -4085,6 +4094,7 @@ impl BybitLinear {
             .map(|o| (o.id.clone(), o.symbol.clone()))
             .collect();
         let mut bound_new: Vec<(String, String)> = Vec::new();
+        let mut created_new: Vec<(String, u64)> = Vec::new();
         let mut trailing_new: Vec<(String, String)> = Vec::new();
         let mut priced: Vec<(String, String)> = Vec::new();
         let mut orders = Vec::new();
@@ -4112,6 +4122,9 @@ impl BybitLinear {
             }
             let identity = || (mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone());
             if mapped.position_bound {
+                if let Some(created) = mapped.created {
+                    created_new.push((mapped.orders[0].id.clone(), created));
+                }
                 bound_new.push(identity());
             }
             if mapped.trailing_profit {
@@ -4211,6 +4224,9 @@ impl BybitLinear {
                 );
             };
             replace(&mut self.account.position_bound, bound_new);
+            self.account.created.extend(created_new);
+            let bound = &self.account.position_bound;
+            self.account.created.retain(|id, _| bound.contains(id));
             replace(&mut self.account.trailing_profit, trailing_new);
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {

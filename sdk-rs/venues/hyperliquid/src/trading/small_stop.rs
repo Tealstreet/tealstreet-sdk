@@ -13,6 +13,7 @@ use super::*;
 use safe_cex_engine::Store;
 use safe_cex_engine::order_minimum::HYPERLIQUID_PARTIAL_STOP;
 use safe_cex_engine::order_worth::round_up;
+use safe_cex_engine::whole_stop::{self, closable, closes_whole, is_known};
 
 /// The client ID namespace of Auto SL's own stops: `AUTO_STOP_CLOID_PREFIX` in enforced-risk.
 const AUTO_STOP_PREFIX: &str = "0x74736173";
@@ -171,52 +172,13 @@ pub(super) fn no_size(store: &Store, order: &PlaceOrderOpts) -> Option<String> {
         })
 }
 
-/// Takes the size away from the stops of `orders` that close the whole position, which is how
-/// Hyperliquid is told. Decided once, when the command arrives. Auto SL's own partial stop under the
-/// minimum becomes a whole one too: it is never refused, and this one has no minimum.
+/// Auto SL's own partial stop under the minimum closes the whole position too: it is never refused,
+/// and that one has no minimum.
 pub(super) fn mark_whole(store: &Store, orders: &mut [PlaceOrderOpts]) {
-    for index in 0..orders.len() {
-        let order = &orders[index];
-        let Some(market) = store.market(&order.symbol) else {
-            continue;
-        };
-        if market.is_spot == Some(true)
-            || !matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            || order.reduce_only != Some(true)
-            || order.amount <= 0.
-        {
-            continue;
-        }
-        let step = market.precision.amount;
-        // With no position seen, only a trusted list says that the entry is all of it.
-        if !holds_closable(store, order, step) && !is_known(store) {
-            continue;
-        }
-        let whole = closable(store, orders, &order.symbol, order.side, step);
-        let is_small_own = is_auto_stop(order)
-            && order.attached_stop_scope != Some(AttachedStopScope::Order)
-            && whole > 0.
-            && shortfall(store, order, order.kind, order.side, order.price).is_some();
-        if is_small_own || closes_whole(order, num::adjust(order.amount, step), whole) {
-            orders[index].amount = 0.;
-        }
-    }
-}
-
-/// The one test of "whole", for the check and for the wire. A stop scoped to its order keeps its
-/// size, so it is never whole; an entry's own legs keep theirs whatever its scope.
-fn closes_whole(order: &PlaceOrderOpts, size: f64, closable: f64) -> bool {
-    let is_scoped = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-        && order.attached_stop_scope == Some(AttachedStopScope::Order);
-    !is_scoped && closable > 0. && size >= closable * (1. - 1e-9)
-}
-
-pub(super) fn is_known(store: &Store) -> bool {
-    store.positions_complete() && !store.loaded().positions_stale
-}
-
-fn holds_closable(store: &Store, order: &PlaceOrderOpts, step: f64) -> bool {
-    closable(store, &[], &order.symbol, order.side, step) > 0.
+    whole_stop::mark_whole(store, orders, &|order| {
+        is_auto_stop(order)
+            && shortfall(store, order, order.kind, order.side, order.price).is_some()
+    });
 }
 
 fn is_auto_stop(order: &PlaceOrderOpts) -> bool {
@@ -322,38 +284,6 @@ pub(super) fn small_stop(store: &Store, orders: &[PlaceOrderOpts]) -> Option<Sma
             _ => None,
         }
     })
-}
-
-/// What an order on `side` could close once the market orders of `orders` have filled, whether or
-/// not their fills were seen. A limit may rest, so it does not count.
-fn closable(
-    store: &Store,
-    orders: &[PlaceOrderOpts],
-    symbol: &str,
-    side: OrderSide,
-    step: f64,
-) -> f64 {
-    let open: f64 = store
-        .positions()
-        .iter()
-        .filter(|position| position.symbol == symbol)
-        .map(|position| {
-            if (position.side == PositionSide::Long) == (side == OrderSide::Sell) {
-                position.contracts
-            } else {
-                -position.contracts
-            }
-        })
-        .sum();
-    let sent: f64 = orders
-        .iter()
-        .filter(|order| order.symbol == symbol && order.kind == OrderType::Market)
-        .map(|order| {
-            let size = num::adjust(order.amount, step);
-            if order.side == side { -size } else { size }
-        })
-        .sum();
-    open + sent
 }
 
 /// How much the limits of `orders` would add to what an order on `side` closes.

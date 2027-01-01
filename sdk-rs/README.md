@@ -665,7 +665,6 @@ buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
 
-
 ## Orders decided after the placement answer (TEAL-1172)
 
 Some venues answer a placement before they accept or refuse the order. Such a venue
@@ -712,14 +711,14 @@ It applies only to venues in that file's list: Paradex, ApeX, KuCoin, MEXC, BloF
 Lighter. Add one only when its stream is known to decide every order: elsewhere a good
 placement would read as unknown.
 
-| Venue   | Undecided     | Refused                                                                                 |
-| ------- | ------------- | --------------------------------------------------------------------------------------- |
-| Paradex | `NEW`         | `CLOSED` with a reason                                                                  |
-| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                |
-| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                 |
-| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open              |
+| Venue   | Undecided     | Refused                                                                                   |
+| ------- | ------------- | ----------------------------------------------------------------------------------------- |
+| Paradex | `NEW`         | `CLOSED` with a reason                                                                    |
+| ApeX    | `PENDING`     | `CANCELED` with a reason                                                                  |
+| KuCoin  | no event      | the order's first event is an unfilled `canceled`, which gives no reason                  |
+| MEXC    | state 1       | `errorCode` on an unfilled cancel, a few ms after the order showed as open                |
 | BloFin  | no row        | an unfilled `canceled` within 5 s of `live`: reduce-only, or a source other than the user |
-| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue |
+| Lighter | `in-progress` | a `canceled-*` refusal status on a grouped leg; other placements are proven by the venue  |
 
 Paradex, ApeX, BloFin, KuCoin and MEXC were checked live. Lighter follows its documented
 rows and earlier captures.
@@ -762,6 +761,19 @@ hosts waiting on a placement take its presence for a fill. Apps build their own 
 - The hosted server still sends the message as an `error` op for apps that predate the fields, with
   `{ "exchangeCancel": true }` beside it, so an app that reads the event drops the repeat. Neither
   side has to ship first.
+
+### A stop the exchange refused as it triggered (TEAL-1318)
+
+The position stays open without its stop, so this is not one more cancel. A venue that can tell
+calls `Cx::trigger_refused` (`engine/src/refused_trigger.rs`) where it would report the cancel. Open
+pages get the same notice, with `fired`, `refusal` (`belowMinimum`, `insufficientMargin` or `other`),
+`reduceOnly` and, if published, `minimumValue` added; a server reads them with `RefusedTrigger::read`.
+
+- Pass `closes: false` for a trigger that opens a position. In hedge mode the position side decides.
+- Never leave one out because the venue says there was nothing to close: OKX answers `51169` beside an
+  open position too. The server checks the position.
+- Only a status that proves the order had triggered counts. A plain cancel or reject does not.
+- Hyperliquid keeps its own `child_leg.failed` notice and adds the same mark (`refused_trigger::mark`).
 
 No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
 25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,

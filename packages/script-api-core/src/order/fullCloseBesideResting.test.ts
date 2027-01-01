@@ -52,11 +52,16 @@ const limitAhead = resting(OrderType.Limit, LIMIT, 49000);
 
 type Account = { mode?: PositionMode; bitget?: 'classic' | 'uta' };
 
-/** A full market close of a long: what goes to the exchange, and what the trader is told was cut. */
-const close = (exchangeName: string, held: Order[], { mode = PositionMode.Hedged, bitget }: Account = {}) => {
+/** A market close of a long, full unless sized: what goes to the exchange, and what the trader is told was cut. */
+const close = (
+  exchangeName: string,
+  held: Order[],
+  { mode = PositionMode.Hedged, bitget }: Account = {},
+  amount = SIZE,
+) => {
   const cuts: ReduceOrderLock[] = [];
-  const { amount } = clampReduceOnlyOrder(
-    { symbol: 'BTCUSDT', type: OrderType.Market, side: OrderSide.Sell, amount: SIZE, reduceOnly: true },
+  const sent = clampReduceOnlyOrder(
+    { symbol: 'BTCUSDT', type: OrderType.Market, side: OrderSide.Sell, amount, reduceOnly: true },
     {
       market,
       exchangeName: exchangeName as ExchangeName,
@@ -66,8 +71,8 @@ const close = (exchangeName: string, held: Order[], { mode = PositionMode.Hedged
       bitgetAccountMode: bitget,
       onCut: (cut) => cuts.push(cut),
     },
-  );
-  return { sent: amount, cuts };
+  ).amount;
+  return { sent, cuts };
 };
 
 // One row per exchange family. Nothing here says the exchange fills the whole close beside resting
@@ -134,17 +139,15 @@ describe('Bitget and Bitunix', () => {
   });
 });
 
-// An order priced through the market fills first. Unified Bitget was measured to fill the whole close beside any
-// resting order, in both modes. Bitunix was in hedge mode only: its one-way close keeps the cut, and says so.
+// An order priced through the market fills first. These venues close the whole position beside resting orders, so
+// nothing is held back for it.
 it.each([
-  ['bitget', { mode: PositionMode.Hedged, bitget: 'uta' }, true],
-  ['bitget', { mode: PositionMode.OneWay, bitget: 'uta' }, true],
-  ['bitunix', { mode: PositionMode.Hedged }, true],
-  ['bitunix', { mode: PositionMode.OneWay }, false],
-] as const)('beside a limit that fills first, %s %o goes whole: %s', (name, account, whole) => {
-  const { sent, cuts } = close(name, [stop, takeProfitLimit, limitAhead], account);
-  expect(sent).toBeCloseTo(whole ? SIZE : SIZE - LIMIT, 9);
-  expect(cuts).toEqual(whole ? [] : [expect.objectContaining({ locked: LIMIT, orders: 1 })]);
+  ['bitget', { mode: PositionMode.Hedged, bitget: 'uta' }],
+  ['bitget', { mode: PositionMode.OneWay, bitget: 'uta' }],
+  ['bitunix', { mode: PositionMode.Hedged }],
+  ['bitunix', { mode: PositionMode.OneWay }],
+] as const)('goes whole beside a limit that fills first on %s %o', (name, account) => {
+  expect(close(name, [stop, takeProfitLimit, limitAhead], account)).toEqual({ sent: SIZE, cuts: [] });
 });
 
 // The only cut outside Bitget: an order priced through the market, which fills first.
@@ -156,3 +159,41 @@ it.each(['weex', 'bitrue', 'woo', 'hyperliquid', 'grvt', 'coinbase', 'bitgetinve
     expect(cuts).toEqual([expect.objectContaining({ locked: LIMIT, orders: 1 })]);
   },
 );
+
+// TEAL-1534: resting orders used to come off the size asked for, so a close of 0.5 beside a resting 0.3 went out as 0.2,
+// though 0.7 of the position was free.
+describe.each(['weex', 'bitrue', 'woo', 'hyperliquid', 'grvt', 'coinbase', 'bitgetinverse', 'bitunix', 'mexc'])(
+  'a partial close on %s with 0.3 of 1 taken by an order that fills first',
+  (name) => {
+    const free = SIZE - LIMIT;
+    it.each([
+      ['enough is free', 0.5],
+      ['just enough is free', free],
+    ])('keeps its size when %s', (_case, amount) => {
+      const { sent, cuts } = close(name, [limitAhead], {}, amount);
+      expect(sent).toBeCloseTo(amount, 9);
+      expect(cuts).toEqual([]);
+    });
+
+    it('sends the free part when it does not fit, and says so', () => {
+      if (name === 'mexc') {
+        expect(() => close(name, [limitAhead], {}, 0.8)).toThrow('cancel conflicting orders');
+        return;
+      }
+      const { sent, cuts } = close(name, [limitAhead], {}, 0.8);
+      expect(sent).toBeCloseTo(free, 9);
+      expect(cuts).toEqual([expect.objectContaining({ requested: 0.8, locked: LIMIT, orders: 1 })]);
+    });
+
+    it('goes out as asked when nothing is free, for the exchange to decide', () => {
+      const all = resting(OrderType.Limit, SIZE, 49000);
+      expect(close(name, [all], {}, 0.2)).toEqual({ sent: 0.2, cuts: [] });
+    });
+  },
+);
+
+it('keeps a partial close that fits beside what Bitget Classic holds', () => {
+  const classic = { bitget: 'classic' } as const;
+  expect(close('bitget', [stop], classic, 0.5)).toEqual({ sent: 0.5, cuts: [] });
+  expect(close('bitget', [stop], classic, 0.8).sent).toBeCloseTo(SIZE - STOP, 9);
+});
