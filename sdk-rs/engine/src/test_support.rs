@@ -1272,3 +1272,122 @@ pub fn balances_are_read_again_after_a_reconnect<V: Venue>(
     }
     panic!("the venue never read its balances again");
 }
+
+/// How a cancel of several orders went.
+pub struct SeveralCancelled {
+    pub asked: Vec<HttpRequest>,
+    pub ended: Option<Result<String, crate::VenueError>>,
+}
+
+impl SeveralCancelled {
+    /// The cancels that left name each of `ids` once, and nothing else of the command did.
+    pub fn sends(&self, ids: &[&str], missing: &str) {
+        let asked: Vec<_> = (self.asked.iter())
+            .map(|r| format!("{} {}", r.url, r.body.as_deref().unwrap_or_default()))
+            .collect();
+        for id in ids {
+            let naming = asked.iter().filter(|text| text.contains(id)).count();
+            assert_eq!(naming, 1, "{id} in {asked:?}, {:?}", self.ended);
+        }
+        assert!(
+            missing.is_empty() || asked.iter().all(|text| !text.contains(missing)),
+            "{missing} in {asked:?}"
+        );
+    }
+
+    /// It ended with this result for each order, in the caller's order.
+    pub fn gives(&self, expected: &[&str]) {
+        let Some(Err(error)) = &self.ended else {
+            panic!("{:?}", self.ended);
+        };
+        let rows = error
+            .elements
+            .as_ref()
+            .unwrap_or_else(|| panic!("{error:?}"));
+        let rows = serde_json::to_value(rows).unwrap();
+        let rows: Vec<_> = (rows.as_array().unwrap().iter())
+            .map(|row| row["status"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(rows, expected, "{error:?}");
+    }
+}
+
+/// Open limit orders `ids` on `symbol`, as the whole list the engine shows.
+pub fn rest_orders<V: Venue>(engine: &mut Engine<V>, symbol: &str, ids: &[&str]) {
+    let rows = ids.iter().map(|id| {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "status": "open", "symbol": symbol, "type": "limit", "side": "buy",
+            "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false, "lastUpdate": 0
+        }))
+        .unwrap()
+    });
+    engine.store_mut().set_orders(rows.collect());
+}
+
+/// Cancels `ids` in one command. `answer` answers what leaves; `None` leaves that request open.
+pub fn cancel_several<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    ids: &[&str],
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> SeveralCancelled {
+    const COMMAND: crate::CommandId = 90_002;
+    drop(prepared_actions(engine, now));
+    let command = crate::Command::CancelOrders {
+        command: COMMAND,
+        ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    engine.handle(now, Event::Command(command));
+    let mut run = SeveralCancelled {
+        asked: Vec::new(),
+        ended: None,
+    };
+    let (mut at, mut timers) = (now, Vec::new());
+    for _ in 0..200 {
+        let mut answers = Vec::new();
+        for action in prepared_actions(engine, at) {
+            match action {
+                Action::Http(request) => {
+                    if let Some(body) = answer(&request) {
+                        answers.push((request.id, body));
+                        run.asked.push(request);
+                    }
+                }
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(id, _)| *id != timer),
+                Action::Notice(crate::Notice::CommandDone { command, result })
+                    if command == COMMAND =>
+                {
+                    run.ended = Some(Ok(result));
+                }
+                Action::Notice(crate::Notice::CommandFailed { command, error })
+                    if command == COMMAND =>
+                {
+                    run.ended = Some(Err(error));
+                }
+                _ => {}
+            }
+        }
+        if run.ended.is_some() {
+            break;
+        }
+        if answers.is_empty() {
+            timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let Some((timer, due)) = timers.pop_if(|(_, due)| *due <= now + 20_000.) else {
+                break;
+            };
+            at = at.max(due);
+            engine.handle(at, Event::TimerFired { timer });
+        }
+        for (request, body) in answers {
+            at += 50.;
+            let response = crate::Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            };
+            engine.handle(at, Event::HttpResponse { request, response });
+        }
+    }
+    run
+}

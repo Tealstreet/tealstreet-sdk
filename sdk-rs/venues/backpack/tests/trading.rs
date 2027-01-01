@@ -2439,3 +2439,51 @@ fn a_long_scaled_order_is_placed_whole() {
         assert_eq!(ladder.sent.len(), legs);
     }
 }
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.method == Method::Delete;
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"{"code":"INVALID_CLIENT_REQUEST","message":"no"}"#.to_owned(),
+            false => r#"{}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let (mut e, _) = ready();
+            rest_orders(&mut *e, "SOL_USDC_PERP", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut *e, 2000., &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let (mut e, _) = ready();
+            rest_orders(&mut *e, "SOL_USDC_PERP", &IDS);
+            let run = cancel_several(&mut *e, 2000., &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+}

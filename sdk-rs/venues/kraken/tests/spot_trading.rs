@@ -2403,3 +2403,51 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
     assert_eq!(refused.outcome, Some(safe_cex_engine::Outcome::NotSent));
     assert_eq!(refused.message, "This wasn’t sent because time ran out.");
 }
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["OAAAAA-00001", "OAAAAA-00002", "OAAAAA-00003"];
+    const MISSING: &str = "OAAAAA-00009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.url.ends_with("/CancelOrder");
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"{"error":["EOrder:Invalid order"]}"#.to_owned(),
+            false => r#"{"error":[],"result":{"count":1}}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let (mut e, _, _) = ready(false);
+            rest_orders(&mut e, "XBT/USD", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, NOW, &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let (mut e, _, _) = ready(false);
+            rest_orders(&mut e, "XBT/USD", &IDS);
+            let run = cancel_several(&mut e, NOW, &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+}

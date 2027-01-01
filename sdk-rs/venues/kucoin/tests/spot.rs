@@ -3169,3 +3169,51 @@ fn currency_balances_are_current_again_once_read_after_a_reconnect() {
         },
     );
 }
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let named = format!("{} {}", r.url, r.body.as_deref().unwrap_or_default());
+        let ours = r.method == Method::Delete && r.url.contains("/hf/orders/");
+        let refuses = !refused.is_empty() && named.contains(refused);
+        ours.then(|| match refuses {
+            true => r#"{"code":"400100","msg":"no"}"#.to_owned(),
+            false => r#"{"code":"200000","data":{"orderId":"1"}}"#.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut h = H::new(true);
+            rest_orders(&mut h.e, "BTC-USDT", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut h.e, h.now, &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut h = H::new(true);
+            rest_orders(&mut h.e, "BTC-USDT", &IDS);
+            let run = cancel_several(&mut h.e, h.now, &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+}

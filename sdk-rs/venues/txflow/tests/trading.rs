@@ -1536,3 +1536,59 @@ fn a_cancel_all_beside_a_placement_takes_the_order_it_added_too() {
         "{out:?}"
     );
 }
+
+mod several_cancelled {
+    //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
+    use super::*;
+    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+
+    const IDS: [&str; 3] = ["9001000001", "9001000002", "9001000003"];
+    const MISSING: &str = "9001000009";
+
+    /// Each cancel is accepted but that of `refused`.
+    fn answer(r: &safe_cex_engine::HttpRequest, refused: &str) -> Option<String> {
+        let body: Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+        if body["type"] == "approvedAgents" {
+            return Some(json!({"success":true,"code":0,"data":{"user":body["user"],"agents":[
+                {"agentAddress":"0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6","agentName":"fixture"}]}}).to_string());
+        }
+        let ids: Vec<String> = (body["action"]["cancels"].as_array()?.iter())
+            .map(|own| own["o"].to_string())
+            .collect();
+        let rows: Vec<serde_json::Value> = (ids.iter())
+            .map(|id| match *id == refused {
+                true => serde_json::json!({"error":"no"}),
+                false => serde_json::json!("success"),
+            })
+            .collect();
+        Some(json!({"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":rows}}}).to_string())
+    }
+
+    #[test]
+    fn a_missing_order_in_any_place_blocks_no_other() {
+        for at in 0..=3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTC-USDC", &IDS);
+            let mut ids = IDS.to_vec();
+            ids.insert(at, MISSING);
+            let run = cancel_several(&mut e, NOW, &ids, |r| answer(r, ""));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 4];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+
+    #[test]
+    fn a_refused_cancel_in_any_place_stops_no_other() {
+        for at in 0..3 {
+            let mut e = engine();
+            rest_orders(&mut e, "BTC-USDC", &IDS);
+            let run = cancel_several(&mut e, NOW, &IDS, |r| answer(r, IDS[at]));
+            run.sends(&IDS, MISSING);
+            let mut expected = ["applied"; 3];
+            expected[at] = "notSent";
+            run.gives(&expected);
+        }
+    }
+}
