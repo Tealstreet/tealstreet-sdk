@@ -335,7 +335,7 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
 fn a_full_close_accepted_without_ids_answers_with_our_client_id() {
     let (mut e, _) = startup();
     let close: PlaceOrderOpts = serde_json::from_str(
-        r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":0.002,"reduceOnly":true,"clientOrderId":"plain-caller"}"#,
+        r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.002,"reduceOnly":true,"clientOrderId":"plain-caller"}"#,
     )
     .unwrap();
     e.handle(
