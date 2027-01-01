@@ -98,3 +98,7 @@ decisions and texts are the engine's `cover` module, shared with Hyperliquid: ch
 read through `support::take`. README "Cancelling a partly filled entry". `CoverFilledPart` places it while the entry
 rests, and an attached leg's edit places it before the entry is cancelled and placed again; one the trader cancelled is never put
 back, and one that fired but left the part open is placed once more, only while the price is ahead of it.
+
+A stop may move while another order is unconfirmed only on BloFin's own word that it closes (TEAL-1409, `moves_stop_in_place`):
+the side its row names, or `reduceOnly` in net mode. BloFin ignores that flag in hedge mode. VENUE_STATE version 2 carries
+the flag; version 1 still reads, with every flag false, so those stops stay held.
