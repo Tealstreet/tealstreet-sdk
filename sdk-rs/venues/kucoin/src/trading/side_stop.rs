@@ -111,18 +111,18 @@ impl Kucoin {
     pub(crate) fn side_stop_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        mut request: Request,
+        mut asked: Request,
         status: u16,
         body: &str,
     ) {
-        let word = if request.kind == OrderType::TakeProfit {
+        let word = if asked.kind == OrderType::TakeProfit {
             "take profit"
         } else {
             "stop loss"
         };
-        let symbol = &request.symbol;
+        let symbol = &asked.symbol;
         let message = if crate::success(status, body).is_ok() {
-            self.account_order_terminal(cx, &request.id);
+            self.account_order_terminal(cx, &asked.id);
             format!(
                 "Your {symbol} {word} was cancelled because the position it was for is no longer open."
             )
@@ -131,10 +131,10 @@ impl Kucoin {
                 .is_ok_and(|row| matches!(row.code, "404" | "404000"))
         {
             // Gone from both books: it ended on its own, and nothing was cancelled here.
-            if !request.fallback {
-                request.fallback = true;
-                let path = format!("/api/v1/stopOrders/{}", encode(&request.id));
-                self.signed(cx, Method::Delete, &path, None, Pending::SideStop(request));
+            if !asked.fallback {
+                asked.fallback = true;
+                let path = format!("/api/v1/stopOrders/{}", encode(&asked.id));
+                self.signed(cx, Method::Delete, &path, None, Pending::SideStop(asked));
             }
             return;
         } else {
@@ -144,9 +144,9 @@ impl Kucoin {
             )
         };
         let fields = vec![
-            ("symbol", request.symbol.into()),
-            ("orderId", request.id.into()),
-            ("orderType", request.kind.as_str().into()),
+            ("symbol", asked.symbol.into()),
+            ("orderId", asked.id.into()),
+            ("orderType", asked.kind.as_str().into()),
         ];
         cx.event(Level::Warn, code::STOP_WITHOUT_POSITION, message, fields);
     }
