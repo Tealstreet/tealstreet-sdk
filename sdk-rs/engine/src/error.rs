@@ -50,6 +50,24 @@ pub fn unlisted_after_cancel_all(symbol: &str, cancelled: usize) -> String {
     )
 }
 
+/// What a cancel-all on `symbol` (empty: every symbol) says while it still looks for other orders.
+pub fn looking_after_cancel_all(symbol: &str) -> String {
+    match symbol {
+        "" => "Still checking whether other orders are open.".into(),
+        symbol => format!("Still checking whether other {symbol} orders are open."),
+    }
+}
+
+/// What a cancel-all on `symbol` says where nobody can read the exchange's own list: what it
+/// cancelled, and nothing about any other order.
+pub fn counted_after_cancel_all(symbol: &str, cancelled: usize) -> String {
+    match cancelled {
+        0 => format!("No {symbol} orders were cancelled."),
+        1 => format!("1 {symbol} order was cancelled."),
+        _ => format!("{cancelled} {symbol} orders were cancelled."),
+    }
+}
+
 /// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
 /// one protects a position, so it stays.
 pub const KEPT_AFTER_CANCEL_ALL: &str =

@@ -175,4 +175,5 @@ has no entry.
 
 A cancel of a whole symbol names the orders we know by ID first, then sends Phemex's own cancel of the symbol
 (`DELETE /g-orders/all?symbol=`, untriggered stops and then the rest), so an order our list lacks goes too (TEAL-1215).
-It needs no loaded list. This replaces the earlier rule that it cancels our own rows only.
+It needs no loaded list. This replaces the earlier rule that it cancels our own rows only (#2852).
+Live on 2027-01-01, `untriggered=true` ended the symbol's stop and left its limit, then `false` ended the limit.

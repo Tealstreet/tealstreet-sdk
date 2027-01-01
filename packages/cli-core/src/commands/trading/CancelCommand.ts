@@ -227,7 +227,7 @@ export class CancelCommand extends TradingBaseCommand {
       } else {
         return this.error('Exchange does not support canceling orders');
       }
-      this.printSuccess(ctx, `Cancelling all ${targetSymbol} orders`);
+      this.printSuccess(ctx, `Cancelling ${targetSymbol} orders`);
       return this.success();
     }
 
