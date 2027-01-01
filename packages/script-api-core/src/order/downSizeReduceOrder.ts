@@ -85,16 +85,14 @@ const heldSize = (holding: readonly Order[]): number => {
 
 /**
  * Venues measured live to fill a full-size market close whatever is resting, cancelling the resting reduce-only
- * limits themselves (TEAL-1174). Hedge mode only: one-way is unmeasured, and Bitget Classic fills just the free part.
+ * limits themselves, in hedge mode (TEAL-1174) and one-way (TEAL-1520). Bitget Classic fills just the free part.
  */
 const fullCloseIgnoresResting = (
   exchangeName: string | undefined,
-  positionMode: PositionMode | undefined,
   bitgetAccountMode: 'classic' | 'uta' | undefined,
 ): boolean =>
-  positionMode === PositionMode.Hedged &&
-  (exchangeName === 'bitunix' ||
-    ((exchangeName === 'bitget' || exchangeName === 'bitgetusdc') && bitgetAccountMode === 'uta'));
+  exchangeName === 'bitunix' ||
+  ((exchangeName === 'bitget' || exchangeName === 'bitgetusdc') && bitgetAccountMode === 'uta');
 
 export const downSizeReduceOrder = (
   market: Market,
@@ -148,7 +146,7 @@ export const downSizeReduceOrder = (
 
   // Half a step absorbs float noise between the position and its rounded native size.
   const closesAll = order.type === OrderType.Market && orderAmountBase > position.contracts - precision / 2;
-  const ignoresResting = closesAll && fullCloseIgnoresResting(exchangeName, positionMode, bitgetAccountMode);
+  const ignoresResting = closesAll && fullCloseIgnoresResting(exchangeName, bitgetAccountMode);
 
   // Close orders the venue holds size for, at any price. A unified Bitget account freezes nothing for stops and take
   // profits (TEAL-1090). Trailing stops there are unproven and Classic partly fills an oversized close, so both count.

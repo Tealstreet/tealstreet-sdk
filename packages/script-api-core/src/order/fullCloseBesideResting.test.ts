@@ -111,6 +111,8 @@ describe('Bitget and Bitunix', () => {
     ['bitunix', { mode: PositionMode.OneWay }],
     ['bitget', { mode: PositionMode.Hedged, bitget: 'uta' }],
     ['bitgetusdc', { mode: PositionMode.Hedged, bitget: 'uta' }],
+    ['bitget', { mode: PositionMode.OneWay, bitget: 'uta' }],
+    ['bitgetusdc', { mode: PositionMode.OneWay, bitget: 'uta' }],
   ] as const)('sends it whole on %s %o', (name, account) => {
     expect(close(name, [stop, takeProfitLimit], account)).toEqual({ sent: SIZE, cuts: [] });
   });
@@ -120,8 +122,6 @@ describe('Bitget and Bitunix', () => {
     ['Classic, hedge mode', { mode: PositionMode.Hedged, bitget: 'classic' }, STOP],
     ['Classic, one-way mode', { mode: PositionMode.OneWay, bitget: 'classic' }, STOP],
     ['an undetected account', { mode: PositionMode.Hedged }, STOP],
-    // Its stops hold nothing; the limit still counts because one-way mode is not measured.
-    ['unified, one-way mode', { mode: PositionMode.OneWay, bitget: 'uta' }, LIMIT],
   ] as const)('cuts it, and says so, on %s', (_name, account, held) => {
     const { sent, cuts } = close('bitget', [stop, takeProfitLimit], account);
     expect(sent).toBeCloseTo(SIZE - held, 9);

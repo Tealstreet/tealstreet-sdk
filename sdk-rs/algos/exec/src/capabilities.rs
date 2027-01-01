@@ -48,7 +48,7 @@ pub(crate) fn trailing(venue: &str) -> bool {
             | "krakenspot"
     )
 }
-/// Measured live in hedge mode: a full-size market close fills whatever is resting.
+/// Measured live in hedge and one-way mode: a full-size market close fills whatever is resting.
 /// Bitget only on a known unified account; Classic fills only the free part.
 pub(crate) fn full_close_ignores_resting(venue: &str, unified_account: bool) -> bool {
     match venue {

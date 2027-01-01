@@ -2970,3 +2970,27 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
         assert_eq!(asks, kept, "after {wait} ms: {:?}", h.failures);
     }
 }
+
+/// Recorded live 2027-01-01: a one-way full close that ends resting reduce-only orders is accepted without an order ID.
+#[test]
+fn a_unified_close_accepted_without_an_order_id_answers_with_our_client_id() {
+    let mut h = uta();
+    place(
+        &mut h,
+        vec![
+            json!({"symbol":"BTCUSDT","type":"market","side":"sell","amount":0.001,"reduceOnly":true}),
+        ],
+    );
+    let (request, payload) = body(&mut h, "/api/v3/trade/place-order");
+    let client = payload["clientOid"].as_str().unwrap();
+    h.reply(
+        request,
+        200,
+        &json!({"code":"00000","msg":"success","data":{"orderId":null,"clientOid":client}})
+            .to_string(),
+    );
+    assert_eq!(
+        h.done.last().unwrap().1.as_ref().unwrap(),
+        &json!([client]).to_string()
+    );
+}
