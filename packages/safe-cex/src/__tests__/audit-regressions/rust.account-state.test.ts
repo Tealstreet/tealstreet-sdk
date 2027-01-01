@@ -548,6 +548,7 @@ describe('Rust native current-account reads', () => {
     await r.exchange.setAllLeverage(9);
     expect(r.commands.filter((c) => c.command !== undefined).map(({ command: _id, ...c }) => c)).toEqual([
       { op: 'cancelSymbolOrders', symbol: 'BTCUSDT' },
+      { op: 'cancelAccountOrders', keepNewStops: true },
       { op: 'setLeverage', symbol: 'BTCUSDT', leverage: 9, side: PositionSide.Long },
       { op: 'setLeverage', symbol: 'ETHUSDT', leverage: 9 },
     ]);
@@ -741,8 +742,6 @@ describe('Rust native current-account reads', () => {
     const r = fixture();
     await r.start();
     r.update({ positions: [position()] });
-    const look = vi.spyOn(r.exchange, 'cancelAllOrders');
-    const place = vi.spyOn(r.exchange, 'placeOrders');
     const nuking = r.exchange.nuke(3);
     await vi.advanceTimersByTimeAsync(600);
     await nuking;
@@ -753,14 +752,21 @@ describe('Rust native current-account reads', () => {
       ['placeOrders', undefined],
       ['cancelSymbolOrders', undefined],
     ]);
-    expect(place.mock.invocationCallOrder[0]).toBeLessThan(look.mock.invocationCallOrder[0]);
+    const account = r.commands.filter((c) => c.op === 'cancelAccountOrders' || c.op === 'placeOrders');
+    expect(account.map((c) => [c.op, c.known])).toEqual([
+      ['cancelAccountOrders', true],
+      ['placeOrders', undefined],
+      ['cancelAccountOrders', undefined],
+    ]);
   });
 
   it.each([1, 9])('closes what filled while the nuke ran, twice at most (flat after %i)', async (flatAfter) => {
     const r = fixture('mexc');
     await r.start();
     r.update({ positions: [], orders: [order()] });
-    vi.spyOn(r.exchange, 'cancelAllOrders').mockImplementation(async () => r.update({ positions: [position()] }));
+    vi.spyOn(r.exchange, 'cancelSymbolOrders').mockImplementation(async (_, known) => {
+      if (!known) r.update({ positions: [position()] });
+    });
     const place = vi.spyOn(r.exchange, 'placeOrders').mockImplementation(async () => {
       if (place.mock.calls.length === flatAfter) r.update({ positions: [] });
       return ['late-close'];
@@ -857,11 +863,14 @@ describe('Rust native current-account reads', () => {
       const unseen = /Cancellation doesn’t cover every newly placed order on this exchange. Check your open orders./;
       const r = fixture('hyperliquid');
       await r.start();
+      // No exchange lacks the account-wide cancel here today, so this is an engine that reports none.
+      const inner = r.exchange as unknown as { capabilityRecord: object };
+      inner.capabilityRecord = { ...inner.capabilityRecord, nukeAccountCancel: false };
       r.update({ positions: [position()] });
       const nuking = r.exchange[method]();
       await vi.advanceTimersByTimeAsync(600);
       expect((await nuking).warning).toMatch(unseen);
-      vi.spyOn(r.exchange, 'cancelAllOrders').mockRejectedValue(new Error('cancel down'));
+      vi.spyOn(r.exchange, 'cancelSymbolOrders').mockRejectedValue(new Error('cancel down'));
       const failing = r.exchange[method]().catch((error: Error) => error.message);
       await vi.advanceTimersByTimeAsync(600);
       const message = await failing;

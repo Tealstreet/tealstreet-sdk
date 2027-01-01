@@ -1744,7 +1744,7 @@ async fn nuke_answered(port: &Rc<Port>, mode: &str) -> Result<Value, Value> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_nuke_sends_the_account_wide_cancel_before_any_close_where_the_venue_has_one() {
+async fn a_nuke_sends_the_account_wide_cancel_around_its_closes() {
     LocalSet::new()
         .run_until(async {
             for mode in ["all", "orders"] {
@@ -1758,7 +1758,14 @@ async fn a_nuke_sends_the_account_wide_cancel_before_any_close_where_the_venue_h
                     .iter()
                     .position(|c| matches!(c, Command::PlaceOrders { .. }))
                 {
-                    assert!(account < close, "{mode}: {commands:?}");
+                    // At once only where the exchange has a request for it; the one that may read its
+                    // list waits for the close.
+                    let at_once = |c: &Command| {
+                        let action = VenueAction::CancelAccountAtOnce;
+                        matches!(c, Command::Venue { action: own, .. } if *own == action)
+                    };
+                    let at_once = commands.iter().position(at_once).expect(mode);
+                    assert!(at_once < close && close < account, "{mode}: {commands:?}");
                 }
                 assert!(result.get("warning").is_none(), "{mode}: {result}");
                 assert!(

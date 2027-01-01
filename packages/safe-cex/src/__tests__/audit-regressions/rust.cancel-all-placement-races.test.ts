@@ -59,11 +59,14 @@ const setup = (name: ExchangeName) => {
     store,
   );
   const command = vi.fn<(command: Record<string, unknown>) => Promise<unknown>>().mockResolvedValue(['native-order']);
-  Object.assign(exchange, { host: { command: (input: Record<string, unknown>) => command(input), dispose: vi.fn() } });
+  // The cancel of what is left on the account names no coin, so it is apart from the scopes tested here.
+  const account = vi.fn<(command: Record<string, unknown>) => Promise<unknown>>().mockResolvedValue([]);
+  const send = (input: Record<string, unknown>) => (input.op === 'cancelAccountOrders' ? account : command)(input);
+  Object.assign(exchange, { host: { command: send, dispose: vi.fn() } });
   adoptEngineCapabilities(exchange);
   vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => {});
   running.push(exchange);
-  return { exchange, command, store };
+  return { exchange, command, store, account };
 };
 afterEach(() => running.splice(0).forEach((exchange) => exchange.dispose()));
 
@@ -99,6 +102,14 @@ describe('Rust cancel-all placement scopes', () => {
     await expect(placed).resolves.toEqual(['native-order']);
     await canceled;
     expect(completed).toBe(true);
+  });
+
+  it('ends with a cancel of what is left on the account, which keeps new stops (TEAL-1426)', async () => {
+    const { exchange, command, account } = setup('okx');
+    command.mockRejectedValue(new Error('refused'));
+    await expect(exchange.cancelAllOrders(['BTCUSDT'])).rejects.toThrow('refused');
+    expect(account).toHaveBeenCalledExactlyOnceWith({ op: 'cancelAccountOrders', keepNewStops: true });
+    expect(command.mock.invocationCallOrder[0]).toBeLessThan(account.mock.invocationCallOrder[0]);
   });
 
   // TEAL-1409: an order without an answer may still arrive, so "all cancelled" would be wrong.
@@ -283,12 +294,13 @@ describe('Rust cancel-all placement scopes', () => {
   );
 
   it('skips every remaining scope if the account is disposed during cancellation', async () => {
-    const { exchange, command } = setup('blofin');
+    const { exchange, command, account } = setup('blofin');
     await exchange.placeOrders([order(), order({ symbol: 'ETHUSDT' })]);
     command.mockImplementationOnce(async () => {
       exchange.dispose();
     });
     await exchange.cancelAllOrders();
     expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['BTCUSDT']);
+    expect(account).not.toHaveBeenCalled();
   });
 });
