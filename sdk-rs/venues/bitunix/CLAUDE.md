@@ -29,7 +29,8 @@ names one we don't (added outside this engine) without its price, the entry is `
 2027-01-01, changed through Bitunix's API).** While the order has any leg it names both `tpStopType` and `slStopType`,
 whichever leg it is; once the last one is gone it names neither. So after an UPDATE that is no fill, an entry that has
 or is named as having legs is `legs_unread` until the next list, about 1.2 s. Our own edits cause the same message. The
-list has the change within about 150 ms of Bitunix's answer. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
+list has the change within about 150 ms of Bitunix's answer, so a list or read asked for within 400 ms of a change
+(`LEGS_SETTLE_MS`, our own accepted edits included) proves nothing about the legs: an edit reads again, for 2 s in all. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
 
 While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
 decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are

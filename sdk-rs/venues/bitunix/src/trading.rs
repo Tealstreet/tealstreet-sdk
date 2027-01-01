@@ -214,6 +214,9 @@ enum Call {
         entry: String,
         symbol: String,
         hints: crate::account::LegHints,
+        /// When it goes out, and when the command stops waiting for a trustworthy answer.
+        asked: f64,
+        until: f64,
         change: Change,
     },
     /// A read for a filled part's separate stop (TEAL-1292).
@@ -765,7 +768,7 @@ impl BitunixFutures {
                 return self.start_place(cx, command, orders, false);
             }
             Command::CoverFilledPart { command, id } => return self.start_keep(cx, command, &id),
-            Command::CancelOrders { ids, .. } => self.plan_change(cx, &Change::Cancel(ids)),
+            Command::CancelOrders { ids, .. } => self.plan_change(cx, &Change::Cancel(ids), None),
             Command::CancelSymbolOrders { symbol, .. } => {
                 let ids: Vec<_> = cx
                     .store
@@ -795,7 +798,7 @@ impl BitunixFutures {
             }
             Command::AmendOrder {
                 id, price, amount, ..
-            } => self.plan_change(cx, &Change::Amend { id, price, amount }),
+            } => self.plan_change(cx, &Change::Amend { id, price, amount }, None),
             Command::SetLeverage {
                 symbol, leverage, ..
             } => (|| {
@@ -1314,7 +1317,13 @@ impl BitunixFutures {
         }
     }
     /// The change itself, or first the read of an entry whose legs it would otherwise lose.
-    fn plan_change(&self, cx: &Cx<'_, Pending>, change: &Change) -> Result<Job, String> {
+    /// `again`: a first read came too early, and the command waits no longer than that.
+    fn plan_change(
+        &self,
+        cx: &Cx<'_, Pending>,
+        change: &Change,
+        again: Option<f64>,
+    ) -> Result<Job, String> {
         let native = |id: &String| self.account.native.get(id);
         let unread = match change {
             Change::Amend { id, .. } => native(id).filter(|n| n.legs_unread.is_some()),
@@ -1329,6 +1338,11 @@ impl BitunixFutures {
             };
         };
         let entry = (cx.store.order(&n.raw_id)).ok_or("Bitunix entry is not listed")?;
+        // Only a command under way can wait, so the first read goes out at once.
+        let changed = self.account.legs_changed.get(&n.raw_id);
+        let delay = (again.and(changed)).map_or(0.0, |at| {
+            (at + crate::account::LEGS_SETTLE_MS - cx.now).max(0.0)
+        });
         Ok(Job {
             steps: VecDeque::from([Step {
                 protection: None,
@@ -1338,9 +1352,11 @@ impl BitunixFutures {
                     entry: n.raw_id.clone(),
                     symbol: entry.symbol.clone(),
                     hints,
+                    asked: cx.now + delay,
+                    until: again.unwrap_or(cx.now + f64::from(LEGS_READ_MS)),
                     change: change.clone(),
                 },
-                delay: 0.0,
+                delay,
             }]),
             ..Job::default()
         })
@@ -1356,6 +1372,8 @@ impl BitunixFutures {
         let Call::ReadLegs {
             entry,
             hints,
+            asked,
+            until,
             change,
             ..
         } = request.step.call
@@ -1366,6 +1384,15 @@ impl BitunixFutures {
             return;
         };
         live.current = Some((request.slot, request.context));
+        // Changed since, or just before: the answer may still show the old legs.
+        if !self.account.legs_settled(&entry, asked) {
+            let at = self.account.legs_changed[&entry] + crate::account::LEGS_SETTLE_MS;
+            return if at < until {
+                self.go_on_with_change(cx, command, &change, Some(until))
+            } else {
+                self.end(cx, command, legs_unread())
+            };
+        }
         let listed = error::response_data(&response, false)
             .ok()
             .and_then(|data| serde_json::from_str::<Listed<'_>>(data).ok());
@@ -1380,8 +1407,11 @@ impl BitunixFutures {
         };
         let (rows, native) = self.map_orders(cx, row, false, false);
         self.account.legs.remove(row.client_id.as_ref());
-        for row in rows {
-            if row.id != entry && cx.store.order(&row.id).is_none() {
+        for row in rows.into_iter().filter(|row| row.id != entry) {
+            if !cx
+                .store
+                .update_order(&row.id, |known| known.price = row.price)
+            {
                 cx.store.upsert_order(row);
             }
         }
@@ -1396,7 +1426,16 @@ impl BitunixFutures {
         cx.store
             .remove_orders(&gone.iter().map(String::as_str).collect::<Vec<_>>());
         self.account.native.extend(native);
-        match self.plan_change(cx, &change) {
+        self.go_on_with_change(cx, command, &change, Some(until));
+    }
+    fn go_on_with_change(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: u32,
+        change: &Change,
+        again: Option<f64>,
+    ) {
+        match self.plan_change(cx, change, again) {
             Ok(job) => {
                 self.trading.live.get_mut(&command).expect("live job").job = job;
                 self.advance(cx, command);
@@ -4045,6 +4084,9 @@ impl BitunixFutures {
         };
         let price = |text: Option<&str>| text.map(num::parse).filter(|price| *price > 0.0);
         let (tp, sl) = (price(sent.tp_price), price(sent.sl_price));
+        if tp.is_some() || sl.is_some() {
+            self.account.note_legs_changed(parent, cx.now);
+        }
         for (id, n) in &mut self.account.native {
             if n.raw_id != parent {
                 continue;
@@ -4598,8 +4640,8 @@ fn serial(step: &Step) -> SerialCall {
                 | Call::Keep { .. }
         ) {
             5_000
-        } else if matches!(step.call, Call::ReadLegs { .. }) {
-            LEGS_READ_MS
+        } else if let Call::ReadLegs { asked, until, .. } = &step.call {
+            (until - asked).max(1.0) as u32
         } else {
             CALL_MS
         },

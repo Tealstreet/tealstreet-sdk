@@ -5,7 +5,34 @@ mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::test_support::prepared_now;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Notice, Outcome, SocketId, VenueError};
-use support::*;
+use support::{TPSL_SIZED, TestEngine, startup};
+
+/// Long enough after a message for Bitunix's list to have what it told of.
+const SETTLED: f64 = 500.0;
+fn now(e: &TestEngine) -> f64 {
+    safe_cex_engine::test_support::dispatch_now(e)
+}
+fn requests(e: &mut TestEngine) -> Vec<HttpRequest> {
+    let sent = prepared_now(e).into_iter().filter_map(|a| match a {
+        Action::Http(request) => Some(request),
+        _ => None,
+    });
+    sent.collect()
+}
+fn event(e: &mut TestEngine, socket: SocketId, text: &str) {
+    e.handle(now(e), Event::WsMessage { socket, text });
+}
+fn reply(e: &mut TestEngine, request: safe_cex_engine::RequestId, body: &str) {
+    answer_after(e, 0.0, request, body);
+}
+fn answer_after(e: &mut TestEngine, ms: f64, request: safe_cex_engine::RequestId, body: &str) {
+    let response = safe_cex_engine::Response {
+        status: 200,
+        headers: "",
+        body,
+    };
+    e.handle(now(e) + ms, Event::HttpResponse { request, response });
+}
 
 const ENTRY: &str = "fresh";
 
@@ -43,8 +70,12 @@ fn with_entry_on(hints: &str) -> (TestEngine, SocketId) {
 }
 
 fn edit(e: &mut TestEngine, id: &str, price: Option<f64>, amount: Option<f64>) {
+    edit_after(e, SETTLED, id, price, amount);
+}
+
+fn edit_after(e: &mut TestEngine, ms: f64, id: &str, price: Option<f64>, amount: Option<f64>) {
     e.handle(
-        1.0,
+        now(e) + ms,
         Event::Command(Command::AmendOrder {
             command: 7,
             id: id.into(),
@@ -128,8 +159,9 @@ fn an_edit_is_refused_while_the_stop_cannot_be_read() {
     let mut e = with_entry(STOP_ONLY);
     edit(&mut e, ENTRY, Some(91.0), None);
     let request = read_of_entry(&mut e).id;
+    let at = now(&e) + 2_100.0;
     e.handle(
-        2_100.0,
+        at,
         Event::HttpFailed {
             request,
             error: "timed out",
@@ -153,8 +185,9 @@ fn an_order_that_has_no_legs_is_edited_after_the_read() {
 fn cancelling_the_take_profit_at_once_places_the_entry_again_with_its_stop() {
     let mut e = with_entry(BOTH);
     assert!(e.store().order("fresh__tp").is_some());
+    let at = now(&e) + SETTLED;
     e.handle(
-        1.0,
+        at,
         Event::Command(Command::CancelOrders {
             command: 7,
             ids: vec!["fresh__tp".into()],
@@ -184,8 +217,9 @@ fn cancelling_the_take_profit_at_once_places_the_entry_again_with_its_stop() {
 #[test]
 fn cancelling_the_entry_needs_no_read() {
     let mut e = with_entry(STOP_ONLY);
+    let at = now(&e) + SETTLED;
     e.handle(
-        1.0,
+        at,
         Event::Command(Command::CancelOrders {
             command: 7,
             ids: vec![ENTRY.into()],
@@ -204,8 +238,9 @@ fn placed_here(stop: Option<f64>, target: Option<f64>) -> (TestEngine, SocketId,
             order[leg] = price.into();
         }
     }
+    let at = now(&e) + SETTLED;
     e.handle(
-        1.0,
+        at,
         Event::Command(Command::PlaceOrders {
             command: 6,
             orders: vec![serde_json::from_value(order).unwrap()],
@@ -423,8 +458,9 @@ fn a_repeated_first_message_keeps_only_the_legs_it_names() {
         &created("elsewhere", BOTH.split(r#","slStopType""#).next().unwrap()),
     );
     prepared_now(&mut e);
+    let at = now(&e) + SETTLED;
     e.handle(
-        1.0,
+        at,
         Event::Command(Command::CancelOrders {
             command: 7,
             ids: vec!["fresh__tp".into()],
@@ -508,4 +544,129 @@ fn a_fill_and_an_order_without_legs_need_no_read() {
     changed(&mut e, socket, "0", false);
     edit(&mut e, ENTRY, Some(92.0), None);
     assert!(requests(&mut e)[0].url.ends_with("/modify_order"));
+}
+
+/// Lets the command's own wait run out and returns the read it then sends. Nothing went out before.
+fn read_again(e: &mut TestEngine) -> HttpRequest {
+    let actions = prepared_now(e);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let (timer, at) = (actions.iter())
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("it waits for the list");
+    assert!(at - now(e) <= 400.0, "{at}");
+    e.handle(at, Event::TimerFired { timer });
+    read_of_entry(e)
+}
+
+/// Bitunix's list is behind for a moment: right after a change it can still show the legs as they were.
+#[test]
+fn a_list_that_may_be_behind_is_asked_again() {
+    // (an accepted edit of ours first, has a leg after, the list at first, the list then)
+    for (ours, has_leg, old, new) in [
+        (true, true, Some("80"), Some("82")), // our own edit of the stop
+        (false, true, Some("80"), Some("82")), // moved from outside
+        (false, false, Some("80"), None),     // removed from outside
+    ] {
+        let (mut e, socket) = with_known_legs(None);
+        if ours {
+            edit(&mut e, "fresh__sl", Some(82.0), None);
+            let write = requests(&mut e).remove(0);
+            reply(&mut e, write.id, EDITED);
+            prepared_now(&mut e);
+        }
+        changed(&mut e, socket, "0", has_leg);
+        edit_after(&mut e, 50.0, ENTRY, Some(92.0), None);
+        let early = read_of_entry(&mut e);
+        answer_after(&mut e, 100.0, early.id, &listed(None, old));
+        let read = read_again(&mut e);
+        answer_after(&mut e, 100.0, read.id, &listed(None, new));
+        let sent = body(&requests(&mut e).remove(0));
+        assert_eq!(sent["slPrice"].as_str(), new, "{sent}");
+    }
+    // With a second leg just added, the list at first shows only the one it had.
+    let (mut e, socket) = with_known_legs(None);
+    changed(&mut e, socket, "0", true);
+    edit_after(&mut e, 50.0, ENTRY, Some(92.0), None);
+    let early = read_of_entry(&mut e);
+    answer_after(&mut e, 100.0, early.id, &listed(None, Some("80")));
+    let read = read_again(&mut e);
+    reply(&mut e, read.id, &listed(Some("120"), Some("80")));
+    let sent = body(&requests(&mut e).remove(0));
+    assert_eq!(
+        (&sent["tpPrice"], &sent["slPrice"]),
+        (&"120".into(), &"80".into())
+    );
+}
+
+/// A change told of while the read is under way makes its answer old. The command waits 2 s in all.
+#[test]
+fn a_change_during_the_read_is_read_too_and_the_wait_has_an_end() {
+    let (mut e, socket) = with_known_legs(None);
+    changed(&mut e, socket, "0", true);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let read = read_of_entry(&mut e);
+    changed(&mut e, socket, "0", true);
+    answer_after(&mut e, 100.0, read.id, &listed(None, Some("80")));
+    let read = read_again(&mut e);
+    answer_after(&mut e, 100.0, read.id, &listed(None, Some("82")));
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "82");
+
+    let (mut e, socket) = with_known_legs(None);
+    changed(&mut e, socket, "0", true);
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let started = now(&e);
+    let mut read = read_of_entry(&mut e);
+    while now(&e) - started < 1_300.0 {
+        changed(&mut e, socket, "0", true);
+        answer_after(&mut e, 200.0, read.id, &listed(None, Some("80")));
+        read = read_again(&mut e);
+    }
+    let left = 2_000.0 - (now(&e) - started);
+    assert!(f64::from(read.timeout_ms.unwrap()) <= left, "{read:?}");
+    changed(&mut e, socket, "0", true);
+    answer_after(&mut e, left - 100.0, read.id, &listed(None, Some("80")));
+    assert_eq!(refusal(&mut e).outcome, Some(Outcome::NotSent));
+}
+
+/// The account's own list may be behind as well: one asked for right after a change proves nothing.
+#[test]
+fn a_list_asked_for_right_after_a_change_does_not_settle_the_legs() {
+    for (gap, reads) in [(100.0, true), (600.0, false)] {
+        let (mut e, socket) = startup();
+        event(&mut e, socket, &created("elsewhere", STOP_ONLY));
+        let (timer, at) = (prepared_now(&mut e).iter())
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == now(&e) + 1_000.0 => {
+                    Some((*timer, *at_ms))
+                }
+                _ => None,
+            })
+            .expect("a list is due");
+        let message = created("elsewhere", STOP_ONLY).replace("CREATE", "UPDATE");
+        e.handle(
+            at - gap,
+            Event::WsMessage {
+                socket,
+                text: &message,
+            },
+        );
+        prepared_now(&mut e);
+        e.handle(at, Event::TimerFired { timer });
+        let list = (requests(&mut e).into_iter())
+            .find(|r| r.url.contains("/trade/get_pending_orders"))
+            .expect("the list");
+        reply(&mut e, list.id, &listed(None, Some("80")));
+        prepared_now(&mut e);
+        assert_eq!(e.store().order("fresh__sl").unwrap().price, 80.0);
+        edit(&mut e, ENTRY, Some(92.0), None);
+        let first = requests(&mut e).remove(0);
+        assert_eq!(first.url.contains("orderId="), reads, "{}", first.url);
+    }
 }

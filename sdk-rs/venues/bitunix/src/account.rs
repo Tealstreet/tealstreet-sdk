@@ -179,6 +179,8 @@ pub struct Read {
     pub reconcile: bool,
     /// `order_read_epoch` at dispatch: a release clears only marks it saw.
     pub epoch: u64,
+    /// When it was asked for.
+    pub issued: f64,
 }
 impl Read {
     pub(crate) fn orders_current(&self, store: &safe_cex_engine::Store) -> bool {
@@ -282,6 +284,9 @@ pub struct NativeOrder {
     /// (TEAL-1559): `tp` and `sl` are then not known, which is not the same as none.
     pub legs_unread: Option<LegHints>,
 }
+/// How long after a change of an entry's legs Bitunix's lists may still show the old ones. Live
+/// 2027-01-01 they had every change within 150 ms of its answer.
+pub(crate) const LEGS_SETTLE_MS: f64 = 400.0;
 /// The legs such a message names without their price, so a list without them proves nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LegHints {
@@ -389,6 +394,10 @@ pub struct AccountState {
     pub tifs: HashMap<String, TimeInForce>,
     pub reduces: HashMap<String, bool>,
     pub legs: HashMap<String, PlacedLegs>,
+    /// When an entry's legs last changed, by raw ID: a message about it, or an accepted edit of ours.
+    pub legs_changed: HashMap<String, f64>,
+    /// A list asked for too soon after such a change was applied, so another one is due.
+    legs_behind: bool,
     /// The venue's clock and the engine's when this account started.
     started: (f64, f64),
     pub filled: HashMap<String, f64>,
@@ -400,6 +409,16 @@ pub struct AccountState {
     pub balance_due: bool,
 }
 impl AccountState {
+    pub(crate) fn note_legs_changed(&mut self, raw: &str, now: f64) {
+        self.legs_changed.retain(|_, at| now - *at < LEGS_SETTLE_MS);
+        self.legs_changed.insert(raw.to_owned(), now);
+    }
+    /// Whether a list asked for at `asked` shows the legs as they last changed.
+    pub(crate) fn legs_settled(&self, raw: &str, asked: f64) -> bool {
+        self.legs_changed
+            .get(raw)
+            .is_none_or(|at| asked >= at + LEGS_SETTLE_MS)
+    }
     pub(crate) fn native_order_id<'a>(&'a self, id: &'a str, tpsl: bool) -> &'a str {
         self.native
             .get(id)
@@ -865,6 +884,7 @@ impl BitunixFutures {
                 .order_slot()
                 .is_some_and(|slot| self.account.owed[slot].is_some()),
             epoch: cx.order_read_epoch(),
+            issued: cx.now,
         };
         if let Some(slot) = axis.order_slot() {
             self.account.order_reads[slot] = Some(OrderReadProgress {
@@ -1713,6 +1733,9 @@ impl BitunixFutures {
             self.debounce(cx, Axis::Orders);
             return;
         }
+        if std::mem::take(&mut self.account.legs_behind) {
+            self.debounce(cx, Axis::Orders);
+        }
         self.prune_lost_protection_ids(cx.store);
         if slot == 1 {
             self.account.tpsl_listed = cx.now;
@@ -1798,6 +1821,16 @@ impl BitunixFutures {
                         .lost_protection_ids
                         .insert(row.id.clone(), native.raw_id.clone());
                 }
+            }
+        }
+        if !tpsl {
+            for (_, n) in &mut read.native {
+                if self.account.legs_settled(&n.raw_id, read.issued) {
+                    continue;
+                }
+                let entry = self.account.native.get(&n.raw_id);
+                n.legs_unread = Some(entry.and_then(|n| n.legs_unread).unwrap_or_default());
+                self.account.legs_behind = true;
             }
         }
         self.account.native.retain(|id, _| retained.contains(id));
@@ -2512,6 +2545,9 @@ impl BitunixFutures {
                         either: named && o.tp_price.is_none() && o.sl_price.is_none(),
                         ..LegHints::default()
                     });
+                    if unread.is_some() {
+                        self.account.note_legs_changed(raw, cx.now);
+                    }
                     if !stale_timestamp {
                         for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
                             n.legs_unread = unread.or(n.legs_unread);
@@ -2548,6 +2584,7 @@ impl BitunixFutures {
                             || o.side.eq_ignore_ascii_case("BUY")
                             || o.side.eq_ignore_ascii_case("SELL"))
                     {
+                        let repeated = !tpsl && self.account.native.contains_key(raw);
                         let (rows, native) = self.map_orders(cx, &o, tpsl, true);
                         if !o.client_id.is_empty()
                             && let Some(effect) = known_tif(&o.effect)
@@ -2562,6 +2599,9 @@ impl BitunixFutures {
                         // A leg the message no longer names stays listed until the next list, but unproven.
                         let unread = self.account.native.get(raw).and_then(|n| n.legs_unread);
                         if !tpsl && unread.is_some() {
+                            if repeated {
+                                self.account.note_legs_changed(raw, cx.now);
+                            }
                             for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
                                 n.legs_unread = unread;
                             }

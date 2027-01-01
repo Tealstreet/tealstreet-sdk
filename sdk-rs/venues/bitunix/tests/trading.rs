@@ -3368,7 +3368,7 @@ fn lost_or_inconclusive_rebuild_read_ends_known_without_an_unknown_event() {
         after_failure_actions(&mut e);
         list_entry_unfilled(&mut e);
         e.handle(
-            1.0,
+            600.0, // once Bitunix's list has what the message told of
             Event::Command(Command::CancelOrders {
                 command: 1104,
                 ids: vec!["one__tp".into()],
