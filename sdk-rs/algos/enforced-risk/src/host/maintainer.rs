@@ -3835,7 +3835,13 @@ impl Lots {
             max: 0.0,
         };
         let limits = view.amount_limits;
-        lots.min = lots.up(math_max(limits.min, lots.step));
+        // TS: nativeMinimumOf. BloFin lists its minimum in coins, its step, maximum and order sizes in contracts
+        let min = match (view.exchange_name, market.contract_size) {
+            ("blofin", Some(size)) if size > 0.0 => limits.min / size,
+            ("blofin", _) => 0.0,
+            _ => limits.min,
+        };
+        lots.min = lots.up(math_max(min, lots.step));
         lots.max = if lots.step > 0.0 {
             (limits.max / lots.step + 1e-9).floor() * lots.step
         } else {

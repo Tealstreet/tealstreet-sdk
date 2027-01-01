@@ -4811,6 +4811,28 @@ fn blofin_never_resizes_a_stop_that_shares_its_order_with_a_take_profit() {
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
 
+/// XRP-USDT as BloFin lists it: a contract is 100 coins, the step 0.01 contract, the minimum 1 coin.
+#[test]
+fn blofin_counts_the_missing_part_in_contracts() {
+    let orders = pair(9.0, 58_000.0);
+    let mut world = blofin_pair_world(18.0, orders);
+    world.market.contract_size = Some(100.0);
+    world.market.precision.amount = 0.01;
+    world.amount_limits = AmountLimits {
+        min: 1.0,
+        max: 100_000.0,
+    };
+    world.native.insert("7__stop_loss".into(), 0.09);
+    world.pass();
+    world.advance(OWNERSHIP_GIVE_UP_MS + 500.0);
+    world.pass();
+    assert_amounts(
+        world.placed().iter().map(|(_, amount)| *amount).collect(),
+        &[0.09],
+    );
+    assert!(world.amends().is_empty() && world.cancelled().is_empty());
+}
+
 #[test]
 fn blofin_resizes_only_the_stop_of_its_own_beside_a_shared_one() {
     for (held, to) in [(0.004, 0.003), (0.002, 0.001)] {
