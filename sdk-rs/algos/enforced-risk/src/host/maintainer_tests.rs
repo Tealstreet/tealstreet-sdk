@@ -4860,6 +4860,80 @@ fn woo_shrinks_the_farthest_part_before_a_nearer_one() {
     }
 }
 
+#[test]
+fn a_part_whose_row_is_not_resting_is_no_cover() {
+    let mut world = woo_parts(0.004, &[("101", 0.002), ("103", 0.002)]);
+    world.orders.push(Rc::new(Order {
+        status: OrderStatus::Updating,
+        ..sized("102", 0.002, 58_000.0)
+    }));
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+}
+
+/// A surplus part on a host that reads orders, its reads standing as `answer` says.
+fn surplus_with_reads(answer: OrdersRead) -> World {
+    let mut world = woo_parts(0.004, &[("101", 0.002), ("102", 0.002), ("103", 0.002)]);
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.orders_read = Box::new(move |_| answer);
+    world
+}
+
+// TEAL-1525: a connection that died unseen leaves the list as it was
+#[test]
+fn a_surplus_stop_goes_only_once_a_read_asked_for_then_covers() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+    assert_eq!(reads(&world).len(), 1);
+    assert!(world.maintainer.awaits_orders_read());
+    world.orders_read = Box::new(|_| OrdersRead::Covers);
+    world.advance(FIRST_STOP_LOOK_MS);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["103".to_owned()]);
+    assert_eq!(reads(&world).len(), 1);
+    assert!(!world.maintainer.awaits_orders_read());
+}
+
+#[test]
+fn a_surplus_stop_stays_when_the_read_shows_the_other_one_gone() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    settle(&mut world);
+    world.orders_read = Box::new(|_| OrdersRead::Covers);
+    world.orders.retain(|o| o.id != "102");
+    settle(&mut world);
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+}
+
+#[test]
+fn a_surplus_stop_waits_longer_each_time_its_read_never_lands() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    let mut asked_at = Vec::new();
+    for _ in 0..120 {
+        let before = reads(&world).len();
+        world.pass();
+        if reads(&world).len() > before {
+            asked_at.push(world.now);
+        }
+        world.advance(500.0);
+    }
+    assert!(world.cancelled().is_empty());
+    let waits = asked_at.windows(2).map(|at| at[1] - at[0]);
+    let waits: Vec<f64> = waits.filter(|wait| *wait > 5_000.0).collect();
+    assert!(waits.len() >= 2, "{waits:?}");
+    assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "{waits:?}");
+}
+
+// the engine says so itself: today's checks decide there
+#[test]
+fn a_surplus_stop_goes_without_a_read_where_none_can_be_proven() {
+    let mut world = surplus_with_reads(OrdersRead::Unprovable);
+    settle(&mut world);
+    assert_eq!(world.cancelled(), vec!["103".to_owned()]);
+    assert!(reads(&world).is_empty());
+}
+
 // TS: "backs off a refused growth part instead of sending it every pass"
 #[test]
 fn woo_backs_off_a_refused_growth_part() {

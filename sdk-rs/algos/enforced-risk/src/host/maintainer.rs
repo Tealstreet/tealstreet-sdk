@@ -669,6 +669,26 @@ struct FirstStopRead {
     rewatched: bool,
 }
 
+/// How old the proof of an orders read may be when a surplus stop is cancelled on it (TEAL-1525).
+const SURPLUS_PROOF_MAX_AGE_MS: f64 = 5_000.0;
+
+/// TS: SurplusRead. The orders read a surplus stop's cancel waits on.
+#[derive(Clone, Debug)]
+struct SurplusRead {
+    /// What was to be cancelled, and beside which stops: another picture needs a read of its own.
+    picture: String,
+    read: u64,
+    since: f64,
+    ask_again_at: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurplusReadStanding {
+    Proven,
+    Waiting,
+    Failed,
+}
+
 /// What a part-filled entry showed when its stop's move was refused, and the venue's words.
 #[derive(Clone, Debug, PartialEq)]
 struct PartFilledRefusal {
@@ -786,6 +806,8 @@ pub struct MaintainerState {
     consolidate_cancelled: BTreeSet<String>,
     consolidate_retry: BTreeMap<String, Backoff>,
     consolidate_seen: BTreeMap<String, (String, f64)>,
+    /// By `m`.
+    surplus_reads: BTreeMap<String, SurplusRead>,
     near_liquidation_noticed: BTreeSet<String>,
     /// TS: failedStopMoves. Sides whose last move failed or got no answer, none confirmed since.
     failed_moves: BTreeSet<String>,
@@ -2599,9 +2621,60 @@ impl MaintainerState {
     fn forget_consolidation(&mut self, m: &str) {
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
+        self.surplus_reads.remove(m);
     }
 
-    /// A refused consolidation write waits, twice as long each time.
+    /// TS: surplusRead. Whether a surplus stop may be cancelled on the order list as it stands. `Proven` too where the
+    /// engine can prove no read of the symbol, or the host asks for none: there the pass's own checks decide. `Failed`:
+    /// no read came, so nothing is cancelled and the caller waits longer each time.
+    fn surplus_read(
+        &mut self,
+        k: &str,
+        m: &str,
+        symbol: &str,
+        picture: &str,
+        view: &StoreView<'_>,
+        now: f64,
+    ) -> SurplusReadStanding {
+        if !self.reads_first {
+            return SurplusReadStanding::Proven;
+        }
+        let held = self.surplus_reads.remove(m);
+        let mut held = held
+            .filter(|held| held.picture == picture)
+            .unwrap_or_else(|| {
+                self.last_read += 1;
+                SurplusRead {
+                    picture: picture.to_owned(),
+                    read: self.last_read,
+                    since: now,
+                    ask_again_at: now,
+                }
+            });
+        let age = now - held.since;
+        match (view.orders_read)(held.read) {
+            OrdersRead::Unprovable => return SurplusReadStanding::Proven,
+            OrdersRead::Covers if (0.0..=SURPLUS_PROOF_MAX_AGE_MS).contains(&age) => {
+                return SurplusReadStanding::Proven;
+            }
+            _ => {}
+        }
+        if !(0.0..FIRST_STOP_READ_WAIT_MS).contains(&age) {
+            return SurplusReadStanding::Failed;
+        }
+        if now >= held.ask_again_at {
+            held.ask_again_at = now + FIRST_STOP_REASK_MS;
+            self.events.push(Event::ReadOrders {
+                symbol: symbol.to_owned(),
+                read: held.read,
+            });
+        }
+        self.surplus_reads.insert(m.to_owned(), held);
+        self.recheck_after(k, FIRST_STOP_LOOK_MS);
+        SurplusReadStanding::Waiting
+    }
+
+    /// A refused consolidation write, or a read it needs that never came, waits twice as long each time.
     fn back_off_consolidation(&mut self, k: &str, m: &str, action: WriteAction, now: f64) {
         let last = self.consolidate_retry.get(m).map(|retry| retry.delay);
         let delay = math_min(
@@ -2964,6 +3037,7 @@ impl MaintainerState {
     /// Whether a side waits on an orders read or wants one, so a cover landing should run its pass.
     pub fn awaits_orders_read(&self) -> bool {
         !self.first_stop_reads.is_empty()
+            || !self.surplus_reads.is_empty()
             || self.takeover_reads().next().is_some()
             || self.wanted_reads.values().any(|wanted| !wanted.over)
     }
@@ -2976,6 +3050,7 @@ impl MaintainerState {
     /// Whether a side still waits on this read or wants it.
     pub fn awaits_read(&self, read: u64) -> bool {
         self.first_stop_reads.values().any(|held| held.read == read)
+            || self.surplus_reads.values().any(|held| held.read == read)
             || self.takeover_reads().any(|asked| asked == read)
             || self
                 .wanted_reads
@@ -2987,6 +3062,7 @@ impl MaintainerState {
     /// no read asked for before now proves a side empty.
     pub fn forget_orders_reads(&mut self) {
         self.first_stop_reads.clear();
+        self.surplus_reads.clear();
     }
 
     /// TS: wantOrders, on a host that reads orders for this maintainer.
@@ -3673,6 +3749,7 @@ impl MaintainerState {
         self.forget_blofin_stop_slot(m);
         self.consolidate_retry.remove(m);
         self.consolidate_seen.remove(m);
+        self.surplus_reads.remove(m);
         self.near_liquidation_noticed.remove(m);
         if let Some((_, k)) = m.split_once('\u{0}') {
             self.failed_moves.remove(k);
@@ -7800,7 +7877,7 @@ impl SidePass {
             return self.done(ctx);
         }
         // an out-of-date list places a stop, never cancels one: the stop kept may be gone (TEAL-933)
-        if view.orders_stale || (cannot_amend_stops(view.exchange_name) && !view.orders_loaded) {
+        if !lists_current(&view) {
             return self.done(ctx);
         }
         // nor is anything cancelled or sized down for a position only an out-of-date list shows (TEAL-1099)
@@ -7859,6 +7936,7 @@ impl SidePass {
         let since = match ctx.maintainer.consolidate_seen.get(&m) {
             Some((seen, since)) if *seen == picture => *since,
             _ => {
+                ctx.maintainer.surplus_reads.remove(&m);
                 ctx.maintainer
                     .consolidate_seen
                     .insert(m.clone(), (picture, now));
@@ -7869,6 +7947,17 @@ impl SidePass {
         let settling = since + CONSOLIDATE_SETTLE_MS - now;
         if settling > 0.0 {
             ctx.maintainer.recheck_after(&k, settling);
+            return self.done(ctx);
+        }
+        // a connection that died unseen leaves the list as it was: the exchange says what rests (TEAL-1525)
+        let read = ctx
+            .maintainer
+            .surplus_read(&k, &m, &self.symbol, &picture, &view, now);
+        if read == SurplusReadStanding::Failed {
+            ctx.maintainer
+                .back_off_consolidation(&k, &m, WriteAction::Cancel, now);
+        }
+        if read != SurplusReadStanding::Proven {
             return self.done(ctx);
         }
         if extras.is_empty()

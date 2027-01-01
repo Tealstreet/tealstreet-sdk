@@ -310,6 +310,13 @@ current order list shows the side as covered without it, at the auto price or ne
 hears the new one fill first says so (`note_replacement_filled`): the old one is cancelled before anything else on the side, open or
 flat, with no settle wait. Untested on a live account.
 
+**A surplus stop is cancelled, or a part sized down, only after an orders read asked for right then** (`surplus_read`, TEAL-1525):
+a connection that died unseen leaves the list as it was for 20 to 45 s, and the stop kept may be gone. The pass judges again on
+what the read shows. One that fails or never lands cancels nothing and is asked for again after 10 s, doubling each time. The
+engine says whether it can prove a read (`OrdersRead::Unprovable`), never a list of names here. Where it cannot, the pass's own
+checks decide: a current list, the same picture for 3 s, and open stops covering the whole size without the one that goes.
+Only a host that reads orders (`reading_before_first_stop`) asks; for the others it is as if none could be proven.
+
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
 the order list shows the new one, by its id, its client id, or its price and size (id match and wait shared with Hyperliquid's own
