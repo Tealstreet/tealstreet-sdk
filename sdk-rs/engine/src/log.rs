@@ -232,9 +232,6 @@ pub mod code {
     pub const ORDER_STREAM_LIVE: &str = "orders.stream_live";
     /// A cancel of a whole coin or the account still waits for the exchange's own list of open orders.
     pub const ORDERS_CHECKING: &str = "orders.checking";
-    /// How many orders a cancel of a whole coin cancelled, where nobody can read the exchange's own
-    /// list and so nothing is said about others (`Look::Blind`).
-    pub const ORDERS_CANCELLED: &str = "orders.cancelled";
     /// An order was carried out only in part: a market order's rest was cancelled, or a stop does
     /// not cover its whole size. Also one whose fill cannot be confirmed. Hosts show it to the user.
     pub const ORDER_PARTIALLY_FILLED: &str = "order.partially_filled";

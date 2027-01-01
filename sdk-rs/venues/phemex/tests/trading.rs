@@ -1742,10 +1742,11 @@ fn symbol_sweeps(actions: &[Action]) -> Vec<String> {
         .collect()
 }
 
-/// Phemex's own cancel of a symbol needs no list of ours: loaded or not, connected or not, an order
-/// we never saw goes too, stops first (TEAL-1215).
+/// A cancel of a symbol needs no list of ours: loaded or not, connected or not, Phemex ends the
+/// resting orders and then lists what is left. It is never asked to end every stop, as one may belong
+/// to an entry that filled meanwhile (TEAL-1215).
 #[test]
-fn a_symbol_cancel_without_a_current_list_uses_phemexs_own() {
+fn a_symbol_cancel_without_a_current_list_asks_phemex() {
     for connected in [false, true] {
         let (mut e, socket) = engine_with_socket("OneWay");
         e.look_beyond_own_orders(true);
@@ -1766,11 +1767,16 @@ fn a_symbol_cancel_without_a_current_list_uses_phemexs_own() {
                 symbol: "BTCUSDT".into(),
             },
         );
-        for untriggered in ["true", "false"] {
-            assert_eq!(symbol_sweeps(&actions), [untriggered]);
-            let sweep = writes(&actions)[0].clone();
-            actions = respond(&mut e, &sweep, json!({"code":0,"msg":"","data":0}));
-        }
+        assert_eq!(symbol_sweeps(&actions), ["false"]);
+        let sweep = writes(&actions)[0].clone();
+        actions = respond(&mut e, &sweep, json!({"code":0,"msg":"","data":0}));
+        assert!(symbol_sweeps(&actions).is_empty());
+        let list = actions.iter().find_map(|action| match action {
+            Action::Http(r) if r.url.contains("/g-orders/activeList") => Some(r.clone()),
+            _ => None,
+        });
+        let empty = json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null});
+        actions = respond(&mut e, &list.expect("the list"), empty);
         assert_eq!(done(&actions).unwrap(), "[]");
     }
 }
@@ -2503,7 +2509,7 @@ fn a_symbol_cancel_names_known_orders_before_phemexs_own() {
         &row[0],
         json!({"code":0,"data":{"orderID":"old-live","ordStatus":"Canceled"}}),
     );
-    assert_eq!(symbol_sweeps(&a), ["true"]);
+    assert_eq!(symbol_sweeps(&a), ["false"]);
 }
 
 fn cancel_all_after_create_result(value: impl FnOnce(&HttpRequest) -> Value) -> Vec<Action> {
@@ -5980,8 +5986,11 @@ fn a_cancel_all_asks_the_exchange_what_is_open() {
     let (mut e, socket) = authenticated("OneWay");
     let text = r#"{"type":"snapshot","orders_p":[]}"#;
     e.handle(1000., Event::WsMessage { socket, text });
-    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |_| None)
-        .asks_the_exchange("/g-orders/all");
+    cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |r| {
+        let sweep = r.url.contains("/g-orders/all");
+        sweep.then(|| r#"{"code":0,"msg":"","data":0}"#.to_owned())
+    })
+    .asks_the_exchange("/g-orders/activeList");
 }
 
 /// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
@@ -5992,9 +6001,11 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     let text = r#"{"type":"snapshot","orders_p":[]}"#;
     e.handle(1000., Event::WsMessage { socket, text });
     cancel_all_with_an_empty_list(&mut e, 1001., "BTCUSDT", |r| {
-        r.url
-            .contains("/g-orders/all")
-            .then(|| r#"{"code":0,"msg":"","data":0}"#.to_owned())
+        if r.url.contains("/g-orders/all") {
+            return Some(r#"{"code":0,"msg":"","data":0}"#.to_owned());
+        }
+        let list = r.url.contains("/g-orders/activeList");
+        list.then(|| r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#.to_owned())
     })
     .is_done_within(20.);
 }

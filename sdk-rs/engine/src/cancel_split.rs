@@ -377,6 +377,9 @@ struct Sweep {
     /// What that proof said of a symbol-wide first request: the rest is still cancelled first.
     verdict: Option<VenueError>,
     look: Look,
+    /// Its opening orders with how much of each had filled when it began, and the positions then.
+    openers: Vec<(String, f64)>,
+    held: Vec<(String, crate::model::PositionSide, f64)>,
     /// How often it asked for the exchange's list.
     looks: u8,
     /// When the user is told that it still looks, once.
@@ -397,8 +400,6 @@ pub(crate) enum Look {
     Seen,
     /// No complete list came in time, or each one showed another order.
     Missed,
-    /// Nobody here can tell when this exchange's list was read: only what was cancelled is known.
-    Blind,
 }
 
 /// How long one list may take.
@@ -471,8 +472,6 @@ pub(crate) struct Splits {
     doubts: Vec<(String, u64)>,
     /// The IDs edits gave orders that a cancel here still names.
     renamed: Vec<String>,
-    /// How many orders each cancel-all that ended `Blind` cancelled, for the user.
-    counted: Vec<String>,
     dispatching: Option<CommandId>,
     /// Orders of cancels that ended at their venue and wait for a gone order's proof.
     #[cfg(feature = "gone-orders")]
@@ -708,6 +707,12 @@ impl Splits {
         }
         if shape.needs_list {
             own.look = Look::Owed;
+            own.openers = (open_on(symbol, store).filter(|row| !closing_row(row, store)))
+                .map(|row| (row.id.clone(), row.filled))
+                .collect();
+            own.held = (store.positions().iter())
+                .map(|held| (held.symbol.clone(), held.side, held.contracts))
+                .collect();
         }
         let whole = alone && !shape.needs_list && own.by_name.is_empty() && own.strays.is_empty();
         if whole {
@@ -1255,19 +1260,8 @@ impl Splits {
             }
             result => result,
         };
-        if own.look == Look::Blind && result.is_ok() {
-            (self.counted).push(crate::error::counted_after_cancel_all(
-                &own.symbol,
-                own.cancelled(),
-            ));
-        }
         self.doubt(own.symbol, &result, locks);
         Terminal::Ends(result)
-    }
-
-    /// What the cancel-alls that ended since have to tell the user.
-    pub(crate) fn take_counted(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.counted)
     }
 
     fn split_terminal(
@@ -1474,6 +1468,8 @@ impl Sweep {
             proving: false,
             verdict: None,
             look: Look::Never,
+            openers: Vec::new(),
+            held: Vec::new(),
             looks: 0,
             say_at: None,
             stage: Stage::Whole,
@@ -1657,10 +1653,30 @@ impl Sweep {
         self.stage == Stage::Waiting && self.beside.is_empty() && !locks.repairs_on(&self.symbol)
     }
 
+    /// Whether an order filled since this began: a stop nobody knew may then protect what it opened.
+    fn has_filled(&self, store: &Store) -> bool {
+        let on = |own: &str| self.symbol.is_empty() || own == self.symbol;
+        !self.filled.is_empty()
+            || (self.openers.iter()).any(|(id, filled)| {
+                let row = store.order(id).or_else(|| store.lost_order(id));
+                self.doubted.contains(id)
+                    || row.is_some_and(|row| {
+                        row.filled > *filled || row.status == crate::model::OrderStatus::Closed
+                    })
+            })
+            || (store.positions().iter().filter(|now| on(&now.symbol))).any(|now| {
+                let was = (self.held.iter())
+                    .find(|(symbol, side, _)| *symbol == now.symbol && *side == now.side)
+                    .map_or(0., |(.., contracts)| *contracts);
+                now.contracts > was
+            })
+    }
+
     /// Takes the orders only the exchange's list names. The first list shows what was open when this
     /// began, stops too; a closing order that a later one adds, or that may be one placed since, stays.
     fn adopt(&mut self, store: &Store) {
-        let since = self.looks > 1 || self.placed_since || self.unnamed_stops > 0;
+        let since =
+            self.looks > 1 || self.placed_since || self.unnamed_stops > 0 || self.has_filled(store);
         for (id, closes) in self.others(store) {
             match closes && since {
                 true => self.kept.push(id),

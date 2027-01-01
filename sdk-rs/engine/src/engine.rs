@@ -4808,20 +4808,11 @@ impl crate::engine::CoreCx<'_> {
     /// The terminal of a cancel that kept its wait and send authority until now.
     #[cfg(feature = "cancel-split")]
     fn publish_kept_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
-        self.tell_cancelled();
         self.io.finish_command_wait(command);
         #[cfg(not(target_arch = "wasm32"))]
         self.io.core.request_contexts.clear_authority(command);
         self.io.core.active_commands.remove(&command);
         self.publish_cancel(command, result);
-    }
-
-    /// Says how many orders a cancel-all cancelled where that is all anyone knows.
-    #[cfg(feature = "cancel-split")]
-    fn tell_cancelled(&mut self) {
-        for text in self.io.core.cancel_splits.take_counted() {
-            self.notice(Level::Info, log_code::ORDERS_CANCELLED, text);
-        }
     }
 
     /// Ends the cancels that waited only for `command`, which had `named` orders.
@@ -5077,7 +5068,6 @@ impl crate::engine::CoreCx<'_> {
             &self.io.core.order_locks,
         );
         self.date_cancel_doubts();
-        self.tell_cancelled();
         match terminal {
             crate::cancel_split::Terminal::Ends(result) => Some(result),
             crate::cancel_split::Terminal::Held => {
@@ -8447,10 +8437,8 @@ impl<V: Venue> Engine<V> {
         let look = if !core.frame_fed || self.source_read_covers {
             let until = now + crate::cancel_split::LIST_WAIT_MS;
             Look::Asked(core.order_locks.advance(), until)
-        } else if self.venue.capabilities().order_read_covers {
-            Look::Missed
         } else {
-            Look::Blind
+            Look::Missed
         };
         (core.cancel_splits).asked_list(&symbol, look, now, &core.order_locks);
         if !matches!(look, Look::Asked(..)) {
@@ -12368,8 +12356,6 @@ mod streaming_tests {
         passes_cancelled: bool,
         names_accepted: bool,
         needs_list: bool,
-        /// Its reads say when they were asked for.
-        read_covers: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12550,7 +12536,6 @@ mod streaming_tests {
                 amend_with_symbol: self.symbol_amend,
                 symbol_cancel_misses_unseen: true,
                 enforces_reduce_only: self.enforces_reduce_only,
-                order_read_covers: self.read_covers,
                 ..Capabilities::BASE
             }
         }
@@ -14309,43 +14294,48 @@ mod streaming_tests {
         assert_eq!(engine.unconfirmed_orders().unwrap(), [("A".into(), None)]);
     }
 
-    /// A page whose source can't say when it read the list says how many it cancelled, and nothing of
-    /// others; a source that should have said so leaves it unconfirmed, as does a cancel that failed.
+    /// An entry that fills before its cancel arrives leaves a position whose stop only the first list
+    /// shows: that stop stays. Without a fill, a stop only the list shows is an old one and goes.
     #[cfg(feature = "cancel-split")]
     #[test]
-    fn a_cancel_all_that_cannot_see_the_list_says_what_it_cancelled() {
-        for (covers, reply) in [(false, "ok"), (true, "ok"), (false, "unknown")] {
-            let mut engine = with_orders(&["1", "2"]);
-            engine.set_frame_fed().unwrap();
-            engine.store.set_markets(vec![market("A")]);
-            engine.venue.needs_list = true;
-            engine.venue.read_covers = covers;
-            engine.look_beyond_own_orders(true);
-            cancel_all(&mut engine, 5);
-            answer(&mut engine, 5, reply);
-            let _ = engine.has_actions();
-            let (mut told, mut ended) = (Vec::new(), None);
-            for action in engine.drain_actions() {
-                match action {
-                    Action::Notice(Notice::Event(e)) if e.code == log_code::ORDERS_CANCELLED => {
-                        told.push(e.message)
-                    }
-                    Action::Notice(Notice::CommandDone { .. }) => ended = Some(Ok(())),
-                    Action::Notice(Notice::CommandFailed { error, .. }) => {
-                        ended = Some(Err(error.message))
-                    }
-                    _ => {}
-                }
+    fn a_cancel_all_keeps_the_stop_of_an_entry_that_filled_meanwhile() {
+        for (fills, moves) in [(true, false), (false, true), (false, false)] {
+            let mut engine = listing(&["1"]);
+            if fills {
+                engine.store.update_order("1", |row| {
+                    row.filled = 1.;
+                    row.remaining = 0.;
+                    row.status = crate::model::OrderStatus::Closed;
+                });
             }
-            match (covers, reply) {
-                (false, "ok") => {
-                    assert_eq!(ended, Some(Ok(())));
-                    assert_eq!(told, ["2 A orders were cancelled."]);
-                }
-                _ => {
-                    assert!(matches!(ended, Some(Err(_))), "{covers} {reply}: {ended:?}");
-                    assert!(told.is_empty(), "{told:?}");
-                }
+            if moves {
+                engine.store.set_positions(vec![crate::model::Position {
+                    id: "A:long".into(),
+                    symbol: "A".into(),
+                    side: crate::model::PositionSide::Long,
+                    entry_price: 10.,
+                    notional: 20.,
+                    leverage: 2.,
+                    margin_type: None,
+                    position_mode: None,
+                    unrealized_pnl: 0.,
+                    realized_pnl: None,
+                    contracts: 2.,
+                    liquidation_price: 0.,
+                    margin_size: None,
+                    last_update: None,
+                }]);
+            }
+            answer(&mut engine, 5, "ok");
+            let (reads, _) = asked(&mut engine);
+            lists(&mut engine, reads[0], &[("8", "stop_market")]);
+            let ends = asked(&mut engine).1;
+            if fills || moves {
+                assert_eq!(ends, [(5, crate::error::KEPT_AFTER_CANCEL_ALL.to_owned())]);
+                assert!(sent(&mut engine).is_empty());
+            } else {
+                assert!(ends.is_empty(), "{ends:?}");
+                assert_eq!(sent(&mut engine), ["c5:8"]);
             }
         }
     }
@@ -15878,7 +15868,6 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
-            read_covers: false,
             full: false,
             commands: Vec::new(),
         });
@@ -15923,7 +15912,6 @@ mod streaming_tests {
             passes_cancelled: true,
             names_accepted: false,
             needs_list: false,
-            read_covers: false,
             full: false,
             commands: Vec::new(),
         })
