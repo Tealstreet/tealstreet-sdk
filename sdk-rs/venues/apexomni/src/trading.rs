@@ -925,6 +925,7 @@ impl ApexOmni {
             &command,
             Command::AmendOrder { .. }
                 | Command::CancelOrders { .. }
+                | Command::CancelOrdersWithoutStop { .. }
                 | Command::CoverFilledPart { .. }
         );
         let without_stop = matches!(&command, Command::CancelOrdersWithoutStop { .. });

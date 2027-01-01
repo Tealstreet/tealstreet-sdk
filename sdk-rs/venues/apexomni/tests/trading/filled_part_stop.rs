@@ -665,7 +665,7 @@ fn cancel_anyway_of_only_the_take_profit_still_covers_the_filled_part() {
             command: apex.command,
             ids: vec![leg.into()],
         })
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{leg}: {}", error.message));
         assert_eq!(apex.writes, writes, "{leg}");
         let told = (apex.told.iter()).filter(|text| text.starts_with("ApeX also cancelled"));
         assert_eq!(told.count(), 1, "{leg}: {:?}", apex.told);
