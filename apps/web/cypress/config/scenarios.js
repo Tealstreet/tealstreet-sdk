@@ -38,9 +38,9 @@ function validateScenarios(input, venues) {
 }
 
 // A missing value must not silently turn a targeted run into every scenario.
-function selectTests(args, venues, fallback = 'all') {
+function selectTests(args, venues, fallback) {
   const flags = args.filter((arg) => arg === '--tests' || arg.startsWith('--tests='));
-  if (!flags.length) return validateScenarios(fallback, venues);
+  if (!flags.length) return fallback === undefined ? undefined : validateScenarios(fallback, venues);
   if (flags.length !== 1 || flags[0] !== '--tests') throw new Error('Invalid test selection. Use --tests once.');
   return validateScenarios(args[args.indexOf('--tests') + 1] ?? '', venues);
 }

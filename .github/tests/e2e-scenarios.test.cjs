@@ -108,6 +108,7 @@ test('both runners refuse malformed and unsupported selections before spawning',
         (error) => error.status === 1 && message.test(error.stderr),
       );
     for (const args of [
+      ['--test', 'load-balance'],
       ['--tests'],
       ['--tests', ''],
       ['--tests', 'unknown'],
@@ -122,9 +123,38 @@ test('both runners refuse malformed and unsupported selections before spawning',
   }
 });
 
-test('omitted selection still means all and explicit test lists are normalized', () => {
+test('omitted selection preserves Cypress configuration and explicit test lists are normalized', () => {
   const { selectTests } = require('../../apps/web/cypress/config/scenarios.js');
-  assert.equal(selectTests([], ['woo']), 'all');
+  assert.equal(selectTests([], ['woo']), undefined);
   assert.equal(selectTests([], ['woo'], 'load-balance'), 'load-balance');
   assert.equal(selectTests(['--tests', 'load-balance, partial-closes'], ['okx']), 'load-balance,partial-closes');
+});
+
+test('without an explicit override neither runner forces all tests into the child environment', () => {
+  // Stop at spawn. Do not read a local Cypress config or start a browser.
+  const stub = `
+    const runner = process.argv[1];
+    require('node:child_process').spawn = (_cmd, _args, {env}) => {
+      console.log('selection=' + (env.CYPRESS_ENABLED_TESTS ?? 'unset'));
+      process.exit(0);
+    };
+    require(runner);
+  `;
+  for (const [file, flag] of [
+    ['run-e2e.js', '--exchange'],
+    ['run-e2e-parallel.js', '--exchanges'],
+  ]) {
+    for (const [env, args, expected] of [
+      [{}, [], 'unset'],
+      [{ CYPRESS_ENABLED_TESTS: 'load-balance' }, [], 'load-balance'],
+      [{ CYPRESS_ENABLED_TESTS: 'load-balance' }, ['--tests', 'all'], 'all'],
+    ]) {
+      const output = execFileSync(
+        process.execPath,
+        ['-e', stub, path.join(root, 'scripts', file), flag, 'okx', ...args],
+        { env: { PATH: '', ...env }, encoding: 'utf8' },
+      );
+      assert.equal(output.trim().split('\n').at(-1), 'selection=' + expected);
+    }
+  }
 });

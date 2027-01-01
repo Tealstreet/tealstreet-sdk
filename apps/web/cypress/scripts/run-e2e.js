@@ -85,6 +85,11 @@ for (let i = 0; i < args.length; i++) {
     i++;
   } else if (arg === '--record') {
     record = true;
+  } else if (arg === '--tests') {
+    i++; // selectTests validates the original flag and value below.
+  } else {
+    console.error('Invalid test selection or unknown option. Check the runner arguments.');
+    process.exit(1);
   }
 }
 
@@ -98,7 +103,9 @@ if (env.CYPRESS_EXCHANGE && !VALID_EXCHANGES.includes(env.CYPRESS_EXCHANGE)) {
 }
 
 try {
-  env.CYPRESS_ENABLED_TESTS = selectTests(args, env.CYPRESS_EXCHANGE ? [env.CYPRESS_EXCHANGE] : [], env.CYPRESS_ENABLED_TESTS);
+  const tests = selectTests(args, env.CYPRESS_EXCHANGE ? [env.CYPRESS_EXCHANGE] : [], env.CYPRESS_ENABLED_TESTS);
+  // Leave the variable absent so Cypress can honor a narrower local configuration.
+  if (tests !== undefined) env.CYPRESS_ENABLED_TESTS = tests;
 } catch (error) {
   console.error(error.message);
   process.exit(1);
@@ -140,7 +147,7 @@ if (openMode || headed) {
   console.log(`   Browser: ${browser}`);
 }
 console.log(`   Exchange: ${env.CYPRESS_EXCHANGE || 'okx (default)'}`);
-console.log(`   Tests: ${env.CYPRESS_ENABLED_TESTS || 'all'}`);
+console.log(`   Tests: ${env.CYPRESS_ENABLED_TESTS ?? 'Cypress configuration'}`);
 if (resolvedUrl) {
   console.log(`   URL: ${resolvedUrl}`);
 } else {

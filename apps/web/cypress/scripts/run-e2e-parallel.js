@@ -132,7 +132,7 @@ All exchanges: ${DEFAULT_EXCHANGES.join(', ')}
 }
 
 let exchangeList = [];
-let testList = 'all';
+let testList;
 let browser = 'electron';
 let maxParallel = 4;
 let headed = false;
@@ -165,11 +165,16 @@ for (let i = 0; i < args.length; i++) {
     i++;
   } else if (arg === '--record') {
     record = true;
+  } else if (arg === '--tests') {
+    i++; // selectTests validates the original flag and value below.
+  } else {
+    console.error('Invalid test selection or unknown option. Check the runner arguments.');
+    process.exit(1);
   }
 }
 
 try {
-  testList = selectTests(args, exchangeList);
+  testList = selectTests(args, exchangeList, process.env.CYPRESS_ENABLED_TESTS);
 } catch (error) {
   console.error(error.message);
   process.exit(1);
@@ -215,7 +220,7 @@ const coloredExchanges = exchangeList
 console.log(`\n${colors.bright}🚀 Starting Parallel E2E Test Runner${colors.reset}`);
 console.log(`${colors.dim}${'='.repeat(80)}${colors.reset}`);
 console.log(`   ${colors.bright}Exchanges:${colors.reset} ${coloredExchanges}`);
-console.log(`   ${colors.bright}Tests:${colors.reset} ${testList}`);
+console.log(`   ${colors.bright}Tests:${colors.reset} ${testList ?? 'Cypress configuration'}`);
 console.log(`   ${colors.bright}Browser:${colors.reset} ${browser}`);
 console.log(`   ${colors.bright}Mode:${colors.reset} ${headed ? 'Headed' : 'Headless'}`);
 console.log(`   ${colors.bright}Max Parallel:${colors.reset} ${maxParallel}`);
@@ -270,7 +275,7 @@ function runExchangeTests(exchange) {
     const env = {
       ...process.env,
       CYPRESS_EXCHANGE: exchange,
-      CYPRESS_ENABLED_TESTS: testList,
+      ...(testList === undefined ? {} : { CYPRESS_ENABLED_TESTS: testList }),
     };
 
     const cypressArgs = [
