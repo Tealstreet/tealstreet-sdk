@@ -115,8 +115,10 @@ impl World {
                     Action::Notice(safe_cex_engine::Notice::Event(event)) => {
                         if event.code.starts_with("account.updates_") {
                             let since = event.fields.iter().find(|(name, _)| *name == "since");
-                            let since = since.and_then(|(_, at)| at.as_f64()).unwrap();
-                            self.told.push((self.now, event.code, since));
+                            let Some((_, safe_cex_engine::Value::Num(since))) = since else {
+                                panic!("an outage is told with its start");
+                            };
+                            self.told.push((self.now, event.code, *since));
                         }
                         self.notices.push(event.message.to_string())
                     }
@@ -246,7 +248,7 @@ fn a_host_with_no_address_left_keeps_the_account_out_of_date_and_tries_again() {
             match action {
                 Action::SetTimer { timer, at_ms } => {
                     world.timers.push((timer, at_ms));
-                    wake = Some(at_ms);
+                    wake = Some(wake.map_or(at_ms, |at: f64| at.min(at_ms)));
                 }
                 Action::Notice(safe_cex_engine::Notice::Event(event)) => {
                     world.notices.push(event.message.to_string());
@@ -264,10 +266,9 @@ fn a_host_with_no_address_left_keeps_the_account_out_of_date_and_tries_again() {
             .filter(|text| text.contains("No live updates"))
             .count()
     };
-    assert_eq!(told(&world), 1, "{:?}", world.notices);
     world.run(wake + 20_000.);
     assert!(world.current(), "an address is free again");
-    assert_eq!(told(&world), 1);
+    assert_eq!(told(&world), 0, "so soon that the trader need not know");
 }
 
 const MISSING: &str = "account.updates_missing";
