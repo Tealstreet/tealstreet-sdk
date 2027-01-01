@@ -16297,6 +16297,7 @@ mod streaming_tests {
             names_accepted: false,
             needs_list: false,
             short: false,
+            whole: None,
             full: false,
             commands: Vec::new(),
         });
