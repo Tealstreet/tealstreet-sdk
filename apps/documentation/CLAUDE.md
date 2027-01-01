@@ -105,3 +105,8 @@ Not in `vercel.json`. Set in Vercel **Project Settings → Functions**:
 ## Commands
 
 See [`README.mdx`](./README.mdx) — `yarn start`, `yarn build`, `yarn lint`, locale variants, and repo-root shortcuts (`yarn docs:dev` etc.) live there. Don't duplicate them here.
+
+## Traps
+
+- Configure SVGs only through `preset-classic`'s `svgr` option. Don't add a second `@docusaurus/plugin-svgr`.
+- In the old V2 docs (`version-2.0.0`), link to `/docs/2.0.0/...`, not to pages that exist only in the current version.

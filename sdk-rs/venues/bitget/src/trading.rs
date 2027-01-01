@@ -5387,6 +5387,29 @@ impl BitgetFutures {
         });
     }
 
+    /// An order that triggered before it was listed keeps its cancel route, as it may rest on. A complete
+    /// list asked for at `started` that shows no row of it ends that; `unproven` names the symbols the
+    /// list does not speak for.
+    pub(crate) fn retire_fired(
+        &mut self,
+        store: &safe_cex_engine::Store,
+        started: f64,
+        unproven: &[String],
+    ) {
+        let over: Vec<String> = (self.trading.acknowledged.iter())
+            .filter(|(id, (symbol, _))| {
+                self.fired_before(id, started)
+                    && !unproven.iter().any(|own| own.is_empty() || own == symbol)
+                    && !(store.orders().iter())
+                        .any(|o| native_id(o) == **id || o.parent_id.as_ref() == Some(*id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in over {
+            self.trading.acknowledged.remove(&id);
+        }
+    }
+
     /// A settled order's placement custody ends under its native and client ids alike.
     fn retire_acknowledged(&mut self, order: &Order) {
         self.trading.acknowledged.remove(&native_id(order));

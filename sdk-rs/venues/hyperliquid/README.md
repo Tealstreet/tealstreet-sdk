@@ -69,6 +69,8 @@ change ends `NotSent` too. An answer older than
 leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
 Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31
 against live positions). A flat one that allows cross is therefore changed as the account has it, not isolated as TS did.
+Until a coin's setting is read, every market shows HL's own default: cross, at 20x or its maximum if lower. Only an
+isolated-only market starts as isolated.
 
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is

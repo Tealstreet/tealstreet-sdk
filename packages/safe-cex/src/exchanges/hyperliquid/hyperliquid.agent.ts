@@ -37,91 +37,6 @@ export function generateAgentWalletName(): string {
   return `Tealstreet ${suffix}`;
 }
 
-// Network configurations for automatic switching
-const ARBITRUM_ONE_CHAIN = {
-  chainId: '0xa4b1', // 42161
-  chainName: 'Arbitrum One',
-  nativeCurrency: {
-    name: 'Ether',
-    symbol: 'ETH',
-    decimals: 18,
-  },
-  rpcUrls: ['https://arb1.arbitrum.io/rpc'],
-  blockExplorerUrls: ['https://arbiscan.io'],
-};
-
-const ARBITRUM_SEPOLIA_CHAIN = {
-  chainId: '0x66eee', // 421614
-  chainName: 'Arbitrum Sepolia',
-  nativeCurrency: {
-    name: 'Ether',
-    symbol: 'ETH',
-    decimals: 18,
-  },
-  rpcUrls: ['https://sepolia-rollup.arbitrum.io/rpc'],
-  blockExplorerUrls: ['https://sepolia.arbiscan.io'],
-};
-
-/**
- * Switch the wallet to the correct network for Hyperliquid signing
- */
-async function switchToCorrectNetwork(
-  testnet: boolean,
-  assertCurrent: () => void,
-): Promise<{ success: boolean; error?: string }> {
-  if (typeof window === 'undefined' || !window.ethereum) {
-    return { success: false, error: 'No Ethereum wallet detected' };
-  }
-
-  const targetChain = testnet ? ARBITRUM_SEPOLIA_CHAIN : ARBITRUM_ONE_CHAIN;
-  const targetChainId = targetChain.chainId;
-
-  const trySwitch = async (): Promise<boolean> => {
-    assertCurrent();
-    try {
-      await window!.ethereum!.request({
-        method: 'wallet_switchEthereumChain',
-        params: [{ chainId: targetChainId }],
-      });
-    } catch {
-      assertCurrent();
-      return false;
-    }
-    assertCurrent();
-    return true;
-  };
-
-  const tryAddChain = async (): Promise<boolean> => {
-    assertCurrent();
-    try {
-      await window!.ethereum!.request({
-        method: 'wallet_addEthereumChain',
-        params: [targetChain],
-      });
-    } catch {
-      assertCurrent();
-      return false;
-    }
-    assertCurrent();
-    return true;
-  };
-
-  if (await trySwitch()) {
-    return { success: true };
-  }
-
-  if (await tryAddChain()) {
-    if (await trySwitch()) {
-      return { success: true };
-    }
-  }
-
-  return {
-    success: false,
-    error: `Please manually switch to ${targetChain.chainName} in your wallet before proceeding`,
-  };
-}
-
 /**
  * Sign the agent approval message using an ethers Signer
  */
@@ -131,11 +46,12 @@ export async function signAgentApproval(
   agentName: string,
   testnet: boolean = false,
   nonce?: number,
+  chainId?: number,
 ): Promise<{ signature: Signature; nonce: number }> {
   const actualNonce = nonce ?? Date.now();
   const { domain, types, message } = approvalTypedData(
     { type: 'approveAgent', agentAddress, agentName },
-    { nonce: actualNonce, testnet },
+    { nonce: actualNonce, testnet, chainId },
   );
 
   const rawSignature = await (signer as ethers.JsonRpcSigner).signTypedData(domain, types, message);
@@ -156,9 +72,14 @@ export async function submitAgentApproval(
   nonce: number,
   signature: Signature,
   testnet: boolean = false,
+  chainId?: number,
 ): Promise<AgentWalletCreationResult> {
   try {
-    const result = await postApproval({ type: 'approveAgent', agentAddress, agentName }, signature, { nonce, testnet });
+    const result = await postApproval({ type: 'approveAgent', agentAddress, agentName }, signature, {
+      nonce,
+      testnet,
+      chainId,
+    });
 
     if (result.status === 'err') {
       return {
@@ -229,17 +150,7 @@ export async function createAgentWalletWithBrowserWallet(
     const agentAddress = agentWallet.address;
     const agentPrivateKey = agentWallet.privateKey;
 
-    // 2. Switch to the correct network
-    const networkResult = await switchToCorrectNetwork(testnet, assertCurrent);
-    assertCurrent();
-    if (!networkResult.success) {
-      return {
-        success: false,
-        message: networkResult.error || 'Failed to switch to the correct network',
-      };
-    }
-
-    // 3. Connect to browser wallet and get signer
+    // 2. Connect to browser wallet and get signer
     const wallet = window!.ethereum!;
     // Ethers may defer another account request inside getSigner/signTypedData.
     const guardedWallet: EthereumProvider = {
@@ -261,7 +172,7 @@ export async function createAgentWalletWithBrowserWallet(
     const mainAddress = await signer.getAddress();
     assertCurrent();
 
-    // 4. Verify address matches
+    // 3. Verify address matches
     if (mainAddress.toLowerCase() !== expectedMainAddress.toLowerCase()) {
       return {
         success: false,
@@ -269,12 +180,23 @@ export async function createAgentWalletWithBrowserWallet(
       };
     }
 
-    // 5. Sign the agent approval
-    const { signature, nonce } = await signAgentApproval(signer, agentAddress, walletName, testnet);
+    // Hyperliquid takes any chain, so the wallet stays on the one it is on.
+    const { chainId } = await provider.getNetwork();
+    assertCurrent();
+
+    // 4. Sign the agent approval
+    const { signature, nonce } = await signAgentApproval(
+      signer,
+      agentAddress,
+      walletName,
+      testnet,
+      undefined,
+      Number(chainId),
+    );
 
     // Signing can outlive the initiating login or mounted setup operation.
     assertCurrent();
-    const result = await submitAgentApproval(agentAddress, walletName, nonce, signature, testnet);
+    const result = await submitAgentApproval(agentAddress, walletName, nonce, signature, testnet, Number(chainId));
     assertCurrent();
 
     if (result.success) {
