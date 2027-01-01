@@ -1390,12 +1390,16 @@ pub fn cancel_all_after<V: Venue>(
     symbol: &str,
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> CancelAllRun {
+    forget_orders(engine);
+    run_cancel_all(engine, now, timers, symbol, answer)
+}
+
+fn forget_orders<V: Venue>(engine: &mut Engine<V>) {
     engine.store_mut().set_orders(Vec::new());
     let known = engine.store().lost_orders().map(|o| o.id.clone());
     let known: Vec<String> = known.collect();
     let known: Vec<&str> = known.iter().map(String::as_str).collect();
     engine.store_mut().forget_lost_orders(&known);
-    run_cancel_all(engine, now, timers, symbol, answer)
 }
 
 fn run_cancel_all<V: Venue>(
@@ -1488,7 +1492,7 @@ pub fn cancel_all_after_placing<V: Venue>(
 ) -> CancelAllRun {
     const PLACED: crate::CommandId = 90_000;
     drop(prepared_actions(engine, now));
-    engine.store_mut().set_orders(Vec::new());
+    forget_orders(engine);
     let order: crate::model::PlaceOrderOpts = serde_json::from_str(order).unwrap();
     let symbol = order.symbol.clone();
     let place = Command::PlaceOrders {

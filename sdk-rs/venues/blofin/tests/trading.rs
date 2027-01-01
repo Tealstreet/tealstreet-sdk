@@ -6691,7 +6691,7 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
         if r.url.ends_with("/trade/order") || r.url.ends_with("/trade/batch-orders") {
             let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
             let sent = sent.get(0).unwrap_or(&sent);
-            let row = serde_json::json!({"orderId":ID,"clientOrderId":sent["clientOrderId"],"code":"0","msg":""});
+            let row = serde_json::json!({"orderId":ID,"clientOrderId":sent["clientOrderId"],"code":"0","msg":"success"});
             return Some(serde_json::json!({"code":"0","msg":"","data":[row]}).to_string());
         }
         let reads = r.url.contains("-pending");
