@@ -223,7 +223,8 @@ ApeX keeps the stop loss and take profit of a waiting order on that order. We sh
 `<order>__take_profit`, and ApeX's only cancel ends all three (live 2027-01-01). A cancel that names a leg but not its order
 is therefore refused NotSent with `CANCEL_LINKED` and names the order, its other leg and what of it has filled
 (`src/trading/attached.rs`). With several orders named, none is cancelled. The trader's "cancel anyway"
-(`CancelOrdersWithoutStop`) sends it, and a warning then names the order that ended. Naming the order itself, alone or with
+(`CancelOrdersWithoutStop`) sends it, and a warning then names the order that ended. Naming only the take profit does not
+give up the stop: a filled part is then still covered first (next section). Naming the order itself, alone or with
 its legs, works as before.
 
 ## A stop for the filled part (TEAL-1431)

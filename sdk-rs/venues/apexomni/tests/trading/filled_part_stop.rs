@@ -649,6 +649,29 @@ fn a_short_gets_a_stop_that_buys() {
     assert_eq!(apex.writes, ["place 4@50000"]);
 }
 
+/// Giving up the take profit is not giving up the stop (TEAL-1548).
+#[test]
+fn cancel_anyway_of_only_the_take_profit_still_covers_the_filled_part() {
+    for (leg, writes) in [
+        (
+            "parent__take_profit",
+            &["place 4@50000", "cancel parent"][..],
+        ),
+        ("parent__stop_loss", &["cancel parent"]),
+    ] {
+        let mut apex = Apex::with(4.0);
+        apex.command += 1;
+        apex.send(Command::CancelOrdersWithoutStop {
+            command: apex.command,
+            ids: vec![leg.into()],
+        })
+        .unwrap_or_else(|error| panic!("{leg}: {}", error.message));
+        assert_eq!(apex.writes, writes, "{leg}");
+        let told = (apex.told.iter()).filter(|text| text.starts_with("ApeX also cancelled"));
+        assert_eq!(told.count(), 1, "{leg}: {:?}", apex.told);
+    }
+}
+
 #[test]
 fn a_cancel_told_to_go_without_a_stop_goes_at_once() {
     let mut apex = Apex::with(4.0);

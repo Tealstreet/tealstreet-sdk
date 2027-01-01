@@ -925,6 +925,7 @@ impl ApexOmni {
             &command,
             Command::AmendOrder { .. }
                 | Command::CancelOrders { .. }
+                | Command::CancelOrdersWithoutStop { .. }
                 | Command::CoverFilledPart { .. }
         );
         let without_stop = matches!(&command, Command::CancelOrdersWithoutStop { .. });
@@ -2390,14 +2391,7 @@ impl ApexOmni {
             }
             Accepted::Drop(client) => return self.drop_accepted(cx, &delivery, &client),
             Accepted::Cancel(ids) => {
-                let job = self.trading.active.as_mut().unwrap();
-                for (_, text) in job
-                    .also_ends
-                    .extract_if(.., |(entry, _)| ids.contains(entry))
-                {
-                    // The code every host shows as a warning when more ended than was asked.
-                    cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
-                }
+                self.tell_also_ended(cx, &ids);
                 if let Some(part) = (self.trading.active.as_mut()).and_then(|j| j.part.as_mut()) {
                     (ids.iter().filter_map(|id| cx.store.order(id)))
                         .for_each(|order| part.note_cancelled(order));
