@@ -20,3 +20,14 @@ module.exports = {
   VALID_TESTS: ['all', ...Object.keys(scenarios)],
   TEST_NAMES: Object.values(scenarios),
 };
+
+// An explicitly selected scenario must actually register on every venue.
+// The full suite can still skip individual unsupported scenarios.
+if (require.main === module && ['position-flip', 'partial-closes'].includes(process.env.SCENARIO)) {
+  const configs = require('./exchanges.js');
+  const selected = JSON.parse(process.env.MATRIX);
+  if (!selected.length || selected.some((venue) => configs[venue]?.supportsPositionFlip !== true)) {
+    const supported = Object.keys(configs).filter((venue) => configs[venue].supportsPositionFlip === true);
+    throw new Error('For this scenario select only these exchanges: ' + supported.join(', '));
+  }
+}

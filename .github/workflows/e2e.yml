@@ -21,7 +21,7 @@ on:
         default: 'all'
         type: string
       tests:
-        description: 'Tests to run'
+        description: 'Tests to run (position-flip and partial-closes require exchanges bybit, okx or both)'
         required: true
         default: 'all'
         type: choice
@@ -143,6 +143,12 @@ jobs:
           fi
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           echo "Matrix: $MATRIX"
+
+      - name: Check scenario support before starting exchange jobs
+        env:
+          SCENARIO: ${{ inputs.tests }}
+          MATRIX: ${{ steps.matrix.outputs.matrix }}
+        run: node apps/web/cypress/config/scenarios.js
 
   # One job per exchange runs its full test list sequentially via run-e2e.js.
   e2e:

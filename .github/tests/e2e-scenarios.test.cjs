@@ -13,6 +13,7 @@ const workflow = fs.readFileSync(path.resolve(__dirname, '../workflows/e2e.yml')
 test('every selector and title has exactly one registry entry, including conditional scenarios', () => {
   const pairs = [...spec.matchAll(/if \(shouldRunTest\('([\w-]+)'\)[^\n]*\n\s*it\('([^']+)'/g)];
   assert.ok(pairs.length > 0);
+  assert.equal(pairs.length, [...spec.matchAll(/^\s*it(?:\.(?:only|skip))?\s*\(/gm)].length);
   // Reject unparsed gates rather than silently dropping a differently formatted test.
   assert.equal(pairs.length, [...spec.matchAll(/\bshouldRunTest\s*\(/g)].length - 1);
   assert.deepEqual(VALID_TESTS, ['all', ...pairs.map((match) => match[1])]);
@@ -68,4 +69,18 @@ test('parallel summary recognizes every passed and failed title without launchin
     assert.deepEqual(Object.keys(statuses), TEST_NAMES);
     assert.ok(Object.values(statuses).every((value) => value === state));
   }
+});
+
+test('dispatch rejects unsupported venues for explicitly selected flip scenarios', () => {
+  assert.match(workflow, /run: node apps\/web\/cypress\/config\/scenarios.js/);
+  const check = (scenario, venues) =>
+    execFileSync(process.execPath, [path.join(root, 'config/scenarios.js')], {
+      env: { SCENARIO: scenario, MATRIX: JSON.stringify(venues) },
+      stdio: 'pipe',
+    });
+  for (const scenario of ['position-flip', 'partial-closes']) {
+    check(scenario, ['bybit', 'okx']);
+    assert.throws(() => check(scenario, ['okx', 'woo']), /select only these exchanges/);
+  }
+  check('all', ['okx', 'woo']);
 });
