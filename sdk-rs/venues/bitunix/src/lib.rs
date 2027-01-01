@@ -532,12 +532,13 @@ impl Venue for BitunixFutures {
     ) -> safe_cex_engine::cancel_split::CancelGroup {
         use safe_cex_engine::cancel_split::CancelGroup;
         use safe_cex_engine::model::OrderType::{StopLoss, TakeProfit};
-        if matches!(order.kind, StopLoss | TakeProfit) && order.attached_to().is_none() {
+        let attached = (self.account.native.get(&order.id)).is_some_and(|own| own.attached);
+        if matches!(order.kind, StopLoss | TakeProfit) && !attached {
             return CancelGroup::ALONE;
         }
         CancelGroup {
             // An entry that loses only its stops is placed again, and the next one waits for that.
-            key: 1 + u8::from(order.attached_to().is_some()),
+            key: 1 + u8::from(attached),
             max: usize::MAX,
             one_symbol: true,
         }

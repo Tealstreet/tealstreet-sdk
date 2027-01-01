@@ -109,9 +109,34 @@ struct Job {
     cascade_request: Option<safe_cex_engine::RequestId>,
     /// What the entry-cancel cascade left open, and whether a call was lost.
     notes: Vec<(String, bool)>,
+    /// The only order this cancel names.
+    cancels: Option<String>,
 }
 
 impl Job {
+    /// The order itself was cancelled, so `error` is about what its cascade left open.
+    fn beside_cancel(&self, mut error: VenueError) -> VenueError {
+        use safe_cex_engine::write_plan::{
+            AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+        };
+        if let Some(id) =
+            (self.cancels.as_ref()).filter(|_| self.effective && !self.notes.is_empty())
+        {
+            error.elements = Some(Box::new(ElementOutcomes(vec![ElementOutcome {
+                element: Element {
+                    index: 0,
+                    client_order_id: None,
+                    role: None,
+                },
+                result: ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some(id.clone()),
+                    position_key: None,
+                },
+            }])));
+        }
+        error
+    }
     fn unknown_event(&self, now: f64, error: &VenueError) -> Option<safe_cex_engine::LogEvent> {
         let (request, status) = self.telemetry_unknown.or(self.telemetry_write)?;
         (error.outcome == Some(Outcome::Unknown)).then(|| {
@@ -1167,6 +1192,10 @@ impl Woo {
         Ok(steps)
     }
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        let cancels = match &command {
+            Command::CancelOrders { ids, .. } if ids.len() == 1 => Some(ids[0].clone()),
+            _ => None,
+        };
         let (command, planned) = match command {
             Command::PlaceOrders { command, orders } => {
                 let planned = self.validate_places(cx, &orders).map(|()| {
@@ -1351,6 +1380,7 @@ impl Woo {
                     telemetry_unknown: None,
                     cascade_request: None,
                     notes: Vec::new(),
+                    cancels,
                 });
                 self.trade_pump(cx);
             }
@@ -1476,6 +1506,7 @@ impl Woo {
                     // Independent legs cannot prove that the whole command was refused.
                     error.outcome = unknown.then_some(Outcome::Unknown);
                     let event = job.unknown_event(cx.now, &error);
+                    let error = job.beside_cancel(error);
                     if let Some(root) = &job.root {
                         let _ = cx.fail_context(root, error);
                     } else {
@@ -1819,6 +1850,7 @@ impl Woo {
                 event = job.unknown_event(cx.now, &error);
             }
             error.presents |= !job.notes.is_empty();
+            let error = job.beside_cancel(error);
             if let Some(root) = &job.root {
                 let _ = cx.fail_context(root, error);
             } else {

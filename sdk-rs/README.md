@@ -880,6 +880,9 @@ A venue that names several orders in one request keeps `cancel_split::CancelRows
 of each order and gives the failure a row for every one. TxFlow has one answer for a whole request, which
 on a refusal cancelled none, so there the refusal counts as unsent and the engine halves the request.
 
+An order the exchange says is already gone is named as such in a cancel by ID, and its fill as not confirmed.
+In a cancel-all it is no failure: nothing of it is left open.
+
 ## A cancel beside other commands on the same orders (TEAL-1426)
 
 With `cancel-split`, a cancel is never refused because another command has one of its orders. This

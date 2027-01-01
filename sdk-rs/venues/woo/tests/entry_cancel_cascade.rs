@@ -115,10 +115,11 @@ fn settle(e: &mut TestEngine, mut actions: Vec<Action>) -> Vec<Action> {
         if !http(&actions).is_empty() || done(&actions).is_some() {
             return actions;
         }
-        let Some((timer, at)) = actions.iter().find_map(|a| match a {
+        let timers = actions.iter().filter_map(|a| match a {
             Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
             _ => None,
-        }) else {
+        });
+        let Some((timer, at)) = timers.min_by(|a, b| a.1.total_cmp(&b.1)) else {
             return actions;
         };
         e.handle(at, Event::TimerFired { timer });
@@ -1092,13 +1093,7 @@ fn an_unknown_503_cancel_does_not_block_the_next_linked_entry() {
         503,
         r#"{"success":false,"code":-1000,"message":"The server encountered an internal error"}"#,
     );
-    if done(&a).is_some() {
-        let error = failure(&a);
-        panic!(
-            "{:?} {:?} {} {:?}",
-            error.kind, error.outcome, error.message, error.elements
-        );
-    }
+    assert!(done(&a).is_none());
     let next = only(&a, Method::Delete, "/v1/order");
     assert!(next.body.as_deref().unwrap().contains(SECOND));
     let a = answer(&mut e, &next, 200, CANCEL_SENT);

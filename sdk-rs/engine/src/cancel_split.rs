@@ -1084,7 +1084,7 @@ impl Splits {
     fn sweep_terminal(
         &mut self,
         command: CommandId,
-        result: Result<String, VenueError>,
+        mut result: Result<String, VenueError>,
         store: &Store,
         locks: &OrderLocks,
     ) -> Terminal {
@@ -1142,6 +1142,14 @@ impl Splits {
         if own.stage == Stage::Last && !own.wide {
             let asked = std::mem::take(&mut own.asked);
             own.hear(&asked, &result);
+            // An order that is already gone is no failure of a cancel-all.
+            let gone = |id: &String| match result_for(id, &asked, &result) {
+                Ok(_) => true,
+                Err(error) => found_gone(&error),
+            };
+            if result.is_err() && !asked.is_empty() && asked.iter().all(gone) {
+                result = Ok("[]".into());
+            }
             // What it did not get to still has its turn, once.
             if result.as_ref().map_or_else(stopped_partway, |_| true) && own.askable(store) {
                 own.begun = true;
@@ -2351,6 +2359,10 @@ impl Split {
             };
             self.targets[*at].ending = Some(ending);
         }
+        let only = part.len() == 1 && {
+            let id = &self.targets[part[0]].id;
+            crate::order_locks::native(id) == id
+        };
         // A leg that is part of a row's order ends with it. Any other order without a row is
         // unproven, or ends like the whole part when that has none.
         for at in &part {
@@ -2372,6 +2384,10 @@ impl Split {
                 Some(Ending::Failed(Why::Gone(_), own)) => self.failed(*at, (**own).clone()),
                 Some(Ending::Failed(why, own)) => Ending::Failed(why.clone(), own.clone()),
                 None if reported => self.failed(*at, error.clone().outcome(Outcome::Unknown)),
+                // The one answer for a part of one order; a fill may have armed its leg.
+                None if found_gone(&error) && only => {
+                    Ending::Failed(Why::Gone(error.message.clone()), Box::new(error.clone()))
+                }
                 None => self.failed(*at, error.clone()),
             };
             self.targets[*at].ending = Some(ending);
@@ -2462,8 +2478,6 @@ impl Split {
     fn failed(&self, at: usize, mut error: VenueError) -> Ending {
         error.elements = None;
         let why = match error.outcome {
-            // The one answer for a part of one order.
-            Some(Outcome::Unknown) if found_gone(&error) => Why::Gone(error.message.clone()),
             Some(Outcome::NotSent) if error.message == PART_FILLED_LEG => {
                 Why::Held(kept_leg(&self.targets[at].id, PART_FILLED_LEG))
             }
