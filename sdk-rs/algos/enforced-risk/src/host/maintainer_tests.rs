@@ -6881,3 +6881,26 @@ fn an_out_of_date_positions_list_covers_a_grown_coinbase_position_and_shrinks_no
         assert!(wrote(&shrunk).is_empty(), "{:?}", shrunk.sent);
     }
 }
+
+/// TEAL-1550: Bybit's engine adds a stop again before it cancels the take profit bound to the old one.
+#[test]
+fn a_stop_added_again_is_kept_while_the_old_one_leaves() {
+    let stop = |id: &str| on("bybit", id, 58_000.0);
+    let both = || vec![stop("old"), stop("new")];
+    let cancels = |world: &World| {
+        let sent = world.sent.iter();
+        sent.filter(|a| matches!(a, Action::Cancel { .. })).count()
+    };
+    let mut world = world_on("bybit", 1.0, both());
+    for _ in 0..3 {
+        world.pass();
+        world.advance(900.0);
+    }
+    assert_eq!(cancels(&world), 0, "{:?}", world.sent);
+    world.set_orders(vec![stop("new")]);
+    for _ in 0..20 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+    assert!(world.sent.is_empty(), "the new one stays: {:?}", world.sent);
+}
