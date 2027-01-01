@@ -278,6 +278,23 @@ pub struct NativeOrder {
     pub sl_limit: f64,
     /// Reduce-only came from the venue's row or this session's own placement, not a default.
     pub reduce_reconciled: bool,
+    /// Only a private message built this entry, and it leaves out the stop loss price
+    /// (TEAL-1559): `tp` and `sl` are then not known, which is not the same as none.
+    pub legs_unread: Option<LegHints>,
+}
+/// The legs such a message names without their price, so a list without them proves nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LegHints {
+    pub tp: bool,
+    pub sl: bool,
+}
+/// The legs an entry of this session was sent with.
+#[derive(Clone, Default)]
+pub struct PlacedLegs {
+    pub tp: Option<f64>,
+    pub sl: Option<f64>,
+    pub tp_stop: Option<StopTriggerType>,
+    pub sl_stop: Option<StopTriggerType>,
 }
 impl NativeOrder {
     /// Whether `other` is another order, unproven like this one, on the same position.
@@ -369,6 +386,7 @@ pub struct AccountState {
     fills_read: Option<f64>,
     pub tifs: HashMap<String, TimeInForce>,
     pub reduces: HashMap<String, bool>,
+    pub legs: HashMap<String, PlacedLegs>,
     /// The venue's clock and the engine's when this account started.
     started: (f64, f64),
     pub filled: HashMap<String, f64>,
@@ -2151,7 +2169,28 @@ impl BitunixFutures {
                     && !self.account.sized_ids.contains(&raw)
             })
             .map(|(size, _)| size);
+        let message = ws && !tpsl;
+        let read = (self.account.native.get(&raw)).filter(|n| message && n.legs_unread.is_none());
+        let legs = read
+            .map(|n| PlacedLegs {
+                tp: n.tp,
+                sl: n.sl,
+                tp_stop: n.tp_stop,
+                sl_stop: n.sl_stop,
+            })
+            .or_else(|| {
+                let placed = self.account.legs.get(o.client_id.as_ref());
+                placed.filter(|_| message).cloned()
+            });
+        let legs_unread = (message && legs.is_none())
+            .then(|| LegHints {
+                tp: o.tp_price.is_none() && !o.tp_stop_type.is_empty(),
+                sl: o.sl_price.is_none() && !o.sl_stop_type.is_empty(),
+            })
+            .filter(|_| o.tp_price.is_none() || o.sl_price.is_none());
+        let legs = legs.unwrap_or_default();
         let native = NativeOrder {
+            legs_unread,
             raw_id: raw.clone(),
             position_id: o.position_id.to_string(),
             // The pending list has no type, but only a position TP/SL lists a size for a leg it
@@ -2167,10 +2206,12 @@ impl BitunixFutures {
                                     && o.sl_price.is_none()))))),
             untyped_size,
             attached: false,
-            tp: o.tp_price.map(|n| n.0),
-            sl: o.sl_price.map(|n| n.0),
-            tp_stop: Some(trigger(&o.tp_stop_type)),
-            sl_stop: Some(trigger(&o.sl_stop_type)),
+            tp: o.tp_price.map(|n| n.0).or(legs.tp),
+            sl: o.sl_price.map(|n| n.0).or(legs.sl),
+            tp_stop: (legs.tp_stop.filter(|_| o.tp_stop_type.is_empty()))
+                .or_else(|| Some(trigger(&o.tp_stop_type))),
+            sl_stop: (legs.sl_stop.filter(|_| o.sl_stop_type.is_empty()))
+                .or_else(|| Some(trigger(&o.sl_stop_type))),
             tp_execution: o.tp_order_type.to_ascii_uppercase(),
             sl_execution: o.sl_order_type.to_ascii_uppercase(),
             tp_limit: o.tp_order_price.0,

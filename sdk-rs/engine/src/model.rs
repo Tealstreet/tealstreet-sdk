@@ -736,6 +736,20 @@ pub struct Order {
     pub extra: Option<OrderExtra>,
 }
 
+/// An open position the store does not list, because the listed one has the same ID: OKX holds cross and
+/// isolated apart (TEAL-1317). Nothing here manages or protects it. In one-way mode it can be on the other side.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondPosition {
+    /// The listed position's too.
+    pub id: String,
+    pub symbol: String,
+    pub side: PositionSide,
+    pub margin_type: MarginType,
+    /// In the coin, like `Position::contracts`.
+    pub contracts: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Position {
