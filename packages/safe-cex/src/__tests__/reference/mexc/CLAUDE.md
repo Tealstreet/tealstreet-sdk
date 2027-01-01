@@ -189,6 +189,12 @@ Carry native bracket field presence through sparse snapshots as well as public
 values: a clear followed by an omitted field still overrides a late placement
 acknowledgement, rather than restoring the requested bracket.
 
+**MEXC applies the `openType` and `leverage` of an order, also against the coin's setting** (checked live
+2027-01-01): an order sent as cross 20x on a coin set to isolated 5x rested as cross 20x and raised the
+account's long leverage for that coin to 20x. So Rust reads an unread coin's setting before the first order,
+edit or leverage change on it, waits at most 5 s, and refuses without an answer. Never send the 20x/cross
+defaults. A position names its own setting, so a close does not wait.
+
 Rust `setLeverage(symbol, leverage, side)` changes only the selected Long or
 Short rail, using its native `positionId` when open and `positionType` when
 flat. Omitting side changes both rails. A confirmed write updates that leg's

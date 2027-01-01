@@ -241,6 +241,16 @@ const tickers = {
   ],
 };
 
+// The coin's own setting, which the first order on it reads and then carries.
+const settings = {
+  success: true,
+  code: 0,
+  data: [
+    { positionType: 1, leverage: 5, openType: 1 },
+    { positionType: 2, leverage: 8, openType: 1 },
+  ],
+};
+
 it.each(['remote', 'payload', 'payload-headers', 'remote-trimmed'] as const)(
   'actual WASM MEXC %s startup signs REST, retains identity and selects the private feed policy',
   async (mode) => {
@@ -273,11 +283,13 @@ it.each(['remote', 'payload', 'payload-headers', 'remote-trimmed'] as const)(
           ? markets
           : url.includes('/contract/ticker')
             ? tickers
-            : {
-                success: true,
-                code: 0,
-                data: url.includes('/order/submit') ? 'fixture-order' : url.includes('/position_mode') ? 2 : [],
-              };
+            : url.includes('/position/leverage')
+              ? settings
+              : {
+                  success: true,
+                  code: 0,
+                  data: url.includes('/order/submit') ? 'fixture-order' : url.includes('/position_mode') ? 2 : [],
+                };
         return { status: 200, body: new TextEncoder().encode(JSON.stringify(data)) };
       },
       connect: (_url, handlers) => {
@@ -323,7 +335,13 @@ it.each(['remote', 'payload', 'payload-headers', 'remote-trimmed'] as const)(
         price: 60_000,
       }),
     ).toEqual(['fixture-order']);
-    expect(requests.filter((r) => r.method === 'POST' && r.url.endsWith('/order/submit'))).toHaveLength(1);
+    const submits = requests.filter((r) => r.method === 'POST' && r.url.endsWith('/order/submit'));
+    expect(submits).toHaveLength(1);
+    // The setting read is one of the private requests whose signature is checked below.
+    const reads = requests.filter((r) => r.url.endsWith('/api/v1/private/position/leverage?symbol=BTC_USDT'));
+    expect(reads).toHaveLength(1);
+    expect(requests.indexOf(reads[0])).toBeLessThan(requests.indexOf(submits[0]));
+    expect(JSON.parse(submits[0].body!)).toMatchObject({ openType: 1, leverage: 5 });
     const privateRequests = requests.filter((r) => new URL(r.url).pathname.startsWith('/api/v1/private/'));
     expect(privateRequests.length).toBeGreaterThan(0);
     for (const r of privateRequests) {

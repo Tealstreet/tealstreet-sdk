@@ -104,6 +104,27 @@ pub fn ws(e: &mut TestEngine, socket: SocketId, text: &str) {
     e.handle(200.0, Event::WsMessage { socket, text });
 }
 
+/// The account's answer for a coin: cross at 20x, the venue's own default.
+pub const SETTING: &str = r#"{"success":true,"code":0,"data":[{"positionType":1,"leverage":20,"openType":2},{"positionType":2,"leverage":20,"openType":2}]}"#;
+/// Reads every coin's setting, as selecting it does; an order on an unread one reads it first.
+pub fn read_settings(e: &mut TestEngine, now: f64) {
+    let symbols: Vec<_> = (e.store().markets().iter())
+        .map(|m| m.symbol.clone())
+        .collect();
+    for symbol in symbols {
+        let read = safe_cex_engine::Command::FetchLeverage {
+            command: 9_000_001,
+            symbol,
+        };
+        e.handle(now, Event::Command(read));
+        let asked = prepared(e, now).into_iter().find_map(|a| match a {
+            Action::Http(r) if r.url.contains("/position/leverage?") => Some(r),
+            _ => None,
+        });
+        response(e, &asked.expect("the setting is read"), SETTING);
+        prepared(e, now).into_iter().for_each(drop);
+    }
+}
 pub fn private_started() -> (
     TestEngine,
     SocketId,
@@ -136,8 +157,26 @@ pub fn private_started_with_retry(
     let (e, socket, reads, timer, retry, _) = private_started_with_public(markets);
     (e, socket, reads, timer, retry)
 }
+/// Started with no coin's setting read.
+pub fn private_started_unread() -> (TestEngine, SocketId, Vec<HttpRequest>) {
+    let (e, socket, reads, ..) = private_start(MARKETS, false);
+    (e, socket, reads)
+}
 pub fn private_started_with_public(
     markets: &str,
+) -> (
+    TestEngine,
+    SocketId,
+    Vec<HttpRequest>,
+    safe_cex_engine::TimerId,
+    Option<safe_cex_engine::TimerId>,
+    Option<SocketId>,
+) {
+    private_start(markets, true)
+}
+fn private_start(
+    markets: &str,
+    settings: bool,
 ) -> (
     TestEngine,
     SocketId,
@@ -201,6 +240,10 @@ pub fn private_started_with_public(
             }
         })
         .unwrap();
+    // Before the position reads go out, which then count as newer.
+    if settings {
+        read_settings(&mut e, 100.);
+    }
     response(&mut e, mode, r#"{"success":true,"code":0,"data":2}"#);
     let actions = prepared(&mut e, 100.);
     let timer = actions
