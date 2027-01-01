@@ -41,6 +41,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
+mod linked;
+
 const BROKER_PREFIX: &str = "x-s3vFFRQp";
 /// Errors callers handle themselves; they are not shown to the user.
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
@@ -167,6 +169,13 @@ enum Call {
     BandReference(BandCheck),
     /// The live best bid and ask, read unsigned before a post-only modify.
     BookQuote(QuoteCheck),
+    /// A Spot order's own row before an edit: whether Binance linked it (TEAL-1561).
+    ListCheck(CancelTarget),
+    /// The list of a cancelled Spot order: which open orders, by ID and name, ended with it.
+    ListMembers {
+        symbol: String,
+        candidates: Vec<(String, String)>,
+    },
     /// A cancelled linked entry's own row: its fill and creation time (TEAL-19).
     CascadeEntry(usize),
     /// One possible leg of that entry, read by its linked client algo ID.
@@ -981,6 +990,8 @@ fn reporting_count(call: &Call) -> usize {
         Call::VerifyPmAlgo { .. }
         | Call::BandReference(_)
         | Call::BookQuote(_)
+        | Call::ListCheck(_)
+        | Call::ListMembers { .. }
         | Call::CascadeEntry(_)
         | Call::CascadeLeg(..) => 0,
         _ => 1,
@@ -1745,12 +1756,16 @@ impl BinanceFutures {
         // A Spot amend cancels first, which ends the whole list: the other side would be
         // gone with nothing placed for it (TEAL-1285).
         if let Command::AmendOrder { id, .. } = &command
-            && self.account.linked.contains(id)
+            && self.is_linked(id)
         {
             cx.refuse_command(
                 operation,
                 not_sent(LINKED_AMEND).kind(ErrorKind::Unsupported),
             );
+            return;
+        }
+        if let Some(message) = self.partner_kept(cx.store, &command) {
+            cx.refuse_command(operation, not_sent(message).kind(ErrorKind::Unsupported));
             return;
         }
         // A limit-execution stop would be re-placed as a market stop at its limit price.
@@ -2258,8 +2273,10 @@ impl BinanceFutures {
                 continue;
             }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
+            let list_read = matches!(planned.call, Call::ListCheck(_) | Call::ListMembers { .. });
             // A cascade read writes nothing; only its answer decides the legs.
             let reading = verifying_pm_cancel
+                || list_read
                 || matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..));
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 self.inherit_pm_cancel_uncertainty(cx, command);
@@ -2281,7 +2298,11 @@ impl BinanceFutures {
                         Operation::Mutation
                     },
                     credential: Some(selection.credential(credentials.credential.clone())),
-                    timeout_ms: 20_000,
+                    timeout_ms: if list_read {
+                        linked::LIST_READ_MS
+                    } else {
+                        20_000
+                    },
                     pacing: None,
                     // A -1022 signature rejection is re-signed and sent once more.
                     retry: if reading {
@@ -2298,6 +2319,10 @@ impl BinanceFutures {
                 Ok(context)
             });
             let Ok(context) = context else {
+                if let Call::ListMembers { symbol, candidates } = &planned.call {
+                    self.list_members_readback(cx, command, symbol, candidates, Err("not sent"));
+                    continue;
+                }
                 if verifying_pm_cancel {
                     self.inherit_pm_cancel_uncertainty(cx, command);
                 }
@@ -2334,7 +2359,17 @@ impl BinanceFutures {
                 elements,
             };
             let elements = resend.elements.clone();
+            let members = match &planned.call {
+                Call::ListMembers { symbol, candidates } => {
+                    Some((symbol.clone(), candidates.clone()))
+                }
+                _ => None,
+            };
             if !self.send_trade(cx, command, context, planned.call, resend, credentials) {
+                if let Some((symbol, candidates)) = members {
+                    self.list_members_readback(cx, command, &symbol, &candidates, Err("not sent"));
+                    continue;
+                }
                 if verifying_pm_cancel {
                     self.inherit_pm_cancel_uncertainty(cx, command);
                 }
@@ -2638,6 +2673,12 @@ impl BinanceFutures {
         }
         if let Call::BookQuote(check) = &request.call {
             return self.quote_readback(cx, request.command, check.clone(), response);
+        }
+        if let Call::ListCheck(target) = &request.call {
+            return self.list_check_readback(cx, request.command, target, response);
+        }
+        if let Call::ListMembers { symbol, candidates } = &request.call {
+            return self.list_members_readback(cx, request.command, symbol, candidates, response);
         }
         if matches!(request.call, Call::CascadeEntry(_) | Call::CascadeLeg(..)) {
             return self.cascade_response(cx, &request, response);
@@ -3022,6 +3063,8 @@ impl BinanceFutures {
                 Call::VerifyPmAlgo { .. }
                 | Call::BandReference(_)
                 | Call::BookQuote(_)
+                | Call::ListCheck(_)
+                | Call::ListMembers { .. }
                 | Call::CascadeEntry(_)
                 | Call::CascadeLeg(..),
                 _,
@@ -3936,6 +3979,7 @@ impl BinanceFutures {
                             executed_qty: row.executed_qty,
                             client_order_id: None,
                             orig_client_order_id: None,
+                            order_list_id: None,
                         };
                         cancel_quantities(&ack).ok_or("unreadable fill size")?;
                         return Ok(if canceled_status(&ack.status) {
@@ -4892,6 +4936,7 @@ impl BinanceFutures {
             executed_qty: answer.executed_qty,
             client_order_id: None,
             orig_client_order_id: None,
+            order_list_id: None,
         };
         // Its execution is its own order's, whether or not it is the target's answer.
         self.report_answer(cx.store, &ack);
@@ -6142,16 +6187,21 @@ impl BinanceFutures {
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));
+        // Both reads go out together, before the cancel.
+        let mut reads = Vec::from_iter(self.list_check(&order));
         // Spot's band moves with a reference only Binance holds: read it before the cancel.
         if let Some(check) = band.filter(|_| self.is_spot()) {
-            job.steps.push_front(vec![Planned {
+            reads.push(Planned {
                 receipts: Vec::new(),
                 method: Method::Get,
                 path: "/api/v3/referencePrice",
                 query: Query::new(),
                 call: Call::BandReference(check),
                 roles: Vec::new(),
-            }]);
+            });
+        }
+        if !reads.is_empty() {
+            job.steps.push_front(reads);
         }
         let step = cx
             .store
@@ -7077,6 +7127,9 @@ struct CancelAck {
     client_order_id: Option<String>,
     #[serde(default)]
     orig_client_order_id: Option<String>,
+    /// Spot only: the order list it is in, or -1.
+    #[serde(default)]
+    order_list_id: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -7128,6 +7181,34 @@ struct CancelListMember {
     client_order_id: String,
 }
 
+/// A cancelled list's reports, once every member has its own.
+fn list_reports(list: CancelList, symbol: &str) -> Result<Vec<CancelAck>, ()> {
+    let _ = list.order_list_id;
+    if list.symbol != symbol
+        || list.list_status_type != "ALL_DONE"
+        || list.list_order_status != "ALL_DONE"
+        || list.orders.is_empty()
+        || list.orders.len() != list.order_reports.len()
+    {
+        return Err(());
+    }
+    let mut members = std::collections::HashSet::new();
+    for member in &list.orders {
+        if member.symbol != symbol
+            || !members.insert(member.order_id)
+            || !list.order_reports.iter().any(|ack| {
+                ack.order_id == member.order_id
+                    && (ack.orig_client_order_id.as_deref()
+                        == Some(member.client_order_id.as_str())
+                        || ack.client_order_id.as_deref() == Some(member.client_order_id.as_str()))
+            })
+        {
+            return Err(());
+        }
+    }
+    Ok(list.order_reports)
+}
+
 fn spot_cancel_rows(body: &str, symbol: &str) -> Result<Vec<CancelAck>, ()> {
     let rows = serde_json::from_str::<Vec<SpotCancelReply>>(body).map_err(|_| ())?;
     let mut flat = Vec::new();
@@ -7135,31 +7216,7 @@ fn spot_cancel_rows(body: &str, symbol: &str) -> Result<Vec<CancelAck>, ()> {
         match row {
             SpotCancelReply::Order(ack) => flat.push(ack),
             SpotCancelReply::List(list) => {
-                let _ = list.order_list_id;
-                if list.symbol != symbol
-                    || list.list_status_type != "ALL_DONE"
-                    || list.list_order_status != "ALL_DONE"
-                    || list.orders.is_empty()
-                    || list.orders.len() != list.order_reports.len()
-                {
-                    return Err(());
-                }
-                let mut members = std::collections::HashSet::new();
-                for member in &list.orders {
-                    if member.symbol != symbol
-                        || !members.insert(member.order_id)
-                        || !list.order_reports.iter().any(|ack| {
-                            ack.order_id == member.order_id
-                                && (ack.orig_client_order_id.as_deref()
-                                    == Some(member.client_order_id.as_str())
-                                    || ack.client_order_id.as_deref()
-                                        == Some(member.client_order_id.as_str()))
-                        })
-                    {
-                        return Err(());
-                    }
-                }
-                flat.extend(list.order_reports);
+                flat.extend(list_reports(list, symbol)?);
             }
         }
     }
@@ -7464,7 +7521,12 @@ impl BinanceFutures {
         };
         match proof {
             CancelProof::One(target) => {
-                let Ok(ack) = serde_json::from_str::<CancelAck>(body) else {
+                let ack = if self.is_spot() {
+                    self.spot_cancel_answer(cx, command, &target, body)
+                } else {
+                    serde_json::from_str::<CancelAck>(body).ok()
+                };
+                let Some(ack) = ack else {
                     let _ = self.report_undecoded(cx.store, body, false);
                     return invalid();
                 };

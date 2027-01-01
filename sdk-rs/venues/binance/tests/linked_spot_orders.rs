@@ -1,5 +1,6 @@
 //! A Spot amend cancels first, and Binance ends a whole order list when one member is
-//! cancelled, so a listed order is never amended (TEAL-1285).
+//! cancelled, so a listed order is never amended (TEAL-1285), in the page's engine too, and a
+//! cancel never ends a partner the trader was not told of (TEAL-1561).
 //! https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#cancel-order-list-trade
 use support::Options;
 mod support;
@@ -11,6 +12,9 @@ use support::Harness;
 
 const ORDER: &str = "/api/v3/order";
 const MESSAGE: &str = "This order was not changed. It is linked to another order on Binance, and moving it would cancel both. To move it, cancel both orders and place them again";
+const LIST: &str = "/api/v3/orderList";
+const REFERENCE: &str = "/api/v3/referencePrice";
+const UNCHECKED: &str = "This order was not changed. Binance didn’t say whether it is linked to another order, and moving a linked order would cancel both. Try again shortly";
 const EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#;
 
 fn row(native: u64, client: &str, kind: &str, price: &str, stop: &str, list: &str) -> String {
@@ -153,4 +157,366 @@ fn a_reused_client_id_takes_its_new_orders_membership() {
     h.message("ws-api/v3", &event(22, "reused", r#","g":-1"#));
     amend(&mut h, 91, "reused", Some(11600.0), None);
     cancels_first(&mut h, 22);
+}
+
+/// The page's engine, fed `orders` by a source that owns the stream. An `older` source's state
+/// does not say which orders are linked.
+fn page(orders: &str, older: bool) -> Harness {
+    page_with(EXCHANGE_INFO, orders, older)
+}
+
+fn page_with(info: &str, orders: &str, older: bool) -> Harness {
+    let mut source = spot(orders);
+    let mut engine = support::engine(Options {
+        variant: Variant::Spot,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    engine.set_frame_fed().unwrap();
+    let mut fed = Harness::from_engine(engine);
+    fed.respond("/api/v3/exchangeInfo", 200, info);
+    fed.now = source.now;
+    let mut frame = source.engine.snapshot_frame(source.now).to_vec();
+    if older {
+        for client in ["target", "stop", "alone", "unsaid"] {
+            unsay(&mut frame, client);
+        }
+    }
+    fed.engine.apply_frame(fed.now, &frame, true).unwrap();
+    fed.collect();
+    assert!(fed.requests.is_empty(), "{:?}", fed.paths());
+    fed
+}
+
+/// Write the state's list byte of `client` as sources did before it carried one.
+fn unsay(frame: &mut [u8], client: &str) {
+    let mut row = Vec::new();
+    for text in [client, "BTCUSDT"] {
+        row.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        row.extend_from_slice(text.as_bytes());
+    }
+    let found: Vec<usize> = (0..frame.len() - row.len())
+        .filter(|at| frame[*at..].starts_with(&row) && frame[at + row.len()] != 0)
+        .collect();
+    let [at] = found[..] else {
+        panic!("{client}: {found:?}");
+    };
+    frame[at + row.len()] = 0;
+}
+
+fn cancel(h: &mut Harness, command: u32, ids: &[&str]) {
+    h.event(Event::Command(Command::CancelOrders {
+        command,
+        ids: ids.iter().map(|id| (*id).into()).collect(),
+    }));
+}
+
+fn ack(native: u64, client: &str, list: i64) -> String {
+    format!(
+        r#"{{"symbol":"BTCUSDT","orderId":{native},"orderListId":{list},"origClientOrderId":"{client}","clientOrderId":"cancel{native}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#
+    )
+}
+
+fn both_ended() -> String {
+    format!(
+        r#"{{"orderListId":5,"symbol":"BTCUSDT","listStatusType":"ALL_DONE","listOrderStatus":"ALL_DONE","orders":[{{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"target"}},{{"symbol":"BTCUSDT","orderId":13,"clientOrderId":"stop"}}],"orderReports":[{},{}]}}"#,
+        ack(12, "target", 5),
+        ack(13, "stop", 5)
+    )
+}
+
+/// What the trader was shown beside a command's own answer.
+fn warnings(h: &Harness) -> Vec<&str> {
+    (h.events.iter())
+        .filter(|event| event.code == "order.partially_filled")
+        .map(|event| event.message.as_str())
+        .collect()
+}
+
+#[test]
+fn the_page_refuses_to_move_a_linked_order_and_moves_others_without_another_read() {
+    let mut h = page(&orders(), false);
+    amend(&mut h, 91, "target", Some(11100.0), None);
+    refused(&h, 91, "target", 11000.0);
+    amend(&mut h, 92, "stop", None, Some(5.0));
+    refused(&h, 92, "stop", 9000.0);
+    for (id, native) in [("alone", 14), ("unsaid", 15)] {
+        let mut h = page(&orders(), false);
+        amend(&mut h, 93, id, Some(12100.0), None);
+        cancels_first(&mut h, native);
+    }
+}
+
+#[test]
+fn an_edit_reads_the_order_first_when_the_source_does_not_say() {
+    for (list, answer) in [
+        (r#","orderListId":5"#, Some(MESSAGE)),
+        (r#","orderListId":-1"#, None),
+        ("", Some(UNCHECKED)),
+    ] {
+        let mut h = page(&orders(), true);
+        amend(&mut h, 91, "target", Some(11100.0), None);
+        let read = h.take(ORDER);
+        assert_eq!(read.method, Method::Get, "{}", read.url);
+        assert!(read.url.contains("origClientOrderId=target"));
+        assert_eq!(read.timeout_ms, Some(2_000));
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        let row = row(12, "target", "LIMIT_MAKER", "11000", "0", list);
+        h.reply(read.id, 200, "", &row);
+        match answer {
+            Some(message) => refused_with(&h, 91, message),
+            None => cancels_first(&mut h, 12),
+        }
+    }
+}
+
+fn refused_with(h: &Harness, command: u32, message: &str) {
+    assert!(h.requests.is_empty(), "sent: {:?}", h.paths());
+    let error = h.result(command).expect("refused").clone();
+    assert_eq!(error.expect_err("refused"), message);
+}
+
+#[test]
+fn an_edit_whose_check_fails_changes_nothing_and_a_known_order_is_not_read_again() {
+    let mut h = page(&orders(), true);
+    amend(&mut h, 91, "target", Some(11100.0), None);
+    let read = h.take(ORDER);
+    h.reply(read.id, 503, "", "");
+    refused_with(&h, 91, UNCHECKED);
+    amend(&mut h, 92, "target", Some(11100.0), None);
+    let read = h.take(ORDER);
+    let listed = row(
+        12,
+        "target",
+        "LIMIT_MAKER",
+        "11000",
+        "0",
+        r#","orderListId":5"#,
+    );
+    h.reply(read.id, 200, "", &listed);
+    refused_with(&h, 92, MESSAGE);
+    amend(&mut h, 93, "target", Some(11100.0), None);
+    refused(&h, 93, "target", 11000.0);
+}
+
+#[test]
+fn the_check_goes_out_beside_the_price_band_read_and_either_can_refuse() {
+    let banded = EXCHANGE_INFO.replace(
+        r#""filters":["#,
+        r#""filters":[{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"1.2","bidMultiplierDown":"0.5","askMultiplierUp":"2","askMultiplierDown":"0.8","avgPriceMins":5},"#,
+    );
+    let reference = |price: &str| {
+        format!(r#"{{"symbol":"BTCUSDT","referencePrice":"{price}","timestamp":1796130597568}}"#)
+    };
+    for (list, price, sends) in [
+        (-1, "10000", true),
+        (5, "10000", false),
+        (-1, "1000", false),
+    ] {
+        for band_first in [true, false] {
+            let mut h = page_with(&banded, &orders(), true);
+            amend(&mut h, 91, "alone", Some(12100.0), None);
+            let band = h.take(REFERENCE);
+            let check = h.take(ORDER);
+            assert_eq!(check.method, Method::Get);
+            let listed = format!(r#","orderListId":{list}"#);
+            let listed = row(14, "alone", "LIMIT", "12000", "0", &listed);
+            let mut answers = [(band.id, reference(price)), (check.id, listed)];
+            if !band_first {
+                answers.reverse();
+            }
+            for (id, body) in answers {
+                assert!(h.requests.is_empty(), "{:?}", h.paths());
+                h.reply(id, 200, "", &body);
+            }
+            if sends {
+                cancels_first(&mut h, 14);
+            } else {
+                assert!(h.requests.is_empty(), "{:?}", h.paths());
+                assert!(h.result(91).unwrap().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_state_that_numbers_its_lists_anew_keeps_each_pair_together() {
+    let mut source = spot(&orders());
+    let mut h = page(&orders(), false);
+    for (native, client) in [(31, "first"), (32, "second")] {
+        source.message("ws-api/v3", &event(native, client, r#","g":3"#));
+    }
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    for (command, id, partner) in [
+        (91, "target", "stop loss at 9000"),
+        (92, "first", "limit order at 11500"),
+    ] {
+        cancel(&mut h, command, &[id]);
+        let error = h.result(command).unwrap().clone().unwrap_err();
+        let text = format!("linked it to your {partner}, and cancelling one cancels both");
+        assert!(error.contains(&text), "{error}");
+    }
+}
+
+#[test]
+fn our_own_orders_need_no_check() {
+    let own = format!(
+        "[{}]",
+        row(
+            16,
+            "x-s3vFFRQpown",
+            "LIMIT",
+            "12000",
+            "0",
+            r#","orderListId":-1"#
+        )
+    );
+    let mut source = spot(&own);
+    let mut frame = source.engine.snapshot_frame(source.now).to_vec();
+    unsay(&mut frame, "x-s3vFFRQpown");
+    let mut h = page("[]", false);
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    amend(&mut h, 91, "x-s3vFFRQpown", Some(12100.0), None);
+    cancels_first(&mut h, 16);
+}
+
+#[test]
+fn a_cancel_of_one_linked_order_says_so_and_sends_nothing() {
+    for mut h in [spot(&orders()), page(&orders(), false)] {
+        cancel(&mut h, 91, &["target"]);
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        let error = h.result(91).unwrap().clone().unwrap_err();
+        assert_eq!(
+            error,
+            "This order was not cancelled. Binance linked it to your stop loss at 9000, and cancelling one cancels both. To cancel both, cancel them together or use Cancel all"
+        );
+        cancel(&mut h, 92, &["stop", "alone"]);
+        let sent = h.take(ORDER);
+        assert!(sent.url.contains("origClientOrderId=alone"), "{}", sent.url);
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        h.reply(sent.id, 200, "", &ack(14, "alone", -1));
+        let error = h.result(92).unwrap().clone().unwrap_err();
+        assert!(
+            error.contains("linked it to your limit order at 11000"),
+            "{error}"
+        );
+        for id in ["target", "stop"] {
+            assert_eq!(
+                h.engine.store().order(id).unwrap().status,
+                OrderStatus::Open
+            );
+        }
+        assert!(warnings(&h).is_empty());
+    }
+}
+
+#[test]
+fn a_cancel_of_both_ends_both_and_warns_of_nothing() {
+    for mut h in [spot(&orders()), page(&orders(), false)] {
+        cancel(&mut h, 91, &["target", "stop"]);
+        let first = h.take(ORDER);
+        assert_eq!(first.method, Method::Delete);
+        h.reply(first.id, 200, "", &ack(12, "target", 5));
+        let second = h.take(ORDER);
+        assert_eq!(second.method, Method::Delete, "{}", second.url);
+        assert!(second.url.contains("origClientOrderId=stop"));
+        h.reply(
+            second.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        if h.has_request(ORDER) {
+            let proof = h.take(ORDER);
+            assert_eq!(proof.method, Method::Get);
+            h.reply(
+                proof.id,
+                200,
+                "",
+                &row(13, "stop", "STOP_LOSS", "0", "9000", r#","orderListId":5"#)
+                    .replace("NEW", "CANCELED"),
+            );
+        }
+        assert!(h.result(91).unwrap().is_ok(), "{:?}", h.result(91));
+        assert!(warnings(&h).is_empty(), "{:?}", warnings(&h));
+    }
+}
+
+const GONE_TOO: &str = "Binance also cancelled your BTCUSDT stop loss at 9000: it was linked to the order you cancelled";
+
+#[test]
+fn a_cancel_that_ends_an_unknown_partner_names_it() {
+    // Binance answers with the order alone: its list is read once the cancel is settled.
+    let mut h = page(&orders(), true);
+    cancel(&mut h, 91, &["target"]);
+    let sent = h.take(ORDER);
+    assert_eq!(sent.method, Method::Delete, "at once: {}", sent.url);
+    h.reply(sent.id, 200, "", &ack(12, "target", 5));
+    let read = h.take(LIST);
+    assert!(read.url.contains("orderListId=5"), "{}", read.url);
+    assert_eq!((read.method, read.timeout_ms), (Method::Get, Some(2_000)));
+    h.reply(read.id, 200, "", &both_ended());
+    assert!(h.result(91).unwrap().is_ok());
+    assert_eq!(warnings(&h), [GONE_TOO]);
+
+    // Binance answers with the list: nothing more is read.
+    let mut h = page(&orders(), true);
+    cancel(&mut h, 91, &["target"]);
+    let sent = h.take(ORDER);
+    h.reply(sent.id, 200, "", &both_ended());
+    assert!(h.requests.is_empty(), "{:?}", h.paths());
+    assert!(h.result(91).unwrap().is_ok());
+    assert_eq!(warnings(&h), [GONE_TOO]);
+    for id in ["target", "stop"] {
+        let status = h.engine.store().order(id).map(|order| order.status);
+        assert!(
+            status.is_none_or(|status| status == OrderStatus::Canceled),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn a_list_that_cannot_be_read_leaves_the_cancel_done_and_still_warns() {
+    let mut h = page(&orders(), true);
+    cancel(&mut h, 91, &["target"]);
+    let sent = h.take(ORDER);
+    h.reply(sent.id, 200, "", &ack(12, "target", 5));
+    let read = h.take(LIST);
+    h.reply(read.id, 503, "", "");
+    assert!(h.result(91).unwrap().is_ok());
+    assert_eq!(
+        warnings(&h),
+        [
+            "The order you cancelled was linked to another order on Binance, and Binance cancelled that one too. Check your open orders"
+        ]
+    );
+}
+
+#[test]
+fn a_cancel_outside_any_list_reads_nothing_more() {
+    for older in [false, true] {
+        let mut h = page(&orders(), older);
+        cancel(&mut h, 91, &["alone"]);
+        let sent = h.take(ORDER);
+        h.reply(sent.id, 200, "", &ack(14, "alone", -1));
+        assert!(h.requests.is_empty(), "{:?}", h.paths());
+        assert!(h.result(91).unwrap().is_ok());
+        assert!(warnings(&h).is_empty());
+    }
+}
+
+#[test]
+fn cancel_all_still_ends_linked_orders() {
+    for mut h in [spot(&orders()), page(&orders(), false)] {
+        h.event(Event::Command(Command::CancelSymbolOrders {
+            command: 91,
+            symbol: "BTCUSDT".into(),
+        }));
+        assert_eq!(h.take("/api/v3/openOrders").method, Method::Delete);
+    }
 }
