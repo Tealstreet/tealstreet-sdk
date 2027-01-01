@@ -1091,7 +1091,7 @@ struct Desk {
     e: Engine<Lighter>,
     timers: Timers,
     now: f64,
-    /// What `nextNonce` says.
+    /// What `nextNonce` says. It lags: a test moves it on once Lighter has confirmed something.
     counts: u64,
     /// Lighter lists a placed group as resting, and a cancelled order as cancelled.
     lists_placed: bool,
@@ -1226,6 +1226,7 @@ fn a_cancel_all_goes_ahead_of_a_group_confirmed_meanwhile() {
     assert!(desk.end(5).is_none() && desk.end(9).is_none());
     desk.nonces_follow();
     desk.lists_placed = true;
+    desk.counts = 14;
     desk.later(2_000.0);
     assert!(matches!(desk.end(5), Some(Ok(()))), "{:?}", desk.ended);
     assert!(desk.end(9).is_none(), "{:?}", desk.ended);
@@ -1236,8 +1237,8 @@ fn a_cancel_all_goes_ahead_of_a_group_confirmed_meanwhile() {
     desk.nonces_follow();
 }
 
-/// The group's answer never comes: it ends Unknown, the cancel-all says so, and the next write goes
-/// on from the last nonce that Lighter accepted without asking for one.
+/// The group's answer never comes: it ends Unknown at its bound, and so does the cancel-all, which
+/// then still tries to cancel it. No nonce is used twice or left out on the way.
 #[test]
 fn a_cancel_all_goes_ahead_of_a_group_that_is_never_confirmed() {
     let mut desk = Desk::new();
@@ -1246,12 +1247,18 @@ fn a_cancel_all_goes_ahead_of_a_group_that_is_never_confirmed() {
     desk.later(1_500.0);
     assert_eq!(desk.cancels(), [42, 43, 44], "{:?}", desk.sent);
     assert!(desk.end(5).is_none(), "{:?}", desk.ended);
-    desk.counts = 900;
-    desk.until(NOW + 10_100.0);
-    for command in [5, 9] {
-        let end = desk.end(command).expect("ended").unwrap_err();
-        assert_eq!(end.outcome, Some(Outcome::Unknown), "{end:?}");
-    }
+    desk.counts = 14;
+    desk.until(NOW + 10_500.0);
+    let unknown = |desk: &Desk, command| {
+        let end = desk.end(command);
+        let end = end.unwrap_or_else(|| panic!("{command} goes on: {:?}", desk.sent));
+        let error = end.expect_err("nothing confirms it");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    };
+    unknown(&desk, 5);
+    desk.later(15_000.0);
+    unknown(&desk, 9);
+    desk.counts = 10 + desk.sent.len() as u64;
     desk.command(Command::CancelOrders {
         command: 11,
         ids: vec!["45".into()],
@@ -1259,6 +1266,29 @@ fn a_cancel_all_goes_ahead_of_a_group_that_is_never_confirmed() {
     desk.later(1_000.0);
     assert!(matches!(desk.end(11), Some(Ok(()))), "{:?}", desk.ended);
     desk.nonces_follow();
+}
+
+/// Lighter accepted a later transaction, so the lost group did use its nonce: the next cancel goes on
+/// from there and asks for none.
+#[test]
+fn a_lost_group_does_not_reset_the_nonce_after_a_later_cancel() {
+    let mut desk = Desk::new();
+    desk.place(vec![grouped(90)]);
+    desk.command(Command::CancelOrders {
+        command: 9,
+        ids: vec!["42".into()],
+    });
+    desk.counts = 900;
+    desk.until(NOW + 10_500.0);
+    assert!(matches!(desk.end(5), Some(Err(_))), "{:?}", desk.ended);
+    assert!(matches!(desk.end(9), Some(Ok(()))), "{:?}", desk.ended);
+    desk.command(Command::CancelOrders {
+        command: 11,
+        ids: vec!["45".into()],
+    });
+    desk.later(1_000.0);
+    let cancels = [(15, 11, Some(42)), (15, 12, Some(45))];
+    assert_eq!(desk.sent[1..], cancels);
 }
 
 /// A cancel-all ends the rest of a ladder and then cancels what was sent of it.
@@ -1270,6 +1300,7 @@ fn a_cancel_all_ends_the_rest_of_a_ladder() {
     desk.later(600.0);
     assert_eq!(desk.cancels(), [42, 43, 44], "{:?}", desk.sent);
     desk.lists_placed = true;
+    desk.counts = 14;
     desk.later(8_000.0);
     let end = desk.end(5).expect("ended").unwrap_err();
     assert_eq!(
