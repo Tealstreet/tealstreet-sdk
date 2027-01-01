@@ -62,6 +62,18 @@ test('only known fields and event metadata survive nested encoding and 500/4000 
   assert.throws(() => stageArtifacts(web, 'okx', out), /EEXIST/);
 });
 
+test('a missing result emits a fixed warning and stages only sanitized logs', (t) => {
+  const { web, out, results, event } = fixture(t);
+  fs.unlinkSync(results);
+  const script = require.resolve('../../apps/web/cypress/scripts/stage-artifacts.js');
+  const run = spawnSync(process.execPath, [script, out], { cwd: web, env: { EXCHANGE: 'okx' }, encoding: 'utf8' });
+  assert.equal(run.status, 0);
+  assert.equal(run.stdout, '');
+  assert.equal(run.stderr.trim(), 'Cypress did not produce a result file. Check runner setup and browser startup.');
+  assert.deepEqual(fs.readdirSync(out), ['logs']);
+  assert.equal(fs.readFileSync(path.join(out, 'logs/okx-api.log'), 'utf8'), event + '\n' + event);
+});
+
 test('unknown titles and reasons cannot inject strings or erase partial status', (t) => {
   const { web, out, results } = fixture(t);
   fs.writeFileSync(

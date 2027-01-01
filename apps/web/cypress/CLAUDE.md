@@ -581,7 +581,9 @@ contain counts, registry titles (numbered labels until the registry is available
 states, durations, fixed failure categories, setup phases, missing load flags and HTTP
 error status codes. The job console and Slack use this same summary. The public
 workflow suppresses raw Cypress stdout and stderr, emitting a fixed notice for
-manual cross-symbol cleanup. Pipe failure still fails the job. Remove the credential
+manual cross-symbol cleanup. If Cypress exits without writing a result file,
+staging prints a fixed warning and leaves the result missing for the reporter.
+Pipe failure still fails the job. Remove the credential
 file after every run. No diagnosis depends on Cloud recording. The public API log keeps timestamps and known event types only.
 Never add free-form messages, URLs or payloads to either public artifact. Local raw
 diagnostics, local console output and optional Cloud recordings are separate and may contain sensitive data.

@@ -95,7 +95,12 @@ function stageArtifacts(web, exchange, output) {
   ]) {
     const file = path.join(web, 'cypress', dir, name);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) continue;
+    if (!stat) {
+      if (dir === 'results') {
+        console.warn('Cypress did not produce a result file. Check runner setup and browser startup.');
+      }
+      continue;
+    }
     if (!stat.isFile()) throw new Error('Unexpected artifact type');
     const raw = fs.readFileSync(file, 'utf8');
     const text = dir === 'results' ? publicResult(raw, exchange) : publicLog(raw);
