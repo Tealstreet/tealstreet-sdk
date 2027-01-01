@@ -24,6 +24,10 @@ struct World {
     /// The orders it was sent.
     orders: Vec<serde_json::Value>,
     notices: Vec<String>,
+    /// When the trader was told that live updates are missing or back, and of which outage.
+    told: Vec<(f64, &'static str, f64)>,
+    /// Nothing can connect: each new socket closes at once.
+    unreachable: bool,
 }
 
 impl World {
@@ -45,6 +49,8 @@ impl World {
             connects: vec![],
             orders: vec![],
             notices: vec![],
+            told: vec![],
+            unreachable: false,
         }
     }
     fn settle(&mut self) {
@@ -82,7 +88,12 @@ impl World {
                     Action::WsConnect { socket, .. } => {
                         self.socket = socket;
                         self.connects.push(self.now);
-                        self.engine.handle(self.now, Event::WsOpened { socket });
+                        let event = if self.unreachable {
+                            Event::WsClosed { socket, code: 1006 }
+                        } else {
+                            Event::WsOpened { socket }
+                        };
+                        self.engine.handle(self.now, event);
                     }
                     Action::WsSend { socket, text } if text.contains("\"subscribe\"") => {
                         let account = text.contains("\"user\":");
@@ -102,6 +113,11 @@ impl World {
                     Action::SetTimer { timer, at_ms } => self.timers.push((timer, at_ms)),
                     Action::ClearTimer { timer } => self.timers.retain(|(id, _)| *id != timer),
                     Action::Notice(safe_cex_engine::Notice::Event(event)) => {
+                        if event.code.starts_with("account.updates_") {
+                            let since = event.fields.iter().find(|(name, _)| *name == "since");
+                            let since = since.and_then(|(_, at)| at.as_f64()).unwrap();
+                            self.told.push((self.now, event.code, since));
+                        }
                         self.notices.push(event.message.to_string())
                     }
                     _ => {}
@@ -252,4 +268,63 @@ fn a_host_with_no_address_left_keeps_the_account_out_of_date_and_tries_again() {
     world.run(wake + 20_000.);
     assert!(world.current(), "an address is free again");
     assert_eq!(told(&world), 1);
+}
+
+const MISSING: &str = "account.updates_missing";
+const BACK: &str = "account.updates_back";
+
+/// The trader hears of an outage once, whatever causes it and however often it reconnects.
+#[test]
+fn a_trader_is_told_once_per_outage_that_lasts() {
+    for refused in [true, false] {
+        let mut world = World::new();
+        world.now = 2_000.;
+        (world.full, world.unreachable) = (refused, !refused);
+        world.drop_socket();
+        world.run(200_000.);
+        assert!(!world.current());
+        (world.full, world.unreachable) = (false, false);
+        world.run(800_000.);
+        assert!(world.current(), "refused {refused}");
+        let codes: Vec<_> = world.told.iter().map(|(_, code, _)| *code).collect();
+        assert_eq!(
+            codes,
+            [MISSING, BACK],
+            "refused {refused}: {:?}",
+            world.told
+        );
+        let ((at, _, since), (back, _, of)) = (world.told[0], world.told[1]);
+        assert!((2_000. ..3_000.).contains(&since), "{since}");
+        assert_eq!((at - since, of), (30_000., since));
+        assert!(back > 200_000.);
+    }
+}
+
+#[test]
+fn a_gap_that_heals_by_itself_is_not_told() {
+    let mut world = World::new();
+    world.now = 2_000.;
+    world.unreachable = true;
+    world.drop_socket();
+    world.run(8_000.);
+    assert!(!world.current(), "marked out of date from the first moment");
+    world.unreachable = false;
+    world.run(100_000.);
+    assert!(world.current());
+    assert!(world.told.is_empty(), "{:?}", world.told);
+}
+
+/// A machine that slept through the wait gives the account its time to reconnect first.
+#[test]
+fn a_timer_that_fires_late_waits_again() {
+    let mut world = World::new();
+    world.now = 2_000.;
+    world.full = true;
+    world.drop_socket();
+    world.settle();
+    world.now = 3_600_000.;
+    world.full = false;
+    world.run(4_000_000.);
+    assert!(world.current());
+    assert!(world.told.is_empty(), "{:?}", world.told);
 }

@@ -21,7 +21,7 @@ nothing: Bitunix's own stop appears once the entry has ended, whole or cut, and 
 "A stop for the filled part".
 
 Only a cancel of the entry itself ends it: an entry that loses its last attached leg is placed again without legs,
-as one that loses one of two is (TEAL-1183). A `setting.caution` warning says so once the order is accepted
+as one that loses one of two is (TEAL-1183). An `order.without_stop` warning, which every host shows, says so once the order is accepted
 without the stop loss it had. A command that takes legs off several entries finishes each one's cancel, read and
 placement before it cancels the next, so a refused placement leaves the later entries as they were.
 
