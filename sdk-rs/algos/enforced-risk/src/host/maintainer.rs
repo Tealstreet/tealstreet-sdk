@@ -82,6 +82,11 @@ pub const PART_LOOK_MS: f64 = 1_000.0;
 
 /// TS: GATHER_LOOK_MS. How soon a stop kept for an add in flight is looked at again (TEAL-1205).
 const GATHER_LOOK_MS: f64 = 1_000.0;
+/// TS: UNSEEN_STOP_MS. How long a sent stop the list does not show is looked for, where no read proved it missing. Then
+/// another is placed all the same: a venue can drop a stop it took, and two beat none.
+pub const UNSEEN_STOP_MS: f64 = 20_000.0;
+/// TS: UNSEEN_STOP_ASK_MS. How soon a read that proved nothing is asked for again.
+pub const UNSEEN_STOP_ASK_MS: f64 = 3_000.0;
 /// TS: UNSEEN_STOP_READ_MS.
 pub(super) const UNSEEN_STOP_READ_MS: f64 = 30_000.0;
 /// TS: MOVE_DEADLINE_MS. How long an accepted move may take to show before the side is past its max loss.
@@ -422,6 +427,21 @@ impl StaleOrders {
 struct UnseenStop {
     ids: Vec<String>,
     sent_at: f64,
+    /// What it was sized to; 0 for a whole-position stop.
+    size: f64,
+    asked_at: Option<f64>,
+    /// An orders read asked for since it was sent does not list it.
+    missing: bool,
+}
+
+/// TS: stopMayStillShow. What a side about to get a stop does first about one sent before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum UnseenStep {
+    Place,
+    /// Looked at again after this long.
+    Wait(f64),
+    /// The orders are read: its row may only be late.
+    Read,
 }
 
 /// One replacement sent for an old stop: `ids` is what its answer named.
@@ -817,6 +837,8 @@ pub struct MaintainerState {
     /// A sent stop arrives only by an id its answer returned, never by its price: see
     /// [`MaintainerState::arriving_by_id`].
     arrivals_by_id: bool,
+    /// [`MaintainerState::reading_for_unseen_stops`].
+    reads_unseen: bool,
     /// [`MaintainerState::reading_before_first_stop`].
     reads_first: bool,
     /// First stops waiting on an orders read, by `m`.
@@ -2731,7 +2753,7 @@ impl MaintainerState {
                 state.remember_own_auto_stop_on(id, account, symbol, side, now);
             }
             self.hold_for_frame(k, &ids, now);
-            self.note_unseen_stop(k, &ids, now);
+            self.note_unseen_stop(k, &ids, amount, now);
             self.stop_awaiting_frame.insert(
                 k.to_owned(),
                 SentStop {
@@ -2746,7 +2768,7 @@ impl MaintainerState {
         };
         if *may_have_taken_effect {
             self.hold_for_frame(k, &[], now);
-            self.note_unseen_stop(k, &[], now);
+            self.note_unseen_stop(k, &[], amount, now);
             self.stop_awaiting_frame.insert(
                 k.to_owned(),
                 SentStop {
@@ -2943,12 +2965,51 @@ impl MaintainerState {
     }
 
     /// TS placeSideStop's `unseenStops.set`. A host whose stops arrive by id has its own hold.
-    fn note_unseen_stop(&mut self, k: &str, ids: &[String], now: f64) {
+    fn note_unseen_stop(&mut self, k: &str, ids: &[String], size: f64, now: f64) {
         if !self.arrivals_by_id {
-            let (ids, sent_at) = (ids.to_vec(), now);
-            self.unseen_stops
-                .insert(k.to_owned(), UnseenStop { ids, sent_at });
+            let sent = UnseenStop {
+                ids: ids.to_vec(),
+                sent_at: now,
+                size,
+                asked_at: None,
+                missing: false,
+            };
+            self.unseen_stops.insert(k.to_owned(), sent);
         }
+    }
+
+    /// For a host that answers [`Action::ReadOrders`] with a read it can prove: a stop it sent and the list does not
+    /// show is looked for before another is placed beside it (TEAL-1288).
+    pub fn reading_for_unseen_stops(self) -> Self {
+        MaintainerState {
+            reads_unseen: true,
+            ..self
+        }
+    }
+
+    /// TS: stopMayStillShow. `size` is what the side would place now, 0 for a whole-position stop.
+    fn unseen_stop_step(&mut self, k: &str, venue: &str, size: f64, now: f64) -> UnseenStep {
+        let Some(unseen) = self.unseen_stops.get_mut(k) else {
+            return UnseenStep::Place;
+        };
+        let replaces_it = unseen.size == 0.0 && keeps_full_stop_on(venue);
+        // it would leave part of the position bare even if it shows
+        let outgrown = unseen.size > 0.0 && (size == 0.0 || size > unseen.size * (1.0 + 1e-9));
+        if !self.reads_unseen
+            || unseen.missing
+            || now - unseen.sent_at >= UNSEEN_STOP_MS
+            || replaces_it
+            || outgrown
+        {
+            self.unseen_stops.remove(k);
+            return UnseenStep::Place;
+        }
+        let asked = unseen.asked_at.map_or(f64::INFINITY, |asked| now - asked);
+        if asked < UNSEEN_STOP_ASK_MS {
+            return UnseenStep::Wait(UNSEEN_STOP_ASK_MS - asked);
+        }
+        unseen.asked_at = Some(now);
+        UnseenStep::Read
     }
 
     /// TEAL-1002: a first stop waits, at most a bounded time, for a causal read of the venue's
@@ -4177,6 +4238,8 @@ enum Stage {
     AwaitShrink,
     /// The orders read asked for once an own stop has read updating too long.
     AwaitMovingRead,
+    /// The orders read asked for before another stop is placed beside one sent and not seen.
+    AwaitUnseenRead,
     /// applySide returned with nothing to say.
     Finish,
     Done,
@@ -5662,6 +5725,18 @@ impl SidePass {
                     ctx.maintainer.pass_again(&k);
                 }
                 Ok(After::Unneeded(Vec::new()))
+            }
+            Stage::AwaitUnseenRead => {
+                if matches!(result, SendResult::Done { .. }) {
+                    if let Some(unseen) = ctx.maintainer.unseen_stops.get_mut(&k) {
+                        unseen.missing = true;
+                    }
+                    // every check again on what the read showed, that stop's own row first
+                    ctx.maintainer.pass_again(&k);
+                } else {
+                    ctx.maintainer.recheck_after(&k, UNSEEN_STOP_ASK_MS);
+                }
+                Ok(After::Done)
             }
             Stage::AwaitExtras(extras) => match result {
                 SendResult::Failed { message, .. } => {
@@ -7468,7 +7543,16 @@ impl SidePass {
         if self.pending_before_pass || ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
-        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
+        // one lot at least and one order at most
+        let need = math_max(lots.up(sized - group.covered), lots.min);
+        let amount = if lots.max > 0.0 {
+            math_min(need, lots.max)
+        } else {
+            need
+        };
+        if let Some(step) = self.look_for_unseen_stop(ctx, amount) {
+            return step;
+        }
         let refused_for = ctx
             .maintainer
             .part_refusals
@@ -7495,15 +7579,34 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, put_back_left);
             return self.done(ctx);
         }
-        // one lot at least and one order at most
-        let need = math_max(lots.up(sized - group.covered), lots.min);
-        let amount = if lots.max > 0.0 {
-            math_min(need, lots.max)
-        } else {
-            need
-        };
         self.uncovered = no_amend.then_some((sized - group.covered, sized));
         Ok(Some(self.place_side_stop(ctx, price, amount, true)))
+    }
+
+    /// What the pass does instead of placing a stop of `size` beside one sent before and not seen since.
+    fn look_for_unseen_stop(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        size: f64,
+    ) -> Option<Result<Option<Action>, PassError>> {
+        // a tighten's stop is for the order about to be sent and never waits
+        if self.candidate_legs.is_some() {
+            ctx.maintainer.unseen_stops.remove(&self.k);
+            return None;
+        }
+        let venue = ctx.view.exchange_name;
+        match (ctx.maintainer).unseen_stop_step(&self.k, venue, size, ctx.now) {
+            UnseenStep::Place => None,
+            UnseenStep::Wait(left) => {
+                ctx.maintainer.recheck_after(&self.k, left);
+                Some(self.done(ctx))
+            }
+            UnseenStep::Read => {
+                self.stage = Stage::AwaitUnseenRead;
+                let symbol = self.symbol.clone();
+                Some(Ok(Some(Action::ReadOrders { symbol })))
+            }
+        }
     }
 
     /// TS placeSideStop, up to its send.
@@ -7978,7 +8081,9 @@ impl SidePass {
         if !beside_farther && ctx.maintainer.whole_pending(&k, now) {
             return self.done(ctx);
         }
-        ctx.maintainer.unseen_stops.remove(&k); // TS: stopMayStillShow
+        if !beside_farther && let Some(step) = self.look_for_unseen_stop(ctx, sized) {
+            return step;
+        }
         if ctx
             .maintainer
             .first_stop_refusals
