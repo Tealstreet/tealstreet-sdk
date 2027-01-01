@@ -16902,8 +16902,7 @@
         {
           "divergence": "Per-symbol leverage/margin settings or readiness differs between implementations.",
           "keys": [
-            "checkpoint 0 account.settings[2].leverage",
-            "checkpoint 0 account.settings[2].marginType"
+            "checkpoint 0 account.settings[2].leverage"
           ]
         },
         {
@@ -16938,8 +16937,7 @@
         {
           "divergence": "Per-symbol leverage/margin settings or readiness differs between implementations.",
           "keys": [
-            "checkpoint 0 account.settings[2].leverage",
-            "checkpoint 0 account.settings[2].marginType"
+            "checkpoint 0 account.settings[2].leverage"
           ]
         },
         {
