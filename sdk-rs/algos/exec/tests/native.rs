@@ -904,7 +904,9 @@ async fn nuke_closes_what_filled_while_it_ran() {
                         answer("null");
                     }
                 }
-                let result = nuke_result(&port).to_string();
+                let told = port.events.borrow();
+                let told = told.iter().map(|(op, event)| format!("{op} {event}"));
+                let result = told.collect::<Vec<_>>().join("\n");
                 let said = "An order filled while the nuke ran, so these positions were closed too: BTCUSDT.";
                 assert!(result.contains(said), "{result}");
                 assert_eq!(closes, flat_after.min(2));

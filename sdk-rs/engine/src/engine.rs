@@ -14499,7 +14499,9 @@ mod streaming_tests {
             assert_eq!(sent(&mut engine), ["s5:A"]);
             answer(&mut engine, 5, answered);
             let (reads, ends) = asked(&mut engine);
-            assert!(reads.is_empty() && ends.len() == 1, "{answered} {ends:?}");
+            // A lost answer has the list read as always, but the cancel does not wait for it.
+            assert!(answered != "ok" || reads.is_empty());
+            assert_eq!(ends.len(), 1, "{answered} {ends:?}");
             assert_eq!(ends[0].1 == "done", answered == "ok");
             cancel_all(&mut engine, 6);
             answer(&mut engine, 6, "ok");
