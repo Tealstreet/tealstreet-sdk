@@ -1,5 +1,4 @@
 //! What waits behind an opening order that is never answered (TEAL-1372).
-#[allow(dead_code)]
 mod support;
 use safe_cex_engine::test_support::{Held, assert_gets_out, getting_out};
 use serde_json::json;

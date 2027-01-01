@@ -9068,7 +9068,14 @@ impl<V: Venue> Engine<V> {
                             || venue.guards_order_mutation(cx.store, command)
                     };
                     let misses = venue.capabilities().symbol_cancel_misses_unseen;
-                    let held = locked(&command);
+                    // Placements hold nothing there, so what does is asked order by order.
+                    let some = !venue.guard_order_mutations() && !misses && locked(&command);
+                    let held = match &command {
+                        Command::CancelSymbolOrders { symbol, .. } if some => {
+                            !locks.clear_of(symbol)
+                        }
+                        _ => locked(&command),
+                    };
                     let shape = crate::cancel_split::Shape {
                         fenced,
                         halts_unclear: V::unclear_cancel_stops_the_rest(),
@@ -9077,6 +9084,7 @@ impl<V: Venue> Engine<V> {
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
                         names_accepted: venue.symbol_cancel_names_accepted(),
                         needs_row: venue.cancel_needs_stored_order(),
+                        again: some,
                     };
                     let all = match &command {
                         Command::CancelSymbolOrders { command, symbol }
