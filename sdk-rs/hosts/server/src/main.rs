@@ -67,6 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.registry.public_topics.clone(),
                 app.closing.subscribe(),
             ));
+        let exchange_load_log =
+            tokio::spawn(safe_cex_exchange_server::exchange_load::log_periodically(
+                app.registry.exchange_load.clone(),
+                app.closing.subscribe(),
+            ));
         let draining = app.clone();
         axum::serve(
             listener,
@@ -85,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
         public_topics_log.abort();
+        exchange_load_log.abort();
         Ok(())
     })
 }

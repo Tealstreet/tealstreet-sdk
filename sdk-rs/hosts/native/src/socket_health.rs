@@ -1,5 +1,6 @@
 //! Per-channel socket state, as the WASM host's `socketHealth()` keeps it, so a
 //! native server can report `store.socketHealth` like the browser engine does.
+use crate::socket_load::{AccountLoad, SocketLoad, SocketUse};
 use safe_cex_engine::{SocketChannel, SocketId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -117,11 +118,18 @@ struct Record {
     initialized: bool,
 }
 
+impl Record {
+    fn socket_use(&self) -> SocketUse {
+        SocketUse::of(&self.channel, self.public_topics)
+    }
+}
+
 /// Host-side tracker; the shared cell is what account handles read.
 #[derive(Default)]
 pub(crate) struct SocketTracker {
     records: HashMap<SocketId, Record>,
     shared: Arc<Mutex<SocketHealth>>,
+    load: Option<AccountLoad>,
 }
 
 fn wall_ms() -> u64 {
@@ -131,6 +139,11 @@ fn wall_ms() -> u64 {
 impl SocketTracker {
     pub(crate) fn cell(&self) -> Arc<Mutex<SocketHealth>> {
         self.shared.clone()
+    }
+
+    /// Counts this account in `load` from here on; set before its first socket.
+    pub(crate) fn count_in(&mut self, load: Arc<SocketLoad>) {
+        self.load = Some(AccountLoad::new(load));
     }
 
     fn with(&self, record: &Record, mut update: impl FnMut(&mut SocketStats)) {
@@ -173,10 +186,13 @@ impl SocketTracker {
         record.open = true;
         let record = record.clone();
         self.with(&record, |stats| stats.open += 1);
+        if let Some(load) = &mut self.load {
+            load.opened(record.socket_use());
+        }
     }
 
     /// One write per frame; the first frame after open marks the socket initialized.
-    pub(crate) fn received(&mut self, socket: SocketId) {
+    pub(crate) fn received(&mut self, socket: SocketId, bytes: usize) {
         let Some(record) = self.records.get_mut(&socket) else {
             return;
         };
@@ -191,6 +207,9 @@ impl SocketTracker {
                 stats.close_streak = 0;
             }
         });
+        if let Some(load) = &self.load {
+            load.received(record.socket_use(), bytes);
+        }
     }
 
     /// `code` is `None` for a socket the host closed without a venue close code.
@@ -210,6 +229,9 @@ impl SocketTracker {
                 stats.close_streak += 1;
             }
         });
+        if let Some(load) = self.load.as_mut().filter(|_| record.open) {
+            load.closed(record.socket_use());
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -231,13 +253,13 @@ mod tests {
         let summary = || cell.lock().unwrap().summary(wall_ms());
         assert!(!summary().private_initialized && summary().private_healthy);
         tracker.connecting(SocketId(1), Some(SocketChannel::Private), false);
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
         assert!(
             !summary().private_initialized,
             "a frame before open does not count"
         );
         tracker.opened(SocketId(1));
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
         let after = summary();
         assert!(after.private_initialized && after.private_healthy);
         assert!(after.private_last_message.is_some());
@@ -280,7 +302,7 @@ mod tests {
         let connect = |tracker: &mut SocketTracker, id, channel| {
             tracker.connecting(id, Some(channel), false);
             tracker.opened(id);
-            tracker.received(id);
+            tracker.received(id, 1);
         };
         let private = SocketId(1);
         let business = SocketId(2);
@@ -335,7 +357,7 @@ mod tests {
         let cell = tracker.cell();
         tracker.connecting(SocketId(1), None, false);
         tracker.opened(SocketId(1));
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
         tracker.clear();
         let public = cell.lock().unwrap().public;
         assert_eq!((public.open, public.initialized, public.closes), (0, 0, 0));
@@ -348,8 +370,8 @@ mod tests {
         tracker.connecting(SocketId(1), Some(SocketChannel::Private), true);
         tracker.opened(SocketId(1));
         tracker.opened(SocketId(1));
-        tracker.received(SocketId(1));
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
+        tracker.received(SocketId(1), 1);
         let health = *cell.lock().unwrap();
         assert_eq!((health.public.open, health.private.open), (1, 1));
         assert_eq!(
@@ -371,7 +393,7 @@ mod tests {
 
         tracker.connecting(SocketId(1), Some(SocketChannel::Private), true);
         tracker.opened(SocketId(1));
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
         tracker.clear();
         let health = *cell.lock().unwrap();
         assert_eq!((health.public.open, health.private.open), (0, 0));
@@ -388,9 +410,43 @@ mod tests {
         let cell = tracker.cell();
         tracker.connecting(SocketId(1), None, true);
         tracker.opened(SocketId(1));
-        tracker.received(SocketId(1));
+        tracker.received(SocketId(1), 1);
         let health = *cell.lock().unwrap();
         assert_eq!((health.public.open, health.public.initialized), (1, 1));
         assert_eq!(health.private, SocketStats::default());
+    }
+
+    #[test]
+    fn a_load_counts_sockets_and_bytes_by_use_and_forgets_an_ended_account() {
+        let load = Arc::new(SocketLoad::default());
+        let (mut first, mut second) = (SocketTracker::default(), SocketTracker::default());
+        for tracker in [&mut first, &mut second] {
+            tracker.count_in(load.clone());
+            tracker.connecting(SocketId(1), Some(SocketChannel::Public), false);
+            tracker.opened(SocketId(1));
+            tracker.opened(SocketId(1));
+            tracker.received(SocketId(1), 40);
+        }
+        first.connecting(SocketId(2), Some(SocketChannel::Private), true);
+        assert_eq!(load.open(SocketUse::Mixed), 0, "connecting is not open");
+        first.opened(SocketId(2));
+        first.received(SocketId(2), 7);
+        assert_eq!(load.accounts(), 2);
+        assert_eq!(load.open(SocketUse::Public), 2);
+        assert_eq!(load.open(SocketUse::Mixed), 1);
+        assert_eq!(load.open(SocketUse::Private), 0);
+        assert_eq!(load.received(SocketUse::Public), 80);
+        assert_eq!(load.received(SocketUse::Mixed), 7);
+
+        first.closed(SocketId(1), Some(1006));
+        first.closed(SocketId(1), Some(1006));
+        assert_eq!(load.open(SocketUse::Public), 1);
+        // Dropped with a socket still open, as a crashed account is.
+        drop(first);
+        drop(second);
+        assert_eq!(load.accounts(), 0);
+        assert_eq!(load.open(SocketUse::Public), 0);
+        assert_eq!(load.open(SocketUse::Mixed), 0);
+        assert_eq!(load.received(SocketUse::Public), 80, "received is a total");
     }
 }

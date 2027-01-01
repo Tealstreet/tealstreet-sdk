@@ -17,6 +17,7 @@ mod delegated_e2e_io;
 pub mod delegated_memory;
 pub mod envelope;
 pub mod event_link;
+pub mod exchange_load;
 pub mod farthest_brackets;
 mod full_writes;
 pub mod host_notify;

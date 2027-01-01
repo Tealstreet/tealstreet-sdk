@@ -94,6 +94,8 @@ pub struct ServerConfig {
     pub signing_mode: Option<&'static str>,
     /// Optional deployment-owned observation of actual upstream socket topics.
     pub interest_observer: Option<safe_cex_engine::socket_lifecycle::InterestObserver>,
+    /// Counts this account's exchange sockets and their traffic with its exchange's others.
+    pub socket_load: Option<Arc<crate::SocketLoad>>,
     /// In-process facts from trusted local setup, never deserialized from account JSON.
     #[cfg(feature = "venues")]
     pub trusted_signer_state: Option<safe_cex_venues::TrustedSignerState>,
@@ -120,6 +122,7 @@ impl Default for ServerConfig {
             report_user: None,
             signing_mode: None,
             interest_observer: None,
+            socket_load: None,
             #[cfg(feature = "venues")]
             trusted_signer_state: None,
             #[cfg(feature = "venues")]
@@ -501,6 +504,9 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         if !V::managed_sockets() {
             host.legacy_interest_observer = Some(observer.clone());
         }
+    }
+    if let Some(load) = &config.socket_load {
+        host.socket_health.count_in(load.clone());
     }
     let capabilities = crate::app_record::app_capabilities(host.engine.capabilities());
     let reports_unreadable_orders = host.engine.reports_unreadable_orders();
