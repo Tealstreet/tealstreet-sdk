@@ -212,10 +212,16 @@ pub mod code {
     /// The subscriptions one account's socket holds, against a venue's per-IP cap.
     pub const SUBSCRIPTION_COUNT: &str = "subscription.count";
     /// A working order the SDK cannot read holds the account's order list stale, so
-    /// order-based protection (Auto SL) waits; once per order, with `orderId` and `symbol`.
+    /// order-based protection (Auto SL) waits. Hosts show it to the user, once per order, with
+    /// `orderId` and `symbol`.
     pub const ORDERS_UNREADABLE: &str = "orders.unreadable";
     /// An `orders.unreadable` order has ended or become readable; same fields.
     pub const ORDERS_READABLE: &str = "orders.readable";
+    /// A position the exchange lists has a row the SDK can't read (TEAL-1557). Hosts show it to the
+    /// user. Once per `symbol` (empty: unknown); `shown`: an earlier copy is still listed.
+    pub const POSITIONS_UNREADABLE: &str = "positions.unreadable";
+    /// The position of a `POSITIONS_UNREADABLE` is closed or reads again; same `symbol`. At Info.
+    pub const POSITIONS_READABLE: &str = "positions.readable";
     /// A REST read failed; the venue retries on its own schedule.
     pub const REQUEST_FAILED: &str = "request.failed";
     /// Reads are paused after the venue limited them.
@@ -257,11 +263,13 @@ pub mod code {
     pub const ACCOUNT_UPDATES_BACK: &str = "account.updates_back";
     /// Warnings a host passes on as text for its user; any other warning reaches only the log.
     /// `rust.exchange.ts` holds the same list for a page's own engine.
-    pub const SHOWN: [&str; 4] = [
+    pub const SHOWN: [&str; 6] = [
         ORDER_PART_UNPROTECTED,
         STOP_TOO_SMALL,
         ORDER_WITHOUT_STOP,
         ACCOUNT_UPDATES_MISSING,
+        POSITIONS_UNREADABLE,
+        ORDERS_UNREADABLE,
     ];
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";

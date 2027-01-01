@@ -743,17 +743,17 @@ impl Cryptocom {
                 let symbol = key.and_then(|k| k.instrument_name);
                 let skips = &mut self.account.position_skips;
                 let Some(symbol) = symbol else {
-                    let level = skip_level(!cx.store.positions().is_empty());
                     let message =
                         "Crypto.com skipped unmappable position row without an instrument";
-                    skips.report(cx, String::new(), level, message);
+                    skips.report(cx, String::new(), Level::Warn, message);
+                    cx.position_unreadable("");
                     rows.reject(None);
                     return;
                 };
                 let ids = ["long", "short"].map(|side| format!("{symbol}:{side}"));
-                let level = skip_level(ids.iter().any(|id| cx.store.position(id).is_some()));
                 let message = format!("Crypto.com skipped unmappable position row {symbol}");
-                skips.report(cx, symbol.to_owned(), level, message);
+                skips.report(cx, symbol.to_owned(), Level::Warn, message);
+                cx.position_unreadable(symbol);
                 for id in ids {
                     rows.reject(Some(id));
                 }

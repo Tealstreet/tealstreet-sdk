@@ -1008,10 +1008,12 @@ impl Woo {
                                 |h| position_id(&symbol, holding_side(h), cx.store.hedged()),
                             );
                             skipped.add(Some(&key));
+                            cx.position_unreadable(&symbol);
                             missing.push(String::new());
                         }
                         _ => {
                             skipped.add(None);
+                            cx.position_unreadable("");
                             missing.push(String::new());
                         }
                     }
@@ -1041,6 +1043,7 @@ impl Woo {
                 let hedged = cx.store.hedged();
                 if r.average_open_price <= 0.0 || r.leverage <= 0.0 {
                     skipped.add(Some(&position_id(&symbol, side, hedged)));
+                    cx.position_unreadable(&symbol);
                     missing.push(String::new());
                     return;
                 }

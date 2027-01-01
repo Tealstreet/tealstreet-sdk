@@ -1794,7 +1794,7 @@ fn unidentified_position_row_keeps_stored_positions_and_commits_its_peers() {
     assert_eq!(positions[0].contracts, 3.);
 }
 #[test]
-fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
+fn rejected_position_row_is_a_warning_in_the_log_and_told_in_plain_words() {
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
@@ -1828,9 +1828,14 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
             .collect::<Vec<_>>()
     };
     use safe_cex_engine::Level;
-    assert_eq!(poll(&mut h, r#"{"broken":true}"#), [Level::Error]);
+    assert_eq!(poll(&mut h, r#"{"broken":true}"#), [Level::Warn]);
     assert!(h.engine.store().positions().is_empty());
+    assert_eq!(
+        h.engine.unreadable_events()[0].message,
+        "One of your positions can't be read right now. Check your positions on the exchange."
+    );
     assert_eq!(poll(&mut h, btc), []);
+    assert!(h.engine.unreadable_events().is_empty());
     assert_eq!(poll(&mut h, r#"{"broken":true}"#), [Level::Warn]);
     assert_eq!(poll(&mut h, btc), []);
     let bad = btc.replace("\"s\":\"-2\"", "\"s\":null");

@@ -3210,6 +3210,9 @@ impl Hyperliquid {
                             None => "Hyperliquid skipped malformed position without a coin".into(),
                         },
                     );
+                    let listed = serde_json::from_str::<Identity>(raw.get()).ok();
+                    let symbol = listed.and_then(|row| self.symbol(&row.position.coin));
+                    cx.position_unreadable(symbol.unwrap_or_default());
                     coverage.reject(coin);
                 }
             }

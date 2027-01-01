@@ -1030,13 +1030,9 @@ impl MexcFutures {
                         .unwrap_or_default();
                     let symbol = Some(compact(&native)).filter(|symbol| !symbol.is_empty());
                     let Some(symbol) = symbol else {
-                        let level = if cx.store.positions().is_empty() {
-                            Level::Error
-                        } else {
-                            Level::Warn
-                        };
                         let message = "MEXC skipped position row without a symbol";
-                        self.log_skip(cx, "position:".into(), level, message);
+                        self.log_skip(cx, "position:".into(), Level::Warn, message);
+                        cx.position_unreadable("");
                         snapshot.positions.reject(None);
                         return;
                     };
@@ -1051,17 +1047,15 @@ impl MexcFutures {
                         );
                         return;
                     }
-                    let level = if cx.store.positions().iter().any(|p| p.symbol == symbol) {
-                        Level::Warn
-                    } else {
-                        Level::Error
-                    };
                     let missing = match cx.store.market(&symbol) {
                         Some(_) => "",
                         None => native.as_str(),
                     };
                     let message = format!("MEXC skipped malformed {symbol} position row");
-                    self.log_skip(cx, format!("position:{symbol}"), level, message);
+                    self.log_skip(cx, format!("position:{symbol}"), Level::Warn, message);
+                    if missing.is_empty() {
+                        cx.position_unreadable(&symbol);
+                    }
                     for id in [
                         symbol.clone(),
                         format!("{symbol}:long"),

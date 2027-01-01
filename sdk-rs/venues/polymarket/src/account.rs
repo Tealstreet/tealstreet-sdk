@@ -714,21 +714,17 @@ impl Polymarket {
                         return;
                     }
                     let symbol = market.symbol.clone();
-                    let level = if cx.store.position(&symbol).is_some() {
-                        Level::Warn
-                    } else {
-                        Level::Error
-                    };
                     log_skip(
                         cx,
                         &mut self.account,
                         row.asset,
-                        level,
+                        Level::Warn,
                         format!(
                             "Polymarket skipped owned holding {}: price unavailable",
                             row.asset
                         ),
                     );
+                    cx.position_unreadable(&symbol);
                     snapshot.rows.reject(Some(symbol));
                     return;
                 };
@@ -1301,32 +1297,27 @@ fn reject_holding(
     snapshot: &mut PositionSnapshot,
     asset: Option<&str>,
 ) {
-    let level = |stored: bool| {
-        if stored { Level::Warn } else { Level::Error }
-    };
     let Some(asset) = asset else {
-        let level = level(!cx.store.positions().is_empty());
         log_skip(
             cx,
             account,
             "",
-            level,
+            Level::Warn,
             "Polymarket skipped malformed holding without an asset",
         );
+        cx.position_unreadable("");
         snapshot.rows.reject(None);
         return;
     };
     let symbol = cx.store.market_by_id(asset).map(|m| m.symbol.clone());
-    let stored = symbol
-        .as_ref()
-        .is_some_and(|symbol| cx.store.position(symbol).is_some());
     log_skip(
         cx,
         account,
         asset,
-        level(stored),
+        Level::Warn,
         format!("Polymarket skipped malformed holding {asset}"),
     );
+    cx.position_unreadable(symbol.as_deref().unwrap_or_default());
     snapshot
         .rows
         .reject(Some(symbol.unwrap_or_else(|| asset.to_owned())));

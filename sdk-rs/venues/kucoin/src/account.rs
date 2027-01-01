@@ -892,19 +892,22 @@ impl Kucoin {
                     Some(symbol) => {
                         // Stored positions carry the unified symbol, not the contract id.
                         let unified = self::symbol(cx.store, &symbol);
-                        let stored = cx.store.positions().iter().any(|p| p.symbol == unified);
                         let message = format!("KuCoin skipped unmappable position {symbol}");
-                        self.log_position_skip(cx, unified.clone(), stored, message);
+                        self.log_position_skip(cx, unified.clone(), message);
                         let listed = cx.store.market(&unified).is_some();
+                        // Of an unlisted one the list itself says that it is missing.
+                        if listed {
+                            cx.position_unreadable(&unified);
+                        }
                         request
                             .missing
                             .push(if listed { String::new() } else { symbol });
                         request.skipped_symbols.insert(unified);
                     }
                     None => {
-                        let stored = !cx.store.positions().is_empty();
                         let message = "KuCoin skipped position row without a symbol";
-                        self.log_position_skip(cx, String::new(), stored, message);
+                        self.log_position_skip(cx, String::new(), message);
+                        cx.position_unreadable("");
                         request.unidentified = true;
                         request.missing.push(String::new());
                     }
@@ -966,7 +969,6 @@ impl Kucoin {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         symbol: String,
-        stored: bool,
         message: impl Into<String>,
     ) {
         let skips = &mut self.account.position_skips;
@@ -974,8 +976,7 @@ impl Kucoin {
             skips.clear();
         }
         if skips.insert(symbol) {
-            let level = if stored { Level::Warn } else { Level::Error };
-            cx.notice(level, code::ROW_SKIPPED, message);
+            cx.notice(Level::Warn, code::ROW_SKIPPED, message);
         }
     }
     pub(crate) fn account_response(

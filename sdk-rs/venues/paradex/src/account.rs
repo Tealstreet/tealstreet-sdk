@@ -1574,6 +1574,7 @@ impl Account {
                         (None, _) => "Paradex skipped unmappable position without a market".into(),
                     },
                 );
+                cx.position_unreadable(market.unwrap_or_default());
                 coverage.reject(market.map(Into::into));
             }
             Request::Orders {

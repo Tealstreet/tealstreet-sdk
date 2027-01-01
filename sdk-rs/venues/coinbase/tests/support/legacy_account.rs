@@ -2148,12 +2148,15 @@ impl Session {
 }
 
 #[test]
-fn startup_position_row_without_a_symbol_is_an_error_logged_once_until_a_clean_snapshot() {
+fn startup_position_row_without_a_symbol_is_logged_and_told_once_until_a_clean_snapshot() {
     let mut s = Session::new("INTX", false);
     s.positions = intx_positions(&[SYMBOLLESS_POSITION.into()]);
     let mut s = s.ready();
     let message = "Coinbase skipped unmappable position without a symbol";
-    assert_eq!(s.errors, [message]);
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let told =
+        "One of your positions can't be read right now. Check your positions on the exchange.";
+    assert_eq!(s.logs.iter().filter(|l| *l == told).count(), 1);
     let reads = |s: &Session| {
         s.urls
             .iter()
@@ -2171,8 +2174,7 @@ fn startup_position_row_without_a_symbol_is_an_error_logged_once_until_a_clean_s
     let seen = reads(&s);
     s.poll_until(|s| reads(s) > seen + 1);
     assert_eq!(s.logs.iter().filter(|l| *l == message).count(), 2);
-    // The flat copies it now keeps make the recurrence a warning.
-    assert_eq!(s.errors.len(), 1);
+    assert_eq!(s.logs.iter().filter(|l| *l == told).count(), 2);
 }
 
 #[test]

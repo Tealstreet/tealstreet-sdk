@@ -230,6 +230,8 @@ const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
   'order.stop_too_small',
   'order.without_stop',
   'account.updates_missing',
+  'positions.unreadable',
+  'orders.unreadable',
 ]);
 
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;

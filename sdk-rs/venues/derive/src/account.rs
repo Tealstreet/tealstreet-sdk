@@ -1116,6 +1116,7 @@ impl Derive {
         let free = row.initial_margin.0.max(0.);
         // An unported instrument, an unlisted market or a zero size that still carries value is
         // exposure the table does not show.
+        let mut unreadable = Vec::new();
         let missing: Vec<String> = row
             .positions
             .iter()
@@ -1127,11 +1128,17 @@ impl Derive {
                     p.instrument_type == "perp" && listed
                 };
                 (!shown).then(|| match listed {
-                    true => String::new(),
+                    true => {
+                        unreadable.push(p.instrument_name.to_string());
+                        String::new()
+                    }
                     false => p.instrument_name.to_string(),
                 })
             })
             .collect();
+        for name in unreadable {
+            cx.position_unreadable(&name);
+        }
         cx.store.set_positions(positions);
         cx.store
             .reconcile_positions_except(!self.account.positions_moved, &missing);

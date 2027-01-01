@@ -1623,16 +1623,15 @@ impl Bitrue {
         let skips = &mut self.account.position_skips;
         match symbol {
             Some(symbol) => {
-                let level = skip_level(cx.store.position(symbol).is_some());
                 let message = format!("Bitrue skipped malformed position row {symbol}");
-                log_skip(cx, skips, symbol, level, message);
+                log_skip(cx, skips, symbol, Level::Warn, message);
             }
             None => {
-                let level = skip_level(!cx.store.positions().is_empty());
                 let message = "Bitrue skipped malformed position group without a contract";
-                log_skip(cx, skips, "", level, message);
+                log_skip(cx, skips, "", Level::Warn, message);
             }
         }
+        cx.position_unreadable(symbol.unwrap_or_default());
         data.positions.reject(symbol.map(str::to_owned));
     }
     fn map_rest_order(

@@ -728,22 +728,28 @@ impl Backpack {
             return;
         }
         if symbol.is_empty() {
-            let level = skip_level(!cx.store.positions().is_empty());
             let message = "Backpack skipped malformed position row without a symbol";
-            log_skip(cx, &mut self.account.position_skips, "", level, message);
+            log_skip(
+                cx,
+                &mut self.account.position_skips,
+                "",
+                Level::Warn,
+                message,
+            );
+            cx.position_unreadable("");
             rows.reject(None);
             return;
         }
         let ids = ["long", "short"].map(|side| format!("{symbol}-{side}"));
-        let level = skip_level(ids.iter().any(|id| cx.store.position(id).is_some()));
         let message = format!("Backpack skipped malformed position row {symbol}");
         log_skip(
             cx,
             &mut self.account.position_skips,
             &symbol,
-            level,
+            Level::Warn,
             message,
         );
+        cx.position_unreadable(&symbol);
         for id in ids {
             rows.reject(Some(id));
         }

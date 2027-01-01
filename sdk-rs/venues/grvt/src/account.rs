@@ -535,10 +535,6 @@ fn log_skip(
 ) {
     logged.report(cx, key, level, message);
 }
-/// A rejected row with no stored copy kept is an error: it commits as absent.
-fn skip_level(stored: bool) -> Level {
-    if stored { Level::Warn } else { Level::Error }
-}
 /// Re-arms the skip logs of `prefix`: all of them after a clean read, else those `ids` mapped.
 fn rearm_skips<'a>(
     logged: &mut RowReports<String>,
@@ -1883,14 +1879,11 @@ impl Grvt {
                             }
                         };
                         let key = format!("position:{}", symbol.as_deref().unwrap_or_default());
-                        // An unlisted instrument hides no position the store could show.
-                        let stored = match &listed {
-                            Some((symbol, true)) => cx.store.position(symbol).is_some(),
-                            Some((_, false)) => true,
-                            None => !cx.store.positions().is_empty(),
-                        };
-                        let level = skip_level(stored);
-                        log_skip(cx, &mut self.account.skip_logged, key, level, message);
+                        log_skip(cx, &mut self.account.skip_logged, key, Level::Warn, message);
+                        // Of an unlisted one the list itself says that it is missing.
+                        if !matches!(listed, Some((_, false))) {
+                            cx.position_unreadable(symbol.as_deref().unwrap_or_default());
+                        }
                         match listed {
                             Some((instrument, false)) => {
                                 positions.reject_in(Some(instrument.clone()), &instrument)

@@ -996,6 +996,12 @@ fn bad_position_rows_keep_their_stored_copies_until_a_valid_snapshot_omits_them(
     assert_eq!(contracts(&e, "BTC-PERP"), Some(3.0));
     assert_eq!(contracts(&e, "ETH-PERP"), Some(1.0));
     assert!(logs.contains(&"Hyperliquid skipped malformed position eth".to_owned()));
+    assert!(
+        logs.contains(
+            &"Your ETH-PERP position can't be read right now, so what you see here may be out of date. Check it on the exchange."
+                .to_owned()
+        )
+    );
     assert!(!logs.iter().any(|m| m.contains("bad")));
     assert_eq!(e.store().balance().used, 40.0);
     resync(

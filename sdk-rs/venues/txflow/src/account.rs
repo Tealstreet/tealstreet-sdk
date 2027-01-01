@@ -768,7 +768,6 @@ impl TxFlow {
                             positions.push(p);
                         }
                     }
-                    // A skipped row with nothing stored to keep commits as flat: an error.
                     Err(_) => match self.skipped_position(item) {
                         Skipped::Unlisted { owned: true, .. } if !self.discovery_settled() => {
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
@@ -787,30 +786,32 @@ impl TxFlow {
                             positions.reject_in(Some(format!("asset {asset}")), &asset.to_string());
                         }
                         Skipped::Legs { keys, owned } => {
-                            let stored = keys.iter().any(|key| cx.store.position(key).is_some());
                             log_skip(
                                 cx,
                                 &mut self.account.skip_logged,
                                 keys.join_with(", "),
-                                skip_level(stored || !owned),
+                                Level::Warn,
                                 format!(
                                     "TxFlow skipped malformed position {}",
                                     keys.join_with(", ")
                                 ),
                             );
+                            if owned && let Some(key) = keys.first() {
+                                cx.position_unreadable(key.split(':').next().unwrap_or_default());
+                            }
                             for key in keys {
                                 positions.reject(Some(key));
                             }
                         }
                         Skipped::Unidentified => {
-                            let level = skip_level(!cx.store.positions().is_empty());
                             log_skip(
                                 cx,
                                 &mut self.account.skip_logged,
                                 String::new(),
-                                level,
+                                Level::Warn,
                                 "TxFlow skipped malformed position without an asset",
                             );
+                            cx.position_unreadable("");
                             positions.reject(None);
                         }
                     },

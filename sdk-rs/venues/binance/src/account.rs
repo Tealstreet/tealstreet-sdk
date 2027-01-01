@@ -2339,9 +2339,10 @@ impl BinanceFutures {
             );
             return;
         }
-        let level = if stored { Level::Warn } else { Level::Error };
         let logged = &mut self.account.position_skip_logged;
-        log_skip(cx, logged, key.clone().unwrap_or_default(), level, message);
+        let id = key.clone().unwrap_or_default();
+        cx.position_unreadable(id.split(':').next().unwrap_or_default());
+        log_skip(cx, logged, id, Level::Warn, message);
         skipped.reject(key);
     }
 

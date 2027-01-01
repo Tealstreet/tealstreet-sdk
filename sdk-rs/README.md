@@ -224,6 +224,14 @@ port in `e3c58fb1eb`. Its representation and deliberate-divergence decisions
 do not require a second currency field here: AGT-391 already established this
 USD/native pair. The retained TS references mirror the mark-first policy.
 
+## Positions the SDK can't read (TEAL-1557)
+
+An adapter that skips a position row of a list it reads calls `Cx::position_unreadable(symbol)`, with `""` when
+the row doesn't say which market. The engine tells the user once (`positions.unreadable`, in `log::code::SHOWN`)
+and ends it (`positions.readable`) when a later list has read every row. Log the row itself as a warning: an
+error would show the technical words too. A position on a market we don't list needs no call; name it in
+`Store::reconcile_positions_except` instead. Nor does a stream row that a list read will repair.
+
 ## Position and order places (TEAL-1263)
 
 A position or open order keeps its place in the store's list while it is listed, whatever

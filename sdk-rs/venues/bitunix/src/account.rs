@@ -250,6 +250,9 @@ impl Read {
             .clone()
             .filter(|symbol| cx.store.market(symbol).is_none())
             .unwrap_or_default();
+        if missing.is_empty() {
+            cx.position_unreadable(key.as_deref().unwrap_or_default());
+        }
         self.position_rejected.skip_in(
             cx,
             key,

@@ -518,7 +518,7 @@ fn upnl_sums_committed_holdings_and_an_unstored_rejected_holding_is_an_error() {
         );
     };
 
-    // A new holding with an unreadable size has no stored copy: skipped as an error,
+    // A new holding with an unreadable size has no stored copy: skipped and told,
     // and only its unknown PnL leaves the sum.
     h.poll();
     balance(&mut h);
@@ -534,9 +534,13 @@ fn upnl_sums_committed_holdings_and_an_unstored_rejected_holding_is_an_error() {
     assert_eq!(h.e.store().positions().len(), 1);
     assert_eq!(h.e.store().balance().upnl, -3.0);
     assert!(
-        h.errors
+        h.logs
             .iter()
             .any(|m| m == "Polymarket skipped malformed holding 2")
+    );
+    assert_eq!(
+        h.e.unreadable_events()[0].message,
+        "Your election-No position can't be read right now, so it isn't shown here. Check it on the exchange."
     );
 
     // The next balance read and a clean snapshot keep deriving from committed rows.
@@ -1009,10 +1013,11 @@ fn bbo_only_peer_never_uses_placeholder_zero_to_value_funded_holdings() {
             // The seed settled without a price: the holding is skipped, visibly.
             assert!(h.e.store().loaded().positions);
             assert!(
-                h.errors
+                h.logs
                     .iter()
                     .any(|m| m == "Polymarket skipped owned holding 2: price unavailable")
             );
+            assert_eq!(h.e.unreadable_events()[0].code, "positions.unreadable");
         } else {
             // The seed is still loading, so the snapshot holds.
             assert!(!h.e.store().loaded().positions);

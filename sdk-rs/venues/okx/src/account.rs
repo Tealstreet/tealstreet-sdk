@@ -1059,7 +1059,7 @@ impl Okx {
     }
 
     /// Rejects every leg id a position row on `inst_id` may carry; an empty id protects all.
-    /// An owned row with no stored copy is reported as an error: it commits as flat.
+    /// The user is told of an owned one.
     fn reject_position(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1068,24 +1068,17 @@ impl Okx {
         owned: bool,
     ) {
         let Some(symbol) = cx.store.market_by_id(inst_id).map(|m| m.symbol.clone()) else {
-            let level = if cx.store.positions().is_empty() {
-                Level::Error
-            } else {
-                Level::Warn
-            };
             let message = "OKX skipped position row without an instrument";
-            self.log_skip(cx, "position:".into(), level, message);
+            self.log_skip(cx, "position:".into(), Level::Warn, message);
+            cx.position_unreadable("");
             rows.reject(None);
             return;
         };
-        let stored = cx.store.positions().iter().any(|p| p.symbol == symbol);
-        let level = if owned && !stored {
-            Level::Error
-        } else {
-            Level::Warn
-        };
         let message = format!("OKX skipped unmappable {symbol} position row");
-        self.log_skip(cx, format!("position:{symbol}"), level, message);
+        self.log_skip(cx, format!("position:{symbol}"), Level::Warn, message);
+        if owned {
+            cx.position_unreadable(&symbol);
+        }
         for id in [
             symbol.clone(),
             format!("{symbol}:long"),

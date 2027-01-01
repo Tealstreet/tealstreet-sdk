@@ -1233,6 +1233,7 @@ fn bad_snapshot_rows_keep_their_stored_copies_until_a_valid_snapshot_omits_them(
         "Lighter skipped unmappable order 43",
         "Lighter skipped unmappable order 44",
         "Lighter skipped malformed position BTC",
+        "Your BTC position can't be read right now, so what you see here may be out of date. Check it on the exchange.",
     ] {
         assert!(logs.iter().any(|m| m == expected), "{expected}: {logs:?}");
     }

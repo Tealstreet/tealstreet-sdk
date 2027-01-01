@@ -1565,10 +1565,11 @@ impl Account {
                         })
                         .cloned()
                         .collect();
-                    log_snapshot_skips(cx, &mut self.skip_logged, "position", &skipped, |id| {
-                        kept.iter()
-                            .any(|p| id.is_empty() || p.id == id || p.symbol == id)
-                    });
+                    // The user hears of them in plain words, so these lines stay warnings.
+                    log_snapshot_skips(cx, &mut self.skip_logged, "position", &skipped, |_| true);
+                    for id in &skipped {
+                        cx.position_unreadable(id.split(':').next().unwrap_or_default());
+                    }
                     rows.extend(kept);
                     cx.store.set_positions(rows);
                     cx.store.reconcile_positions_except(!rejected, &native);
