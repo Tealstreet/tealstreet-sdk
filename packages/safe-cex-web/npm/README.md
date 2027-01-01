@@ -323,11 +323,15 @@ How many API wallets with a name an account may have depends on how much it has 
 `noFreeApiWallet` comes from `submit`, after the visitor signed. **Tell them that a second signature follows**, and why:
 the first one is used up. An approved fee stays approved, so it is only that one.
 
+An API wallet whose time is over still counts until Hyperliquid drops it from its list, which can take about an hour.
+In `apiWallets` it has `hasEnded: true` and comes first. Mark it so, for example "ended": replacing it costs nobody a
+working key. To replace one is always the visitor's choice, this one too.
+
 After `noFreeApiWallet` or `nameTaken`, show the names in the error's `apiWallets` and let the visitor choose the one to
-replace, and pass that entry as `replaces`. Its key stops working at once, and the new one takes over its name. Ask
-first: another app or device may use it. `nameTaken` comes before any signature, or from `submit`, which reads the names
-again right before it sends the API wallet: another device may have connected meanwhile. The fee goes first, so the
-message says if that is approved already. This client never touches the API wallet without a name.
+replace, and pass that entry as `replaces`. If its key still works, that stops at once, and the new one takes over its
+name. Ask first: another app or device may use it. `nameTaken` comes before any signature, or from `submit`, which reads
+the names again right before it sends the API wallet: another device may have connected meanwhile. The fee goes first, so
+the message says if that is approved already. This client never touches the API wallet without a name.
 
 ## Venues
 

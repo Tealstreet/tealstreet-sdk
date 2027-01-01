@@ -109,6 +109,8 @@ Usage is in [`README.md`](README.md).
   **Never count the API wallets** (TEAL-1499): the limit grows with what the account has traded, so only Hyperliquid's
   refusal of a signed one means `noFreeApiWallet`. It is known by its first words, never by the number. A refused
   signature is used up ("duplicate nonce") and is never sent again; a lost answer stays `unclear`.
+  Hyperliquid counts an ended API wallet until it drops it from `extraAgents`, so never filter those out: they are
+  offered first, with `hasEnded` by Hyperliquid's time, and replaced only when the visitor chose them.
 - **`orderRouteOpen` / `onOrderRoute` report the trade tunnel's own connection** (`orderRoute.ts`): open and
   signed in. They inform the page and must never gate an order. Only a request signs that connection in,
   so the route signs in again by itself whenever it reopens. It is `undefined`, not `false`, until a first

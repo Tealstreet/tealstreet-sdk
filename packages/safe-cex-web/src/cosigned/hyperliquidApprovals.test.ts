@@ -32,6 +32,8 @@ const venue = {
   fate: [] as ('answer lost' | 'lost')[],
   /** Runs after each approval that was taken, as something on another device. */
   onTaken: () => {},
+  /** Its clock, if that is not the device's. */
+  time: undefined as number | undefined,
   /** How many API wallets this account may have. */
   limit: 3,
   /** The words of the next refusal. */
@@ -81,6 +83,8 @@ function answer(question: Body) {
       return venue.fee;
     case 'extraAgents':
       return venue.agents;
+    case 'exchangeStatus':
+      return { time: venue.time ?? Date.now(), specialStatuses: null };
     case 'userToMultiSigSigners':
       return venue.signers;
     default:
@@ -102,6 +106,7 @@ beforeEach(() => {
     onTaken: () => {},
   });
   venue.refusal = undefined;
+  venue.time = undefined;
   vi.stubGlobal('fetch', async (url: string, { body }: { body: string }) => {
     if (venue.isDown) throw new TypeError('Failed to fetch');
     const content = JSON.parse(body);
@@ -295,11 +300,58 @@ describe('prepareHyperliquidApprovals', () => {
       await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({ code: 'noFreeApiWallet' });
     });
 
-    it('does not count those that have run out, and keeps its own name if the chosen one is gone', async () => {
-      venue.agents = [other('one'), other('two'), other('app', NOW - 1)];
-      const { requests } = await named({ replaces: other('gone') });
-      expect(requests[1]!.typedData.message.agentName).toBe(`app valid_until ${validUntil}`);
-      expect((await readHyperliquidApprovals(ACCOUNT)).apiWallets.map(({ name }) => name)).toEqual(['one', 'two']);
+    it('counts one that has ended for as long as it is listed, and offers it first', async () => {
+      venue.fee = 10;
+      venue.agents = [other('one'), other('two'), other('old', NOW - 1)];
+      const offered = [
+        { ...other('old', NOW - 1), hasEnded: true },
+        { ...other('one'), hasEnded: false },
+        { ...other('two'), hasEnded: false },
+      ];
+      expect((await readHyperliquidApprovals(ACCOUNT)).apiWallets).toEqual(offered);
+      const prepared = await prepare();
+      const refused = settled(prepared.submit(await sign(prepared)));
+      await expect(refused).rejects.toMatchObject({ code: 'noFreeApiWallet', apiWallets: offered });
+      expect(venue.agents).toHaveLength(3);
+
+      const again = await named({ replaces: offered[0] });
+      const { options } = await settled(again.submit(await sign(again)));
+      expect(venue.agents.map(({ name }) => name)).toEqual(['one', 'two', 'old']);
+      expect(venue.agents[2]!.address).toBe(options!.key);
+    });
+
+    it('does not count one that has ended and is gone from the list', async () => {
+      venue.fee = 10;
+      venue.agents = [other('one'), other('two'), other('old', NOW - 1)];
+      const prepared = await named({ replaces: other('old', NOW - 1) });
+      const signatures = await sign(prepared);
+      venue.agents.pop();
+      await settled(prepared.submit(signatures));
+      expect(venue.agents.map(({ name }) => name)).toEqual(['one', 'two', 'old']);
+      // Chosen, but gone before the messages are made: the new one keeps its own name.
+      venue.agents = [other('one')];
+      const { requests } = await named({ replaces: other('two') });
+      expect(requests[0]!.typedData.message.agentName).toBe(`app valid_until ${validUntil}`);
+    });
+
+    it('does not replace one of the same name without being told, even if it has ended', async () => {
+      venue.agents = [other('app', NOW - 1)];
+      await expect(prepare()).rejects.toMatchObject({
+        code: 'nameTaken',
+        message: expect.stringContaining('has ended'),
+        apiWallets: [{ name: 'app', hasEnded: true }],
+      });
+    });
+
+    it("goes by Hyperliquid's time, not the device's", async () => {
+      venue.time = NOW - 2 * DAY;
+      venue.agents = [other('one', NOW - DAY)];
+      expect((await readHyperliquidApprovals(ACCOUNT)).apiWallets).toMatchObject([{ name: 'one', hasEnded: false }]);
+    });
+
+    it('never offers one without a name', async () => {
+      venue.agents = [other(''), other('one')];
+      expect((await readHyperliquidApprovals(ACCOUNT)).apiWallets.map(({ name }) => name)).toEqual(['one']);
     });
 
     describe('and another device that connects meanwhile', () => {

@@ -34,6 +34,8 @@ export interface HyperliquidApiWallet {
   address: string;
   /** In milliseconds. */
   validUntil: number;
+  /** Its key has stopped working, but Hyperliquid still lists it, and counts it toward how many an account may have. */
+  hasEnded: boolean;
 }
 
 export interface HyperliquidApprovals {
@@ -41,7 +43,7 @@ export interface HyperliquidApprovals {
   hasDeposit: boolean;
   /** Whether the account has approved the fee that this client's orders carry. */
   feeApproved: boolean;
-  /** The API wallets that have a name and still work. */
+  /** The API wallets with a name that Hyperliquid lists. Those that have ended come first. */
   apiWallets: HyperliquidApiWallet[];
 }
 
@@ -150,10 +152,20 @@ async function info<T>(question: object): Promise<T> {
   }
 }
 
-const namedApiWallets = async (user: string): Promise<HyperliquidApiWallet[]> =>
-  (await info<HyperliquidApiWallet[]>({ type: 'extraAgents', user }))
-    .filter(({ validUntil }) => validUntil > Date.now())
-    .map(({ name, address, validUntil }) => ({ name, address, validUntil }));
+/**
+ * All that Hyperliquid lists: one that has ended stays there for up to about an hour, and counts until it is gone.
+ * Hyperliquid's own time says which have ended. By a wrong clock, a visitor might replace one that still works.
+ */
+async function namedApiWallets(user: string): Promise<HyperliquidApiWallet[]> {
+  const [listed, { time }] = await Promise.all([
+    info<Omit<HyperliquidApiWallet, 'hasEnded'>[]>({ type: 'extraAgents', user }),
+    info<{ time: number }>({ type: 'exchangeStatus' }),
+  ]);
+  return listed
+    .filter(({ name }) => name)
+    .map(({ name, address, validUntil }) => ({ name, address, validUntil, hasEnded: validUntil <= time }))
+    .sort((a, b) => Number(b.hasEnded) - Number(a.hasEnded));
+}
 const roleOf = (user: string) => info<{ role?: string; data?: { user?: string } }>({ type: 'userRole', user });
 const isFeeApproved = async (user: string) =>
   Number(await info({ type: 'maxBuilderFee', user, builder: TEALSTREET_BUILDER_ADDRESS_MAINNET.toLowerCase() })) >=
@@ -186,7 +198,9 @@ function checkName(
   if (!holder || (holder.name === chosen?.name && same(holder.address, chosen.address))) return;
   throw new HyperliquidApprovalError(
     'nameTaken',
-    `This account has another API wallet called "${name}". A new one with that name makes its key stop working.${done}`,
+    holder.hasEnded
+      ? `This account has an API wallet called "${name}" that has ended, and Hyperliquid still lists it. A new one with that name replaces it.${done}`
+      : `This account has another API wallet called "${name}". A new one with that name makes its key stop working.${done}`,
     apiWallets,
   );
 }
