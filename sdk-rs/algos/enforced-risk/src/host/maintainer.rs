@@ -3845,37 +3845,51 @@ fn lists_current(view: &StoreView<'_>) -> bool {
     view.orders_loaded && !view.orders_stale
 }
 
-/// The newest parts the position no longer needs, never `kept`.
+/// Whether `stop` rests at the price of `than`, or nearer the market.
+fn rests_as_near(stop: &Order, than: &Order, side: PositionSide, market: &Market) -> bool {
+    let at = stop_trigger_of(stop);
+    stop_trigger_of(than)
+        .is_some_and(|than| same_price(at, than, market) || loosens(side, at, than))
+}
+
+/// The newest parts the position no longer needs, never `kept`. One goes only while others at least as near the
+/// market cover the position without it.
 fn surplus_parts(
     view: &StoreView<'_>,
+    market: &Market,
     group: &PartGroup,
     kept: &Order,
+    side: PositionSide,
     sized: f64,
 ) -> Vec<Rc<Order>> {
-    let mut left = group.covered;
+    let mut left = group.parts.clone();
     let mut surplus = Vec::new();
     for o in group.parts.iter().rev() {
-        let rests = view.remaining_of(o);
-        if o.id == kept.id || left - rests < sized - 1e-9 * sized {
+        let covered = left
+            .iter()
+            .filter(|other| other.id != o.id && rests_as_near(other, o, side, market))
+            .fold(0.0, |sum, other| sum + view.remaining_of(other));
+        if o.id == kept.id || covered < sized - 1e-9 * sized {
             continue;
         }
+        left.retain(|other| other.id != o.id);
         surplus.push(Rc::clone(o));
-        left -= rests;
     }
     surplus
 }
 
 /// TS applySide where the parts cover more than the position: the newest it no longer needs go;
-/// with none whole, the newest that stays at least one lot is sized down.
+/// with none whole, the newest of the farthest that stays at least one lot is sized down.
 fn shrink_parts(
     view: &StoreView<'_>,
     market: &Market,
     group: &PartGroup,
     kept: &Order,
+    side: PositionSide,
     sized: f64,
 ) -> Result<PartsPlan, PassError> {
     let tolerance = 1e-9 * sized;
-    let surplus = surplus_parts(view, group, kept, sized);
+    let surplus = surplus_parts(view, market, group, kept, side, sized);
     if !surplus.is_empty() {
         return Ok(PartsPlan {
             surplus,
@@ -3883,7 +3897,14 @@ fn shrink_parts(
         });
     }
     let lots = Lots::of(view, market);
+    let is_farthest = |o: &Order| {
+        let mut parts = group.parts.iter();
+        parts.all(|other| rests_as_near(other, o, side, market))
+    };
     let shrunk = group.parts.iter().rev().find_map(|o| {
+        if !is_farthest(o) {
+            return None;
+        }
         let rests = view.remaining_of(o);
         let to = lots.up(rests - (group.covered - sized));
         (to >= lots.min - tolerance && to < rests - tolerance).then_some((o, to))
@@ -7723,7 +7744,7 @@ impl SidePass {
                         return self.done(ctx);
                     }
                 } else {
-                    parts_plan = shrink_parts(&view, &plan.market, group, &kept, sized)?;
+                    parts_plan = shrink_parts(&view, &plan.market, group, &kept, side, sized)?;
                 }
             }
         }
@@ -7733,7 +7754,7 @@ impl SidePass {
             Some(_) => None,
         };
         if let Some(split) = &split {
-            parts_plan.surplus = surplus_parts(&view, split, &kept, sized);
+            parts_plan.surplus = surplus_parts(&view, &plan.market, split, &kept, side, sized);
         }
         let group = group.or(split);
         // a sized whole stop follows the position: grown first on an add, shrunk after
