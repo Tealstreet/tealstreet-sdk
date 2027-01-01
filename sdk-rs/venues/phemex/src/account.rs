@@ -1436,9 +1436,15 @@ impl PhemexPerpetuals {
         }
         self.account.order_revision += 1;
     }
-    pub(crate) fn accept_write_order(&mut self, cx: &mut Cx<'_, Pending>, row: &OrderRow<'_>) {
-        let seen = cx.store.order(&row.order_id).is_some();
-        self.record_write_order(row, seen);
+    /// The answer to a placement of ours. `plain`: placed without a stop loss or take profit, so an
+    /// answer that leaves them out needs no read.
+    pub(crate) fn accept_write_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+        plain: bool,
+    ) {
+        self.record_write_order(row, plain);
         if let Some(orders) = row.orders(cx.now) {
             for order in with_held_legs(cx.store, row, orders) {
                 cx.store.upsert_order(order);

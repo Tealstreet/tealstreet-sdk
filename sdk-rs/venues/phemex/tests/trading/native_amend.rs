@@ -617,7 +617,7 @@ fn a_confirming_census_due_during_the_first_read_still_moves_the_row() {
 }
 
 /// Drives the symbol's reconcile timers until an open-order read goes out.
-fn next_read(
+pub(super) fn next_read(
     e: &mut Engine<PhemexPerpetuals>,
     mut seen: Vec<Action>,
 ) -> (Vec<HttpRequest>, Vec<Action>) {

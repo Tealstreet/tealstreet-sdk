@@ -1428,14 +1428,7 @@ impl PhemexPerpetuals {
             return self.native_replace(cx, parent, position_side, price);
         }
         // Cancelled and placed again: a stop not known yet would be left out.
-        // Where no row has named it, our own placement says which ones there are.
-        let placed = self.trading.brackets.get(&base);
-        if self.account.legs_unread(&base)
-            && !placed.is_some_and(|placed| {
-                placed.tp.is_some() == original_tp.is_some()
-                    && placed.sl.is_some() == original_sl.is_some()
-            })
-        {
+        if self.account.legs_unread(&base) {
             return Err(LEGS_UNREAD.into());
         }
         let opts = PlaceOrderOpts {
@@ -2924,7 +2917,8 @@ impl PhemexPerpetuals {
                     }
                     cx.store.remove_orders(&[order.id.as_str()]);
                     if !pending && self.account.order_revision() == request.revision {
-                        self.accept_write_order(cx, &row);
+                        let plain = brackets.tp.is_none() && brackets.sl.is_none();
+                        self.accept_write_order(cx, &row, plain);
                     }
                     if cx.store.order(&identity.order_id).is_none() {
                         let mut route = (**order).clone();

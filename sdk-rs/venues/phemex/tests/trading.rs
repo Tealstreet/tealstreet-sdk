@@ -5160,7 +5160,11 @@ fn a_leg_crossed_on_the_mark_but_not_the_last_cancels_nothing() {
         },
     ));
     assert_eq!(p(&sent[0], "slTrigger").as_deref(), Some("ByMarkPrice"));
-    assert!(done(&respond(&mut e, &sent[0], ack(&sent[0], "entry"))).is_ok());
+    // Phemex's answers name both, as its rows do.
+    let mut body = ack(&sent[0], "entry");
+    body["data"]["stopLossRp"] = json!("68000");
+    body["data"]["takeProfitRp"] = json!("0");
+    assert!(done(&respond(&mut e, &sent[0], body)).is_ok());
     e.store_mut().update_order("entry", |o| {
         o.filled = 0.004;
         o.stop_loss = Some(68000.);

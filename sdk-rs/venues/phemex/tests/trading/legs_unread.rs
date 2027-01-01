@@ -240,3 +240,98 @@ fn page() -> Engine<PhemexPerpetuals> {
     raw(&mut e, &first, PRODUCTS);
     e
 }
+
+/// An order of ours without a stop, which Phemex took as "old".
+fn placed(e: &mut Engine<PhemexPerpetuals>) {
+    let mut order = opts("mine");
+    order.amount = 0.1;
+    let actions = command(
+        e,
+        Command::PlaceOrders {
+            command: 90,
+            orders: vec![order],
+        },
+    );
+    let create = writes(&actions).remove(0);
+    let body = ack(&create, "old");
+    assert!(body["data"].get("stopLossRp").is_none());
+    done(&respond(e, &create, body)).unwrap();
+}
+
+#[test]
+fn our_own_placement_says_what_it_has_until_a_row_reports_it() {
+    let (mut e, _) = authenticated("OneWay");
+    placed(&mut e);
+    resized_with(&mut e, 1, None);
+
+    // "0" once, then a row that leaves them out: a stop may have been added elsewhere.
+    for first in [Some(live_row("old")), None] {
+        let (mut e, socket) = authenticated("OneWay");
+        placed(&mut e);
+        if let Some(row) = first {
+            push(&mut e, socket, "incremental", row);
+        }
+        let seen = push(&mut e, socket, "incremental", unnamed());
+        refused(&resize(&mut e, 1));
+        let read = open_order_reads(&seen).pop().expect("the order is read");
+        answer(&mut e, &read, named(unnamed(), "68000"));
+        resized_with(&mut e, 2, Some("68000"));
+    }
+}
+
+/// The page sees no rows of its own: its source says when one has reported the order.
+#[test]
+fn a_page_trusts_its_own_placement_no_longer_either() {
+    let (mut source, socket) = authenticated("OneWay");
+    let mut page = page();
+    let feed = |source: &mut Engine<PhemexPerpetuals>, page: &mut Engine<PhemexPerpetuals>| {
+        page.apply_frame(1002., source.snapshot_frame(1002.), true)
+            .unwrap();
+        page.drain_actions().for_each(drop);
+    };
+    feed(&mut source, &mut page);
+    placed(&mut page);
+    push(&mut source, socket, "incremental", live_row("old"));
+    feed(&mut source, &mut page);
+    push(&mut source, socket, "incremental", unnamed());
+    feed(&mut source, &mut page);
+    refused(&resize(&mut page, 1));
+}
+
+/// Any message about the coin outdates the list, so it is read again without being asked for.
+#[test]
+fn a_list_overtaken_by_another_order_is_read_again() {
+    let (mut e, socket) = authenticated("OneWay");
+    let seen = push(&mut e, socket, "incremental", unnamed());
+    let read = open_order_reads(&seen).pop().expect("the order is read");
+    push(&mut e, socket, "incremental", live_row("other"));
+    let body = json!({"code":0,"msg":"","data":{"rows":[named(unnamed(), "68000")]}}).to_string();
+    let after = reply(&mut e, 1100., &read, 200, &body);
+    assert_eq!(open_stop(&e), None, "an outdated list settles nothing");
+    let (again, _) = native_amend::next_read(&mut e, after);
+    let again = again.first().expect("it is read again");
+    answer(&mut e, again, named(unnamed(), "68000"));
+    resized_with(&mut e, 1, Some("68000"));
+}
+
+/// Placed with a stop, and the answer does not say that Phemex took it.
+#[test]
+fn a_placement_with_a_stop_its_answer_leaves_out_is_read_first() {
+    let mut e = engine();
+    let mut order = opts("mine");
+    (order.amount, order.stop_loss) = (0.1, Some(68000.));
+    let actions = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 90,
+            orders: vec![order],
+        },
+    );
+    let create = writes(&actions).remove(0);
+    done(&respond(&mut e, &create, ack(&create, "old"))).unwrap();
+    let actions = resize(&mut e, 1);
+    refused(&actions);
+    let read = open_order_reads(&actions).pop().expect("the order is read");
+    answer(&mut e, &read, named(unnamed(), "68000"));
+    resized_with(&mut e, 2, Some("68000"));
+}
