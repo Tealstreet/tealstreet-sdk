@@ -6,6 +6,7 @@ use safe_cex_engine::fresh_positions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::refused_trigger::{self, TriggerRefusal};
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
@@ -4474,8 +4475,17 @@ impl Hyperliquid {
         } else {
             ""
         };
+        let refusal = match status {
+            "minTradeNtlRejected" => TriggerRefusal::BelowMinimum(Some(minimum)),
+            "perpMarginRejected" => TriggerRefusal::InsufficientMargin,
+            _ => TriggerRefusal::Other,
+        };
         let symbol = order.symbol.clone();
         let client_order_id = order.client_order_id.clone();
+        let side = match order.side {
+            OrderSide::Buy => "buy",
+            OrderSide::Sell => "sell",
+        };
         let message = format!(
             "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position.",
             crate::trading::small_stop::trigger_word(order.kind, order.reduce_only)
@@ -4484,13 +4494,10 @@ impl Hyperliquid {
             ("symbol", symbol.into()),
             ("orderId", id.into()),
             ("orderType", order.kind.as_str().into()),
-            ("reduceOnly", order.reduce_only.into()),
+            ("side", side.into()),
             ("status", status.into()),
-            ("fired", true.into()),
         ];
-        if too_small {
-            fields.push(("minimumValue", minimum.into()));
-        }
+        fields.extend(refused_trigger::mark(refusal, order.reduce_only));
         if let Some(client_order_id) = client_order_id {
             fields.push(("clientOrderId", client_order_id.into()));
         }

@@ -499,6 +499,23 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
             fields.contains(&("minimumValue", 10.0.into())),
             status == "minTradeNtlRejected"
         );
+        // TEAL-1318: what a server reads to alert a trader whose app is closed.
+        let marked = safe_cex_engine::refused_trigger::RefusedTrigger::read(&events[0]);
+        assert_eq!(marked.is_some(), reduce_only, "{order_type} {status}");
+        if let Some(marked) = marked {
+            use safe_cex_engine::refused_trigger::TriggerRefusal;
+            let why = match status {
+                "minTradeNtlRejected" => TriggerRefusal::BelowMinimum(Some(10.0)),
+                "perpMarginRejected" => TriggerRefusal::InsufficientMargin,
+                _ => TriggerRefusal::Other,
+            };
+            assert_eq!((marked.refusal, &*marked.order_id), (why, "9"));
+            assert_eq!(
+                (&*marked.symbol, marked.side),
+                ("BTC-PERP", safe_cex_engine::model::OrderSide::Sell)
+            );
+            assert_eq!(marked.take_profit, name == "take profit");
+        }
     }
 }
 

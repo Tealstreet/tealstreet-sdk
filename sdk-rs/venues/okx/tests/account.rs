@@ -1564,6 +1564,98 @@ fn a_failed_algo_is_reported_once_and_ends() {
     }
 }
 
+/// TEAL-1318: a failed stop or take profit is marked for the server, a failed entry is not.
+#[test]
+fn a_failed_stop_is_marked_as_refused_when_it_triggered() {
+    use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal as Why};
+    let row = |kind: &str, prices: &str, rest: &str, code: &str, state: &str| {
+        format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"algo5","algoClOrdId":"mine","ordType":"{kind}","state":"{state}","side":"sell","sz":"4",{prices},{rest},"failCode":"{code}"}}"#
+        )
+    };
+    let sl = r#""slTriggerPx":"36000","slOrdPx":"-1""#;
+    let tp = r#""tpTriggerPx":"42000","tpOrdPx":"-1""#;
+    let both = format!("{sl},{tp}");
+    let closing = r#""reduceOnly":"true""#;
+    for (kind, prices, rest, code, expected) in [
+        (
+            "conditional",
+            sl,
+            closing,
+            "51008",
+            Some((false, Why::InsufficientMargin)),
+        ),
+        (
+            "conditional",
+            tp,
+            closing,
+            "51020",
+            Some((true, Why::BelowMinimum(None))),
+        ),
+        // OKX answered this beside an open position too.
+        (
+            "conditional",
+            sl,
+            closing,
+            "51169",
+            Some((false, Why::Other)),
+        ),
+        ("conditional", sl, closing, "", Some((false, Why::Other))),
+        (
+            "oco",
+            &both,
+            closing,
+            "51008",
+            Some((false, Why::InsufficientMargin)),
+        ),
+        // Hedge mode, placed elsewhere without the flag.
+        (
+            "conditional",
+            sl,
+            r#""posSide":"long""#,
+            "51008",
+            Some((false, Why::InsufficientMargin)),
+        ),
+        ("conditional", sl, r#""posSide":"short""#, "51008", None),
+        (
+            "trigger",
+            r#""triggerPx":"36000""#,
+            r#""posSide":"net""#,
+            "51008",
+            None,
+        ),
+    ] {
+        let (mut e, _, business, pending) = startup();
+        complete(&mut e, pending, "", 5.0);
+        for state in ["live", "order_failed", "order_failed"] {
+            let row = row(kind, prices, rest, code, state);
+            ws(
+                &mut e,
+                business,
+                &format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#),
+            );
+        }
+        let marked: Vec<_> = actions(&mut e)
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) => RefusedTrigger::read(event),
+                _ => None,
+            })
+            .collect();
+        let told = marked.iter().map(|m| (m.take_profit, m.refusal));
+        assert_eq!(
+            told.collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{kind} {rest} {code}"
+        );
+        for refused in marked {
+            assert_eq!(refused.side, safe_cex_engine::model::OrderSide::Sell);
+            assert_eq!(refused.client_order_id.as_deref(), Some("mine"));
+            assert!(refused.order_id.starts_with("algo5"));
+        }
+    }
+}
+
 // Whether OKX sends these is unknown; one such field must not hide a row.
 #[test]
 fn a_null_number_or_escape_in_a_row_keeps_it() {

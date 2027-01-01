@@ -7,6 +7,7 @@ use safe_cex_engine::coverage::SnapshotBuilder;
 use safe_cex_engine::credential_selection::SlotPolicy;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::refused_trigger::TriggerRefusal;
 use safe_cex_engine::request_context::{
     Context, Credential, Operation, Policy, RetryPolicy, Scope,
 };
@@ -2713,10 +2714,32 @@ impl Okx {
                             row.ord_type, row.inst_id, row.state, row.fail_code
                         ))
                         .venue_message(format!("{}, code {}", row.state, row.fail_code));
-                        // A stop and target pair fails as one; neither leg's facts describe both.
                         let orders = self.orders(cx, &row);
-                        let one = orders.first().filter(|_| orders.len() == 1);
-                        cx.exchange_cancelled_row(one, &error);
+                        let stops = orders.iter().all(|order| {
+                            matches!(
+                                order.kind,
+                                OrderType::StopLoss
+                                    | OrderType::TakeProfit
+                                    | OrderType::TrailingStopLoss
+                            )
+                        });
+                        // In hedge mode the position side says it too, for an order placed elsewhere.
+                        let closes = stops
+                            && (orders.iter().any(|order| order.reduce_only)
+                                || matches!(
+                                    (row.pos_side, row.side),
+                                    ("long", "sell") | ("short", "buy")
+                                ));
+                        // 51169 (no position to close) stays `Other`: OKX also answered it beside an
+                        // open position, to a stop that named another margin mode (README).
+                        let refusal = match row.fail_code {
+                            "51008" | "51119" | "51127" | "51131" => {
+                                TriggerRefusal::InsufficientMargin
+                            }
+                            "51020" => TriggerRefusal::BelowMinimum(None),
+                            _ => TriggerRefusal::Other,
+                        };
+                        cx.trigger_refused(&orders, closes, refusal, &error);
                     }
                     if !terminal
                         && !triggered
