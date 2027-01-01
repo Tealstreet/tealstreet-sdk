@@ -69,6 +69,79 @@ pub fn rows_by_order(
     placed
 }
 
+/// What a venue that cancels several orders with one request has heard of each.
+#[derive(Default)]
+pub struct CancelRows {
+    named: Vec<String>,
+    ended: Vec<(String, Result<(), VenueError>)>,
+    /// The last answer refused or doubted an order, so nothing was sent after it.
+    stopped: bool,
+}
+
+impl CancelRows {
+    /// For a cancel of `named`. One of a single order says it all in its own error.
+    pub fn new(named: Vec<String>) -> Self {
+        let named = match named.len() {
+            0 | 1 => Vec::new(),
+            _ => named,
+        };
+        Self {
+            named,
+            ..Self::default()
+        }
+    }
+
+    /// The answer for each order of one request.
+    pub fn answered(&mut self, ends: Vec<(String, Result<(), VenueError>)>) {
+        self.stopped = ends.iter().any(|(_, end)| end.is_err());
+        self.ended.extend(ends);
+    }
+
+    /// `error`, with a row for each order of the cancel once the exchange has answered for any.
+    pub fn attach(&self, mut error: VenueError) -> VenueError {
+        use crate::order_locks::native;
+        if self.named.is_empty() || self.ended.is_empty() {
+            return error;
+        }
+        let row = |(index, id): (usize, &String)| {
+            let end = (self.ended.iter()).find(|(own, _)| own == id || native(own) == native(id));
+            let result = match end {
+                Some((_, Ok(()))) => ElementResult::Applied {
+                    effect: AppliedEffect::Cancel,
+                    target_order_id: Some(id.clone()),
+                    position_key: None,
+                },
+                Some((_, Err(own))) => failed_row(own.clone()),
+                None if self.stopped => ElementResult::NotSent { error: None },
+                None => failed_row(error.clone()),
+            };
+            ElementOutcome {
+                element: Element {
+                    index,
+                    client_order_id: None,
+                    role: None,
+                },
+                result,
+            }
+        };
+        let rows = self.named.iter().enumerate().map(row).collect();
+        error.elements = Some(Box::new(ElementOutcomes(rows)));
+        error
+    }
+}
+
+/// Only a refusal or an unsent cancel is definite.
+fn failed_row(error: VenueError) -> ElementResult {
+    match error.outcome {
+        Some(Outcome::Rejected | Outcome::NotSent) => ElementResult::NotSent {
+            error: Some(Box::new(error)),
+        },
+        _ => ElementResult::Unknown {
+            error: Box::new(error.outcome(Outcome::Unknown)),
+        },
+    }
+}
+
 /// An order whose cancel moves a stop-loss or take-profit along with its entry's.
 fn protective(order: &Order) -> bool {
     use crate::model::OrderType;

@@ -789,6 +789,26 @@ impl MexcFutures {
 }
 
 impl Venue for MexcFutures {
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// `order/cancel` takes 50 orders and answers for each. The requests for stops and for plan orders
+    /// give one answer for all they name, so those go alone.
+    fn cancel_group(
+        &self,
+        order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        use safe_cex_engine::cancel_split::CancelGroup;
+        let triggers = [&self.account.stop_ids, &self.account.plan_ids];
+        if triggers.iter().any(|ids| ids.contains(&order.id)) {
+            return CancelGroup::ALONE;
+        }
+        CancelGroup {
+            key: 1,
+            max: 50,
+            one_symbol: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("MEXC")
     }

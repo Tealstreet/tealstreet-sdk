@@ -35,6 +35,8 @@ struct Job {
     /// A cancel-all's symbol: its orders are listed when it starts, so one that a job ahead of
     /// it placed is among them.
     sweep: Option<String>,
+    /// A cancel by ID, which the engine sends again order by order when nothing of it happened.
+    by_id: bool,
     ids: Vec<String>,
     waiting: Vec<(String, Option<String>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -158,6 +160,10 @@ impl TxFlow {
             safe_cex_engine::request_context::Operation::Read
         };
         let mut sweep = None;
+        let by_id = matches!(
+            command,
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. }
+        );
         let (id, built) = match command {
             Command::PlaceOrders { command, orders } => (command, self.place_steps(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -387,6 +393,7 @@ impl TxFlow {
                     custody,
                     steps,
                     sweep,
+                    by_id,
                     ids: vec![],
                     waiting: vec![],
                     effective: false,
@@ -868,6 +875,12 @@ impl TxFlow {
                 }
             }
             self.acknowledge_write(cx);
+            // The one answer is for all of them, so none was cancelled.
+            let several = matches!(&request.effect, Effect::Cancel(ids) if ids.len() > 1);
+            let by_id = self.trading.active.as_ref().is_some_and(|job| job.by_id);
+            if error.outcome == Some(Outcome::Rejected) && several && by_id {
+                error.outcome = Some(Outcome::NotSent);
+            }
             self.finish_trade(cx, Err(error));
             return;
         }

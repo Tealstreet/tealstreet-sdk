@@ -655,6 +655,11 @@ fn decimal_price_product(a: f64, b: f64) -> Option<f64> {
 }
 
 impl Backpack {
+    /// A linked entry's cancel also takes its legs, so they are cancelled together.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        cascade::stem(order, &self.trading.links)
+    }
+
     /// Limit bands use the median of best bid, best ask and last, not the mark (TEAL-239).
     fn limit_price_refusal(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Option<String> {
         let filter = self.trading.price_limits.get(&o.symbol)?;

@@ -1295,6 +1295,23 @@ impl SeveralCancelled {
         );
     }
 
+    /// The same where a refused request is tried again in parts: each of `ids` is asked for.
+    pub fn reaches(&self, ids: &[&str], missing: &str) {
+        let asked: Vec<_> = (self.asked.iter())
+            .map(|r| r.body.as_deref().unwrap_or_default())
+            .collect();
+        for id in ids {
+            assert!(
+                asked.iter().any(|body| body.contains(id)),
+                "{id}: {asked:?}"
+            );
+        }
+        assert!(
+            asked.iter().all(|body| !body.contains(missing)),
+            "{asked:?}"
+        );
+    }
+
     /// It ended with this result for each order, in the caller's order.
     pub fn gives(&self, expected: &[&str]) {
         let Some(Err(error)) = &self.ended else {
@@ -1331,12 +1348,43 @@ pub fn cancel_several<V: Venue>(
     ids: &[&str],
     answer: impl Fn(&HttpRequest) -> Option<String>,
 ) -> SeveralCancelled {
-    const COMMAND: crate::CommandId = 90_002;
-    drop(prepared_actions(engine, now));
     let command = crate::Command::CancelOrders {
-        command: COMMAND,
+        command: SEVERAL,
         ids: ids.iter().map(|id| (*id).to_owned()).collect(),
     };
+    run_cancel(engine, now, command, answer)
+}
+
+/// The same where the caller names the symbol of each.
+pub fn cancel_several_named<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    symbol: &str,
+    ids: &[&str],
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> SeveralCancelled {
+    let orders = ids.iter().map(|id| crate::model::CancelOrderRef {
+        id: (*id).to_owned(),
+        symbol: symbol.to_owned(),
+    });
+    let command = crate::Command::CancelOrdersWithSymbols {
+        command: SEVERAL,
+        orders: orders.collect(),
+        own_orders: false,
+    };
+    run_cancel(engine, now, command, answer)
+}
+
+const SEVERAL: crate::CommandId = 90_002;
+
+fn run_cancel<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    command: Command,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> SeveralCancelled {
+    const COMMAND: crate::CommandId = SEVERAL;
+    drop(prepared_actions(engine, now));
     engine.handle(now, Event::Command(command));
     let mut run = SeveralCancelled {
         asked: Vec::new(),
@@ -1347,7 +1395,7 @@ pub fn cancel_several<V: Venue>(
         let mut answers = Vec::new();
         for action in prepared_actions(engine, at) {
             match action {
-                Action::Http(request) => {
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
                     if let Some(body) = answer(&request) {
                         answers.push((request.id, body));
                         run.asked.push(request);

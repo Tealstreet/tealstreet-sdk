@@ -129,6 +129,11 @@ fn entry_link(client: u32) -> Option<(u32, &'static [OrderType])> {
     };
     Some(((client >> 3) & STEM_MASK, legs))
 }
+/// What a linked entry's client ID shares with its legs'.
+pub(super) fn stem(order: &Order, links: &Links) -> Option<String> {
+    let client = parse_client(order.client_order_id.as_deref()).or_else(|| links.get(&order.id))?;
+    reserved(client).then(|| (client >> 3).to_string())
+}
 fn parse_client(text: Option<&str>) -> Option<u32> {
     text?.trim().parse().ok()
 }

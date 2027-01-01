@@ -327,6 +327,15 @@ fn market_price(
         .map(|v| v * (1.0 + direction * factor))
 }
 impl Woo {
+    /// A linked entry's cancel also takes its legs, and one leg's cancel moves the other of its pair, so
+    /// each of these is cancelled together.
+    pub(crate) fn bracket_stem(&self, order: &Order) -> Option<String> {
+        let stem = self.trading.links.get(&order.id).copied();
+        stem.or_else(|| cascade::stem(order.client_order_id.as_deref()?))
+            .map(|stem| stem.to_string())
+            .or_else(|| order.parent_id.clone())
+    }
+
     fn broker(&self) -> &'static str {
         if self.options.testnet {
             "e708a644-9ce5-46c6-b50c-74b15f62d8ca"

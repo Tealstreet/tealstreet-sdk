@@ -728,6 +728,14 @@ fn interval_valid(i: Interval) -> bool {
 }
 
 impl Venue for Orderly {
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
+    /// Cancelling one leg of a pair places the other again, so both stay in one part.
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        order.parent_id.clone()
+    }
     fn runs_own_cancel_all(&self) -> bool {
         true
     }

@@ -1555,13 +1555,12 @@ mod several_cancelled {
         let ids: Vec<String> = (body["action"]["cancels"].as_array()?.iter())
             .map(|own| own["o"].to_string())
             .collect();
-        let rows: Vec<serde_json::Value> = (ids.iter())
-            .map(|id| match *id == refused {
-                true => serde_json::json!({"error":"no"}),
-                false => serde_json::json!("success"),
-            })
-            .collect();
-        Some(json!({"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":rows}}}).to_string())
+        // One answer for all of them: with a refused one among them, none is cancelled.
+        let status = match ids.iter().any(|id| id == refused) {
+            true => json!({"error":"no"}),
+            false => json!("success"),
+        };
+        Some(json!({"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":[status]}}}).to_string())
     }
 
     #[test]
@@ -1572,7 +1571,7 @@ mod several_cancelled {
             let mut ids = IDS.to_vec();
             ids.insert(at, MISSING);
             let run = cancel_several(&mut e, NOW, &ids, |r| answer(r, ""));
-            run.sends(&IDS, MISSING);
+            run.reaches(&IDS, MISSING);
             let mut expected = ["applied"; 4];
             expected[at] = "notSent";
             run.gives(&expected);
@@ -1585,7 +1584,7 @@ mod several_cancelled {
             let mut e = engine();
             rest_orders(&mut e, "BTC-USDC", &IDS);
             let run = cancel_several(&mut e, NOW, &IDS, |r| answer(r, IDS[at]));
-            run.sends(&IDS, MISSING);
+            run.reaches(&IDS, MISSING);
             let mut expected = ["applied"; 3];
             expected[at] = "notSent";
             run.gives(&expected);

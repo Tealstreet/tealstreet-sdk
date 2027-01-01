@@ -468,6 +468,10 @@ impl KrakenSpot {
     }
 }
 impl Venue for KrakenSpot {
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
     /// The lowest tier's counter, as the tier is not readable here: 60 orders, less one a second.
     /// https://docs.kraken.com/exchange/guides/general/ratelimits
     fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {

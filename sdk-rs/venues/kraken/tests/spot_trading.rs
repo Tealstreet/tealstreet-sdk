@@ -2407,7 +2407,7 @@ fn a_placement_queued_past_its_deadline_is_never_sent() {
 mod several_cancelled {
     //! TEAL-1306: a cancel of several orders sends every cancel it can and answers for each order.
     use super::*;
-    use safe_cex_engine::test_support::{cancel_several, rest_orders};
+    use safe_cex_engine::test_support::{cancel_several, cancel_several_named, rest_orders};
 
     const IDS: [&str; 3] = ["OAAAAA-00001", "OAAAAA-00002", "OAAAAA-00003"];
     const MISSING: &str = "OAAAAA-00009";
@@ -2430,7 +2430,7 @@ mod several_cancelled {
             rest_orders(&mut e, "XBT/USD", &IDS);
             let mut ids = IDS.to_vec();
             ids.insert(at, MISSING);
-            let run = cancel_several(&mut e, NOW, &ids, |r| answer(r, ""));
+            let run = cancel_several_named(&mut e, NOW, "XBT/USD", &ids, |r| answer(r, ""));
             run.sends(&IDS, MISSING);
             let mut expected = ["applied"; 4];
             expected[at] = "notSent";

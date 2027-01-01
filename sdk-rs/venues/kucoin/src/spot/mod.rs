@@ -1078,6 +1078,10 @@ fn candle(text: &str) -> Result<Candle, String> {
 }
 
 impl Venue for KucoinSpot {
+    /// One request cancels one order, so the engine sends each as its own part.
+    fn splits_cancels() -> bool {
+        true
+    }
     /// Its cancel of a symbol is the exchange's own request.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
