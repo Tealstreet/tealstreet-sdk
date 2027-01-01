@@ -18,6 +18,9 @@ pub(crate) struct Named {
     told: bool,
     stop_loss: Option<f64>,
     take_profit: Option<f64>,
+    price: f64,
+    amount: f64,
+    filled: f64,
 }
 
 impl BitgetFutures {
@@ -38,22 +41,34 @@ impl BitgetFutures {
                 told: listed || row.names_presets(),
                 stop_loss: entry.stop_loss,
                 take_profit: entry.take_profit,
+                price: entry.price,
+                amount: entry.amount,
+                filled: entry.filled,
             })
     }
 
-    /// Before the row goes in: it would take away what an earlier one told.
+    /// Before the row goes in: it would take away what an earlier one told. Known to have none is
+    /// no answer either, as the message may be about one just added elsewhere, unless it tells of a fill.
     pub(crate) fn presets_untold(&mut self, store: &Store, named: &Named) {
-        let known_none = (store.order(&named.id))
-            .is_some_and(|order| order.stop_loss.is_none() && order.take_profit.is_none());
-        if !named.told && !known_none && !self.account.plain_entries.contains_key(&named.id) {
+        let first_of_ours = self.account.plain_entries.remove(&named.id).is_some();
+        let only_filled = (store.order(&named.id)).is_some_and(|order| {
+            order.stop_loss.is_none()
+                && order.take_profit.is_none()
+                && order.filled < named.filled
+                && (order.price, order.amount) == (named.price, named.amount)
+        });
+        if !named.told && !first_of_ours && !only_filled {
             self.account.presets_unread.insert(named.id.clone());
         }
     }
 
-    /// An entry of ours that carries neither, whichever of its answer and its row comes first.
-    pub(crate) fn presets_none(&mut self, now: f64, id: &str) {
+    /// An entry of ours that carries neither, whichever of its answer and its first message comes
+    /// first. A later message is about a change.
+    pub(crate) fn presets_none(&mut self, store: &Store, now: f64, id: &str) {
         self.account.presets_unread.remove(id);
-        self.account.plain_entries.insert(id.to_owned(), now);
+        if store.order(id).is_none() {
+            self.account.plain_entries.insert(id.to_owned(), now);
+        }
     }
 
     /// After it: only what the store now holds counts as known.

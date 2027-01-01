@@ -4823,7 +4823,7 @@ impl BitgetFutures {
                                     && order.preset_stop_surplus_price.is_none()
                             };
                             if sent.iter().any(|order| plain(&order)) {
-                                self.presets_none(cx.now, item.order_id.text().as_ref());
+                                self.presets_none(cx.store, cx.now, item.order_id.text().as_ref());
                             }
                         }
                     }
@@ -6203,7 +6203,7 @@ impl BitgetFutures {
                 && order.take_profit.is_none()
         }) && !self.presets_unread(old)
         {
-            self.presets_none(cx.now, next);
+            self.presets_none(cx.store, cx.now, next);
         }
         if let Some(mut order) = original {
             if old != next && cx.store.order(next).is_some() {
