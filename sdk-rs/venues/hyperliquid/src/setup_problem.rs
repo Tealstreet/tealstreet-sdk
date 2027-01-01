@@ -4,7 +4,7 @@ use super::*;
 use safe_cex_crypto::ethereum;
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::signing::SignError;
-use safe_cex_engine::{ErrorKind, Level, Outcome, log::code};
+use safe_cex_engine::{ErrorCause, ErrorKind, Level, Outcome, log::code};
 
 pub const INVALID_PRIVATE_KEY: &str =
     "The private key of this account isn't valid. Check it in the account settings.";
@@ -20,6 +20,7 @@ fn refusal(message: &str) -> VenueError {
     VenueError::new(message)
         .kind(ErrorKind::InvalidInput)
         .outcome(Outcome::NotSent)
+        .cause_code(ErrorCause::AccountSetup)
 }
 
 impl Hyperliquid {

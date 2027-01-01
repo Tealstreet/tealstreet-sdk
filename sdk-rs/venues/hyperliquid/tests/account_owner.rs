@@ -2,7 +2,7 @@
 //! here has the shape Hyperliquid gave for a real account of that kind (2026-12-31).
 mod support;
 use safe_cex_engine::log::code::{CONFIG_INVALID, ORDER_SENT_UNCHECKED};
-use safe_cex_engine::{Action, Engine, Event, HttpRequest, Notice, Outcome, TimerId};
+use safe_cex_engine::{Action, Engine, ErrorCause, Event, HttpRequest, Notice, Outcome, TimerId};
 use safe_cex_venue_hyperliquid::{Hyperliquid, Options, WRONG_MAIN_WALLET};
 use support::{META, STATE, TEST_SECRET, kind, prepared_now, reply};
 
@@ -89,6 +89,9 @@ impl Rig {
                         self.problems.push(event.message.to_string());
                     }
                     Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        // What stops an algo at its first refusal.
+                        let setup = error.cause_code == Some(ErrorCause::AccountSetup);
+                        assert_eq!(setup, error.message == WRONG_MAIN_WALLET);
                         (self.failures).push((error.message.clone(), error.outcome));
                     }
                     Action::Http(request) if request.url.ends_with("/exchange") => {

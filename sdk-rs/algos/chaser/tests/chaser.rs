@@ -942,6 +942,33 @@ async fn a_wrapped_engine_reduce_only_refusal_ends_the_chase_on_its_first_placem
     .await;
 }
 
+/// A TWAP asks for this, so that it starts no further chase.
+#[tokio::test(start_paused = true)]
+async fn a_chase_tells_that_the_account_setup_refused_it() {
+    for setup in [true, false] {
+        local(async {
+            let port = FakePort::new("hyperliquid");
+            let refusal = VenueError::new("refused")
+                .kind(ErrorKind::InvalidInput)
+                .outcome(Outcome::NotSent);
+            let refusal = if setup {
+                refusal.cause_code(safe_cex_engine::ErrorCause::AccountSetup)
+            } else {
+                refusal
+            };
+            let tries = refuse_placements(&port, refusal);
+            let (factory, _cx) = start(&port, BUY_ONE);
+            let id = factory.book().active_chasers()[0].id.clone();
+            settle(30_000).await;
+            assert_eq!(tries.get(), 1);
+            let progress = factory.book().progress(&id).unwrap();
+            assert!(progress.ended);
+            assert_eq!(progress.account_refused, setup);
+        })
+        .await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unaffordable_or_unsupported_order_is_placed_once() {
     for kind in [ErrorKind::InsufficientBalance, ErrorKind::Unsupported] {
