@@ -1,5 +1,6 @@
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
+import { BatchOrderLeftOutError } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 import { prepareCliOrder } from '../../order/prepareCliOrder';
 import { OrderSide, OrderType, type PlaceOrderOpts } from '@tealstreet/safe-cex/src/types';
 import { roundToNearestMultipleDown } from '@tealstreet/math/src/roundToNearestMultiple';
@@ -192,15 +193,17 @@ export class SwarmCommand extends TradingBaseCommand {
     // throw inside `.map` would reject the whole batch. Inside an async
     // callback it becomes one rejected promise, which is what the comment
     // above asks for — a single bad slice does not stop the rest.
+    const batch: PlaceOrderOpts[] = [];
     const results = await Promise.allSettled(
       orders.map(async (o) => {
         let sending = false;
         try {
           // prepare before reading `placeOrder`: enforced risk mode wraps it on its first reservation
-          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx));
+          const prepared = prepareCliOrder(exchange, o, this.cutNotice(ctx), [], batch);
           sending = true;
           return await exchange.placeOrder!(prepared);
         } catch (error) {
+          if (error instanceof BatchOrderLeftOutError) this.cutNotice(ctx)(error.message);
           throw sending ? error : notSent(error);
         }
       }),

@@ -370,28 +370,44 @@ impl Placement {
         }
     }
 }
-/// Cuts a reduce-only order to what resting orders leave, and says so when they were the cause.
-fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Option<String> {
+/// What is said about an order's size: nothing, that it was cut, or that it is not sent at all.
+enum Cut {
+    None,
+    Reduced(String),
+    LeftOut(String),
+}
+/// Cuts a reduce-only order to what resting orders and the `earlier` ones of its own batch leave, and says so when
+/// they were the cause.
+fn clamp(
+    order: &mut Value,
+    store: &Value,
+    market: &Value,
+    ticker: &Value,
+    earlier: &[Value],
+) -> Cut {
     if order["reduceOnly"] != true
         || !crate::capabilities::clamp(store["venue"].as_str().unwrap_or(""))
     {
-        return None;
+        return Cut::None;
     }
     let price = positive(
         n(order, "price"),
         positive(n(ticker, "mark"), n(ticker, "last")),
     );
     if price == 0. {
-        return None;
+        return Cut::None;
     }
     let side = if order["side"] == "buy" {
         "short"
     } else {
         "long"
     };
-    let position = rows(store, "positions")
+    let Some(position) = rows(store, "positions")
         .iter()
-        .find(|p| p["symbol"] == order["symbol"] && p["side"] == side && n(p, "contracts") > 0.)?;
+        .find(|p| p["symbol"] == order["symbol"] && p["side"] == side && n(p, "contracts") > 0.)
+    else {
+        return Cut::None;
+    };
     let contract = positive(n(market, "contractSize"), 1.);
     let conversion = if market["isInverse"] != true && contract < 1. {
         contract
@@ -410,9 +426,18 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
             store["unifiedAccount"] == true,
             position["positionMode"] == "hedged",
         );
-    let (mut reserved, mut ahead) = (0., 0);
+    // They are in no order list yet (TEAL-1534). Beside them no order closes the whole position.
+    let batch: Vec<f64> = earlier
+        .iter()
+        .filter(|o| {
+            o["reduceOnly"] == true && o["symbol"] == order["symbol"] && o["side"] == order["side"]
+        })
+        .map(|o| n(o, "amount") * conversion)
+        .collect();
+    let skips_resting = ignores_resting && batch.is_empty();
+    let (mut reserved, mut ahead) = (batch.iter().sum::<f64>(), 0);
     for o in rows(store, "orders").iter().filter(|o| {
-        !ignores_resting
+        !skips_resting
             && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
@@ -429,24 +454,52 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
     }
     // A close that fits what they leave keeps its size (TEAL-1534).
     let reduced = requested.min(total - reserved);
-    if reduced <= 0. {
-        return None;
-    }
-    let rounded = nearest(reduced, lot);
-    // A zero size is never an order: keep it as placed.
-    if rounded <= 0. {
-        return None;
-    }
-    order["amount"] = json!(rounded / conversion);
-    let wanted = nearest(requested.min(total), lot);
-    (ahead > 0 && rounded < wanted).then(|| {
+    let rounded = nearest(reduced.max(0.), lot);
+    let reserved_text = || {
+        let counted = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        let mut by = Vec::new();
+        if ahead > 0 {
+            by.push(counted(ahead, "open close order", "open close orders"));
+        }
+        if !batch.is_empty() {
+            by.push(counted(
+                batch.len(),
+                "earlier order of this batch",
+                "earlier orders of this batch",
+            ));
+        }
         format!(
-            "Reduced from {wanted} to {rounded}: {} of your {} position is reserved by {ahead} open close order{}",
+            "{} of your {} position is reserved by {}",
             nearest(reserved.min(total), lot),
             order["symbol"].as_str().unwrap_or_default(),
-            if ahead == 1 { "" } else { "s" }
+            by.join(" and ")
         )
-    })
+    };
+    // A zero size is never an order. Alone it is kept as placed, for the exchange to decide.
+    if rounded <= 0. {
+        return if batch.is_empty() {
+            Cut::None
+        } else {
+            Cut::LeftOut(format!(
+                "Order of {} not sent: {}",
+                nearest(requested, lot),
+                reserved_text()
+            ))
+        };
+    }
+    let wanted = nearest(requested.min(total), lot);
+    let cut = if (ahead > 0 || !batch.is_empty()) && rounded < wanted {
+        Cut::Reduced(format!(
+            "Reduced from {wanted} to {rounded}: {}",
+            reserved_text()
+        ))
+    } else {
+        Cut::None
+    };
+    order["amount"] = json!(rounded / conversion);
+    cut
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
     if !matches!(
@@ -488,9 +541,43 @@ pub(crate) fn prepare_order(order: Value, store: &Value) -> Result<Value, String
 }
 /// The order, and what to tell the trader when resting orders made it smaller.
 pub(crate) fn prepare_order_and_cut(
-    mut order: Value,
+    order: Value,
     store: &Value,
 ) -> Result<(Value, Option<String>), String> {
+    let (order, cut) = prepare_beside(order, store, &[])?;
+    Ok(match cut {
+        Cut::None => (order, None),
+        Cut::Reduced(text) | Cut::LeftOut(text) => (order, Some(text)),
+    })
+}
+/// The orders one command sends at once: each reduce-only one counts as reserved for the next.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub(crate) orders: Vec<Value>,
+    /// What to tell the trader about the orders sent smaller.
+    pub(crate) cuts: Vec<String>,
+    /// And about each one not sent, because the ones before it left nothing.
+    pub(crate) left_out: Vec<String>,
+}
+impl Batch {
+    pub(crate) fn add(&mut self, order: Value, store: &Value) -> Result<(), String> {
+        let (order, cut) = prepare_beside(order, store, &self.orders)?;
+        match cut {
+            Cut::None => self.orders.push(order),
+            Cut::Reduced(text) => {
+                self.orders.push(order);
+                self.cuts.push(text);
+            }
+            Cut::LeftOut(text) => self.left_out.push(text),
+        }
+        Ok(())
+    }
+}
+fn prepare_beside(
+    mut order: Value,
+    store: &Value,
+    earlier: &[Value],
+) -> Result<(Value, Cut), String> {
     let symbol = order["symbol"].as_str().unwrap_or("").to_string();
     let market = rows(store, "markets")
         .iter()
@@ -565,13 +652,13 @@ pub(crate) fn prepare_order_and_cut(
             order[field] = json!(rounded);
         }
     }
-    let cut = clamp(&mut order, store, market, ticker);
+    let cut = clamp(&mut order, store, market, ticker, earlier);
     Ok((order, cut))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prepare_order;
+    use super::{Batch, prepare_order};
     use serde_json::{Value, json};
     use std::slice::from_ref;
 
@@ -590,6 +677,25 @@ mod tests {
             "tickers":[{"symbol":"BTCUSDT","last":50000}]});
         let order = json!({"symbol":"BTCUSDT","side":side,"type":"market","amount":amount,"reduceOnly":true});
         prepare_order(order, &store).map(|order| order["amount"].clone())
+    }
+
+    #[test]
+    fn a_batch_counts_only_closes_of_the_same_coin_and_side() {
+        let mut store = json!({"venue":"hyperliquid","orders":[],"loaded":{},
+            "positions":[row("BTCUSDT", "long", 0.01), row("BTCUSDT", "short", 0.01), row("ETHUSDT", "long", 0.01)],
+            "tickers":[{"symbol":"BTCUSDT","last":50000},{"symbol":"ETHUSDT","last":3000}]});
+        store["markets"] = ["BTCUSDT", "ETHUSDT"]
+            .map(|symbol| json!({"symbol":symbol,"precision":{"amount":0.001,"price":0.5}}))
+            .into();
+        let order = |symbol: &str, side: &str| json!({"symbol":symbol,"side":side,"type":"market","amount":0.01,"reduceOnly":true});
+        let mut batch = Batch::default();
+        for (symbol, side) in [("BTCUSDT", "sell"), ("BTCUSDT", "buy"), ("ETHUSDT", "sell")] {
+            batch.add(order(symbol, side), &store).unwrap();
+        }
+        assert!(batch.orders.iter().all(|order| order["amount"] == 0.01));
+        assert!(batch.cuts.is_empty() && batch.left_out.is_empty());
+        batch.add(order("BTCUSDT", "buy"), &store).unwrap();
+        assert_eq!((batch.orders.len(), batch.left_out.len()), (3, 1));
     }
 
     #[test]

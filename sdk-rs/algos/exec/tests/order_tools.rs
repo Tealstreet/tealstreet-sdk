@@ -294,3 +294,41 @@ fn a_mexc_order_is_sized_in_contracts() {
     let rows = amounts("scale buy $119 into 3 from 0.5 to 1", mexc(10.)).unwrap();
     assert_eq!(rows, [3., 3., 3.]);
 }
+
+/// TEAL-1534: the rungs of one reduce ladder share the position.
+#[test]
+fn a_reduce_scale_counts_its_own_rungs() {
+    for (command, sizes, cuts) in [
+        (
+            "scale sell $500 into 5 from 51000 to 52000 reduce",
+            vec![0.002; 5],
+            0,
+        ),
+        (
+            "scale sell $600 into 4 from 51000 to 52000 reduce",
+            vec![0.003, 0.003, 0.003, 0.001],
+            1,
+        ),
+        // Dearest first changes nothing: the rungs count each other at any price.
+        (
+            "scale sell $900 into 6 from 52000 to 51000 reduce",
+            vec![0.003, 0.003, 0.003, 0.001],
+            3,
+        ),
+    ] {
+        let mut p = port();
+        p.store["venue"] = json!("hyperliquid");
+        p.store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01}]);
+        p.store["orders"] = json!([]);
+        Exec::default().handle(&req(command), &mut p);
+        assert_eq!((p.calls.len(), p.calls[0].1.as_str()), (1, "placeOrders"));
+        let rungs = p.calls[0].2[0].as_array().unwrap();
+        let sent: Vec<_> = rungs
+            .iter()
+            .map(|o| o["amount"].as_f64().unwrap())
+            .collect();
+        assert_eq!(sent, sizes, "{command}");
+        let said = p.events.iter().filter(|(op, _)| op == "exec-log").count();
+        assert_eq!(said, cuts, "{command}");
+    }
+}
