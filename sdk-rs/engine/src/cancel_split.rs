@@ -374,8 +374,31 @@ struct Sweep {
     proving: bool,
     /// What that proof said of a symbol-wide first request: the rest is still cancelled first.
     verdict: Option<VenueError>,
+    look: Look,
+    /// How often it asked for the exchange's list.
+    looks: u8,
     stage: Stage,
 }
+
+/// What a cancel-all whose request names our own rows still has to learn from the exchange's own
+/// list (`Venue::symbol_cancel_needs_list`).
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// The exchange's own request reaches every order.
+    Never,
+    Owed,
+    /// Asked for in this epoch, and waited for until then.
+    Asked(u64, f64),
+    /// It came whole.
+    Seen,
+    /// No complete list came in time, or each one showed another order.
+    Missed,
+}
+
+/// How long one list may take.
+pub(crate) const LIST_WAIT_MS: f64 = 5_000.;
+/// Each look follows cancels that the one before called for; the last finds nothing new.
+const LOOKS: u8 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -419,6 +442,8 @@ pub(crate) struct Shape {
     pub(crate) names_accepted: bool,
     /// `Venue::cancel_needs_stored_order`.
     pub(crate) needs_row: bool,
+    /// `Venue::symbol_cancel_needs_list`.
+    pub(crate) needs_list: bool,
 }
 
 #[derive(Default)]
@@ -671,7 +696,10 @@ impl Splits {
             let named = shape.names_accepted && !store.orders().iter().any(legs);
             own.expect(landed, misses && !named, alone);
         }
-        let whole = alone && own.by_name.is_empty() && own.strays.is_empty();
+        if shape.needs_list {
+            own.look = Look::Owed;
+        }
+        let whole = alone && !shape.needs_list && own.by_name.is_empty() && own.strays.is_empty();
         if whole {
             self.sweeps.push(own);
             return Begun::Whole;
@@ -885,7 +913,59 @@ impl Splits {
     }
 
     pub(crate) fn ready(&self, locks: &OrderLocks) -> bool {
-        self.active.iter().any(Split::due) || self.sweeps.iter().any(|own| own.due(locks))
+        self.active.iter().any(Split::due)
+            || self
+                .sweeps
+                .iter()
+                .any(|own| own.due(locks) || own.owes_list(locks))
+    }
+
+    /// The symbol (empty: the account) whose list a cancel-all waits for and nobody asked for yet.
+    pub(crate) fn owes_list(&self, locks: &OrderLocks) -> Option<String> {
+        let own = self.sweeps.iter().find(|own| own.owes_list(locks))?;
+        Some(own.symbol.clone())
+    }
+
+    /// The list on `symbol` was asked for in epoch `since`; `None`: nobody here can read it.
+    pub(crate) fn asked_list(
+        &mut self,
+        symbol: &str,
+        since: Option<u64>,
+        now: f64,
+        locks: &OrderLocks,
+    ) {
+        let owed = |own: &&mut Sweep| own.symbol == symbol && own.owes_list(locks);
+        for own in self.sweeps.iter_mut().filter(owed) {
+            own.looks += 1;
+            own.look = since.map_or(Look::Missed, |since| Look::Asked(since, now + LIST_WAIT_MS));
+        }
+    }
+
+    /// The lists still waited for: each symbol with the epoch it was asked for in.
+    pub(crate) fn lists_asked(&self) -> impl Iterator<Item = (&str, u64, f64)> {
+        self.sweeps.iter().filter_map(|own| match own.look {
+            Look::Asked(since, until) => Some((own.symbol.as_str(), since, until)),
+            _ => None,
+        })
+    }
+
+    /// The exchange answered a list asked for in epoch `at`. `whole` says of a symbol (empty: the
+    /// account) whether that list shows all its orders: no page is missing and no row unreadable.
+    pub(crate) fn lists_read(&mut self, at: u64, whole: impl Fn(&str) -> bool) {
+        for own in &mut self.sweeps {
+            if matches!(own.look, Look::Asked(since, _) if since <= at) && whole(&own.symbol) {
+                own.look = Look::Seen;
+            }
+        }
+    }
+
+    /// Gives up the lists that did not come in time.
+    pub(crate) fn expire_lists(&mut self, now: f64) {
+        for own in &mut self.sweeps {
+            if matches!(own.look, Look::Asked(_, until) if until <= now) {
+                own.look = Look::Missed;
+            }
+        }
     }
 
     /// What is due next. `dispatched` ends the dispatch it opens.
@@ -1064,6 +1144,17 @@ impl Splits {
         if own.stage == Stage::Last && !own.wide {
             let asked = std::mem::take(&mut own.asked);
             own.hear(&asked, &result);
+            // What was cancelled since the list was read may have hidden nothing, but only a newer
+            // list says so.
+            if own.look == Look::Seen && !asked.is_empty() && result.is_ok() {
+                own.begun = true;
+                if own.looks < LOOKS {
+                    own.look = Look::Owed;
+                    own.stage = Stage::Waiting;
+                    return Terminal::Held;
+                }
+                own.look = Look::Missed;
+            }
             // What it did not get to still has its turn, once.
             if result.as_ref().map_or_else(stopped_partway, |_| true) && own.askable(store) {
                 own.begun = true;
@@ -1115,6 +1206,12 @@ impl Splits {
         let result = match result {
             // Every order it knew is cancelled, but "done" would say nothing is left open.
             Ok(_) if unsure => Err(unconfirmed()),
+            Ok(_) if own.look == Look::Missed => {
+                let text = crate::error::UNLISTED_AFTER_CANCEL_ALL;
+                let mut error = VenueError::new(text).outcome(Outcome::Unknown);
+                error.presents = true;
+                Err(error)
+            }
             Ok(_) if own.kept.iter().any(|id| own.is_open(id, store)) => {
                 let mut kept = VenueError::new(crate::error::KEPT_AFTER_CANCEL_ALL);
                 kept.presents = true;
@@ -1336,6 +1433,8 @@ impl Sweep {
             stopped_at: Vec::new(),
             proving: false,
             verdict: None,
+            look: Look::Never,
+            looks: 0,
             stage: Stage::Whole,
         }
     }
@@ -1494,7 +1593,28 @@ impl Sweep {
     }
 
     fn due(&self, locks: &OrderLocks) -> bool {
+        self.turn(locks) && !matches!(self.look, Look::Owed | Look::Asked(..))
+    }
+
+    fn owes_list(&self, locks: &OrderLocks) -> bool {
+        self.look == Look::Owed && self.turn(locks)
+    }
+
+    /// Nothing it runs beside is left.
+    fn turn(&self, locks: &OrderLocks) -> bool {
         self.stage == Stage::Waiting && self.beside.is_empty() && !locks.repairs_on(&self.symbol)
+    }
+
+    /// Takes the orders only the exchange's list names. The first list shows what was open when this
+    /// began, stops too; a closing order that a later one adds, or that may be one placed since, stays.
+    fn adopt(&mut self, store: &Store) {
+        let since = self.looks > 1 || self.placed_since || self.unnamed_stops > 0;
+        for (id, closes) in self.others(store) {
+            match closes && since {
+                true => self.kept.push(id),
+                false => self.covers.push(id),
+            }
+        }
     }
 
     /// `write` ended with `answer`.
@@ -1665,7 +1785,9 @@ impl Sweep {
     fn last(&mut self, store: &Store, locks: &OrderLocks) -> Option<Command> {
         let command = self.command;
         self.wide = false;
-        if self.by_id {
+        if self.look == Look::Seen {
+            self.adopt(store);
+        } else if self.by_id {
             let new = self.others(store);
             if new.is_empty()
                 && self.kept.is_empty()
@@ -1673,6 +1795,7 @@ impl Sweep {
                 && self.strays.iter().all(|own| own.closes == Closes::No)
                 && self.crossing.is_empty()
                 && !self.placed_since
+                && self.look == Look::Never
                 && !self.names_more(store)
                 && locks.clear_of(&self.symbol)
             {

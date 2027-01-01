@@ -1459,6 +1459,10 @@ impl Venue for Hyperliquid {
         true
     }
 
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     fn splits_cancels() -> bool {
         true
     }

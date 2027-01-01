@@ -1287,12 +1287,20 @@ impl PhemexPerpetuals {
 
     /// Untriggered first, so no conditional can trigger into an active order after that cancel.
     /// https://github.com/phemex/phemex-api-docs/blob/master/Public-Hedged-Perpetual-API.md#cancelall
-    fn account_cancel_steps() -> VecDeque<Step> {
+    /// Every order on `symbol` (the exchange's name; `None`: the account), whatever our own list
+    /// shows. Phemex takes untriggered stops and the other orders in a request each.
+    fn sweep_steps(symbol: Option<&str>) -> VecDeque<Step> {
         ["true", "false"]
             .map(|untriggered| Step {
                 method: Method::Delete,
                 path: "/g-orders/all",
-                query: query(vec![("untriggered", untriggered.into())]),
+                query: query(
+                    (symbol
+                        .map(|symbol| ("symbol", symbol.to_owned()))
+                        .into_iter())
+                    .chain([("untriggered", untriggered.into())])
+                    .collect(),
+                ),
                 call: Call::CancelAccount,
                 replacement: None,
             })
@@ -2040,7 +2048,7 @@ impl PhemexPerpetuals {
             Command::Venue {
                 command,
                 action: safe_cex_engine::VenueAction::CancelAccountOrders,
-            } => (command, Ok(Self::account_cancel_steps())),
+            } => (command, Ok(Self::sweep_steps(None))),
             Command::CancelSymbolOrders { command, symbol } => {
                 let ids = cx
                     .store
@@ -2065,11 +2073,11 @@ impl PhemexPerpetuals {
                 (
                     command,
                     if cx.store.market(&symbol).is_some() {
-                        if !self.account.orders_ready() {
-                            Err("Phemex order snapshot is not loaded; cannot cancel every symbol order".into())
-                        } else {
-                            self.cancel_plan(cx, ids)
-                        }
+                        // The orders known here go by ID first, which says how each of them ended.
+                        self.cancel_plan(cx, ids).map(|mut steps| {
+                            steps.extend(Self::sweep_steps(Some(&self.native_symbol(&symbol))));
+                            steps
+                        })
                     } else {
                         Err("Phemex market not found".into())
                     },

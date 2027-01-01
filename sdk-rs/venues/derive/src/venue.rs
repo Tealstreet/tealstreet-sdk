@@ -695,6 +695,10 @@ impl Venue for Derive {
     fn answers_cancel_with_symbols(&self) -> bool {
         true
     }
+    /// Its request for an instrument leaves untriggered stops, which are cancelled by the ID in our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.request_snapshot(cx);
     }

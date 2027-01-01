@@ -786,6 +786,10 @@ impl Venue for TxFlow {
             members: safe_cex_engine::request_context::DomainMembers::Mutations,
         })
     }
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, _symbols: Option<&[String]>) {
         self.refresh_orders(cx);
     }

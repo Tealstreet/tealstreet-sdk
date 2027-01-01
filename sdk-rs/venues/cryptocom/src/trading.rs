@@ -388,9 +388,21 @@ impl Cryptocom {
                     })),
                 )
             }
-            Command::CancelSymbolOrders { command, symbol } => (
-                command,
-                Ok(single(Step {
+            Command::CancelSymbolOrders { command, symbol } => {
+                // `private/cancel-all-orders` takes LIMIT and ALL, and leaves trigger orders.
+                let stops = cx.store.orders().iter().filter(|order| {
+                    (symbol.is_empty() || order.symbol == symbol)
+                        && advanced(order.kind)
+                        && matches!(order.status, OrderStatus::Open | OrderStatus::Creating)
+                });
+                let mut steps: VecDeque<Step> = stops
+                    .map(|order| Step {
+                        path: "private/advanced/cancel-order",
+                        params: Params::default().text("order_id", &order.id),
+                        call: Call::Cancel(order.id.clone()),
+                    })
+                    .collect();
+                steps.push_back(Step {
                     path: "private/cancel-all-orders",
                     params: if symbol.is_empty() {
                         Params::default()
@@ -398,8 +410,19 @@ impl Cryptocom {
                         Params::default().text("instrument_name", symbol)
                     },
                     call: Call::CancelSymbol,
-                })),
-            ),
+                });
+                (
+                    command,
+                    Ok(Job {
+                        steps,
+                        ids: vec![],
+                        best_effort: true,
+                        authority: None,
+                        identity: None,
+                        unknown_reporting: UnknownReporting::default(),
+                    }),
+                )
+            }
             Command::SetLeverage {
                 command,
                 symbol,

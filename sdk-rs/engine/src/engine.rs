@@ -2492,6 +2492,9 @@ struct IoCore {
     active_commands: std::collections::HashSet<CommandId>,
     #[cfg(feature = "cancel-split")]
     cancel_splits: crate::cancel_split::Splits,
+    /// Symbols (empty: the account) that the commit of this response's order list could not prove.
+    #[cfg(feature = "cancel-split")]
+    orders_read_short: Vec<String>,
     #[cfg(feature = "order-locks")]
     /// Each order read's order-lock epoch and its release (row sequence, send).
     order_read_tokens: crate::IdMap<RequestId, (u64, crate::order_read_cover::OrderReadMark)>,
@@ -2828,6 +2831,8 @@ impl Default for IoCore {
             active_commands: Default::default(),
             #[cfg(feature = "cancel-split")]
             cancel_splits: Default::default(),
+            #[cfg(feature = "cancel-split")]
+            orders_read_short: Vec::new(),
             #[cfg(feature = "order-locks")]
             order_read_tokens: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -4299,6 +4304,8 @@ impl<P> Cx<'_, P> {
                 .core
                 .order_locks
                 .reconciled(symbol, token.min(epoch));
+            #[cfg(feature = "cancel-split")]
+            self.cancel_all_list_read(symbol, &[], token.min(epoch));
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = (symbol, epoch);
@@ -4314,9 +4321,35 @@ impl<P> Cx<'_, P> {
                 .core
                 .order_locks
                 .reconciled_except(unproven, token.min(epoch));
+            #[cfg(feature = "cancel-split")]
+            self.cancel_all_list_read(None, unproven, token.min(epoch));
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = (unproven, epoch);
+    }
+
+    /// The same for a list the exchange may have cut short: it lifts those fences, but a cancel-all
+    /// that waits for the whole list goes on waiting.
+    pub fn orders_reconciled_cut(&mut self, unproven: &[String], epoch: u64) {
+        #[cfg(feature = "cancel-split")]
+        self.io.core.orders_read_short.push(String::new());
+        self.orders_reconciled_except(unproven, epoch);
+    }
+
+    /// Tells a cancel-all that waits for it of this order list on `symbol` (`None`: the account) but
+    /// `unproven`. What the commit of the same answer could not prove is left out too.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_all_list_read(&mut self, symbol: Option<&str>, unproven: &[String], at: u64) {
+        let core = &mut *self.io.core;
+        let short = || unproven.iter().chain(&core.orders_read_short);
+        let whole = |own: &str| match own {
+            "" => symbol.is_none() && short().next().is_none(),
+            own => {
+                symbol.is_none_or(|read| read == own)
+                    && !short().any(|name| name.is_empty() || name == own)
+            }
+        };
+        core.cancel_splits.lists_read(at, whole);
     }
 
     /// Commit the rows of the order read this response answers, atomically with
@@ -4358,6 +4391,14 @@ impl<P> Cx<'_, P> {
         unproven: &[String],
     ) {
         let core = &mut self.io.core;
+        #[cfg(feature = "cancel-split")]
+        {
+            core.orders_read_short.extend_from_slice(unproven);
+            match refused {
+                Some(refused) => core.orders_read_short.extend_from_slice(refused),
+                None => core.orders_read_short.push(String::new()),
+            }
+        }
         if let Some((owed, not_before)) =
             core.orders_refresh
                 .landed(read.epoch, read.sent, scope, refused, unproven, &|symbol| {
@@ -4539,6 +4580,8 @@ impl<P> Cx<'_, P> {
         #[cfg(feature = "order-locks")]
         if let Some(token) = self.io.core.order_response_token {
             self.io.core.order_locks.reconciled(symbol, token);
+            #[cfg(feature = "cancel-split")]
+            self.cancel_all_list_read(symbol, &[], token);
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = symbol;
@@ -6101,6 +6144,12 @@ pub trait Venue {
     fn symbol_cancel_names_accepted(&self) -> bool {
         false
     }
+    /// A symbol's cancel leaves an open order that our own list lacks: it is built from that list, or
+    /// the exchange's request leaves stops. The engine then has the list read (`reconcile_uncertain`)
+    /// after it, cancels what that adds and looks again; `orders_reconciled` must follow each whole read.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        false
+    }
     /// The venue puts a cancel-all ahead of its own queued placements and waits for those under way
     /// itself, so it always gets one as it came. Such a venue needs no `cancel-split`, but a build
     /// with others has it.
@@ -7184,7 +7233,11 @@ impl<V: Venue> Engine<V> {
             #[cfg(feature = "order-locks")]
             if read_covers {
                 match &applied.orders_read {
-                    Some(covers) => self.lift_on_read_covers(covers, host_time, now),
+                    Some(covers) => {
+                        self.lift_on_read_covers(covers, host_time, now);
+                        #[cfg(feature = "cancel-split")]
+                        self.note_lists_read(covers);
+                    }
                     // A hold older than the first snapshot could not be asked for before it.
                     None => self.announce_orders_held(now),
                 }
@@ -7932,6 +7985,8 @@ impl<V: Venue> Engine<V> {
         self.assert_live();
         self.expire_independent_writes(now);
         self.io.core.dispatch_now = now;
+        #[cfg(feature = "cancel-split")]
+        self.io.core.orders_read_short.clear();
         if let Event::TimerFired { timer } = &event
             && let Some(at_ms) = self
                 .io
@@ -8344,11 +8399,75 @@ impl<V: Venue> Engine<V> {
         self.io.core.cancel_splits.waits(command)
     }
 
+    /// Asks for the exchange's own order list that a cancel-all waits for. False when none does.
+    #[cfg(feature = "cancel-split")]
+    fn ask_cancel_all_list(&mut self, now: f64) -> bool {
+        let core = &mut self.io.core;
+        let Some(symbol) = core.cancel_splits.owes_list(&core.order_locks) else {
+            return false;
+        };
+        // A page reads through its source, and only one with read covers says when it read.
+        let readable = !core.frame_fed || self.source_read_covers;
+        let since = readable.then(|| core.order_locks.advance());
+        (core.cancel_splits).asked_list(&symbol, since, now, &core.order_locks);
+        if since.is_none() {
+            return true;
+        }
+        let scope = (!symbol.is_empty()).then(|| vec![symbol]);
+        if core.frame_fed {
+            core.ask_source_orders(scope, "A cancel of every order asks what is still open");
+        } else {
+            self.io.queue_reconcile(scope, now);
+        }
+        self.reconcile_uncertain(now);
+        true
+    }
+
+    /// Frame-fed: the source's reads that answer what a cancel-all asked for.
+    #[cfg(feature = "cancel-split")]
+    fn note_lists_read(&mut self, covers: &crate::ingest::ReadCovers) {
+        let Some(offset) = self.source_clock_offset else {
+            return;
+        };
+        let splits = &mut self.io.core.cancel_splits;
+        let read: Vec<(String, u64)> = (splits.lists_asked())
+            .filter(|(symbol, _, until)| {
+                let asked = until - crate::cancel_split::LIST_WAIT_MS;
+                (covers.cover(symbol)).is_some_and(|sent| sent - offset >= asked)
+            })
+            .map(|(symbol, since, _)| (symbol.to_owned(), since))
+            .collect();
+        for (symbol, since) in read {
+            splits.lists_read(since, |own| own == symbol);
+        }
+    }
+
+    /// When the next of those lists is given up.
+    #[cfg(feature = "order-locks")]
+    fn cancel_all_list_deadline(&mut self, now: f64) -> Option<f64> {
+        #[cfg(feature = "cancel-split")]
+        {
+            let splits = &mut self.io.core.cancel_splits;
+            splits.expire_lists(now);
+            return (splits.lists_asked())
+                .map(|(.., until)| until)
+                .min_by(f64::total_cmp);
+        }
+        #[cfg(not(feature = "cancel-split"))]
+        {
+            let _ = now;
+            None
+        }
+    }
+
     /// Gives a venue the next part of a split cancel: the same command, with the caller
     /// wait it arrived with. False when none is due.
     #[cfg(feature = "cancel-split")]
     fn send_next_cancel_part(&mut self) -> bool {
         let now = self.io.core.dispatch_now;
+        if self.ask_cancel_all_list(now) {
+            return true;
+        }
         let core = &mut self.io.core;
         let command = match core.cancel_splits.next(&self.store, &core.order_locks) {
             None => return false,
@@ -9065,6 +9184,7 @@ impl<V: Venue> Engine<V> {
                         passes_cancelled: venue.symbol_cancel_passes_cancelled(),
                         names_accepted: venue.symbol_cancel_names_accepted(),
                         needs_row: venue.cancel_needs_stored_order(),
+                        needs_list: venue.symbol_cancel_needs_list(),
                     };
                     let all = match &command {
                         Command::CancelSymbolOrders { command, symbol }
@@ -9766,7 +9886,8 @@ impl<V: Venue> Engine<V> {
                 self.io.core.cancel_refresh = None;
                 None
             };
-            self.arm_reconcile_timer(next);
+            let lists = self.cancel_all_list_deadline(now);
+            self.arm_reconcile_timer(next.into_iter().chain(lists).min_by(f64::total_cmp));
             return;
         }
         // A refresh read that never landed frees its slot; its asks retry once.
@@ -9839,6 +9960,7 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
+        let lists = self.cancel_all_list_deadline(now);
         let next = self
             .io
             .core
@@ -9847,6 +9969,7 @@ impl<V: Venue> Engine<V> {
             .map(|(_, at)| *at)
             .chain(self.io.core.fence_reread.map(|(at, _)| at))
             .chain(self.io.core.orders_refresh.deadline())
+            .chain(lists)
             .min_by(f64::total_cmp);
         self.arm_reconcile_timer(next);
     }
@@ -12181,6 +12304,7 @@ mod streaming_tests {
         needs_stored: bool,
         passes_cancelled: bool,
         names_accepted: bool,
+        needs_list: bool,
         /// It has no room for another request.
         full: bool,
         commands: Vec<Command>,
@@ -12198,6 +12322,24 @@ mod streaming_tests {
         }
         fn symbol_cancel_names_accepted(&self) -> bool {
             self.names_accepted
+        }
+        fn symbol_cancel_needs_list(&self) -> bool {
+            self.needs_list
+        }
+        fn reconcile_uncertain(
+            &mut self,
+            cx: &mut Cx<'_, Self::Pending>,
+            symbols: Option<&[String]>,
+        ) {
+            if self.needs_list {
+                cx.request(
+                    Method::Get,
+                    "https://example.test/orders".into(),
+                    Vec::new(),
+                    None,
+                    vec![format!("reconcile:{}", symbols.map_or("", |own| &own[0]))],
+                );
+            }
         }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
@@ -13982,6 +14124,145 @@ mod streaming_tests {
         assert_eq!(ended(&mut engine), [(2, "done".into())]);
     }
 
+    /// A cancel-all on an exchange whose cancel names our own rows, which are `ids`.
+    #[cfg(feature = "cancel-split")]
+    fn listing(ids: &[&str]) -> Engine<StreamVenue> {
+        let mut engine = with_orders(ids);
+        engine.venue.needs_list = true;
+        cancel_all(&mut engine, 5);
+        assert_eq!(sent(&mut engine), ["s5:A"]);
+        engine
+    }
+
+    /// The order list asked for since the last look, and the commands that ended.
+    #[cfg(feature = "cancel-split")]
+    fn asked(engine: &mut Engine<StreamVenue>) -> (Vec<RequestId>, Vec<(CommandId, String)>) {
+        let _ = engine.has_actions();
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let reads = actions.iter().filter_map(|action| match action {
+            Action::Http(request) => Some(request.id),
+            _ => None,
+        });
+        let reads = reads.collect();
+        let ends = actions.iter().filter_map(|action| match action {
+            Action::Notice(Notice::CommandDone { command, .. }) => Some((*command, "done".into())),
+            Action::Notice(Notice::CommandFailed { command, error }) => {
+                Some((*command, error.message.clone()))
+            }
+            _ => None,
+        });
+        (reads, ends.collect())
+    }
+
+    /// The exchange answers `request` with a list that also shows `found`, each with its type.
+    #[cfg(feature = "cancel-split")]
+    fn lists(engine: &mut Engine<StreamVenue>, request: RequestId, found: &[(&str, &str)]) {
+        for (id, kind) in found {
+            let row = serde_json::json!({
+                "id": id, "status": "open", "symbol": "A", "type": kind, "side": "sell",
+                "price": 90, "amount": 1, "filled": 0, "remaining": 1,
+                "reduceOnly": *kind == "stop_market", "lastUpdate": 0
+            });
+            let row = serde_json::from_value(row).unwrap();
+            engine.store.upsert_order(row);
+        }
+        let response = Response {
+            status: 200,
+            headers: "",
+            body: "[]",
+        };
+        engine.handle(2., Event::HttpResponse { request, response });
+    }
+
+    /// TEAL-1215: an order our list lacks is found in the exchange's own list and cancelled, a stop
+    /// too, and only a list without another one makes it done.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_cancels_what_only_the_exchange_lists() {
+        for known in [&[][..], &["1"]] {
+            let mut engine = listing(known);
+            answer(&mut engine, 5, "ok");
+            let (reads, ends) = asked(&mut engine);
+            assert!(reads.len() == 1 && ends.is_empty(), "{ends:?}");
+            lists(
+                &mut engine,
+                reads[0],
+                &[("7", "limit"), ("8", "stop_market")],
+            );
+            assert_eq!(asked(&mut engine), (vec![], vec![]));
+            assert_eq!(sent(&mut engine), ["c5:7,8"]);
+            answer(&mut engine, 5, "ok");
+            let (reads, ends) = asked(&mut engine);
+            assert!(reads.len() == 1 && ends.is_empty(), "{ends:?}");
+            lists(&mut engine, reads[0], &[]);
+            assert_eq!(asked(&mut engine), (vec![], vec![(5, "done".into())]));
+            assert!(sent(&mut engine).is_empty());
+        }
+    }
+
+    /// A list asked for before the cancel-all says nothing, and one that never comes ends it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_without_the_exchanges_list_is_not_confirmed() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.needs_list = true;
+        let (socket, text) = (SocketId(1), "read-orders:A");
+        engine.handle(0., Event::WsMessage { socket, text });
+        let (early, _) = asked(&mut engine);
+        cancel_all(&mut engine, 5);
+        answer(&mut engine, 5, "ok");
+        let timer = {
+            let _ = engine.has_actions();
+            let actions: Vec<_> = engine.drain_actions().collect();
+            let timers = actions.iter().filter_map(|action| match action {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            });
+            timers.last().expect("a deadline for the list")
+        };
+        assert_eq!(timer.1, 1. + crate::cancel_split::LIST_WAIT_MS);
+        lists(&mut engine, early[0], &[]);
+        assert_eq!(asked(&mut engine).1, []);
+        engine.handle(timer.1, Event::TimerFired { timer: timer.0 });
+        let text = crate::error::UNLISTED_AFTER_CANCEL_ALL.to_owned();
+        assert_eq!(asked(&mut engine).1, [(5, text)]);
+        assert_eq!(engine.unconfirmed_orders().unwrap(), [("A".into(), None)]);
+    }
+
+    /// The second list may show a stop placed since: it protects a position, so it stays.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_keeps_a_stop_that_only_a_later_list_shows() {
+        let mut engine = listing(&["1"]);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[("7", "limit")]);
+        asked(&mut engine);
+        answer(&mut engine, 5, "ok");
+        let (reads, _) = asked(&mut engine);
+        lists(&mut engine, reads[0], &[("8", "stop_market")]);
+        let text = crate::error::KEPT_AFTER_CANCEL_ALL.to_owned();
+        assert_eq!(asked(&mut engine).1, [(5, text)]);
+        assert_eq!(sent(&mut engine), ["c5:7"]);
+    }
+
+    /// Orders that keep appearing end it as not confirmed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_does_not_look_for_ever() {
+        let mut engine = listing(&[]);
+        answer(&mut engine, 5, "ok");
+        for id in ["7", "8", "9"] {
+            let (reads, ends) = asked(&mut engine);
+            assert!(reads.len() == 1 && ends.is_empty(), "{ends:?}");
+            lists(&mut engine, reads[0], &[(id, "limit")]);
+            asked(&mut engine);
+            answer(&mut engine, 5, "ok");
+        }
+        let (reads, ends) = asked(&mut engine);
+        assert!(reads.is_empty() && ends[0].1 == crate::error::UNLISTED_AFTER_CANCEL_ALL);
+    }
+
     /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left
     /// goes, by ID.
     #[cfg(feature = "cancel-split")]
@@ -15473,6 +15754,7 @@ mod streaming_tests {
             needs_stored: false,
             passes_cancelled: true,
             names_accepted: false,
+            needs_list: false,
             full: false,
             commands: Vec::new(),
         });
@@ -15516,6 +15798,7 @@ mod streaming_tests {
             needs_stored: false,
             passes_cancelled: true,
             names_accepted: false,
+            needs_list: false,
             full: false,
             commands: Vec::new(),
         })

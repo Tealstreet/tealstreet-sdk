@@ -29,6 +29,10 @@ pub const CANCEL_HELD: &str = "cancelling now would leave the filled part withou
 pub const UNCERTAIN_AFTER_CANCEL_ALL: &str =
     "An earlier order hasn’t been confirmed and may still be open. Check your open orders.";
 
+/// How a cancel-all ends that cancelled every order it knew while the exchange's own list, which may
+/// show others, could not be read whole.
+pub const UNLISTED_AFTER_CANCEL_ALL: &str = "The orders shown here were cancelled, but the exchange’s full order list couldn’t be read, so others may still be open. Check your open orders.";
+
 /// How a cancel-all ends when a stop, take-profit or closing order was placed while it ran: that
 /// one protects a position, so it stays.
 pub const KEPT_AFTER_CANCEL_ALL: &str =

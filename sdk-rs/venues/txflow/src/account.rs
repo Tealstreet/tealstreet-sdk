@@ -83,6 +83,8 @@ pub enum Request {
         fence: Fence,
         offset: usize,
         orders: SnapshotBuilder<String, Order>,
+        /// `Cx::order_read_epoch` at its first page.
+        epoch: u64,
         ids: HashSet<String>,
         page_rows: usize,
         valid: bool,
@@ -427,6 +429,7 @@ impl TxFlow {
                 revision: self.account.orders_revision,
             },
             offset: 0,
+            epoch: cx.order_read_epoch(),
             orders: SnapshotBuilder::default(),
             ids: HashSet::new(),
             page_rows: 0,
@@ -937,6 +940,7 @@ impl TxFlow {
                 fence,
                 offset,
                 orders,
+                epoch,
                 ids,
                 page_rows,
                 valid,
@@ -981,6 +985,7 @@ impl TxFlow {
                             fence,
                             offset: next,
                             orders,
+                            epoch,
                             ids,
                             page_rows: 0,
                             valid,
@@ -989,6 +994,7 @@ impl TxFlow {
                     return;
                 }
                 self.account.inflight.remove("orders");
+                let whole = orders.unproven().is_empty();
                 for order in orders.rows() {
                     self.remember_order(order);
                 }
@@ -1000,6 +1006,9 @@ impl TxFlow {
                         .collect(),
                 );
                 self.trim_order_memo(cx);
+                if whole {
+                    cx.orders_reconciled_since(None, epoch);
+                }
                 self.trading_reconcile(cx);
             }
             Request::Fills {

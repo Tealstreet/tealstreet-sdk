@@ -1249,6 +1249,10 @@ impl Venue for Lighter {
     ) {
         self.account.fresh_positions.retired(owner);
     }
+    /// Its cancel names the orders of our own list: the exchange has no request for a whole symbol.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// Its list leaves out an order Lighter's rows showed cancelled.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
