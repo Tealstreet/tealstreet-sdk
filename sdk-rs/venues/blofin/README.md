@@ -199,23 +199,28 @@ remainder. For amount 11/12 with maximum 5 and step 1, the payload sizes are
 overshoot: amount 6 with those bounds yields `[3,3,1]`.
 
 `WritePlan` reports per-element outcomes without selecting execution policy.
-Legs of several pairs cancelled together each go as a part of their own (`shared_cancel`), so each is
-removed by its own amend (TEAL-1547). In one shared request the orders were cancelled whole and the kept
-legs placed again, and the position had no stop for 0.7 s and more (live 2027-01-01, XRP-USDT).
-The existing native amendment fast path retains its cancel/re-place fallback
-for a surviving TP/SL sibling after a definite refusal, or a read-back that answers
-without the kept leg. Accepting a leg removal does not prove it (TEAL-868): only a
-read-back without the removed leg ends its row and drops that leg from the kept leg's
-source, which the next edit's read-back compares against. When that read shows neither
-leg, the removed row still closes and the cancel/re-place fallback then runs. An HTTP
-answer that still lists both legs, is an error, or carries a malformed trigger is read
-again up to twice, 500 ms apart; the cancel then fails as unconfirmed and names the
-cause, both rows go back to what they were, a census is requested, and the kept
-leg is never cancelled for it. A read lost without an HTTP answer is not repeated. A frame sent
-before a proven removal does not bring the leg back, and a frame moving the leg after
+Cancelling one leg of a TP/SL order never costs the other one (TEAL-1547). An `amend-tpsl` with that
+leg's trigger at `0` takes it off; the order is never cancelled and placed again for it, which left the
+position without its stop for 0.7 s and more (live 2027-01-01, XRP-USDT). Legs of several pairs cancelled
+together each go as a part of their own (`shared_cancel`). `trading/leg_removal.rs` reads what follows:
+
+- **Accepted** is not proof (TEAL-868): only a read without the removed leg, and with the kept one, ends
+  the removed leg's row and drops it from the kept leg's source. A read that still lists both, or fails,
+  is repeated up to twice, 500 ms apart; then the cancel fails as unconfirmed and both rows stay.
+- **Refused**: BloFin's list is read once. Both legs there: they stay, and the cancel fails saying so.
+  Only the leg to remove there: the order is cancelled. That leg gone, or the whole order: done, and a
+  whole order's end is read from its history. An unread list sends nothing more. `102034` is such a
+  refusal: the amend restates the kept leg's trigger type, and BloFin took that leg off before.
+- **Accepted, but neither leg listed**: `orders-tpsl-history` shows the legs an order still had when it
+  ended (live 2027-01-01). The kept leg missing there was taken off on BloFin itself and is never placed
+  again, nor is one of an order that fired (`effective`). A kept leg that was still there is placed again
+  once, for no more than the position read next holds, and the trader is told. If the history stays
+  unclear, only a stop goes back, and only when a fresh list shows no stop on that side.
+
+A frame sent before a proven removal does not bring the leg back, and a frame moving the leg after
 the removal was planned is newer than the proof.
-A cancel that removes a TP/SL leg it puts back (a sibling of a cancelled leg, or
-the held opposite leg a full-position placement merges) is re-checked when it is
+A cancel that removes a TP/SL leg it puts back (the held opposite leg a
+full-position placement merges) is re-checked when it is
 released: the kept leg must still be open on the same side at the same trigger, size
 and caller, in the same position, with the same source and execution price. Otherwise
 the cancel is refused before it is sent (TEAL-868). A row that already ended keeps its
@@ -236,7 +241,7 @@ is sent. When the command stops early (a later chunk's kept leg changed, at issu
 release, or BloFin refuses a chunk or a placement outright), every queued placement that
 needs no unsent chunk still goes, in master's order: independent orders, and put-backs
 whose held legs BloFin acknowledged cancelling: every row of an envelope-0 answer, as
-master's success path reads it (except a refused row's own sibling put-back, below), and
+master's success path reads it, and
 the accepted rows of a partly refused chunk. Only
 placements needing an unsent or refused cancel are dropped. An unknown outcome sends
 nothing more. Every ending of a command that cancels held legs or withheld merges gives
@@ -246,27 +251,21 @@ sent. A placement row is named by its symbol (BloFin refused it, or it never lef
 at release, unprepared, unsigned or over the host's request budget, which always settles
 `NotSent`); a cancel row by its reason alone. BloFin's text enters every reason through
 `venue_reason`: spaces and trailing stops trimmed, and "code N" when nothing is left. An
-accepted or unknown row is never named, and an amend's refusal is left to its fallback. The
+accepted or unknown row is never named, nor is an amend's refusal. The
 engine-sealed unknown terminal (staged through `present_plan_failure`), BloFin's own
 unknown and definite terminals and the preflight terminal all use it;
 `every_terminal_names_each_failed_and_unsent_order` checks it over each fault at each
 request attempt, against the terminal's journal.
 
-Cancelling one leg of a TP/SL order puts its other leg back as a new order. When BloFin
-definitely refuses that order's cancel row, even under envelope `0`, the order still rests,
-so its put-back is dropped, settled `NotSent`, and the command fails (TEAL-892). Put-backs
-for confirmed rows still go. An unknown row is not a refusal: it halts the job as unknown.
-A reply that misses, repeats or misnames a row proves none of its refusals, so those rows
-settle Unknown too (TEAL-994). In a cancel, a put-back that never left reads "The other TP/SL
-orders for X were not placed again", since "the orders" would read as the cancelled ones.
-Two cases keep master's put-back even after a refusal, since a duplicate beats no stop: an
-accepted `amend-tpsl` whose read-back does not show the kept leg, and a `PlaceOrders` merge,
-whose one row also carries the caller's new leg.
+An unknown cancel row is not a refusal: it halts the job as unknown. A reply that misses, repeats or
+misnames a row proves none of its refusals, so those rows settle Unknown too (TEAL-994). A `PlaceOrders`
+merge keeps master's put-back even after a refused cancel, since its one row also carries the caller's
+new leg and a duplicate beats no stop.
 
 This fencing and ordering keep a two-part invariant against the master it replaced
 (TEAL-868): every request is one master plans and sends on its success path for the
 same plan, with the same body; and the position is never left with fewer protective
-orders than master would leave.
+orders than master would leave. Cancelling one leg of a pair is the exception, above.
 
 Fallback steps are registered in the same journal, while unused branches remain
 notSent. Master's original-order protective put-back requires a proven refusal

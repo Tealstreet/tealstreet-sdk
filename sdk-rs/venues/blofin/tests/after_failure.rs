@@ -319,76 +319,6 @@ fn seed_siblings(h: &mut Harness) {
     h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"index","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}]}"#);
 }
 
-#[test]
-fn sibling_put_back_is_skipped_after_a_refused_cancel_row() {
-    // TEAL-892: TS:1410-1436/2488-2510 still reaches preserveOrder after a refused row under
-    // envelope 0, duplicating the stop that still rests. The put-back is skipped instead.
-    for envelope in ["0", "1"] {
-        let mut h = setup(5);
-        seed_siblings(&mut h);
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__take_profit".into()],
-            }),
-        );
-        h.collect();
-        // Existing Rust amend fast path falls back to TS's cancel/preserve sequence.
-        h.reply(
-            "amend-tpsl",
-            r#"{"code":"102014","msg":"refused","data":null}"#,
-        );
-        h.reply(
-            "cancel-tpsl",
-            &json!({"code":envelope,"data":[{"tpslId":"91","code":"102014","msg":"refused"}]})
-                .to_string(),
-        );
-        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
-        assert_eq!(h.failures.len(), 1);
-    }
-}
-
-#[test]
-fn a_put_back_still_goes_when_the_read_back_shows_its_leg_gone() {
-    // TEAL-892: the amend landed but BloFin no longer lists the stop, so a refused cancel does
-    // not prove it rests. As on master the stop goes back: a duplicate beats no stop.
-    for listed in [
-        json!([]),
-        json!([{"tpslId":"91","tpTriggerPrice":"65000","slTriggerPrice":""}]),
-    ] {
-        let mut h = setup(5);
-        seed_siblings(&mut h);
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__take_profit".into()],
-            }),
-        );
-        h.collect();
-        h.reply(
-            "amend-tpsl",
-            r#"{"code":"0","msg":"success","data":{"tpslId":"91","code":"0"}}"#,
-        );
-        h.reply(
-            "orders-tpsl-pending",
-            &json!({"code":"0","data":listed}).to_string(),
-        );
-        h.reply(
-            "cancel-tpsl",
-            r#"{"code":"0","data":[{"tpslId":"91","code":"102014","msg":"refused"}]}"#,
-        );
-        pause(&mut h, 1000);
-        let request = h.take("order-tpsl");
-        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        assert_eq!(body["slTriggerPrice"], "55000");
-        h.accept_tpsl(request, "300");
-        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "order-tpsl"]);
-        assert!(h.failures.is_empty(), "{:?}", h.failures);
-    }
-}
-
 fn seed_trigger(h: &mut Harness, reference: &str) {
     h.ws(&json!({"arg":{"channel":"orders-algo"},"data":[{
         "instId":"BTC-USDT","algoId":"500","orderType":"trigger","side":"buy",
@@ -940,30 +870,6 @@ fn protective_cancel_replacement_stops_after_an_unknown_cancel() {
         r#"{"code":"0","data":[{"orderId":"12","code":"103013"}]}"#,
     );
     assert_unknown_halt(&mut h, &["cancel-batch-orders"], 0, &[]);
-}
-
-#[test]
-fn sibling_compensation_stops_after_an_unknown_cancel() {
-    // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:1410-1436,2488-2510.
-    let mut h = setup(5);
-    seed_siblings(&mut h);
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 7,
-            ids: vec!["91__take_profit".into()],
-        }),
-    );
-    h.collect();
-    h.reply(
-        "amend-tpsl",
-        r#"{"code":"102014","msg":"refused","data":null}"#,
-    );
-    h.reply(
-        "cancel-tpsl",
-        r#"{"code":"0","data":[{"tpslId":"91","code":"103013"}]}"#,
-    );
-    assert_unknown_halt(&mut h, &["amend-tpsl", "cancel-tpsl"], 1, &[]);
 }
 
 /// TEAL-1252: 102067 ("filled, triggered, canceled or does not exist") on the amend-tpsl that

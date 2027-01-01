@@ -330,11 +330,12 @@ fn both_legs_of_an_order_go_with_one_cancel() {
     assert!(gone(&h, "501__take_profit") && open(&h, "501__stop_loss"));
 }
 
-// Until TEAL-1547 legs of several pairs shared one cancel of the whole orders, each put back after it.
-// The tests of that path in trading.rs and after_failure.rs went with it: its put-backs, its chunks and
-// its checks at release. What is left of it is one pair at a time, after a refused removal.
+// Until TEAL-1547 a leg could also be cancelled with its whole order and the other one placed again.
+// The tests of that path in trading.rs, after_failure.rs and audit_findings.rs went with it. What
+// replaced it is at the end of this file: BloFin's list is read first, and only a leg that BloFin
+// dropped after accepting the removal is placed again.
 
-/// BloFin refuses the first removal, and the cancel after it: that pair stays and the next one still goes.
+/// BloFin refuses the first removal and lists both legs: that pair stays and the next one still goes.
 #[test]
 fn a_refused_pair_stays_and_the_next_one_still_goes() {
     let mut h = cancel(&[TP, "501__take_profit"]);
@@ -342,13 +343,10 @@ fn a_refused_pair_stays_and_the_next_one_still_goes() {
         "amend-tpsl",
         r#"{"code":"102014","msg":"refused","data":null}"#,
     );
-    h.reply(
-        "cancel-tpsl",
-        r#"{"code":"0","data":[{"tpslId":"500","code":"102014","msg":"refused"}]}"#,
-    );
+    h.reply("tpslId=500", &listed("65000", "55000"));
     h.reply("amend-tpsl", &second(ACCEPTED.into()));
     h.reply("tpslId=501", &second(listed("", "55000")));
-    assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "amend-tpsl"]);
+    assert_eq!(writes(&h), ["amend-tpsl", "amend-tpsl"]);
     assert!(open(&h, TP) && open(&h, SL));
     assert!(gone(&h, "501__take_profit") && open(&h, "501__stop_loss"));
     let [error] = h.failures.as_slice() else {
@@ -389,4 +387,347 @@ fn after_an_unclear_answer_the_pairs_not_sent_are_named() {
         "{}",
         error.message
     );
+}
+
+const REFUSED: &str = r#"{"code":"102014","msg":"refused","data":null}"#;
+const NO_ROWS: &str = r#"{"code":"0","data":[]}"#;
+
+/// Cancels `leg` of the order; BloFin refuses its removal and the list is read next.
+fn refused(leg: &str) -> Harness {
+    let mut h = cancel(&[leg]);
+    h.reply("amend-tpsl", REFUSED);
+    h
+}
+/// The order's past row, with the legs it still had when it ended.
+fn past(tp: &str, sl: &str, state: &str) -> String {
+    listed(tp, sl).replace("\"live\"", &format!("\"{state}\""))
+}
+fn position(size: &str) -> String {
+    format!(
+        r#"{{"code":"0","data":[{{"instId":"BTC-USDT","positionSide":"net","marginMode":"cross","positions":"{size}","averagePrice":"60000","markPrice":"60000","leverage":"20"}}]}}"#
+    )
+}
+/// BloFin accepted removing `leg`, and then lists the order no more.
+fn dropped(leg: &str) -> Harness {
+    let mut h = removal(leg);
+    h.reply("tpslId=500", NO_ROWS);
+    h
+}
+fn placed(h: &mut Harness) -> serde_json::Value {
+    let request = h.take("order-tpsl");
+    let body = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+    h.accept_tpsl(request, "700");
+    body
+}
+fn warnings(h: &Harness) -> Vec<&str> {
+    (h.actions.iter())
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.part_unprotected" => {
+                Some(&*event.message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn failure(h: &Harness) -> &safe_cex_engine::VenueError {
+    let [error] = h.failures.as_slice() else {
+        panic!("one failure: {:?}", h.failures)
+    };
+    error
+}
+
+/// BloFin still lists both legs, so both stay, and the trader is told that it didn't work.
+#[test]
+fn a_refused_removal_keeps_both_legs() {
+    for leg in [TP, SL] {
+        let mut h = refused(leg);
+        h.reply("tpslId=500", &listed("65000", "55000"));
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        assert!(!done(&h) && open(&h, TP) && open(&h, SL), "{leg}");
+        let message = &failure(&h).message;
+        assert!(
+            message.contains("both stay open") && message.contains("refused"),
+            "{message}"
+        );
+    }
+}
+
+/// The other leg was taken off on BloFin itself: nothing is left to keep, so the order goes.
+#[test]
+fn a_refused_removal_cancels_an_order_without_another_leg() {
+    for (leg, kept, body) in [(TP, SL, listed("65000", "")), (SL, TP, listed("", "55000"))] {
+        let mut h = refused(leg);
+        h.reply("tpslId=500", &body);
+        h.reply(
+            "cancel-tpsl",
+            r#"{"code":"0","data":[{"tpslId":"500","code":"0","msg":null}]}"#,
+        );
+        assert!(done(&h), "{:?}", h.failures);
+        assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+        assert!(gone(&h, leg) && gone(&h, kept));
+    }
+}
+
+/// The removal names the stop's trigger type, which BloFin refuses once the stop is off (102034).
+#[test]
+fn a_type_refused_for_a_missing_leg_still_cancels_the_order() {
+    let mut h = cancel(&[TP]);
+    let request = h.take("amend-tpsl");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("newSlTriggerPriceType")
+    );
+    h.respond(
+        request,
+        r#"{"code":"102034","msg":"SL trigger price cannot be empty.","data":null}"#,
+    );
+    h.reply("tpslId=500", &listed("65000", ""));
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"500","code":"0","msg":null}]}"#,
+    );
+    assert!(done(&h) && h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+}
+
+/// The leg is off already, whatever BloFin answered: the cancel worked and the other one rests.
+#[test]
+fn a_refused_removal_of_a_leg_already_off_is_done() {
+    for (leg, kept, body) in [(TP, SL, listed("", "55000")), (SL, TP, listed("65000", ""))] {
+        let mut h = refused(leg);
+        h.reply("tpslId=500", &body);
+        assert!(done(&h) && h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        assert!(gone(&h, leg) && open(&h, kept));
+    }
+}
+
+/// The whole order is gone: done when it was cancelled, and told when it had fired.
+#[test]
+fn a_refused_removal_of_an_order_that_ended_reads_how() {
+    for (state, cancelled) in [("canceled", true), ("effective", false)] {
+        let mut h = refused(TP);
+        h.reply("tpslId=500", NO_ROWS);
+        h.reply("orders-tpsl-history", &past("65000", "55000", state));
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        assert_eq!(done(&h), cancelled, "{state}: {:?}", h.failures);
+        assert_eq!(h.failures.is_empty(), cancelled, "{state}");
+        assert!(gone(&h, TP) && gone(&h, SL), "{state}");
+    }
+}
+
+/// An unread list proves nothing: it is asked for once and nothing else is sent.
+#[test]
+fn a_refused_removal_sends_nothing_when_the_list_cannot_be_read() {
+    for status in [Some(503), None] {
+        let mut h = refused(TP);
+        let request = h.take("tpslId=500");
+        match status {
+            Some(status) => h.respond_status(request, status, ""),
+            None => h.handle(
+                h.now,
+                Event::HttpFailed {
+                    request: request.id,
+                    error: "socket closed",
+                },
+            ),
+        }
+        h.collect();
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        assert!(open(&h, TP) && open(&h, SL));
+        let message = &failure(&h).message;
+        assert!(message.contains("could not be read"), "{message}");
+        assert!(message.contains("Nothing else was sent"), "{message}");
+    }
+}
+
+/// An accepted removal that never applies, on an order whose other leg is gone: the order goes.
+#[test]
+fn an_order_left_with_only_the_leg_to_remove_is_cancelled() {
+    let mut h = removal(TP);
+    for read in 0..3 {
+        if read > 0 {
+            next_read(&mut h);
+        }
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        h.reply("tpslId=500", &listed("65000", ""));
+    }
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"500","code":"0","msg":null}]}"#,
+    );
+    assert!(done(&h), "{:?}", h.failures);
+    assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl"]);
+    assert!(gone(&h, TP) && gone(&h, SL));
+}
+
+/// The stop was taken off on BloFin itself, so removing the take profit ended the order. It is not
+/// placed again, and the app drops it too.
+#[test]
+fn a_leg_taken_off_on_blofin_is_not_placed_again() {
+    for (leg, body) in [
+        (TP, past("65000", "", "canceled")),
+        (SL, past("", "55000", "canceled")),
+    ] {
+        let mut h = dropped(leg);
+        h.reply("orders-tpsl-history", &body);
+        assert!(done(&h) && h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(writes(&h), ["amend-tpsl"]);
+        assert!(gone(&h, TP) && gone(&h, SL));
+        assert!(warnings(&h).is_empty());
+    }
+}
+
+/// The order fired: nothing is placed again.
+#[test]
+fn a_leg_of_an_order_that_fired_is_not_placed_again() {
+    let mut h = dropped(TP);
+    h.reply("orders-tpsl-history", &past("", "55000", "effective"));
+    assert_eq!(writes(&h), ["amend-tpsl"]);
+    assert!(!done(&h));
+    assert!(
+        failure(&h).message.contains("triggered"),
+        "{:?}",
+        h.failures
+    );
+}
+
+/// BloFin dropped the leg that should have stayed: it goes back once, as it was, and the trader is told.
+#[test]
+fn a_leg_blofin_dropped_is_placed_again_once() {
+    for (leg, kept, body) in [
+        (TP, SL, past("", "55000", "canceled")),
+        (SL, TP, past("65000", "", "canceled")),
+    ] {
+        let mut h = dropped(leg);
+        h.reply("orders-tpsl-history", &body);
+        h.reply("account/positions", &position("4"));
+        let sent = placed(&mut h);
+        assert!(done(&h) && h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(writes(&h), ["amend-tpsl", "order-tpsl"]);
+        assert_eq!(sent["size"], "4");
+        assert_eq!(sent["side"], "sell");
+        if kept == SL {
+            assert_eq!(sent["slTriggerPrice"], "55000");
+            assert_eq!(sent["slTriggerPriceType"], "mark");
+            assert!(sent.get("tpTriggerPrice").is_none(), "{sent}");
+        } else {
+            assert_eq!(sent["tpTriggerPrice"], "65000");
+            assert!(sent.get("slTriggerPrice").is_none(), "{sent}");
+        }
+        assert!(gone(&h, TP) && gone(&h, SL));
+        let [told] = warnings(&h)[..] else {
+            panic!("told once: {:?}", warnings(&h))
+        };
+        assert!(told.contains("placed again"), "{told}");
+    }
+}
+
+/// Nothing is open to protect, or less than the leg covered.
+#[test]
+fn a_leg_placed_again_never_covers_more_than_the_position() {
+    for (size, sent) in [
+        ("0", None),
+        ("-4", None),
+        ("3", Some("3")),
+        ("9", Some("4")),
+    ] {
+        let mut h = dropped(TP);
+        h.reply("orders-tpsl-history", &past("", "55000", "canceled"));
+        h.reply("account/positions", &position(size));
+        match sent {
+            Some(sent) => assert_eq!(placed(&mut h)["size"], sent, "{size}"),
+            None => assert_eq!(writes(&h), ["amend-tpsl"], "{size}"),
+        }
+        assert!(
+            done(&h) && h.failures.is_empty(),
+            "{size}: {:?}",
+            h.failures
+        );
+    }
+}
+
+/// BloFin refuses it, or never answers: it is not sent a second time, and the trader is told.
+#[test]
+fn a_leg_that_cannot_be_placed_again_is_told() {
+    for lost in [false, true] {
+        let mut h = dropped(TP);
+        h.reply("orders-tpsl-history", &past("", "55000", "canceled"));
+        h.reply("account/positions", &position("4"));
+        let request = h.take("order-tpsl");
+        let (status, body) = if lost {
+            (502, "bad gateway")
+        } else {
+            (200, REFUSED)
+        };
+        h.respond_status(request, status, body);
+        assert_eq!(writes(&h), ["amend-tpsl", "order-tpsl"]);
+        assert!(!done(&h) && warnings(&h).is_empty());
+        let message = &failure(&h).message;
+        let said = if lost {
+            "wasn’t confirmed"
+        } else {
+            "has no stop"
+        };
+        assert!(message.contains(said), "{message}");
+    }
+}
+
+/// How the order ended stays unclear: only a stop goes back, and only when BloFin lists none.
+#[test]
+fn an_unclear_end_places_only_a_missing_stop() {
+    let other = listed("", "54000").replace("500\"", "501\"");
+    for (leg, stops, size, sent) in [
+        (TP, Some(NO_ROWS), "4", true),
+        (TP, Some(NO_ROWS), "0", false),
+        (TP, Some(other.as_str()), "4", false),
+        (SL, None, "4", false),
+    ] {
+        let mut h = dropped(leg);
+        for read in 0..3 {
+            if read > 0 {
+                next_read(&mut h);
+            }
+            h.reply("orders-tpsl-history", NO_ROWS);
+        }
+        if let Some(stops) = stops {
+            h.reply("orders-tpsl-pending?instId=BTC-USDT&limit", stops);
+        }
+        if stops == Some(NO_ROWS) {
+            h.reply("account/positions", &position(size));
+            if sent {
+                assert_eq!(placed(&mut h)["slTriggerPrice"], "55000");
+            }
+            assert!(done(&h), "{:?}", h.failures);
+        } else {
+            let message = &failure(&h).message;
+            assert!(message.contains("Nothing was placed again"), "{message}");
+        }
+        let expected: &[&str] = if sent {
+            &["amend-tpsl", "order-tpsl"]
+        } else {
+            &["amend-tpsl"]
+        };
+        assert_eq!(writes(&h), expected, "{leg} {size}");
+    }
+}
+
+/// Without a readable position nothing is placed, and the trader is asked to look.
+#[test]
+fn an_unread_position_places_nothing() {
+    let mut h = dropped(TP);
+    h.reply("orders-tpsl-history", &past("", "55000", "canceled"));
+    for read in 0..3 {
+        if read > 0 {
+            next_read(&mut h);
+        }
+        let request = h.take("account/positions");
+        h.respond_status(request, 503, "");
+    }
+    assert_eq!(writes(&h), ["amend-tpsl"]);
+    let message = &failure(&h).message;
+    assert!(message.contains("position could not be read"), "{message}");
 }
