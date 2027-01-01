@@ -221,6 +221,9 @@ pub struct Trading {
     retired_write: Option<(Planned, bool)>,
     /// That command's refused stop, told at the same callback.
     retired_gap: Option<(String, StopCover)>,
+    /// Halves of a TP/SL pair whose own cancel got no answer, until when. Cancelling the other half
+    /// meanwhile ends the order: resending this one could put it back.
+    unanswered_legs: HashMap<String, f64>,
 }
 
 struct WholePlaced {
@@ -1829,6 +1832,7 @@ impl BitgetFutures {
             return false;
         };
         restore_canceling(cx, &call);
+        self.note_unanswered_leg(cx.now, &call);
         if plain_cancel && let Effect::Cancel { orders, .. } = &call.effect {
             self.check_unknown_cancels(cx, orders);
         }
@@ -1839,6 +1843,35 @@ impl BitgetFutures {
             self.account.orders_version = self.account.orders_version.wrapping_add(1);
         }
         true
+    }
+
+    fn note_unanswered_leg(&mut self, now: f64, call: &Planned) {
+        self.trading.unanswered_legs.retain(|_, until| *until > now);
+        if call.path == paths::UTA_MODIFY_STRATEGY
+            && let Effect::ProtectiveAmend { cleared, .. } = &call.effect
+        {
+            let legs = cleared.iter().map(|id| (id.clone(), now + 10_000.0));
+            self.trading.unanswered_legs.extend(legs);
+        }
+    }
+
+    /// The row `id` names now: once one half of a TP/SL pair is gone, the other is listed under the
+    /// order's own id, and a second cancel can still name it as it was.
+    fn row_now<'a>(&self, store: &safe_cex_engine::Store, id: &'a str) -> &'a str {
+        if store.order(id).is_some() {
+            return id;
+        }
+        [
+            ("__stop_loss", OrderType::StopLoss),
+            ("__take_profit", OrderType::TakeProfit),
+        ]
+        .into_iter()
+        .filter_map(|(suffix, kind)| Some((id.strip_suffix(suffix)?, kind)))
+        .find(|(native, kind)| {
+            store.order(native).is_some_and(|row| row.kind == *kind)
+                && (self.account.plans.get(*native)).is_some_and(|plan| plan == "uta_tpsl")
+        })
+        .map_or(id, |(native, _)| native)
     }
 
     /// A dropped row's kept copy, when its cancel route is still proven: a trigger
@@ -2068,23 +2101,23 @@ impl BitgetFutures {
                 job.calls = self.place_calls(cx, orders)?.into();
             }
             Command::CancelOrders { ids, .. } => {
-                let named: Vec<_> = ids.iter().map(String::as_str).collect();
+                let ids: Vec<_> = ids.iter().map(|id| self.row_now(cx.store, id)).collect();
                 let PresetClears {
                     calls: clears,
                     legs,
                     stayed,
-                } = self.preset_leg_clears(cx, &named)?;
+                } = self.preset_leg_clears(cx, &ids)?;
                 // A row a snapshot dropped may still rest: its kept copy names its
                 // symbol and plan type (AGT-394, TEALSTREET-NEXT-DZG).
                 let mut lost = Vec::new();
                 let native = ids
                     .iter()
-                    .filter(|id| !legs.contains(id.as_str()))
+                    .filter(|id| !legs.contains(*id))
                     .map(|id| {
                         if let Some(order) = cx.store.order(id) {
                             Ok(native_id(order))
-                        } else if self.trading.acknowledged.contains_key(id) {
-                            Ok(id.clone())
+                        } else if self.trading.acknowledged.contains_key(*id) {
+                            Ok((*id).to_owned())
                         } else if let Some(order) = self.routable_lost_order(cx.store, id) {
                             lost.push(order.clone());
                             Ok(native_id(order))
@@ -2112,7 +2145,7 @@ impl BitgetFutures {
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
                 for (_, call) in ids
                     .iter()
-                    .filter_map(|id| self.trading.acknowledged.get(id))
+                    .filter_map(|id| self.trading.acknowledged.get(*id))
                 {
                     if call.path.is_empty() {
                         return Err(
@@ -2131,7 +2164,9 @@ impl BitgetFutures {
             Command::CancelOrdersWithSymbols {
                 orders, own_orders, ..
             } => {
-                let ids: Vec<_> = orders.iter().map(|named| named.id.as_str()).collect();
+                let ids: Vec<_> = (orders.iter())
+                    .map(|named| self.row_now(cx.store, &named.id))
+                    .collect();
                 let PresetClears {
                     calls: clears,
                     legs,
@@ -2139,12 +2174,13 @@ impl BitgetFutures {
                 } = self.preset_leg_clears(cx, &ids)?;
                 let orders = orders
                     .iter()
-                    .filter(|named| !legs.contains(named.id.as_str()))
-                    .map(|named| {
+                    .zip(&ids)
+                    .filter(|(_, id)| !legs.contains(**id))
+                    .map(|(named, id)| {
                         match cx
                             .store
-                            .order(&named.id)
-                            .or_else(|| self.routable_lost_order(cx.store, &named.id))
+                            .order(id)
+                            .or_else(|| self.routable_lost_order(cx.store, id))
                         {
                             Some(order) => Ok(order.clone()),
                             None if *own_orders => Ok(named.limit_stand_in()),
@@ -3297,6 +3333,8 @@ impl BitgetFutures {
                         && row.kind != order.kind
                         && row.status == OrderStatus::Open
                         && !orders.iter().any(|named| named.id == row.id)
+                        && (self.trading.unanswered_legs.get(&row.id))
+                            .is_none_or(|until| *until <= cx.now)
                 })
             {
                 // Cancelling the order itself would end the leg nobody asked to cancel.
@@ -4935,6 +4973,9 @@ impl BitgetFutures {
                 self.account.orders_version = self.account.orders_version.wrapping_add(1);
             }
             restore_canceling(cx, &request.call);
+            if native_unknown || error.outcome == Some(Outcome::Unknown) {
+                self.note_unanswered_leg(cx.now, &request.call);
+            }
             // Bitget refuses a stop above the open size, so one raised for an entry that has
             // not filled is sent once more, as a new order, at the position's own size.
             if explicit_rejection
@@ -5125,6 +5166,13 @@ impl BitgetFutures {
                     job.settled_if_absent.insert(native_id(order));
                     job.kept_unnamed.remove(&native_id(order));
                     self.mark_canceled(cx, &order.id);
+                    // A late row names a pair's halves differently than the one that was cancelled.
+                    if request.call.path == paths::UTA_CANCEL_STRATEGY {
+                        let id = native_id(order);
+                        for row in [format!("{id}__stop_loss"), format!("{id}__take_profit"), id] {
+                            self.mark_canceled(cx, &row);
+                        }
+                    }
                 }
             }
             Effect::Amend {

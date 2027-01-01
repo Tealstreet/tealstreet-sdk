@@ -279,6 +279,9 @@ its position; following a size change was not checked there. A one-way row for a
   whole-position one still follows the position. No size is sent, except where the pair is larger than the
   position: Bitget then refuses any edit with `25157`, and takes the position's size in the same one. A
   refused or unanswered edit is reported and never followed by a cancel of the whole order.
+  Then the other leg is listed under the order's own id, without `__stop_loss` or `__take_profit`; a cancel that
+  still names the old id ends that row. Cancelling it within 10 s of an unanswered edit ends the whole order,
+  since resending the first leg could put it back.
 - **Sizing one leg** takes it off the same way and places it as a sized stop; the other stays whole. If
   Bitget refuses the size, the leg goes back as whole-position beside the other one as it is by then.
   When two unmarked orders make that unsafe, it goes back sized and the message says so.

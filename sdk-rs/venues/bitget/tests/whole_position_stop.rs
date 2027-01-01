@@ -805,7 +805,7 @@ fn cancelling_both_legs_of_a_sized_pair_leaves_nothing() {
             cancel(&mut h, 912, &["pair__stop_loss", "pair__take_profit"]);
         }
         let (request, body) = sent(&mut h, "/cancel-strategy-order");
-        assert_eq!(body["orderId"], "pair");
+        assert_eq!(body["clientOid"], "pair");
         assert_eq!(asks(&h, "/modify-strategy-order"), 0);
         accept(&mut h, request, "pair");
         assert!(h.failures.is_empty(), "{:?}", h.failures);
@@ -821,10 +821,63 @@ fn cancelling_both_legs_of_a_sized_pair_leaves_nothing() {
     let (request, _) = sent(&mut h, "/modify-strategy-order");
     accept(&mut h, request, "pair");
     let (request, body) = sent(&mut h, "/cancel-strategy-order");
-    assert_eq!(body["orderId"], "pair");
+    assert_eq!(body["clientOid"], "pair");
     assert_eq!(asks(&h, "/modify-strategy-order"), 0);
     accept(&mut h, request, "pair");
     assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), []);
+    // Rows from before either cancel bring nothing back.
+    row(&mut h, "pair", "pair", size, "80", "");
+    assert_eq!(legs(&h), []);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    assert_eq!(legs(&h), []);
+}
+
+/// Bitget lists the half that stayed under the order's own id, and a second click can name it as it was.
+#[test]
+fn the_other_half_is_cancelled_by_the_id_it_had_in_the_pair() {
+    for named in [false, true] {
+        let mut h = uta();
+        let size = held(&h);
+        row(&mut h, "pair", "pair", size, "80", "120");
+        cancel(&mut h, 916, &["pair__take_profit"]);
+        let (request, _) = sent(&mut h, "/modify-strategy-order");
+        accept(&mut h, request, "pair");
+        row(&mut h, "pair", "pair", size, "80", "");
+        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+        if named {
+            // The half that is gone already never stands for the one that stayed.
+            cancel(&mut h, 917, &["pair__take_profit"]);
+            assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+            assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+            assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+            continue;
+        }
+        cancel(&mut h, 917, &["pair__stop_loss"]);
+        let (request, body) = sent(&mut h, "/cancel-strategy-order");
+        assert_eq!(body["clientOid"], "pair");
+        accept(&mut h, request, "pair");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), []);
+    }
+}
+
+/// The first cancel may have gone through, so sending its half again could put it back.
+#[test]
+fn cancelling_the_other_half_after_an_unanswered_cancel_ends_the_order() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    cancel(&mut h, 918, &["pair__take_profit"]);
+    cancel(&mut h, 919, &["pair__stop_loss"]);
+    let (request, _) = sent(&mut h, "/modify-strategy-order");
+    h.reply(request, 502, "");
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    let (request, body) = sent(&mut h, "/cancel-strategy-order");
+    assert_eq!(body["clientOid"], "pair");
+    accept(&mut h, request, "pair");
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
     assert_eq!(legs(&h), []);
 }
 
