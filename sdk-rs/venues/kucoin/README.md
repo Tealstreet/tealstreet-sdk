@@ -139,6 +139,12 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   `attachedStopScope: "order"` keeps its size, and so does a smaller one.
 - A size edit decides again; one of a whole-position stop with its own limit price is refused. A price edit keeps what
   the stop was, and so does putting the old stop back.
+- An edit of a stop or take profit that can only close places the new one first and then cancels the old one by its ID,
+  so the position is never without one. If KuCoin refuses the new one, the old one stays. If the new one is not
+  confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, the error names the new
+  order and says that the old one may still be open. Two `closeOrder` stops, and a `closeOrder` stop beside a sized one,
+  were measured to rest beside each other; two sized ones were not. A leg of an entry, one of a pair, and a stop that is
+  not reduce-only are still cancelled before they are replaced.
 - A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
 - KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
   that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop once, when a complete list asked at least

@@ -754,13 +754,7 @@ fn full_position_stop_keeps_close_flag_after_documented_partial_event() {
         amount: None,
     }));
     h.pace();
-    h.reply(
-        "/orders/full-stop",
-        r#"{"code":"200000","data":{"cancelledOrderIds":["full-stop"]}}"#,
-    );
-    h.pace();
-    h.reply("/orders/full-stop", r#"{"code":"200000","data":{"id":"full-stop","isActive":false,"cancelExist":true,"size":0,"filledSize":0}}"#);
-    h.pace();
+    // the new stop is placed before the old one is cancelled
     let body = h.http("/api/v1/orders").body.unwrap();
     assert!(body.contains(r#""closeOrder":true"#), "{body}");
     assert!(body.contains(r#""reduceOnly":true"#), "{body}");

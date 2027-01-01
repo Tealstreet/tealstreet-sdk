@@ -6904,6 +6904,38 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
     assert_eq!(placements_after(true).await, 1);
 }
 
+// TEAL-1543: KuCoin places the new stop before it cancels the old one. Where the new one was accepted
+// and only that cancel is unclear, the error names the new stop: it is the resident's own, and once it
+// shows the side is free to move again. The control is the same error naming nothing.
+#[tokio::test]
+async fn a_stop_an_unclear_amend_placed_is_the_residents_own() {
+    for named_new in [true, false] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ if named_new => Err(refusal(Some(Outcome::Unknown), &["auto-2"])),
+            _ => Err(refusal(Some(Outcome::Unknown), &[])),
+        }))
+        .await;
+        world.round(true).await;
+        let amended = match &world.venue.sent.borrow()[1] {
+            Command::AmendOrder { price, .. } => price.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!world.resident.held().is_empty(), "held until it shows");
+        rest(&world, vec![full_stop_at("auto-2", amended)]);
+        for at in [1_201_000.0, 1_260_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "amend"], "{named_new}");
+        assert_eq!(world.resident.held().is_empty(), named_new);
+        if named_new {
+            assert_eq!(named(&world.joined_record().await), ["auto-2"]);
+        }
+    }
+}
+
 /// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.
 pub(crate) fn confirm(holds: &Holds, id: &str) {
     let stop = ScopedStop {

@@ -2061,7 +2061,7 @@ fn failure(h: &Harness) -> safe_cex_engine::VenueError {
 
 #[test]
 /// Planning rejects an unsafe edit; managed Claim checks it again at release.
-fn a_stale_crossed_or_flat_stop_at_the_cancel_cancels_nothing() {
+fn a_stale_crossed_or_flat_stop_at_the_release_sends_nothing() {
     for case in ["stale", "crossed", "flat"] {
         let mut h = Harness::new();
         resting_stop(&mut h);
@@ -2070,15 +2070,15 @@ fn a_stale_crossed_or_flat_stop_at_the_cancel_cancels_nothing() {
             .update_order("old", |o| o.reduce_only = true);
         h.engine.store_mut().set_positions(vec![short_position()]);
         if case == "stale" {
-            // Fresh when planned, 5.01 s old when the cancel is sent 20 ms later.
+            // Fresh when planned, 5.01 s old when the new stop is sent 20 ms later.
             h.now += 4_990.0;
         }
         amend_stop(&mut h, "old", 120.0);
         h.metadata_replies(false, "CROSS");
-        // The cancel is planned and sent on the next pacing tick.
+        // The new stop is planned and sent on the next pacing tick.
         match case {
             "stale" => {}
-            // The mark rose through the new trigger before the cancel left.
+            // The mark rose through the new trigger before the new stop left.
             "crossed" => h
                 .engine
                 .store_mut()
@@ -2467,7 +2467,6 @@ fn resting_stop_limit(h: &mut Harness, kind: OrderType, close: bool) {
     h.engine.store_mut().update_order("old", |o| {
         o.kind = kind;
         o.close = Some(close);
-        o.reduce_only = true;
         o.extra.as_mut().unwrap().conditional_order_price = Some(130.0);
     });
     h.engine.store_mut().set_positions(vec![short_position()]);
@@ -2544,21 +2543,18 @@ fn stop_close_flag_is_preserved_even_when_the_native_row_has_a_size() {
     let mut h = Harness::new();
     resting_stop_limit(&mut h, OrderType::StopLoss, true);
     amend_stop(&mut h, "old", 120.0);
-    let replacement = to_replacement(&mut h, "old", 0.0);
-    let body: serde_json::Value =
-        serde_json::from_str(replacement.body.as_deref().unwrap()).unwrap();
+    let replacement = new_first(&mut h);
+    let body = json_body(&replacement);
     assert_eq!(body["closeOrder"], true);
     assert!(
         body.get("size").is_none(),
         "closeOrder owns the full-position quantity"
     );
-    h.fresh_ticker(95.0);
     h.response(&replacement, 200, REFUSED);
     h.pace();
-    let restore = h.take("/api/v1/orders");
-    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["closeOrder"], true);
-    assert!(body.get("size").is_none());
+    assert_eq!(failure(&h).protection, None, "the old stop never left");
+    assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    assert!(h.engine.store().order("old").is_some());
 }
 
 #[test]
@@ -2782,7 +2778,7 @@ fn release_held(h: &mut Harness, preparation: safe_cex_engine::request_context::
 }
 #[test]
 fn managed_stop_cancel_checks_every_final_claim_after_prepare() {
-    for case in ["live", "equal", "stale", "filled", "flat", "new_sibling"] {
+    for case in ["live", "equal", "stale", "filled", "new_sibling"] {
         let mut h = Harness::new();
         resting_stop_limit(&mut h, OrderType::StopLoss, false);
         let seen = h.now;
@@ -2800,7 +2796,6 @@ fn managed_stop_cancel_checks_every_final_claim_after_prepare() {
                     .store_mut()
                     .update_order("old", |o| o.filled = 0.001);
             }
-            "flat" => h.engine.store_mut().set_positions(vec![]),
             _ => h.set_order("old__take_profit", OrderType::TakeProfit, 6.0),
         }
         release_held(&mut h, preparation);
@@ -4336,7 +4331,7 @@ fn a_size_edit_decides_again_whether_a_stop_closes_the_whole_position() {
             price: None,
             amount: Some(edit),
         });
-        let body = json_body(&to_replacement(&mut h, "old", 0.0));
+        let body = json_body(&new_first(&mut h));
         match size {
             Some(size) => assert_sized(&body, size),
             None => assert_whole(&body),
@@ -4375,7 +4370,265 @@ fn a_price_move_keeps_a_sized_stop_sized() {
         o.reduce_only = true;
     });
     amend_stop(&mut h, "old", 120.0);
-    assert_sized(&json_body(&to_replacement(&mut h, "old", 0.0)), "6");
+    assert_sized(&json_body(&new_first(&mut h)), "6");
+}
+
+/// A resting stop that can only close: its edit places the new one first (TEAL-1543).
+fn closing_resting(h: &mut Harness) {
+    resting_stop(h);
+    h.engine
+        .store_mut()
+        .update_order("old", |o| o.reduce_only = true);
+}
+/// The first write of the edit is the new stop; the old one is not touched yet.
+fn new_first(h: &mut Harness) -> HttpRequest {
+    h.metadata(false, "CROSS");
+    assert_eq!(writes(h).len(), 1, "{:?}", writes(h));
+    let request = h.take("/api/v1/orders");
+    assert_eq!(request.method, Method::Post);
+    request
+}
+/// The new stop is accepted as "new", and the cancel of the old one is the next write.
+fn then_cancel(h: &mut Harness) -> HttpRequest {
+    let request = new_first(h);
+    h.response(
+        &request,
+        200,
+        r#"{"code":"200000","data":{"orderId":"new"}}"#,
+    );
+    h.pace();
+    let cancel = h.take("/api/v1/orders/old");
+    assert_eq!(cancel.method, Method::Delete);
+    cancel
+}
+fn old_reads(h: &mut Harness, row: &str) {
+    let read = h.take("/api/v1/orders/old");
+    assert_eq!(read.method, Method::Get);
+    h.response(&read, 200, &format!(r#"{{"code":"200000","data":{row}}}"#));
+}
+const OLD_CANCELLED: &str =
+    r#"{"id":"old","isActive":false,"cancelExist":true,"size":6,"filledSize":0}"#;
+const OLD_RESTS: &str =
+    r#"{"id":"old","isActive":true,"cancelExist":false,"size":6,"filledSize":0}"#;
+const NOT_CANCELLABLE: &str = r#"{"code":"100004","msg":"The order cannot be canceled."}"#;
+
+#[test]
+fn a_closing_stop_edit_places_the_new_one_before_it_cancels_the_old_one() {
+    for whole in [false, true] {
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        h.engine
+            .store_mut()
+            .update_order("old", |o| o.close = Some(whole));
+        amend_stop(&mut h, "old", 120.0);
+        let request = new_first(&mut h);
+        let body = json_body(&request);
+        assert_eq!(body["stopPrice"], "120");
+        if whole {
+            assert_whole(&body);
+        } else {
+            assert_sized(&body, "6");
+        }
+        h.pace();
+        assert!(
+            writes(&h).is_empty(),
+            "no cancel before the answer: {:?}",
+            writes(&h)
+        );
+        h.response(
+            &request,
+            200,
+            r#"{"code":"200000","data":{"orderId":"new"}}"#,
+        );
+        h.pace();
+        let cancel = h.take("/api/v1/orders/old");
+        assert_eq!(cancel.method, Method::Delete);
+        h.response(
+            &cancel,
+            200,
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+        );
+        h.pace();
+        old_reads(&mut h, OLD_CANCELLED);
+        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()));
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    }
+}
+
+#[test]
+fn a_stop_that_is_not_reduce_only_still_leaves_before_its_replacement() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    h.metadata(false, "CROSS");
+    assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
+    assert_eq!(h.take("/api/v1/orders/old").method, Method::Delete);
+}
+
+#[test]
+fn a_refused_new_stop_leaves_the_old_one_resting() {
+    let mut h = Harness::new();
+    closing_resting(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    let request = new_first(&mut h);
+    h.response(&request, 200, REFUSED);
+    h.pace();
+    let error = failure(&h);
+    assert!(
+        error.message.contains("stop was not changed")
+            && error.message.contains("Balance insufficient"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    assert!(h.engine.store().order("old").is_some());
+}
+
+#[test]
+fn an_unconfirmed_new_stop_never_cancels_the_old_one() {
+    for lost in [false, true] {
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        let request = new_first(&mut h);
+        if lost {
+            h.event(Event::HttpFailed {
+                request: request.id,
+                error: "lost",
+            });
+        } else {
+            h.response(&request, 429, RATE_LIMITED);
+        }
+        h.pace();
+        let error = failure(&h);
+        assert!(
+            error.message.contains("the old one was kept")
+                && error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.protection, None);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+        assert!(h.engine.store().order("old").is_some());
+    }
+}
+
+#[test]
+fn a_cancel_refused_because_the_old_stop_has_ended_is_a_finished_edit() {
+    for (fallback, row) in [
+        (false, OLD_CANCELLED),
+        (true, OLD_CANCELLED),
+        (
+            false,
+            r#"{"id":"old","isActive":false,"cancelExist":false,"size":6,"filledSize":6}"#,
+        ),
+        // a fired whole-position stop has no size
+        (
+            false,
+            r#"{"id":"old","isActive":false,"cancelExist":false,"size":0,"filledSize":4}"#,
+        ),
+    ] {
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        let cancel = then_cancel(&mut h);
+        if fallback {
+            let missing = r#"{"code":"404000","msg":"URL Not Found"}"#;
+            h.response(&cancel, 404, missing);
+            let second = h.take("/api/v1/stopOrders/old");
+            assert_eq!(second.method, Method::Delete);
+            h.response(&second, 404, missing);
+        } else {
+            h.response(&cancel, 200, NOT_CANCELLABLE);
+        }
+        h.pace();
+        old_reads(&mut h, row);
+        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()), "{fallback} {row}");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    }
+}
+
+#[test]
+fn an_unconfirmed_cancel_names_the_new_stop_and_says_the_old_one_may_rest() {
+    for lost in [false, true] {
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        let cancel = then_cancel(&mut h);
+        if lost {
+            h.event(Event::HttpFailed {
+                request: cancel.id,
+                error: "lost",
+            });
+        } else {
+            h.response(&cancel, 200, NOT_CANCELLABLE);
+            h.pace();
+            for _ in 0..40 {
+                if !h.has("/api/v1/orders/old") {
+                    break;
+                }
+                old_reads(&mut h, OLD_RESTS);
+                h.advance(100.0);
+            }
+        }
+        h.pace();
+        let error = failure(&h);
+        assert!(
+            error.message.contains("is in place") && error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.protection, None);
+        assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    }
+}
+
+#[test]
+fn a_new_stop_is_checked_again_at_its_release() {
+    for case in ["live", "equal", "stale", "filled", "flat", "new_sibling"] {
+        let mut h = Harness::new();
+        resting_stop_limit(&mut h, OrderType::StopLoss, false);
+        h.engine
+            .store_mut()
+            .update_order("old", |o| o.reduce_only = true);
+        let seen = h.now;
+        amend_stop(&mut h, "old", 120.0);
+        h.metadata_replies(false, "CROSS");
+        let preparation = hold_protective_create(&mut h, 120.0);
+        match case {
+            "live" => h.now = seen + 5_000.0,
+            "equal" => h
+                .engine
+                .store_mut()
+                .update_ticker("BTCUSDT", |t| t.mark = 120.0),
+            "stale" => h.now = seen + 5_000.25,
+            "filled" => {
+                h.engine
+                    .store_mut()
+                    .update_order("old", |o| o.filled = 0.001);
+            }
+            "flat" => h.engine.store_mut().set_positions(vec![]),
+            _ => h.set_order("old__take_profit", OrderType::TakeProfit, 6.0),
+        }
+        release_held(&mut h, preparation);
+        if case == "live" {
+            assert_eq!(h.take("/api/v1/orders").method, Method::Post);
+            assert!(h.failures.is_empty());
+        } else {
+            assert!(writes(&h).is_empty(), "{case}: {:?}", writes(&h));
+            assert_eq!(h.failures.len(), 1, "{case}");
+            assert_eq!(failure(&h).outcome, Some(Outcome::NotSent), "{case}");
+            assert_eq!(failure(&h).protection, None, "{case}");
+            assert!(h.engine.store().order("old").is_some(), "{case}");
+        }
+    }
 }
 
 /// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.

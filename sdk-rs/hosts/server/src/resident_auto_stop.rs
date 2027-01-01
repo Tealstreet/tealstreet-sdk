@@ -4462,18 +4462,21 @@ impl Resident {
                         .release_for(&key, ours[&key], executor::now_ms());
                 }
             }
-        } else if uncertain {
-            // an amend or cancel that may be in effect keeps its holds until the store shows it
-            report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
         } else if let Some((key, symbol, side, target)) = amended
             && let ids = replaced
                 .into_iter()
+                .chain(placed_ids.into_iter().flatten())
                 .filter(|id| *id != target)
                 .collect::<BTreeSet<String>>()
+            && !answers_with_entry
             && !ids.is_empty()
         {
             // #4464 review B1: the venue replaced the stop (a Bitget UTA whole stop): the new
-            // order is the resident's, held as a placement until the store shows it
+            // order is the resident's, held as a placement until the store shows it. That holds too
+            // where it was accepted and only the old one's cancel is unclear (KuCoin, TEAL-1543)
+            if uncertain {
+                report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+            }
             let now = executor::now_ms();
             for id in &ids {
                 state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
@@ -4484,6 +4487,9 @@ impl Resident {
                 .note_stop_replaced(&k, &target, ids.iter().cloned());
             let token = ours[&key];
             self.hold(key, token, Unresolved::new(&symbol, side, ids));
+        } else if uncertain {
+            // an amend or cancel that may be in effect keeps its holds until the store shows it
+            report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
         } else {
             // answered, or proven to have taken no effect: nothing of it is pending
             let (mut held, now) = (self.held(), executor::now_ms());
