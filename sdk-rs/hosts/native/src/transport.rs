@@ -814,8 +814,10 @@ impl Transport for NetworkTransport {
                     None => None,
                 };
                 let via = lease.as_ref().and_then(|lease| lease.proxy());
-                let unreachable = || {
-                    if let Some(lease) = &lease {
+                // An HTTP answer came from the venue, so the way to it is fine.
+                let unreachable = |error: &str| {
+                    if let Some(lease) = lease.as_ref().filter(|_| !error.starts_with("HTTP error"))
+                    {
                         lease.unreachable(std::time::Instant::now());
                     }
                 };
@@ -839,8 +841,8 @@ impl Transport for NetworkTransport {
                         },
                         result = &mut opening => match result {
                             Ok(Ok(ws)) => break ws,
-                            Ok(Err(error)) => { unreachable(); log_open_failure(&target, &error, venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
-                            Err(_) => { unreachable(); log_open_failure(&target, "timed out after 15s", venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
+                            Ok(Err(error)) => { unreachable(&error); log_open_failure(&target, &error, venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
+                            Err(_) => { unreachable("timed out"); log_open_failure(&target, "timed out after 15s", venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
                         },
                     }
                 };
@@ -1051,6 +1053,28 @@ mod stream_address_tests {
     }
 
     #[tokio::test]
+    async fn an_answer_of_the_venue_itself_closes_no_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let work = async {
+                    let _ = tcp.read(&mut [0; 2048]).await;
+                    let busy = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+                    let _ = tcp.write_all(busy).await;
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), work).await;
+            }
+        });
+        let addresses = StreamAddresses::new(vec![address], 3, 10);
+        let transport = NetworkTransport::new().with_stream_addresses(addresses.clone(), "0xa");
+        let (event, _) = first_event(&transport, 1).await;
+        assert!(matches!(event, HostEvent::WsClosed(_, 1006)));
+        assert_eq!(addresses.health().free, Some(3), "open to everybody");
+    }
+
+    #[tokio::test]
     async fn a_refused_or_dead_address_is_left_for_the_next_and_none_left_is_said() {
         let refusing =
             proxy(r#"{"channel":"error","data":"Cannot track more than 15 total users."}"#).await;
@@ -1070,8 +1094,11 @@ mod stream_address_tests {
         assert_eq!(addresses.health().per_proxy, [0, 0, 1]);
         assert_eq!(addresses.health().refusals, 1);
 
-        let other = NetworkTransport::new().with_stream_addresses(addresses.clone(), "0xb");
-        let (event, _) = first_event(&other, 4).await;
+        let full = StreamAddresses::new(vec![good], 1, 10);
+        let first = NetworkTransport::new().with_stream_addresses(full.clone(), "0xa");
+        let (_, _held) = first_event(&first, 4).await;
+        let other = NetworkTransport::new().with_stream_addresses(full, "0xb");
+        let (event, _) = first_event(&other, 5).await;
         let full = safe_cex_engine::socket::ADDRESSES_FULL;
         assert!(matches!(event, HostEvent::WsClosed(_, code) if code == full));
     }

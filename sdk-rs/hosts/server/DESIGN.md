@@ -512,7 +512,11 @@ its own (TEAL-1517, `safe_cex_native::stream_addresses`).
 - **Refused by Hyperliquid:** that proxy takes nobody new for 5 minutes, and the account's socket opens again on
   another one. If none is left, the account stays out of date and its trader is told.
 - **Proxy gone:** its sockets close, the next dial fails, it is passed over for 30 seconds, and the accounts come back
-  on the others.
+  on the others. An HTTP answer comes from Hyperliquid itself and closes no proxy.
+- **An account with another socket open there** stays at that proxy and stays counted, whatever its failed socket met.
+- **Every proxy with room passed over:** the one whose pause ends first is tried. Only full ones refuse a new account.
+- **Spot** streams from `api.hyperliquid.xyz`, perps from `api-ui.hyperliquid.xyz`. The proxies' port leads to the
+  latter for both: checked 2027-01-01, it serves the spot streams with the same data and a valid certificate.
 - **`GET /health`, `hyperliquidStreams`:** `accounts` streaming now, `perProxy` in the order of the setting, `free`
   (null without proxies) and `refusals` since the start. Ten accounts on one address log a warning.
 

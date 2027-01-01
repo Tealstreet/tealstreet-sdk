@@ -72,7 +72,9 @@ impl StreamAddresses {
         counts
     }
 
-    /// The address `account` streams from: the one it has, else the emptiest. `None` when all are full.
+    /// The address `account` streams from: the one it has, else the emptiest. With every address that
+    /// has room closed, the one that opens first: an outage of the venue itself would close them all.
+    /// `None` when all are full.
     pub(crate) fn take(self: &Arc<Self>, account: &str, now: Instant) -> Option<Lease> {
         let account = account.to_ascii_lowercase();
         let mut state = self.state();
@@ -83,13 +85,10 @@ impl StreamAddresses {
             }
             None => {
                 let counts = self.counts(&state);
+                let closed = |index: usize| state.closed[index].filter(|until| now < *until);
                 let index = (0..counts.len())
-                    .filter(|index| {
-                        self.proxies.is_empty()
-                            || counts[*index] < self.limit
-                                && state.closed[*index].is_none_or(|until| now >= until)
-                    })
-                    .min_by_key(|index| counts[*index])?;
+                    .filter(|index| self.proxies.is_empty() || counts[*index] < self.limit)
+                    .min_by_key(|index| (closed(*index), counts[*index]))?;
                 state.accounts.insert(account.clone(), (index, 1));
                 let most = counts[index] + 1;
                 if most < self.warn_at {
@@ -143,19 +142,20 @@ impl Lease {
         self.addresses.proxies.get(self.index).copied()
     }
 
-    /// Hyperliquid refused the account here. True when another address may take it.
+    /// Hyperliquid refused the account here. True when its next socket goes to another address.
     pub(crate) fn refused(&self, now: Instant) -> bool {
         self.addresses.state().refusals += 1;
-        self.leave(now, FULL_FOR)
+        self.close(now, FULL_FOR)
     }
 
     /// The proxy did not answer.
     pub(crate) fn unreachable(&self, now: Instant) {
-        self.leave(now, UNREACHABLE_FOR);
+        self.close(now, UNREACHABLE_FOR);
     }
 
-    /// The account's next socket goes elsewhere, and nobody new comes here for a while.
-    fn leave(&self, now: Instant, pause: Duration) -> bool {
+    /// Nobody new comes here for a while. The account itself leaves with its last socket: until then
+    /// Hyperliquid counts it here, so its next socket comes here too.
+    fn close(&self, now: Instant, pause: Duration) -> bool {
         if self.proxy().is_none() {
             return false;
         }
@@ -163,23 +163,20 @@ impl Lease {
         let until = now + pause;
         let closed = &mut state.closed[self.index];
         *closed = Some(closed.map_or(until, |before| before.max(until)));
-        if (state.accounts.get(&self.account)).is_some_and(|(index, _)| *index == self.index) {
-            state.accounts.remove(&self.account);
-        }
         let counts = self.addresses.counts(&state);
-        (0..counts.len()).any(|index| {
-            counts[index] < self.addresses.limit
-                && state.closed[index].is_none_or(|until| now >= until)
-        })
+        let alone = (state.accounts.get(&self.account)).is_none_or(|(_, sockets)| *sockets == 1);
+        alone
+            && (0..counts.len()).any(|index| {
+                counts[index] < self.addresses.limit
+                    && state.closed[index].is_none_or(|until| now >= until)
+            })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = self.addresses.state();
-        if let Some((index, sockets)) = state.accounts.get_mut(&self.account)
-            && *index == self.index
-        {
+        if let Some((_, sockets)) = state.accounts.get_mut(&self.account) {
             *sockets -= 1;
             if *sockets == 0 {
                 state.accounts.remove(&self.account);
@@ -238,9 +235,51 @@ mod tests {
             assert!(tried.insert(lease.proxy()));
             assert_eq!(lease.refused(now), left);
         }
-        assert!(pool.take("a", now).is_none());
         assert_eq!(pool.health().refusals, 3);
-        assert!(pool.take("a", now + FULL_FOR).is_some());
+    }
+
+    #[test]
+    fn with_every_address_closed_the_one_that_opens_first_is_tried() {
+        let pool = addresses(3, 1);
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        let held: Vec<_> = (0..3)
+            .map(|n| {
+                let lease = pool.take(&n.to_string(), now).unwrap();
+                lease.unreachable(now + second * (3 - n));
+                lease
+            })
+            .collect();
+        assert!(pool.take("new", now).is_none(), "full is full");
+        let (first, last) = (held[0].proxy(), held[2].proxy());
+        drop(held);
+        let new = pool.take("new", now).unwrap();
+        assert_eq!(new.proxy(), last);
+        assert_ne!(pool.take("newer", now).unwrap().proxy(), first);
+    }
+
+    #[test]
+    fn an_account_with_another_socket_open_stays_counted_and_stays_there() {
+        for refused in [false, true] {
+            let pool = addresses(2, 1);
+            let now = Instant::now();
+            let perps = pool.take("0xa", now).unwrap();
+            let spot = pool.take("0xa", now).unwrap();
+            if refused {
+                assert!(!spot.refused(now), "it has no other address to go to");
+            } else {
+                spot.unreachable(now);
+            }
+            drop(spot);
+            assert_eq!(pool.health().per_proxy, [1, 0]);
+            let again = pool.take("0xa", now).unwrap();
+            assert_eq!(again.proxy(), perps.proxy());
+            let other = pool.take("0xb", now).unwrap();
+            assert_ne!(other.proxy(), perps.proxy());
+            assert!(pool.take("0xc", now).is_none(), "both are taken");
+            drop((perps, again));
+            assert_eq!(pool.health().per_proxy, [0, 1]);
+        }
     }
 
     #[test]
