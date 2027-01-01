@@ -14317,6 +14317,7 @@ mod streaming_tests {
         for (covers, reply) in [(false, "ok"), (true, "ok"), (false, "unknown")] {
             let mut engine = with_orders(&["1", "2"]);
             engine.set_frame_fed().unwrap();
+            engine.store.set_markets(vec![market("A")]);
             engine.venue.needs_list = true;
             engine.venue.read_covers = covers;
             engine.look_beyond_own_orders(true);

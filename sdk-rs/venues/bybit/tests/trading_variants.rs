@@ -8961,13 +8961,17 @@ fn a_hyrotrader_page_says_how_many_orders_it_cancelled() {
             h.respond("status=PreLaunch", 200, EMPTY);
         }
         h.respond("/v5/market/instruments-info", 200, support::INSTRUMENTS);
+        h.engine.set_source_clock_offset(Some(0.));
         h.engine.apply_frame(h.now, &frame, true).unwrap();
         h.engine.look_beyond_own_orders(true);
         h.collect();
+        assert!(h.engine.store().order("o1").is_some());
         h.command(Command::CancelSymbolOrders {
             command: 9,
             symbol: "BTCUSDT".into(),
         });
+        h.await_request("/v5/order/cancel");
+        assert!(h.has_request("/v5/order/cancel"), "{:?}", h.result(9));
         h.respond("/v5/order/cancel", 200, answer);
         let told: Vec<_> = (h.notices.iter())
             .filter_map(|n| match n {
