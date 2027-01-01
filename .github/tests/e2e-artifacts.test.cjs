@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -99,4 +100,25 @@ test('both uploads require successful sanitization and use only staged directori
     assert.match(step, /^        if: always\(\) && !cancelled\(\) && steps\.sanitize\.outcome == 'success'$/m);
     assert.match(step, /^          path: \$\{\{ runner.temp \}\}\/e2e-sanitized\/(logs|results)\/$/m);
   }
+});
+
+test('staging tolerates a missing log but rejects mismatched results and hides parser errors', (t) => {
+  const { web, out, results, log } = fixture(t);
+  fs.unlinkSync(log);
+  stageArtifacts(web, 'okx', out);
+  assert.deepEqual(fs.readdirSync(out), ['results']);
+  const data = JSON.parse(fs.readFileSync(results));
+  fs.writeFileSync(results, JSON.stringify({ ...data, exchange: 'woo' }));
+  assert.throws(() => stageArtifacts(web, 'okx', out + '-mismatch'), /Invalid result/);
+
+  fs.writeFileSync(results, 'fixture-must-not-appear-in-stderr');
+  const cli = require.resolve('../../apps/web/cypress/scripts/stage-artifacts.js');
+  const result = spawnSync(process.execPath, [cli, out + '-cli'], {
+    cwd: web,
+    env: { EXCHANGE: 'okx' },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Skipping public uploads/);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture/);
 });
