@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
         Log::info(&format!("Flowstack tokens accepted: {flowstack_limits:?}"));
     }
+    let delegated_sleep = safe_cex_exchange_server::config::delegated_sleep_from_env()?;
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;
     let event_link = safe_cex_exchange_server::event_link::Config::from_env(host_notify.as_ref())?;
     // A malformed proxy or tunnel override refuses here, not on the first account.
@@ -38,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Registry::new(threads, config.account_flush, config.resume_grace)
                 .with_resident_limits(resident_limits)
                 .with_flowstack_limits(flowstack_limits)
+                .with_sleep(delegated_sleep)
                 .with_hyperliquid_streams(hyperliquid_streams)
                 .with_router_lease(config.router_lease.clone())
                 .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))

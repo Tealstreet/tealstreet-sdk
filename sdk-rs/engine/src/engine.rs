@@ -1121,7 +1121,7 @@ pub enum Command {
 impl Command {
     /// The logical intent a write under this command serves. Venue actions
     /// classify conservatively as placements.
-    pub(crate) fn write_intent(&self) -> crate::classify::Intent {
+    pub fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
             Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,

@@ -487,6 +487,11 @@ impl HeldSides {
         });
     }
 
+    /// Whether a stop is still owed: a hold no list has settled, or a side told it is paused.
+    pub(crate) fn owes(&self) -> bool {
+        !self.sides.is_empty() || self.record.values().any(|entry| entry.paused)
+    }
+
     /// Whether the entry carries nothing a later account needs: no hold, and no confirmed stop
     /// or open trade kept within `CONFIRMED_FOR_MS`.
     pub(crate) fn idle(&self, now: f64) -> bool {

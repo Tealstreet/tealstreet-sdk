@@ -428,6 +428,19 @@ pub type OrderMinimumOf<'a> = dyn Fn(
 type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
 
 /// Each coin (`""`: the account) with an unconfirmed order, and its orders' side where known.
+/// What an account's writes leave open ([`AccountHandle::open_writes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenWrites {
+    /// One has not been answered yet.
+    pub in_flight: bool,
+    /// One ended with an unknown outcome, and no later read of the account's orders settled it.
+    pub unknown: bool,
+}
+
+/// How long after a write ended unknown a read of the orders must have been asked for to prove what
+/// it did: a venue may still take an order it answered late.
+const UNKNOWN_SETTLES_AFTER_MS: f64 = 60_000.0;
+
 pub type UnconfirmedCoins = Vec<(String, Option<safe_cex_engine::model::OrderSide>)>;
 
 /// One account actor reached in-process, for hosts that own their client wire.
@@ -829,6 +842,14 @@ impl AccountHandle {
         result.await.ok()?
     }
 
+    /// Whether a write of this account is out, or ended without proof of what it did. `None` when
+    /// the account is closed.
+    pub async fn open_writes(&self) -> Option<OpenWrites> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Control::OpenWrites(reply)).await.ok()?;
+        result.await.ok()
+    }
+
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
@@ -1039,6 +1060,7 @@ enum Control {
     Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Unconfirmed(oneshot::Sender<Option<UnconfirmedCoins>>),
+    OpenWrites(oneshot::Sender<OpenWrites>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
 
@@ -1072,6 +1094,8 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    /// It can place, change or cancel an order.
+    writes: bool,
     join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
@@ -1173,6 +1197,8 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    /// When a write last ended without proof of what it did.
+    unknown_write_at: Option<f64>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
@@ -1204,6 +1230,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            unknown_write_at: None,
             placements: Arc::default(),
             managed_orders: Arc::default(),
         }
@@ -1328,6 +1355,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         let told = (held_commands.is_empty())
                             .then(|| self.host.engine.unconfirmed_orders());
                         let _ = reply.send(told.flatten());
+                    }
+                    Some(Control::OpenWrites(reply)) => {
+                        let mut open = self.open_writes();
+                        open.in_flight |= !held_commands.is_empty();
+                        let _ = reply.send(open);
                     }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols
@@ -1455,6 +1487,28 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
     }
 
+    fn open_writes(&self) -> OpenWrites {
+        let engine = &self.host.engine;
+        // The engine's own fences outlast a read that cannot prove a placement.
+        let fenced = engine
+            .unconfirmed_orders()
+            .is_some_and(|coins| !coins.is_empty());
+        let store = engine.store();
+        let read_at = store
+            .account_read_cover()
+            .or_else(|| store.account_orders_listed_at());
+        let settled = |at: f64| {
+            let loaded = store.loaded();
+            loaded.orders
+                && !loaded.orders_stale
+                && read_at.is_some_and(|read| read >= at + UNKNOWN_SETTLES_AFTER_MS)
+        };
+        OpenWrites {
+            in_flight: self.pending.values().any(|pending| pending.writes),
+            unknown: fenced || self.unknown_write_at.is_some_and(|at| !settled(at)),
+        }
+    }
+
     /// A standing notice just told live: heard at once by a client that needs no proof.
     fn note_told(&mut self, event: &safe_cex_engine::LogEvent) {
         if event.code == safe_cex_engine::log::code::STOP_TOO_SMALL
@@ -1520,6 +1574,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
+                    if pending.as_ref().is_some_and(|pending| pending.writes)
+                        && !definitively_refused(&error)
+                    {
+                        self.unknown_write_at = Some((self.host.clock)());
+                    }
                     if let Some(pending) = &pending
                         && pending.own.is_some()
                     {
@@ -2560,6 +2619,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.pending.insert(
             internal,
             Pending {
+                writes: {
+                    use safe_cex_engine::classify::Intent;
+                    !matches!(command.write_intent(), Intent::Read | Intent::Setting)
+                },
                 join_command: crate::own_placements::JoinCommand::new(
                     internal,
                     &self.pending.keys().copied().collect::<Vec<_>>(),

@@ -216,6 +216,8 @@ pub struct Running {
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
     automation_risk_policy: Mutex<Option<(u64, bool)>>,
+    /// Whether the newest report turns Auto SL on, with its revision.
+    auto_stop: Mutex<Option<(u64, bool)>>,
     /// Cloned into each delivery on its way to the resident, which drops it once applied.
     risk_transit: Arc<()>,
     /// Holds the resident (DELEGATED) signer for one background write; None while the
@@ -263,6 +265,7 @@ impl Running {
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             automation_risk_policy: Mutex::new(None),
+            auto_stop: Mutex::new(None),
             risk_transit: Arc::new(()),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
@@ -280,6 +283,23 @@ impl Running {
         if stored.is_none_or(|(previous, _)| previous < revision) {
             *stored = Some((revision, enforced));
         }
+    }
+
+    pub(crate) fn report_auto_stop(&self, revision: u64, mode: &Value) {
+        let on = mode["enabled"] == true && mode["autoStopLoss"] == true;
+        let mut stored = self.auto_stop.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous <= revision) {
+            *stored = Some((revision, on));
+        }
+    }
+
+    /// Whether Auto SL is on for this account; `None` until a client reported the risk settings.
+    pub(crate) fn auto_stop(&self) -> Option<bool> {
+        self.auto_stop.lock().unwrap().map(|(_, on)| on)
+    }
+
+    pub(crate) fn user(&self) -> Option<&Arc<crate::user_drain::User>> {
+        self.user.get()
     }
 
     /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
