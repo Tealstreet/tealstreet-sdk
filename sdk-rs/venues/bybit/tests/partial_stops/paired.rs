@@ -87,6 +87,11 @@ fn nothing_is_cancelled_when_the_new_order_is_refused_or_unanswered() {
             r#"{"retCode":10001,"retMsg":"too many orders"}"#,
             "Both orders are unchanged",
         ),
+        // Live 2027-01-01: Bybit holds at most 20 stops and take profits for one market.
+        (
+            r#"{"retCode":110061,"retMsg":"set stopLoss takeProfit exceeds the limit oldTpNum+oldStNum+newNum=(1 the num is tp+sl) > 20 So set fail"}"#,
+            "Both orders are unchanged",
+        ),
         (
             r#"{"retCode":34040,"retMsg":"not modified"}"#,
             "was not cancelled",

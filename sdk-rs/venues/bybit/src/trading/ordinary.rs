@@ -2896,7 +2896,6 @@ impl BybitLinear {
         let table = if matches!(
             planned.call,
             Call::CancelPartialStop { .. }
-                | Call::KeepPaired { .. }
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
         ) {
@@ -2929,7 +2928,6 @@ impl BybitLinear {
         let protective_rate_limit = matches!(
             planned.call,
             Call::CancelPartialStop { .. }
-                | Call::KeepPaired { .. }
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
         ) && probe.verdict().kind() == Some(ErrorKind::RateLimited);
