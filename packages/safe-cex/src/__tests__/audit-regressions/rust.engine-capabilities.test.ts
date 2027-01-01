@@ -525,15 +525,6 @@ describe('Rust bridge routes from the engine capability record', () => {
     expect(onMetadata.commands.filter((c) => c.op === 'fetchLeverage')).toHaveLength(2);
   });
 
-  it('reads the venue again while the margin mode of a venue with two modes is unknown', async () => {
-    const { exchange, commands } = fixture({ leverageQuery: 'onMetadata' }, 'hyperliquid', loadedMarkets('BTC'));
-    await exchange.start();
-    for (let read = 1; read <= 2; read++) {
-      await exchange.fetchLeverageForSymbol('BTC');
-      expect(commands.filter((c) => c.op === 'fetchLeverage')).toHaveLength(read);
-    }
-  });
-
   it('reads BingX settings for a flat symbol during metadata refresh', async () => {
     const { exchange, commands } = fixture({}, 'bingx', loadedMarkets('BTCUSDT'));
     await exchange.start();

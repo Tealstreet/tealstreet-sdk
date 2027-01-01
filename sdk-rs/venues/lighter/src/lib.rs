@@ -1217,6 +1217,7 @@ impl Venue for Lighter {
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.ingest_frame_originals(cx.store);
+        self.trade_setting_ingested(cx);
     }
     /// Data source: re-read the account snapshot, which carries each market's
     /// leverage and margin type. Never a write; the tier is the source's own

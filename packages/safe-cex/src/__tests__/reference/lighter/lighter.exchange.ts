@@ -1272,8 +1272,18 @@ export class LighterExchange extends BaseExchange {
     return undefined;
   };
 
-  private marginModeToMarginType = (marginMode: 0 | 1 | undefined): MarginType => {
+  private marginModeToMarginType = (marginMode: 0 | 1 | undefined): MarginType | undefined => {
+    if (marginMode === undefined) return undefined;
     return marginMode === 1 ? MarginType.Isolated : MarginType.Cross;
+  };
+
+  // What is known without a mode in the account's answer. Lighter lists every coin whose setting was ever
+  // changed, so one it leaves out is on the default, cross; a listed one without a mode is unknown.
+  private knownMarginMode = (market: Market, listed: boolean): 0 | 1 | undefined => {
+    const cached = this.marginModeBySymbol.get(market.symbol);
+    if (cached !== undefined) return cached;
+    if (this.getMarketConfiguredMarginMode(market) === 1) return 1;
+    return listed ? undefined : 0;
   };
 
   private marginTypeToMarginMode = (marginType: MarginType | undefined): 0 | 1 => {
@@ -1377,9 +1387,7 @@ export class LighterExchange extends BaseExchange {
 
     // Create one-way placeholder positions for all markets.
     const fakePositions: Position[] = this.store.markets.reduce((acc: Position[], m) => {
-      const positionMarginType = this.marginModeToMarginType(
-        marginModeBySymbol[m.symbol] ?? this.marginModeBySymbol.get(m.symbol) ?? this.getMarketConfiguredMarginMode(m),
-      );
+      const positionMarginType = this.marginModeToMarginType(this.knownMarginMode(m, m.symbol in leverageBySymbol));
       acc.push({
         id: createPositionId(m.symbol, PositionSide.Long, PositionMode.OneWay),
         symbol: m.symbol,
@@ -3322,7 +3330,7 @@ export class LighterExchange extends BaseExchange {
       contracts,
       liquidationPrice: nativeLiquidationPrice(liquidationPrice),
       positionMode: PositionMode.OneWay,
-      marginType: this.marginModeToMarginType(marginMode),
+      marginType: this.marginModeToMarginType(this.knownMarginMode(market, true)),
       info: p,
       lastUpdate: virtualClock.getCurrentTimeMs(),
     };

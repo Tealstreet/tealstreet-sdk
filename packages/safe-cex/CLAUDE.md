@@ -1007,8 +1007,7 @@ protocol UTC fallback; small corrections preserve venue calibration, while a
 > `start`); `engineCapabilities` is undefined before then. `leverageQuery` decides
 > `fetchLeverageForSymbol`: `onRead` asks the venue, `settings` answers from
 > published rails, and `onMetadata` answers from those rails once a metadata
-> refresh has loaded them but asks the venue for a symbol not yet refreshed, which
-> includes one whose margin mode is still empty where the venue has two (the
+> refresh has loaded them but asks the venue for a symbol not yet refreshed (the
 > worker only asks when the active symbol has no rails). `onReadAndMetadata`
 > keeps explicit reads fresh and also refreshes a selected symbol through
 > `updateSymbolMetadata`; it does not add metadata reads to ordinary `onRead`

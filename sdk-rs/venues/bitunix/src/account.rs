@@ -49,6 +49,31 @@ fn decode_symbol_settings(response: &Response<'_>) -> Option<SymbolSettings> {
         .and_then(|body| serde_json::from_str::<SymbolSettings>(body).ok())
         .filter(|settings| settings.leverage.is_finite() && settings.leverage > 0.0)
 }
+fn answer_settings(cx: &mut Cx<'_, Pending>, symbol: &str, context: &Context) {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leverage {
+        buy_leverage: f64,
+        sell_leverage: f64,
+        margin_type: MarginType,
+    }
+    let answer = cx.store.setting(symbol).and_then(|s| {
+        let margin_type = s.margin_type?;
+        serde_json::to_string(&Leverage {
+            buy_leverage: s.leverage,
+            sell_leverage: s.leverage,
+            margin_type,
+        })
+        .ok()
+    });
+    let _ = match answer {
+        Some(answer) => cx.done_context(context, answer),
+        None => {
+            let text = "Bitunix leverage could not be read";
+            cx.fail_context(context, crate::error::not_sent(text, ErrorKind::Network))
+        }
+    };
+}
 pub struct PositionAdmission {
     id: String,
     symbol: String,
@@ -305,6 +330,8 @@ pub struct AccountState {
     pub symbol_settings: std::collections::HashSet<String>,
     /// `FetchLeverage` commands waiting for that read.
     settings_asks: Vec<(String, Context)>,
+    /// Symbols whose read has ended since, so their commands can be answered.
+    settings_ended: HashSet<String>,
     /// Serial of the last balance read that was answered (reply or failure).
     pub balance_answered: u64,
     /// When any issuer last dispatched a balance read.
@@ -876,46 +903,27 @@ impl BitunixFutures {
             let _ = cx.fail_context(&context, error);
             return;
         }
-        self.account.settings_asks.push((symbol.clone(), context));
         self.read_symbol_settings(cx, &symbol);
         let known = (cx.store.setting(&symbol)).is_some_and(|s| s.margin_type.is_some());
         // No read under way: one that failed is waiting for its next try.
         if known || !self.account.symbol_settings.contains(&symbol) {
-            self.answer_settings_asks(cx, &symbol);
+            answer_settings(cx, &symbol, &context);
+        } else {
+            self.account.settings_asks.push((symbol, context));
         }
     }
-    fn answer_settings_asks(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Leverage {
-            buy_leverage: f64,
-            sell_leverage: f64,
-            margin_type: MarginType,
+    /// The engine lets no command finish inside another request's delivery, so this runs after it.
+    pub(crate) fn finish_settings_asks(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.settings_ended.is_empty() {
+            return;
         }
-        let answer = cx.store.setting(symbol).and_then(|s| {
-            let margin_type = s.margin_type?;
-            serde_json::to_string(&Leverage {
-                buy_leverage: s.leverage,
-                sell_leverage: s.leverage,
-                margin_type,
-            })
-            .ok()
-        });
+        let ended = std::mem::take(&mut self.account.settings_ended);
         let (asked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.account.settings_asks)
             .into_iter()
-            .partition(|(own, _)| own == symbol);
+            .partition(|(symbol, _)| ended.contains(symbol));
         self.account.settings_asks = others;
-        for (_, context) in asked {
-            let _ = match &answer {
-                Some(answer) => cx.done_context(&context, answer.clone()),
-                None => cx.fail_context(
-                    &context,
-                    crate::error::not_sent(
-                        "Bitunix leverage could not be read",
-                        ErrorKind::Network,
-                    ),
-                ),
-            };
+        for (symbol, context) in asked {
+            answer_settings(cx, &symbol, &context);
         }
     }
     /// Like TS listenOHLCV: read a symbol's leverage and margin mode once,
@@ -989,7 +997,7 @@ impl BitunixFutures {
         });
         self.trading
             .settings_observed(&format!("symbol:{symbol}"), serial);
-        self.answer_settings_asks(cx, symbol);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn fail_private(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         match pending {
@@ -1405,7 +1413,7 @@ impl BitunixFutures {
             .recovery
             .failed(cx, key, response.map_or(0.0, crate::recovery::pause));
         crate::recovery::notice(cx, response);
-        self.answer_settings_asks(cx, symbol);
+        self.account.settings_ended.insert(symbol.into());
     }
     pub(crate) fn account_auth(
         &self,

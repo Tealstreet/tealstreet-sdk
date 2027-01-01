@@ -490,7 +490,7 @@ The tick loop uses a time-based invalidation strategy:
 - Uses `PositionMode.OneWay`; Lighter positions are net per symbol.
 - Placeholder (zero-size) one-way positions are created for all active markets.
 - **A coin's margin mode is empty until the account snapshot is read** (TEAL-1489), except on isolated-only markets and where there is no account. Lighter lists every coin whose setting was ever changed, also without a position (checked live 2027-01-01), so a coin a complete snapshot leaves out is on the default, cross.
-- **A leverage or margin mode change is refused while the coin's mode is empty**: one transaction carries both, and the missing half would be a guess.
+- **A leverage or margin mode change made while the coin's mode is empty waits for the account read** (up to 5 s), then goes out with the account's own other half: one transaction carries both. It is refused only when that read fails or does not come. A frame-fed page waits for its data source's frame.
 - Isolated liquidation prices are sanity-checked. If Lighter reports a liquidation price on the profit side of entry for an isolated position, derive a safer display value from entry, size, allocated/fallback margin, and maintenance margin fraction.
 - `uniqBy([...positions, ...fakePositions], 'id')` ensures real positions override placeholders
 - Position IDs generated via `createPositionId(symbol, side, PositionMode.OneWay)`

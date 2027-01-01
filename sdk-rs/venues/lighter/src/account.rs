@@ -2557,6 +2557,7 @@ impl Lighter {
                         cx.store.set_orders(vec![]);
                     }
                     self.trade_account_ready(cx, serial, confirmed);
+                    self.trade_setting_ready(cx);
                     let read = serial as u32;
                     if rejected {
                         let error = VenueError::new("Lighter positions: a row could not be mapped");
@@ -2566,6 +2567,7 @@ impl Lighter {
                     }
                 } else {
                     self.trade_account_ready(cx, serial, false);
+                    self.trade_setting_ready(cx);
                     let code = status.as_ref().and_then(Status::number);
                     snapshot_discarded(cx, response.status, code, ok, "account", "account state");
                     let error = snapshot_read_error(&response, ok);
@@ -2710,6 +2712,7 @@ impl Lighter {
             Request::Snapshot { serial, .. } => {
                 self.account.snapshot_inflight = false;
                 self.trade_account_ready(cx, serial, false);
+                self.trade_setting_ready(cx);
                 cx.notice(
                     Level::Warn,
                     code::REQUEST_FAILED,

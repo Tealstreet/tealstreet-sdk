@@ -29,6 +29,8 @@ const UNKNOWN_TEXT: &str =
 const TIER_MESSAGE: &str = "Lighter requires Plus or Premium account tier for Tealstreet partner-attributed orders with non-zero integrator fees. Switch this account to Plus or Premium, then retry.";
 const APPROVAL_MESSAGE: &str = "Tealstreet partner attribution is not yet approved for this Lighter account. Open Account Settings, edit this Lighter account, then click \"Approve Builder Fee\" and retry.";
 const POSITION_READ_TIMEOUT_MS: f64 = 10_000.0;
+/// How long a leverage or margin mode change waits for the account's own setting.
+const SETTING_READ_TIMEOUT_MS: u32 = 5_000;
 // Provisional: no recorded Lighter private tape measures the ACK-to-stream gap,
 // so the group proof bound matches POSITION_READ_TIMEOUT_MS; refine at live smoke.
 const GROUP_PROOF_BOUND_MS: u32 = 10_000;
@@ -57,6 +59,8 @@ pub struct Trading {
     next_id: u64,
     timer: Option<TimerId>,
     position_wait: Option<PositionWait>,
+    /// The active change waits for the half of the setting it was not given.
+    setting_wait: bool,
     retired_snapshot: Option<u64>,
     retired_effects: Vec<Effect>,
     uncertain_settings: HashMap<String, u64>,
@@ -1015,6 +1019,7 @@ impl Lighter {
         if self.trading.inflight
             || self.trading.timer.is_some()
             || self.trading.position_wait.is_some()
+            || self.trading.setting_wait
         {
             return;
         }
@@ -1060,6 +1065,15 @@ impl Lighter {
                 cx,
                 not_sent("Lighter signer unavailable; execution is disabled"),
             );
+            return;
+        }
+        if self.setting_unread(cx) {
+            self.refresh_account(cx);
+            self.trading.setting_wait = true;
+            let preflight = self.trading.active.as_ref().unwrap().preflight.clone();
+            if let Err(error) = cx.park_preflight_for(&preflight, Some(SETTING_READ_TIMEOUT_MS)) {
+                self.trade_finish(cx, error.venue_error());
+            }
             return;
         }
         if job.plan.is_none()
@@ -1478,11 +1492,8 @@ impl Lighter {
                     .store
                     .market(symbol)
                     .ok_or_else(|| format!("Market {symbol} not found"))?;
-                // One action carries both halves, so the half not asked for must be the account's own.
                 let setting = cx.store.setting(symbol);
-                let margin_type = (setting.and_then(|s| s.margin_type))
-                    .or_else(|| (self.isolated_only(symbol)).then_some(MarginType::Isolated))
-                    .ok_or(SETTING_UNREAD)?;
+                let margin_type = self.own_margin_type(cx, symbol).ok_or(SETTING_UNREAD)?;
                 let previous_leverage = setting
                     .map(|s| s.leverage)
                     .filter(|n| n.is_finite() && *n > 0.0)
@@ -2258,6 +2269,49 @@ impl Lighter {
             _ => None,
         }
     }
+    fn own_margin_type(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Option<MarginType> {
+        (cx.store.setting(symbol).and_then(|s| s.margin_type))
+            .or_else(|| self.isolated_only(symbol).then_some(MarginType::Isolated))
+    }
+    /// One action carries leverage and margin mode, so the half the active change was not given
+    /// must be the account's own. True while that is not read yet.
+    fn setting_unread(&self, cx: &Cx<'_, Pending>) -> bool {
+        let Some(job) = self
+            .trading
+            .active
+            .as_ref()
+            .filter(|job| job.plan.is_none())
+        else {
+            return false;
+        };
+        let Some(Step::Setting { symbol, .. }) = job.steps.front() else {
+            return false;
+        };
+        cx.store.market(symbol).is_some()
+            && (self.account.account_index.is_none() || self.own_margin_type(cx, symbol).is_none())
+    }
+    /// The account read ended, well or not: the change goes on, or is refused.
+    pub(crate) fn trade_setting_ready(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.trading.setting_wait
+            && let Some(job) = &self.trading.active
+        {
+            let _ = cx.request_preflight_ready(&job.preflight);
+        }
+    }
+    /// Frame-fed: the data source reads the account, and this frame may carry the setting.
+    pub(crate) fn trade_setting_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.setting_unread(cx) {
+            self.trade_setting_ready(cx);
+        }
+    }
+    fn refuse_unread_setting(&mut self, cx: &mut Cx<'_, Pending>) {
+        let text = if self.account.account_index.is_none() {
+            "Lighter account is not loaded yet"
+        } else {
+            SETTING_UNREAD
+        };
+        self.trade_finish(cx, not_sent(text));
+    }
     pub(crate) fn trade_account_ready(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2356,6 +2410,7 @@ impl Lighter {
             cx.clear_timer(timer);
         }
         self.trading.waiting_limits = false;
+        self.trading.setting_wait = false;
         if let Some(job) = self.trading.active.take() {
             if job.effect.is_some() {
                 self.trading.next_nonce.invalidate();
@@ -3146,6 +3201,10 @@ impl Lighter {
             }
             self.trading.active.as_mut().unwrap().builder_stage = 1;
         }
+        if std::mem::take(&mut self.trading.setting_wait) && self.setting_unread(cx) {
+            self.refuse_unread_setting(cx);
+            return;
+        }
         if let Some(wait) = self.trading.position_wait.take()
             && wait.confirmed != Some(true)
         {
@@ -3249,6 +3308,7 @@ impl Lighter {
             self.trading.inflight = false;
             self.trading.waiting_limits = false;
             self.trading.position_wait = None;
+            self.trading.setting_wait = false;
             return self.trading.queue.front().map(|job| job.preflight.clone());
         }
         None
@@ -3363,6 +3423,8 @@ impl Lighter {
         } else if self.trading.active.as_ref().is_some_and(|job| job.settled) {
             self.trading.active.as_mut().unwrap().condition = None;
             self.trade_group_unconfirmed(cx);
+        } else if self.trading.setting_wait {
+            self.refuse_unread_setting(cx);
         } else {
             self.trade_finish(cx, error);
         }

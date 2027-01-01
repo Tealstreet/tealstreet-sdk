@@ -477,11 +477,11 @@ fn live_flat_rows_read_their_percent_fraction_on_rest_and_ws() {
     }
 }
 
-/// Started, with the account snapshot still out.
-fn before_the_account(meta: &str) -> (Engine<Lighter>, HttpRequest) {
+/// Started, with an account read still out: its lookup, or the snapshot once `looked_up`.
+fn before_the_account(meta: &str, looked_up: bool) -> (Engine<Lighter>, HttpRequest) {
     let mut e = engine(unattributed());
     e.start(NOW);
-    let mut account = None;
+    let mut reads = Vec::new();
     for _ in 0..30 {
         let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
         actions.sort_by_key(|a| !matches!(a, Action::Http(r) if r.url.contains("exchangeStats")));
@@ -490,12 +490,17 @@ fn before_the_account(meta: &str) -> (Engine<Lighter>, HttpRequest) {
         }
         for action in actions {
             match action {
-                Action::Http(r) if r.url.contains("/account?") => account = Some(r),
                 Action::Http(r) => {
                     let body = if r.url.contains("orderBook") {
                         meta
                     } else if r.url.contains("exchangeStats") {
                         r#"{"code":200,"order_book_stats":[{"market_id":1,"last_trade_price":"100","mark_price":"100","index_price":"100"},{"market_id":2,"last_trade_price":"200","mark_price":"200","index_price":"200"}]}"#
+                    } else if r.url.contains("/account?") {
+                        reads.push(r.clone());
+                        if !looked_up || reads.len() > 1 {
+                            continue;
+                        }
+                        ACCOUNT
                     } else {
                         OPEN
                     };
@@ -506,7 +511,49 @@ fn before_the_account(meta: &str) -> (Engine<Lighter>, HttpRequest) {
             }
         }
     }
-    (e, account.expect("the account is read"))
+    assert_eq!(reads.len(), 1 + usize::from(looked_up), "{reads:?}");
+    (e, reads.pop().unwrap())
+}
+const ISOLATED_BTC: &str = r#"{"code":200,"accounts":[{"index":718895,"collateral":"1000","total_asset_value":"1000","available_balance":"900","positions":[{"market_id":2,"position":"0","sign":1,"initial_margin_fraction":1000,"margin_mode":1}]}]}"#;
+
+fn change(e: &mut Engine<Lighter>, command: Command) -> Vec<Action> {
+    e.handle(NOW + 1.0, Event::Command(command));
+    safe_cex_engine::test_support::prepared_actions(e, NOW + 1.0)
+        .into_iter()
+        .collect()
+}
+fn leverage_five() -> Command {
+    Command::SetLeverage {
+        command: 8,
+        symbol: "BTC".into(),
+        leverage: 5.0,
+        side: None,
+    }
+}
+/// Nothing was sent or asked for a send, and the command has not ended.
+fn assert_waiting(actions: &[Action]) {
+    assert!(
+        !actions.iter().any(|a| match a {
+            Action::Http(r) => r.url.contains("sendTx") || r.url.contains("nextNonce"),
+            Action::Notice(Notice::CommandFailed { .. } | Notice::CommandDone { .. }) => true,
+            _ => false,
+        }),
+        "{actions:?}"
+    );
+}
+fn assert_refused(actions: &[Action], text: &str) {
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx")))
+    );
+    let refusal = actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error),
+        _ => None,
+    });
+    let refusal = refusal.unwrap_or_else(|| panic!("the trader is told: {actions:?}"));
+    assert!(refusal.message.contains(text), "{refusal:?}");
+    assert_eq!(refusal.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
 #[test]
@@ -516,12 +563,12 @@ fn a_mode_is_unknown_until_the_account_is_read_and_then_its_own_or_the_default()
         r#""market_type":"perp","market_config":{"market_margin_mode":1}"#,
         1,
     );
-    let (e, _) = before_the_account(&isolated_only);
+    let (e, _) = before_the_account(&isolated_only, true);
     let mode = |e: &Engine<Lighter>, symbol| e.store().setting(symbol).unwrap().margin_type;
     assert_eq!(mode(&e, "ETH"), Some(MarginType::Isolated), "its only mode");
     assert_eq!(mode(&e, "BTC"), None);
 
-    let (mut e, account) = before_the_account(META);
+    let (mut e, account) = before_the_account(META, true);
     assert_eq!(mode(&e, "ETH"), None);
     let isolated = ACCOUNT.replace(r#""margin_mode":0"#, r#""margin_mode":1"#);
     reply_at(&mut e, NOW + 1.0, &account, 200, &isolated);
@@ -530,46 +577,57 @@ fn a_mode_is_unknown_until_the_account_is_read_and_then_its_own_or_the_default()
     assert_eq!(mode(&e, "BTC"), Some(MarginType::Cross));
 }
 
-/// One action carries both halves, so a change made before the account is read would guess one.
+/// One action carries both halves: a change made before the account is read waits for the other.
 #[test]
-fn a_change_before_the_account_is_read_is_not_sent() {
-    for command in [
-        Command::SetLeverage {
-            command: 8,
-            symbol: "BTC".into(),
-            leverage: 5.0,
-            side: None,
-        },
-        Command::SetMarginType {
-            command: 8,
-            symbol: "BTC".into(),
-            isolated: true,
-        },
-    ] {
-        let (mut e, _) = before_the_account(META);
-        e.handle(NOW + 1.0, Event::Command(command));
-        let mut seen = Vec::new();
-        for _ in 0..5 {
-            for action in safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 1.0) {
-                if let Action::Http(r) = &action
-                    && r.url.contains("nextNonce")
-                {
-                    reply(&mut e, r, 200, r#"{"code":200,"nonce":10}"#);
-                }
-                seen.push(action);
+fn a_change_before_the_account_is_read_goes_out_with_the_accounts_own_half() {
+    let isolate = Command::SetMarginType {
+        command: 8,
+        symbol: "BTC".into(),
+        isolated: true,
+    };
+    for (command, fraction) in [(leverage_five(), 2000), (isolate, 1000)] {
+        for looked_up in [true, false] {
+            let (mut e, mut read) = before_the_account(META, looked_up);
+            assert_waiting(&change(&mut e, command.clone()));
+            if !looked_up {
+                reply_at(&mut e, NOW + 2.0, &read, 200, ACCOUNT);
+                read = http(&mut e, "/account?");
             }
+            reply_at(&mut e, NOW + 3.0, &read, 200, ISOLATED_BTC);
+            let sent = wire(&nonce(&mut e));
+            assert_eq!(sent["MarginMode"], 1, "{looked_up}");
+            assert_eq!(sent["InitialMarginFraction"], fraction, "{looked_up}");
         }
-        assert!(
-            !seen
-                .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx")))
-        );
-        let refusal = seen.iter().find_map(|a| match a {
-            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error),
+    }
+}
+
+#[test]
+fn a_change_is_refused_when_the_account_cannot_be_read() {
+    const TEXT: &str = "The change wasn't sent. Please try again.";
+    let (mut e, account) = before_the_account(META, true);
+    assert_waiting(&change(&mut e, leverage_five()));
+    reply_at(
+        &mut e,
+        NOW + 2.0,
+        &account,
+        503,
+        r#"{"code":503,"message":"busy"}"#,
+    );
+    let ended = safe_cex_engine::test_support::prepared_actions(&mut e, NOW + 2.0);
+    assert_refused(&ended.into_iter().collect::<Vec<_>>(), TEXT);
+
+    for (looked_up, text) in [(true, TEXT), (false, "Lighter account is not loaded yet")] {
+        let (mut e, _) = before_the_account(META, looked_up);
+        let waiting = change(&mut e, leverage_five());
+        assert_waiting(&waiting);
+        let due = NOW + 5_001.0;
+        let timer = waiting.iter().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
             _ => None,
         });
-        let refusal = refusal.expect("the trader is told");
-        assert!(refusal.message.contains("The change wasn't sent"));
-        assert_eq!(refusal.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        let timer = timer.expect("the wait has an end");
+        e.handle(due, Event::TimerFired { timer });
+        let ended = safe_cex_engine::test_support::prepared_actions(&mut e, due);
+        assert_refused(&ended.into_iter().collect::<Vec<_>>(), text);
     }
 }

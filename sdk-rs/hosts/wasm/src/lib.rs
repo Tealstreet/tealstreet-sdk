@@ -2955,7 +2955,7 @@ mod tests {
                     || any(&ORDERLY, venue)
                 {
                     LeverageQuery::OnRead
-                } else if any(&["mexc", "woo", "kraken", "hyperliquid"], venue) {
+                } else if any(&["mexc", "woo", "kraken", "hyperliquid", "bitunix"], venue) {
                     LeverageQuery::OnMetadata
                 } else {
                     LeverageQuery::Settings

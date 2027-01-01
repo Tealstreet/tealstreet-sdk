@@ -1217,6 +1217,10 @@ impl Venue for BitunixFutures {
         }
     }
 
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_settings_asks(cx);
+    }
+
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         match command {
             Command::SubscribeOrderBook { symbol } => {
