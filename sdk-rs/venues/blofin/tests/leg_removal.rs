@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod support;
 use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::write_plan::ElementResult;
 use safe_cex_engine::{Action, Command, Event, Method, Notice};
 use support::*;
 
@@ -327,4 +328,65 @@ fn both_legs_of_an_order_go_with_one_cancel() {
     assert_eq!(writes(&h), ["cancel-tpsl", "amend-tpsl"]);
     assert!(gone(&h, TP) && gone(&h, SL));
     assert!(gone(&h, "501__take_profit") && open(&h, "501__stop_loss"));
+}
+
+// Until TEAL-1547 legs of several pairs shared one cancel of the whole orders, each put back after it.
+// The tests of that path in trading.rs and after_failure.rs went with it: its put-backs, its chunks and
+// its checks at release. What is left of it is one pair at a time, after a refused removal.
+
+/// BloFin refuses the first removal, and the cancel after it: that pair stays and the next one still goes.
+#[test]
+fn a_refused_pair_stays_and_the_next_one_still_goes() {
+    let mut h = cancel(&[TP, "501__take_profit"]);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"102014","msg":"refused","data":null}"#,
+    );
+    h.reply(
+        "cancel-tpsl",
+        r#"{"code":"0","data":[{"tpslId":"500","code":"102014","msg":"refused"}]}"#,
+    );
+    h.reply("amend-tpsl", &second(ACCEPTED.into()));
+    h.reply("tpslId=501", &second(listed("", "55000")));
+    assert_eq!(writes(&h), ["amend-tpsl", "cancel-tpsl", "amend-tpsl"]);
+    assert!(open(&h, TP) && open(&h, SL));
+    assert!(gone(&h, "501__take_profit") && open(&h, "501__stop_loss"));
+    let [error] = h.failures.as_slice() else {
+        panic!("one failure: {:?}", h.failures)
+    };
+    assert!(error.message.contains("refused"), "{}", error.message);
+    let results: Vec<_> = (error.elements.as_ref().unwrap().iter())
+        .map(|row| &row.result)
+        .collect();
+    assert!(
+        matches!(results[0], ElementResult::NotSent { .. })
+            && matches!(results[1], ElementResult::Applied { .. }),
+        "{}",
+        error.message
+    );
+}
+
+/// An answer that proves nothing stops the rest, and the trader is told that it was not sent.
+#[test]
+fn after_an_unclear_answer_the_pairs_not_sent_are_named() {
+    let mut h = cancel(&[TP, "501__take_profit"]);
+    let request = h.take("amend-tpsl");
+    h.respond_status(request, 502, "bad gateway");
+    assert_eq!(writes(&h), ["amend-tpsl"]);
+    for leg in [TP, SL, "501__take_profit", "501__stop_loss"] {
+        assert!(open(&h, leg), "{leg}");
+    }
+    let [error] = h.failures.as_slice() else {
+        panic!("one failure: {:?}", h.failures)
+    };
+    assert!(error.message.contains("was not sent"), "{}", error.message);
+    let results: Vec<_> = (error.elements.as_ref().unwrap().iter())
+        .map(|row| &row.result)
+        .collect();
+    assert!(
+        matches!(results[0], ElementResult::Unknown { .. })
+            && matches!(results[1], ElementResult::NotSent { .. }),
+        "{}",
+        error.message
+    );
 }
