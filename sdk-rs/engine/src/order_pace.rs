@@ -66,6 +66,18 @@ impl OrderLimit {
         }
     }
 
+    /// No spacing: the venue only wants a cancel of everything to end a placement it still has
+    /// orders of to send (`Cx::placement_over`).
+    pub const UNSPACED: Self = Self {
+        free: 0,
+        market: 0,
+        gap_ms: 0.,
+    };
+
+    pub(crate) fn spaces(&self) -> bool {
+        self.gap_ms > 0.
+    }
+
     const fn market(limit: u32) -> u32 {
         if limit < 17 { 1 } else { limit * 12 / 100 }
     }
@@ -94,6 +106,8 @@ struct Placement {
     several: bool,
     /// At least one of its orders can rest, so a cancel covers it.
     rests: bool,
+    /// At least one of its orders may open a position.
+    opens: bool,
     /// An order that took a turn may have been sent.
     spaced: bool,
     symbols: Vec<String>,
@@ -150,6 +164,12 @@ impl OrderPace {
             at_once: if several { 0 } else { ONE_ORDER_REQUESTS },
             several,
             rests: orders.iter().any(|order| order.kind != OrderType::Market),
+            opens: orders.iter().any(|order| {
+                use OrderType::{StopLoss, TakeProfit, TrailingStopLoss};
+                !matches!(order.kind, StopLoss | TakeProfit | TrailingStopLoss)
+                    && order.reduce_only != Some(true)
+                    && order.close != Some(true)
+            }),
             spaced: false,
             symbols,
             deadline,
@@ -197,6 +217,13 @@ impl OrderPace {
         own.next()?.over(now)
     }
 
+    /// Why none of `command`'s orders may be sent when none has been: a cancel of everything came
+    /// after it. `over` lets a single order go on, for its own stop and target.
+    pub(crate) fn dropped(&self, command: CommandId) -> Option<&'static str> {
+        let mut own = self.commands.iter().filter(|held| held.command == command);
+        own.next()?.stopped.then_some(CANCELLED)
+    }
+
     /// `command`'s unsent orders are never sent.
     pub(crate) fn stop(&mut self, command: CommandId) {
         for held in &mut self.commands {
@@ -212,11 +239,13 @@ impl OrderPace {
         symbol: &str,
         live: impl Fn(CommandId) -> bool,
     ) -> Vec<CommandId> {
-        if self.limit.is_none() {
+        let Some(limit) = self.limit else {
             return Vec::new();
-        }
+        };
         (self.commands.iter_mut())
             .filter(|held| held.rests && live(held.command))
+            // Unspaced, one that only closes is soon out, and it stays.
+            .filter(|held| limit.spaces() || held.opens)
             .filter(|held| symbol.is_empty() || held.symbols.iter().any(|own| own == symbol))
             .filter_map(|held| {
                 held.stopped = true;
@@ -335,6 +364,23 @@ mod tests {
         pace.note(4, &limits(2), None, |held| held != 2);
         let noted: Vec<_> = pace.commands.iter().map(|held| held.command).collect();
         assert_eq!(noted, [1, 4]);
+    }
+
+    /// Where orders are not spaced, a cancel of everything still ends a placement that opens, a
+    /// single unsent order included, and leaves one that only closes.
+    #[test]
+    fn an_unspaced_placement_ends_with_a_cancel_of_everything() {
+        let mut pace = paced(OrderLimit::UNSPACED);
+        pace.note(1, &limits(40), None, |_| true);
+        assert!((0..30).all(|_| pace.take_turn(1, 0.) == OrderTurn::Go));
+        let mut closing = limits(2);
+        (closing.iter_mut()).for_each(|order| order.reduce_only = Some(true));
+        pace.note(2, &closing, None, |_| true);
+        pace.note(3, &limits(1), None, |_| true);
+        pace.stop_covered("A", |_| true);
+        assert_eq!(pace.over(1, 0.), Some(CANCELLED));
+        assert_eq!((pace.over(2, 0.), pace.dropped(2)), (None, None));
+        assert_eq!((pace.over(3, 0.), pace.dropped(3)), (None, Some(CANCELLED)));
     }
 
     #[test]

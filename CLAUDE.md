@@ -97,7 +97,7 @@ before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285)
 both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
-The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin, Bitunix) says an
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin, Bitunix, ApeX) says an
 entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
 There a cancel first gives the filled part its own stop (not on Bitunix, which lists one itself once the entry has ended; one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
@@ -119,10 +119,13 @@ The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag 
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
 so; each `true` cites both beside it. Unknown, older or unverified records read `false`
-(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
-only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
-what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
-by proving the capability.
+(`enforcesReduceOnly()` in safe-cex). The narrower `closingOrdersOnlyClose` (TEAL-1409, extension word
+bit 5) says it only of a plain market, limit, stop-loss or take-profit order, in every position mode the
+account can use; trailing stops, `conditional` orders and attached legs still need `enforcesReduceOnly`.
+`closingOrdersOnlyClose()` in safe-cex reads true for either flag. The uncertain-placement fence admits a
+reduce-only order only on `Capabilities::reduce_only_enforced`, these two flags on a known non-spot market,
+so the fence and what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the
+fence only by proving a capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,

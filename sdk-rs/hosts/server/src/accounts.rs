@@ -1616,6 +1616,8 @@ pub struct Registry {
     proof_queues: proof_queue::ProofQueues,
     resident_budget: resident_budget::Budget,
     flowstack_cap: flowstack_cap::FlowstackCap,
+    /// Where Hyperliquid account streams leave from.
+    hyperliquid_streams: Arc<safe_cex_native::stream_addresses::StreamAddresses>,
     /// Told of each account after it is published; the router's heartbeat reads it.
     pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
@@ -2262,6 +2264,11 @@ impl Registry {
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            hyperliquid_streams: safe_cex_native::stream_addresses::StreamAddresses::new(
+                Vec::new(),
+                usize::MAX,
+                usize::MAX,
+            ),
             partner_accounts: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
@@ -2308,6 +2315,19 @@ impl Registry {
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
         self
+    }
+
+    /// See `DESIGN.md` "Hyperliquid stream addresses".
+    pub fn with_hyperliquid_streams(
+        mut self,
+        streams: Arc<safe_cex_native::stream_addresses::StreamAddresses>,
+    ) -> Self {
+        self.hyperliquid_streams = streams;
+        self
+    }
+
+    pub fn hyperliquid_streams(&self) -> safe_cex_native::stream_addresses::StreamAddressesHealth {
+        self.hyperliquid_streams.health()
     }
 
     /// See `DESIGN.md` "Open addresses of partner sessions".
@@ -3514,6 +3534,13 @@ impl Registry {
         let e2e_venue = self.e2e_venue.clone();
         let request_budget =
             (!user.is_empty()).then(|| self.venue_budget.admission(user, &venue, false));
+        let stream_addresses = (!public_only
+            && matches!(venue.as_str(), "hyperliquid" | "hyperliquidspot")
+            && init.testnet != Some(true))
+        .then(|| {
+            let account = identity::hyperliquid_stream_account(init);
+            (self.hyperliquid_streams.clone(), account)
+        });
         let placed = self.threads.place(move |placement| {
             if let Err(error) = authority.check_admission() {
                 let _ = spawned.send(Err(error));
@@ -3522,6 +3549,9 @@ impl Registry {
             let mut transport = NetworkTransport::with_routing(plan, tokens).with_venue(&venue);
             if let Some(budget) = request_budget {
                 transport = transport.with_request_budget(budget);
+            }
+            if let Some((addresses, account)) = stream_addresses {
+                transport = transport.with_stream_addresses(addresses, &account);
             }
             if let Some(user) = &config.report_user {
                 transport = transport.with_report_user(user.clone());

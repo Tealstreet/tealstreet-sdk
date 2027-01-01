@@ -840,6 +840,9 @@ impl Venue for Backpack {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             order_read_covers: true,
+            // Every plain shape carries `reduceOnly`, decreased "to prevent position side reversal" and
+            // expired as `ReduceOnlyNotReduced` or `StopWithoutPosition` (docs.backpack.exchange).
+            closing_orders_only_close: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

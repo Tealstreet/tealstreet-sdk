@@ -5,6 +5,9 @@ use crate::backoff::Backoff;
 use crate::engine::CoreCx;
 use crate::{Cx, TimerId};
 
+/// A host's close code for a socket it did not dial: no address may stream another account now.
+pub const ADDRESSES_FULL: u16 = 4113;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub connect_timeout_ms: f64,

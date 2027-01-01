@@ -1114,6 +1114,9 @@ impl Venue for Kucoin {
             cancel_all: safe_cex_engine::CancelAll::Native,
             account: safe_cex_engine::AccountLookup::Query,
             leverage_query: safe_cex_engine::LeverageQuery::OnReadAndMetadata,
+            // `placement` sends `reduceOnly` on every shape and mode: "If the order would result in an
+            // increased position, it will be rejected" (KuCoin, Add Order). Attached legs carry none.
+            closing_orders_only_close: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

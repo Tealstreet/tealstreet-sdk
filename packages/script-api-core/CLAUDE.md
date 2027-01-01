@@ -63,17 +63,18 @@ fills only the free part. The mode comes from the VENUE_STATE frame section
 A whole-position TP/SL reaches here with amount 0 (the Bitget venue maps it so)
 and holds nothing; keep `unfilled(o) > 0` in the holding filter (AGT-70).
 **A full market close is not cut where the venue was measured to fill it whole**
-(`fullCloseIgnoresResting`, TEAL-1174): a hedged position on a unified Bitget account
-or on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
-venue then cancels those orders itself. One-way mode and Bitget Classic are unmeasured
-and keep the cut. The Rust twin, `full_close_ignores_resting` in
+(`fullCloseIgnoresResting`, TEAL-1174, TEAL-1520): a position on a unified Bitget account, in hedge or
+one-way mode, or a hedged one on Bitunix closes entirely beside a sized stop and a reduce-only limit, and the
+venue then cancels those orders itself. Bitunix one-way keeps the cut: only a plain reduce-only close was measured
+there, not our request, which also names the position and `tradeSide`. Bitget Classic fills only the free part and keeps the cut. Per venue: "A full close beside resting reduce-only
+orders" in `docs/reduce-only-market.md`, pinned by `order/fullCloseBesideResting.test.ts`. The Rust twin, `full_close_ignores_resting` in
 `sdk-rs/algos/exec/src/capabilities.rs`, serves the web terminal's wasm (typed commands, hotkey
 commands, nuke) as well as the hosted server, and reads the mode from `Store::unified_account`,
 which the Bitget venue sets whenever its detected mode changes (unknown reads false).
 **In TypeScript no cut is silent**: `onLocked` fires for held size and for orders ahead
 alike, `cutText` words it, and `placeOrder`/`placeOrders` results carry it as `cut`/`cuts`.
-The Rust `close` shows its cuts in the same words (TEAL-1180); a reduce-only `buy`/`sell`
-there is still cut without saying so (`clamp` in `sdk-rs/algos/exec/src/placement.rs`).
+Rust says it in the same words: `close` with its result (TEAL-1180), every other typed order
+just before the smaller order goes (`log_cuts` in `sdk-rs/algos/exec/src/lib.rs`, TEAL-1520).
 
 **Spike triggers' host side is `src/order/spikeTriggers/`** (TEAL-1316). The rules run only in the Rust engine
 (`SpikeEngineHost`); this folder feeds it one account's prices, orders and settings and carries out its steps.
@@ -1963,6 +1964,12 @@ enforced-risk checks judge it like any amend. It adds no send path. An entry
 with no attached stop is refused: adding one is a different write. The body
 writes directly rather than calling `updateOrder` on the returned adapter, so a
 host wrapping adapter methods by name (web's `countOrderWrites`) must list it.
+
+### An order id a caller kept still finds its order (TEAL-1540)
+
+Bitget lists a stop that shares one order with a take profit as `<order>__stop_loss`, and as `<order>` once
+that take profit is cancelled. `updateOrder`, `cancelOrder` and `cancelOrders({ ids })` match with `namesOrder`
+(`order/attachedLegs.ts`), never by comparing ids. The engine does the same for its own commands (`row_now`).
 
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 

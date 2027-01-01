@@ -85,16 +85,16 @@ const heldSize = (holding: readonly Order[]): number => {
 
 /**
  * Venues measured live to fill a full-size market close whatever is resting, cancelling the resting reduce-only
- * limits themselves (TEAL-1174). Hedge mode only: one-way is unmeasured, and Bitget Classic fills just the free part.
+ * limits themselves: unified Bitget in hedge mode (TEAL-1174) and one-way (TEAL-1520), Bitunix in hedge mode only, as
+ * our own one-way request is unmeasured there. Bitget Classic fills just the free part.
  */
 const fullCloseIgnoresResting = (
   exchangeName: string | undefined,
   positionMode: PositionMode | undefined,
   bitgetAccountMode: 'classic' | 'uta' | undefined,
 ): boolean =>
-  positionMode === PositionMode.Hedged &&
-  (exchangeName === 'bitunix' ||
-    ((exchangeName === 'bitget' || exchangeName === 'bitgetusdc') && bitgetAccountMode === 'uta'));
+  (exchangeName === 'bitunix' && positionMode === PositionMode.Hedged) ||
+  ((exchangeName === 'bitget' || exchangeName === 'bitgetusdc') && bitgetAccountMode === 'uta');
 
 export const downSizeReduceOrder = (
   market: Market,

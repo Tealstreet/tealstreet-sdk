@@ -102,6 +102,12 @@ export interface EngineCapabilities {
    */
   linksRestingExits: boolean;
   /**
+   * A plain market, limit, stop-loss or take-profit order marked reduce-only can only close here, in
+   * every position mode this venue offers (TEAL-1409). Narrower than `enforcesReduceOnly`: a trailing
+   * stop, or a stop attached to an entry, is not covered.
+   */
+  closingOrdersOnlyClose: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */
