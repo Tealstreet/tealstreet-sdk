@@ -1837,7 +1837,8 @@ export class MexcExchange extends BaseExchange {
           params: { symbol: market.id },
         });
         const rows = extractRows<Record<string, any>>(data);
-        const named = (row: Record<string, any>) => [1, 2].includes(toNumber(row.openType)) && toNumber(row.leverage) > 0;
+        const named = (row: Record<string, any>) =>
+          [1, 2].includes(toNumber(row.openType)) && toNumber(row.leverage) > 0;
         if (!rows.length || !rows.every(named)) throw new Error('MEXC returned no setting');
         const oneWay = config.positionMode === PositionMode.OneWay;
         const rowOf = (positionType: 1 | 2) =>
@@ -1851,9 +1852,7 @@ export class MexcExchange extends BaseExchange {
           .map((row) => toNumber(row.maxLeverageView ?? row.maxLeverage, Number.NaN))
           .filter(Number.isFinite);
         const maxLeverage = maxLeverageCandidates.length ? Math.min(...maxLeverageCandidates) : undefined;
-        const marginType = normalizeMarginType(
-          longRow?.openType ?? shortRow?.openType ?? config.marginType,
-        );
+        const marginType = normalizeMarginType(longRow?.openType ?? shortRow?.openType ?? config.marginType);
         const nextConfig = {
           ...config,
           buyLeverage,
