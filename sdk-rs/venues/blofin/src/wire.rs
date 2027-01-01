@@ -149,6 +149,20 @@ pub fn stale_timestamp(body: &str) -> Option<safe_cex_engine::VenueError> {
     })
 }
 
+/// A failed read's error. A 5xx without BloFin's envelope is its gateway, not BloFin's answer (FRH).
+pub fn read_error(
+    response: &safe_cex_engine::Response<'_>,
+    message: String,
+) -> safe_cex_engine::VenueError {
+    let error = safe_cex_engine::VenueError::new(message);
+    if (500..600).contains(&response.status)
+        && serde_json::from_str::<Envelope<'_>>(response.body).is_err()
+    {
+        return error.kind(safe_cex_engine::ErrorKind::VenueUnavailable);
+    }
+    error
+}
+
 pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
     if !(200..300).contains(&response.status) {
         let envelope = serde_json::from_str::<Envelope<'_>>(response.body).ok();

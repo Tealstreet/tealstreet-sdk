@@ -4011,7 +4011,11 @@ impl Okx {
             || (500..600).contains(&response.status)
             || parsed.as_ref().is_ok_and(|reply| reply.code == "50004")
         {
-            let message = format!("OKX HTTP {}: {}", response.status, response.body);
+            let message = format!(
+                "OKX HTTP {}: {}",
+                response.status,
+                safe_cex_engine::diagnostic::reply_text(response.body)
+            );
             return self.unproven(cx, request, &message);
         }
         // A placement row naming an order contradicts any failure around it.
@@ -4031,7 +4035,11 @@ impl Okx {
         if !(200..300).contains(&response.status) {
             let code = parsed.as_ref().ok().map(|reply| reply.code);
             let named = placing && parsed.as_ref().is_ok_and(|reply| names_order(reply.data));
-            let message = format!("OKX HTTP {}: {}", response.status, response.body);
+            let message = format!(
+                "OKX HTTP {}: {}",
+                response.status,
+                safe_cex_engine::diagnostic::reply_text(response.body)
+            );
             return self.failure_with(cx, request, code, message, response.status, !named);
         }
         let envelope = match parsed {

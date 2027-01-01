@@ -1722,6 +1722,7 @@ fn ambiguous_http_and_native_timeouts_preserve_writes_and_force_fresh_reconcilia
         (500, "internal error"),
         (503, "unavailable"),
         (504, "gateway timeout"),
+        (520, "<!DOCTYPE html>\n<html><title>520</title></html>"),
         (
             200,
             r#"{"code":"50004","msg":"Endpoint request timeout","data":[]}"#,
@@ -1791,6 +1792,7 @@ fn ambiguous_http_and_native_timeouts_preserve_writes_and_force_fresh_reconcilia
                     Action::Notice(Notice::CommandFailed { command: 81, .. })
                 ))
             );
+            assert!(!format!("{out:?}").contains("<html"), "a page was quoted");
             assert!(
                 !out.iter()
                     .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),

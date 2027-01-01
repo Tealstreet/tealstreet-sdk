@@ -533,6 +533,10 @@ account and order lifecycle against demo trading.
 
 ## Error Handling
 
+**A gateway's HTML page is never quoted (FRH):** a failed reply that is a page reads
+"BloFin HTTP 520: an HTML page" (`diagnostic::reply_text`). On chart and leverage reads, a
+5xx without BloFin's envelope is `venueUnavailable`, an outage.
+
 ### API Response Format
 
 BloFin API success payloads are not perfectly uniform, but generally follow:

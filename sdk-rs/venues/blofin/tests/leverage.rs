@@ -245,6 +245,26 @@ fn released_network_failure_keeps_its_typed_kind_and_native_text() {
 }
 
 #[test]
+fn a_gateway_page_is_an_outage_and_is_never_quoted() {
+    use safe_cex_engine::ErrorKind::VenueUnavailable;
+    for (body, kind) in [
+        (
+            "<!DOCTYPE html>\n<html><title>520</title></html>",
+            Some(VenueUnavailable),
+        ),
+        (r#"{"code":"152002","msg":"Parameter error"}"#, None),
+    ] {
+        let mut h = flat();
+        lookup(&mut h);
+        let request = h.take("batch-leverage-info");
+        h.respond_status(request, 520, body);
+        let error = typed_failure(&h);
+        assert_eq!((error.kind, error.outcome), (kind, None), "{body}");
+        assert!(!error.message.contains('<'), "{}", error.message);
+    }
+}
+
+#[test]
 fn exact_read_deadline_is_a_typed_timeout() {
     let mut h = flat();
     lookup(&mut h);

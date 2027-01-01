@@ -127,6 +127,40 @@ fn unclaimed_catalogue_response_cannot_change_the_store() {
 }
 
 #[test]
+fn a_gateway_page_on_a_chart_read_is_an_outage_and_is_never_quoted() {
+    let mut e = ready();
+    candles(&mut e, 100., 71, "BTCUSDT", Interval::M1);
+    let request = safe_cex_engine::test_support::prepared_actions(&mut e, 100.)
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Http(request) => Some(request.id),
+            _ => None,
+        })
+        .expect("candle read");
+    e.handle(
+        101.,
+        Event::HttpResponse {
+            request,
+            response: Response {
+                status: 520,
+                headers: "",
+                body: "<!DOCTYPE html>\n<html><title>520</title></html>",
+            },
+        },
+    );
+    let failures = e
+        .drain_actions()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 71, error }) => Some(error),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].kind, Some(ErrorKind::VenueUnavailable));
+    assert_eq!(failures[0].message, "BloFin HTTP 520: an HTML page");
+}
+
+#[test]
 fn parked_candle_preparation_expires_and_late_success_cannot_publish() {
     let mut e = ready();
     candles(&mut e, 100., 71, "BTCUSDT", Interval::M1);

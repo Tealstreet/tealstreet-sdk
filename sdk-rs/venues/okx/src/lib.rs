@@ -1828,7 +1828,11 @@ impl Venue for Okx {
         let result = if (200..300).contains(&response.status) {
             wire::envelope(response.body).map(|_| ())
         } else {
-            Err(format!("OKX HTTP {}: {}", response.status, response.body))
+            Err(format!(
+                "OKX HTTP {}: {}",
+                response.status,
+                safe_cex_engine::diagnostic::reply_text(response.body)
+            ))
         };
         if let Err(error) = result {
             if let Some(context) = &discovery {

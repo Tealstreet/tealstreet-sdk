@@ -591,7 +591,7 @@ impl Blofin {
             if response.body.contains("152401") || response.body.contains("152406") {
                 self.account.auth_failures += 1;
             }
-            self.leverage_failed(cx, leverage, VenueError::new(e));
+            self.leverage_failed(cx, leverage, read_error(&response, e));
             return;
         }
         self.account.auth_failures = 0;
