@@ -7712,6 +7712,12 @@ impl<V: Venue> Engine<V> {
         self.venue.ticker_stale(&self.store, symbol, now)
     }
 
+    /// A connection that brought prices ended at `at` on the host's clock (`PriceState`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hear_quotes_again(&mut self, at: f64) {
+        self.store.hear_quotes_again(at);
+    }
+
     /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
         let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);

@@ -191,10 +191,18 @@ impl SocketTracker {
         self.with(&record, |stats| stats.open += 1);
     }
 
-    /// One write per frame; the first frame after open marks the socket initialized.
-    pub(crate) fn received(&mut self, socket: SocketId) {
+    /// When the last gap in the prices ended or began, if there was one.
+    pub(crate) fn price_gap(&self) -> Option<f64> {
+        (self.prices.lock())
+            .unwrap_or_else(|error| error.into_inner())
+            .gap()
+    }
+
+    /// One write per frame; the first frame after open marks the socket initialized, and is
+    /// answered true.
+    pub(crate) fn received(&mut self, socket: SocketId) -> bool {
         let Some(record) = self.records.get_mut(&socket) else {
-            return;
+            return false;
         };
         let first = record.open && !record.initialized;
         record.initialized |= first;
@@ -208,6 +216,7 @@ impl SocketTracker {
                 stats.close_streak = 0;
             }
         });
+        first
     }
 
     /// `code` is `None` for a socket the host closed without a venue close code.

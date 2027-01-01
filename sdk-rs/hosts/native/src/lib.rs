@@ -12,10 +12,10 @@ mod how_pool;
 mod how_sign_in;
 mod managed_http;
 pub mod own_placements;
+mod price_sockets;
 pub mod report;
 mod routing;
 mod server;
-mod price_sockets;
 mod socket_health;
 pub mod stream_addresses;
 mod transport;
@@ -497,7 +497,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 engine.handle(now, Event::WsOpened { socket })
             }
             HostEvent::WsBinary(socket, data) => {
-                self.socket_health.received(socket);
+                if self.socket_health.received(socket)
+                    && let Some(at) = self.socket_health.price_gap()
+                {
+                    engine.hear_quotes_again(at);
+                }
                 engine.handle(
                     now,
                     Event::WsBinary {
@@ -507,7 +511,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 )
             }
             HostEvent::WsMessage(socket, text) => {
-                self.socket_health.received(socket);
+                if self.socket_health.received(socket)
+                    && let Some(at) = self.socket_health.price_gap()
+                {
+                    engine.hear_quotes_again(at);
+                }
                 engine.handle(
                     now,
                     Event::WsMessage {
@@ -525,6 +533,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     observer.observe(InterestObservation::TransportClosed { socket });
                 }
                 self.socket_health.closed(socket, Some(code));
+                if let Some(at) = self.socket_health.price_gap() {
+                    engine.hear_quotes_again(at);
+                }
                 engine.handle(now, Event::WsClosed { socket, code })
             }
             HostEvent::WsRouteExhausted(socket) => {
@@ -536,6 +547,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     observer.observe(InterestObservation::TransportClosed { socket });
                 }
                 self.socket_health.closed(socket, None);
+                if let Some(at) = self.socket_health.price_gap() {
+                    engine.hear_quotes_again(at);
+                }
                 engine.handle(now, Event::WsRouteExhausted { socket })
             }
             HostEvent::HttpStart {
@@ -649,6 +663,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                         observer.observe(InterestObservation::TransportClosed { socket });
                     }
                     self.socket_health.closed(socket, None);
+                    if let Some(at) = self.socket_health.price_gap() {
+                        self.engine.hear_quotes_again(at);
+                    }
                 }
                 Action::Http(request) => self.execute_legacy_http(request, None),
                 Action::BoundedHttp {

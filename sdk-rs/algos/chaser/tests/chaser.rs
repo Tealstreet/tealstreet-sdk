@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use safe_cex_algos::{
-    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, PriceLink, PriceState, Scope,
+    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, PriceLink, PriceState,
+    Scope,
 };
 use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
@@ -822,7 +823,11 @@ async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_o
             let link = price_link(&port, NEVER_DROPPED);
             let (_factory, _cx) = start(&port, payload);
             settle(1_100).await;
-            assert_eq!(port.placements().len(), 1, "a quiet price is not an old one");
+            assert_eq!(
+                port.placements().len(),
+                1,
+                "a quiet price is not an old one"
+            );
             *link.lock().unwrap() = PriceState::Down;
             port.set_ticker(101.0, 101.5);
             settle(5_000).await;
@@ -851,7 +856,11 @@ async fn a_chase_that_waited_out_a_drop_goes_on_exactly_once() {
         assert_eq!(port.placements().len(), 0);
         *link.lock().unwrap() = PriceState::Up { since: 50.0 };
         settle(10_000).await;
-        assert_eq!(port.placements().len(), 0, "connected, but no price for it yet");
+        assert_eq!(
+            port.placements().len(),
+            0,
+            "connected, but no price for it yet"
+        );
         let quoted = ("BTCUSDT".to_owned(), 60.0);
         port.store.borrow_mut().quoted_at.extend([quoted]);
         settle(60_000).await;

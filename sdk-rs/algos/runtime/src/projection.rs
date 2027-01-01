@@ -656,7 +656,11 @@ mod tests {
         ] {
             *state.lock().unwrap() = link;
             for symbol in ["MOVES", "QUIET", "EMPTY", "UNKNOWN"] {
-                assert_eq!(store.price_is_old(symbol), old.contains(&symbol), "{symbol} {link:?}");
+                assert_eq!(
+                    store.price_is_old(symbol),
+                    old.contains(&symbol),
+                    "{symbol} {link:?}"
+                );
             }
         }
     }

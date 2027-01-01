@@ -2657,6 +2657,34 @@ fn a_twap_waits_for_a_current_price_where_its_parts_are_priced_from_one() {
     }
 }
 
+/// The first part goes out as the TWAP starts, with no timer before it.
+#[test]
+fn a_twap_that_starts_on_an_old_price_or_without_updates_waits_with_its_first_part() {
+    for (payload, waits) in [
+        (json!({"useLimitOrders": true}), true),
+        (json!({"useLimitOrders": true, "reduceOnly": true}), false),
+    ] {
+        for old_price in [true, false] {
+            let (mut book, mut env, view) =
+                (TwapBook::new("test-account"), Env::new(), View::default());
+            let missing = if old_price {
+                &view.price_old
+            } else {
+                &view.updates_missing
+            };
+            missing.set(true);
+            let (id, effects) = start(&mut book, &mut env, &view, payload.clone());
+            assert_eq!(placements(&effects).is_empty(), waits, "{payload}");
+            if waits {
+                assert_eq!(run_seconds(&mut book, &id, &mut env, &view, 10).0, 0);
+                missing.set(false);
+                let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 5);
+                assert_eq!((sent, told.len()), (1, 0), "once, and too soon to tell");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_twap_that_opens_waits_for_live_updates_and_one_that_closes_goes_on() {
     for reduce_only in [false, true] {
