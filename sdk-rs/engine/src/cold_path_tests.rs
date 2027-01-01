@@ -67,7 +67,8 @@ fn observed_reference(
 }
 
 fn quote(json: &str) -> PublicTicker {
-    serde_json::from_str(json).unwrap()
+    let quote: PublicTicker = serde_json::from_str(json).unwrap();
+    quote.received(20_000.)
 }
 
 #[test]
@@ -377,17 +378,20 @@ fn source_observations_survive_frame_fed_snapshots_and_time_only_deltas() {
 #[test]
 fn partial_shared_updates_cannot_freshen_cached_omitted_references() {
     let mut cached = quote(r#"{"symbol":"BTC","last":99,"mark":100,"index":98}"#);
-    cached.merge(quote(
-        r#"{"symbol":"BTC","bid":97,"observedAt":[9000,9000,9000]}"#,
-    ));
+    cached.merge(
+        quote(r#"{"symbol":"BTC","bid":97,"observedAt":[9000,9000,9000]}"#),
+        20_000.,
+    );
     assert_eq!(cached.observed_at, Some([None; 3]));
-    cached.merge(quote(
-        r#"{"symbol":"BTC","mark":100,"observedAt":[null,8500,null]}"#,
-    ));
+    cached.merge(
+        quote(r#"{"symbol":"BTC","mark":100,"observedAt":[null,8500,null]}"#),
+        20_000.,
+    );
     assert_eq!(cached.observed_at, Some([None, Some(8500.), None]));
-    cached.merge(quote(
-        r#"{"symbol":"BTC","last":99,"observedAt":[9000,null,null]}"#,
-    ));
+    cached.merge(
+        quote(r#"{"symbol":"BTC","last":99,"observedAt":[9000,null,null]}"#),
+        20_000.,
+    );
     assert_eq!(cached.observed_at, Some([Some(9000.), Some(8500.), None]));
     let mut store = Store::default();
     store.set_clock(20_000.);

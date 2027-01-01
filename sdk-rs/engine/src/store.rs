@@ -861,25 +861,52 @@ impl Store {
         }
     }
 
+    /// The feed's cached quote over the row. A price it changes back is as old as the feed's last
+    /// change of it, never new (TEAL-1339), and one the venue answered since stays once the
+    /// feed's is too old to trade on.
     pub(crate) fn apply_shared_ticker(&mut self, ticker: &crate::public_feed::PublicTicker) {
-        let before = self
+        let index = self
             .ticker_index(&ticker.symbol)
-            .and_then(|index| self.ticker_observed_at.get(index as usize))
-            .copied();
-        self.update_ticker(&ticker.symbol, |target| ticker.apply(target));
-        if let (Some(source), Some(index)) = (ticker.observed_at, self.ticker_index(&ticker.symbol))
-        {
-            let mut times = before.unwrap_or([f64::NEG_INFINITY; 3]);
+            .map(|index| index as usize);
+        let seen = index.and_then(|index| self.ticker_seen_at.get(index).copied());
+        let observed = index.and_then(|index| self.ticker_observed_at.get(index).copied());
+        let seen = seen.unwrap_or([f64::NEG_INFINITY; 3]);
+        let mut times = observed.unwrap_or([f64::NEG_INFINITY; 3]);
+        let received = ticker.received_at;
+        let kept: [bool; 3] = std::array::from_fn(|slot| {
+            seen[slot] > received[slot]
+                && self.clock - received[slot] > crate::protective_amend::FRESH_TICKER_MS
+        });
+        let mut changed = [false; 3];
+        self.update_ticker(&ticker.symbol, |target| {
+            let before = [target.last, target.mark, target.index];
+            ticker.apply(target);
+            let after = [&mut target.last, &mut target.mark, &mut target.index];
+            for (slot, value) in after.into_iter().enumerate() {
+                if kept[slot] {
+                    *value = before[slot];
+                }
+                changed[slot] = value.to_bits() != before[slot].to_bits();
+            }
+        });
+        let Some(index) = self.ticker_index(&ticker.symbol) else {
+            return;
+        };
+        for slot in (0..3).filter(|slot| changed[*slot]) {
+            self.ticker_seen_at[index as usize][slot] = received[slot];
+            times[slot] = received[slot];
+        }
+        if let Some(source) = ticker.observed_at {
             for (slot, value) in [ticker.last, ticker.mark, ticker.index]
                 .into_iter()
                 .enumerate()
             {
-                if value.is_some() {
+                if value.is_some() && !kept[slot] {
                     times[slot] = source[slot].unwrap_or(f64::NEG_INFINITY);
                 }
             }
-            self.set_observation_times(index, times);
         }
+        self.set_observation_times(index, times);
     }
 
     pub(crate) fn import_observation_times(&mut self, index: u32, times: [f64; 3]) {

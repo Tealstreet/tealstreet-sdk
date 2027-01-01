@@ -46,6 +46,10 @@ pub struct PublicTicker {
     pub symbol: String,
     /// Negotiated source receipt times for last/mark/index; null means unobserved.
     pub observed_at: Option<[Option<f64>; 3]>,
+    /// When a delivery here last changed the cached last/mark/index, on this engine's clock. Its
+    /// age when it is put back after a venue read; the source's own clock may not match ours.
+    #[serde(skip)]
+    pub(crate) received_at: [f64; 3],
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     pub last: Option<f64>,
@@ -155,7 +159,26 @@ impl PublicTicker {
                 .flatten()
                 .all(|time| time.is_finite() && *time >= 0.)
     }
-    pub(crate) fn merge(&mut self, update: Self) {
+    /// The first delivery for its symbol.
+    pub(crate) fn received(mut self, now: f64) -> Self {
+        self.received_at = [now; 3];
+        self
+    }
+    fn references(&self) -> [Option<f64>; 3] {
+        [self.last, self.mark, self.index]
+    }
+    pub(crate) fn merge(&mut self, update: Self, now: f64) {
+        for (slot, (old, new)) in self
+            .references()
+            .into_iter()
+            .zip(update.references())
+            .enumerate()
+        {
+            // A provider repeats its whole list on a reconnect, so a repeated price proves no age.
+            if new.is_some_and(|new| old.is_none_or(|old| old.to_bits() != new.to_bits())) {
+                self.received_at[slot] = now;
+            }
+        }
         macro_rules! fields {
             ($($field:ident),*) => { $(if update.$field.is_some() { self.$field = update.$field; })* };
         }
