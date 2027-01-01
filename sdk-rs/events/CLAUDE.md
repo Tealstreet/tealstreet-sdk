@@ -49,6 +49,10 @@ implementations, so nothing restates these types by hand.
   `risk.` namespace of the catalog spelling, so a new `risk.*` kind is covered
   by every rule that reads it (`clientPresent`) without a second list. The shared fields are `EventMeta`,
   declared once.
+- **`stop.refused` (TEAL-1318) is a resting stop or take profit the venue refused as it
+  triggered**, never one it refused when placed and never one that opens a position. Its reason is
+  ours (`STOP_REFUSED_REASONS`), never the venue's text, which reaches phones. A kind or reason a
+  hub does not know is refused there and nobody is told: **the gateway ships first**, always.
 - **`event_id` is the one id construction** (§6.4): the box's
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
