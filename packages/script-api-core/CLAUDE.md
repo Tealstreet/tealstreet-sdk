@@ -178,7 +178,9 @@ before editing:
   (TEAL-1497).** As one file it took 385 s on a fast Mac and 20 minutes on a slow
   CI machine, and held up every release. Put a new slow test in the part with
   the shortest time, and a helper two parts need in
-  `enforcedRisk.testHelpers.ts`.
+  `enforcedRisk.testHelpers.ts`. The parts share the runner's cores, so one test
+  can take twice as long from one run to the next: give a heavy property test a
+  limit of 300 s. CI's 120 s budget still fails a test that is really too slow.
 - **A sized trailing stop protects only its native size.** Only `close: true`
   or amount 0 makes any stop, trailing or not, a whole-position stop. The gate
   hands every stop to the walk as `StopLoss`, because the walk (and the chart,

@@ -547,6 +547,7 @@ account_catalog! {
     TriggerExecuted = "trigger.executed" { t0: TriggerT0 },
     TriggerRefused = "trigger.refused" { t0: TriggerRefusedT0 },
     AlertFired = "alert.fired" { t0: AlertFiredT0 },
+    StopRefused = "stop.refused" { t0: StopRefusedT0 },
 }
 
 impl AccountKind {
@@ -590,7 +591,8 @@ impl AccountBody {
             | Self::RiskAutoStopResumed { .. }
             | Self::AccountKeyRefused { .. }
             | Self::TriggerExecuted { .. }
-            | Self::TriggerRefused { .. } => true,
+            | Self::TriggerRefused { .. }
+            | Self::StopRefused { .. } => true,
             Self::PositionChanged { t0, .. } => t0.verb == PositionVerb::Liquidated,
             Self::AlgoStopped { t0, .. } => {
                 !matches!(t0.cause, AlgoStopCause::User | AlgoStopCause::ModeReleased)
@@ -643,6 +645,7 @@ impl AccountBody {
             | Self::TriggerExecuted { .. }
             | Self::TriggerRefused { .. }
             | Self::AlertFired { .. }
+            | Self::StopRefused { .. }
             | Self::Unknown => {}
         }
         body
@@ -1051,6 +1054,50 @@ pub struct RiskAutoStopResumedT0 {
     pub symbol: String,
     pub side: PositionSide,
 }
+
+/// What a refused trigger order was there to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub enum StopKind {
+    StopLoss,
+    TakeProfit,
+}
+
+/// `stop.refused`: the venue accepted a stop or take profit, then refused it as it triggered
+/// (TEAL-1318). Once per order, and never for a stop that opens a position. The position may still
+/// be open: a box that cannot tell sends it all the same.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct StopRefusedT0 {
+    pub symbol: String,
+    /// The position it was to close.
+    pub side: PositionSide,
+    pub stop: StopKind,
+    /// Closed (`STOP_REFUSED_REASONS`, `validate` refuses any other); never the venue's own words.
+    pub reason: ReasonCode,
+    /// `belowMinimum` only: the venue's published minimum order value in USD, the same for everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub minimum_value: Option<f64>,
+    /// It was Auto SL's own stop, and Auto SL has not put another in its place.
+    pub auto_stop: bool,
+}
+
+/// `stop.refused`: worth less than the venue's minimum when it triggered.
+pub const STOP_BELOW_MINIMUM: &str = "belowMinimum";
+/// `stop.refused`: the account had too little free margin.
+pub const STOP_INSUFFICIENT_MARGIN: &str = "insufficientMargin";
+/// `stop.refused`: any other reason, or none given.
+pub const STOP_REFUSED_OTHER: &str = "other";
+/// The closed set of `stop.refused` reasons; consumers' copy keys on these. A new one must reach the
+/// gateway before any box sends it, or the alert is refused there and nobody is told.
+pub const STOP_REFUSED_REASONS: [&str; 3] = [
+    STOP_BELOW_MINIMUM,
+    STOP_INSUFFICIENT_MARGIN,
+    STOP_REFUSED_OTHER,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1757,6 +1804,19 @@ impl AccountBody {
                 check(valid_venue(&t0.venue), Invalid::Venue)?;
                 symbol(&t0.symbol)?;
                 reason(&t0.condition)
+            }
+            Self::StopRefused { t0 } => {
+                symbol(&t0.symbol)?;
+                check(
+                    STOP_REFUSED_REASONS.contains(&t0.reason.as_str()),
+                    Invalid::Reason,
+                )?;
+                check(
+                    t0.minimum_value.is_none_or(|value| {
+                        t0.reason == STOP_BELOW_MINIMUM && value.is_finite() && value > 0.0
+                    }),
+                    Invalid::Bounds,
+                )
             }
             Self::Unknown => Err(Invalid::UnknownKind),
         }
@@ -2693,7 +2753,7 @@ mod tests {
         for kind in AccountKind::ALL {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.wire());
         }
-        assert_eq!(AccountKind::ALL.len(), 20);
+        assert_eq!(AccountKind::ALL.len(), 21);
         let body = serde_json::to_value(&fill().body).unwrap();
         assert_eq!(body["kind"], AccountKind::Fill.wire());
         assert_eq!(AccountKind::OrderRejected.id_spelling(), "orderRejected");
@@ -3084,6 +3144,52 @@ mod tests {
         };
         assert!(resumed.is_stored());
         assert_eq!(with(resumed), Ok(()));
+    }
+
+    // TEAL-1318: a refused stop names a closed reason, and the venue's minimum only beside its own.
+    #[test]
+    fn a_refused_stop_carries_a_closed_reason_and_is_stored_whole() {
+        let refused = |reason: &str, minimum_value| AccountBody::StopRefused {
+            t0: StopRefusedT0 {
+                symbol: "BTC".into(),
+                side: PositionSide::Long,
+                stop: StopKind::StopLoss,
+                reason: reason.into(),
+                minimum_value,
+                auto_stop: false,
+            },
+        };
+        let with = |body: AccountBody| {
+            let mut event = fill();
+            event.body = body;
+            event
+        };
+        for reason in STOP_REFUSED_REASONS {
+            assert_eq!(with(refused(reason, None)).validate(), Ok(()), "{reason}");
+        }
+        // The venue's own word is not one of ours.
+        for reason in ["minTradeNtlRejected", "venueRejected"] {
+            assert!(valid_reason(reason));
+            let event = with(refused(reason, None));
+            assert_eq!(event.validate(), Err(Invalid::Reason), "{reason}");
+        }
+        let small = with(refused(STOP_BELOW_MINIMUM, Some(10.0)));
+        assert_eq!(small.validate(), Ok(()));
+        for (reason, minimum) in [
+            (STOP_REFUSED_OTHER, 10.0),
+            (STOP_BELOW_MINIMUM, 0.0),
+            (STOP_BELOW_MINIMUM, f64::NAN),
+        ] {
+            let event = with(refused(reason, Some(minimum)));
+            assert_eq!(event.validate(), Err(Invalid::Bounds), "{reason} {minimum}");
+        }
+        let stored = serde_json::to_value(small.stored().expect("stored")).unwrap();
+        assert_eq!(stored["kind"], "stop.refused");
+        assert_eq!(
+            stored["t0"],
+            serde_json::json!({"symbol": "BTC", "side": "long", "stop": "stopLoss",
+                "reason": "belowMinimum", "minimumValue": 10.0, "autoStop": false})
+        );
     }
 
     #[test]

@@ -32,6 +32,7 @@ fn rank(body: &AccountBody) -> u8 {
         | AccountBody::ShutdownWarning { .. }
         | AccountBody::AlgoStopped { .. }
         | AccountBody::AccountKeyRefused { .. }
+        | AccountBody::StopRefused { .. }
         | AccountBody::RiskAutoStopFailed { .. }
         // a dropped all-clear would leave the trader believing Auto SL is still paused
         | AccountBody::RiskAutoStopPaused { .. }
@@ -79,6 +80,7 @@ fn tier(body: &mut AccountBody, wanted: bool) {
         | AccountBody::TriggerExecuted { .. }
         | AccountBody::TriggerRefused { .. }
         | AccountBody::AlertFired { .. }
+        | AccountBody::StopRefused { .. }
         | AccountBody::Unknown => {}
     }
 }

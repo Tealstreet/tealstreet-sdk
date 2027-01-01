@@ -32,6 +32,10 @@ export const ENFORCED_RISK_MAX_AGE_MS = 30_000;
 export const ENFORCED_RISK_CURRENT_MS = 60_000;
 /** While no settings push can arrive (the gateway's link is down), a read is current this long, as on web. */
 export const ENFORCED_RISK_LINK_DOWN_CURRENT_MS = 15_000;
+/** Auto SL places or moves a stop on a read that landed this recently without asking again (TEAL-1054), as on web. */
+export const ENFORCED_RISK_CONFIRMED_MS = 2_000;
+/** The longest a stop waits for that read. */
+export const ENFORCED_RISK_CONFIRM_TIMEOUT_MS = 1_000;
 const REFRESH_MS = 20_000;
 const LINK_DOWN_REFRESH_MS = 10_000;
 const TIMEOUT_MS = 3_000;
@@ -95,6 +99,13 @@ let required: { revision: number; afterSeq: number } | null = null;
 /** A `settings.resync` (a revision may have been missed): the last request sent before it, which cannot answer it.
  * Independent of `required`: a push arriving while a resync's read is out must still be caught up with. */
 let resyncAfterSeq: number | null = null;
+/** When the server last answered, or a live link last stood in for its answer (`confirmEnforcedRiskSettings`). */
+let confirmedAt = -Infinity;
+/** The installed read when the server did not answer a stop's last check: Auto SL's own stops wait for a newer one.
+ * Nothing else does, or a failed check would refuse the trader's openings. */
+let unansweredAfterSeq: number | null = null;
+/** The check now waiting for its answer. */
+let confirming: Promise<void> | null = null;
 /** Why the last read failed; null once one lands. */
 let lastFailure: string | null = null;
 const changeListeners = new Set<() => void>();
@@ -106,6 +117,8 @@ onStorageOwnerChange(() => {
   installedSeq = 0;
   required = null;
   resyncAfterSeq = null;
+  confirmedAt = -Infinity;
+  unansweredAfterSeq = null;
   lastFailure = null;
   // the previous user's read is discarded when it lands; the next command must start its own
   inFlight = null;
@@ -317,6 +330,45 @@ export const enforcedRiskSettingsCurrent = (now = Date.now()): boolean => {
   return required === null && resyncAfterSeq === null;
 };
 
+/** The last check before a stop is placed or moved (TEAL-1054): a push can be lost, and a stop then follows the off. */
+export const enforcedRiskSettingsConfirmed = (now = Date.now()): boolean =>
+  enforcedRiskSettingsCurrent(now) &&
+  unansweredAfterSeq === null &&
+  now >= confirmedAt &&
+  now - confirmedAt <= ENFORCED_RISK_CONFIRMED_MS;
+
+/**
+ * Asks the server, `ENFORCED_RISK_CONFIRM_TIMEOUT_MS` at most. With no answer, a live link vouches for a read still
+ * current, so an outage never leaves a position without its stop at once; otherwise no stop is placed or moved until a
+ * read lands, and asking again meanwhile waits for nothing.
+ */
+export const confirmEnforcedRiskSettings = (): Promise<void> => {
+  if (enforcedRiskSettingsConfirmed()) return Promise.resolve();
+  if (unansweredAfterSeq !== null) {
+    void refreshEnforcedRiskSettings();
+    return Promise.resolve();
+  }
+  // one wait for everyone who asks meanwhile: an opening starts it, and the stop it needs moved joins it
+  confirming ??= askOnce().finally(() => (confirming = null));
+  return confirming;
+};
+
+const askOnce = async (): Promise<void> => {
+  const epoch = getStorageEpoch();
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    refreshEnforcedRiskSettings(),
+    new Promise<void>((resolve) => {
+      deadline = setTimeout(resolve, ENFORCED_RISK_CONFIRM_TIMEOUT_MS);
+      deadline.unref?.();
+    }),
+  ]);
+  clearTimeout(deadline);
+  if (!isStorageSessionCurrent(epoch) || enforcedRiskSettingsConfirmed() || !enforcedRiskSettingsCurrent()) return;
+  if (linkUp) confirmedAt = Date.now();
+  else unansweredAfterSeq = installedSeq;
+};
+
 /** A pushed revision (or a resync) no landed read has caught up with yet. */
 export const enforcedRiskSettingsBehindPush = (): boolean => required !== null || resyncAfterSeq !== null;
 
@@ -331,6 +383,9 @@ export const __resetEnforcedRiskSettingsForTest = (): void => {
   warnedEpoch = null;
   required = null;
   resyncAfterSeq = null;
+  confirmedAt = -Infinity;
+  unansweredAfterSeq = null;
+  linkUp = false;
   lastFailure = null;
 };
 
@@ -365,6 +420,9 @@ const landed = (payload: EnforcedRiskPayload, seq: number): void => {
   if (required && (payload.revision !== undefined ? payload.revision >= required.revision : seq > required.afterSeq))
     required = null;
   if (resyncAfterSeq !== null && seq > resyncAfterSeq) resyncAfterSeq = null;
+  if (unansweredAfterSeq !== null && seq > unansweredAfterSeq) unansweredAfterSeq = null;
+  // from its landing, or a server slower than the check's wait would hold every stop back for good
+  confirmedAt = Date.now();
   // the installed answer's own number, so a takeover's freshness check reads the record actually in use
   installedSeq = seq;
   const kept = load()?.spikeTriggers;
