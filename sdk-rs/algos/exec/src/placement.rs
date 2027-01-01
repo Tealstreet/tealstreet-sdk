@@ -233,7 +233,8 @@ impl Placement {
     pub(crate) fn for_exit(self) -> Self {
         Self { exit: true, ..self }
     }
-    pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
+    /// The order, and the cut `prepare_order_and_cut` names.
+    pub(crate) fn prepare(&self, store: &Value) -> Result<(Value, Option<String>), String> {
         let symbol = &self.symbol;
         let market = rows(store, "markets")
             .iter()
@@ -287,7 +288,7 @@ impl Placement {
         if let Some(stop) = stop {
             order["stopLoss"] = json!(stop);
         }
-        prepare_order(order, store)
+        prepare_order_and_cut(order, store)
     }
 
     pub(crate) fn size(
@@ -402,13 +403,13 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
     let lot = positive(n(&market["precision"], "amount"), 1e-8);
     let mut reduced = requested.min(total);
     // Half a step absorbs float noise between the position and its rounded native size.
-    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174, TEAL-1520).
     let ignores_resting = order["type"] == "market"
         && requested > total - lot / 2.
-        && position["positionMode"] == "hedged"
         && crate::capabilities::full_close_ignores_resting(
             store["venue"].as_str().unwrap_or(""),
             store["unifiedAccount"] == true,
+            position["positionMode"] == "hedged",
         );
     let (mut reserved, mut ahead) = (0., 0);
     for o in rows(store, "orders").iter().filter(|o| {
@@ -437,10 +438,10 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) -> Op
         return None;
     }
     order["amount"] = json!(rounded / conversion);
-    (ahead > 0 && total - reserved < requested && rounded < requested).then(|| {
+    let wanted = nearest(requested.min(total), lot);
+    (ahead > 0 && rounded < wanted).then(|| {
         format!(
-            "Reduced from {} to {rounded}: {} of your {} position is reserved by {ahead} open close order{}",
-            nearest(requested.min(total), lot),
+            "Reduced from {wanted} to {rounded}: {} of your {} position is reserved by {ahead} open close order{}",
             nearest(reserved.min(total), lot),
             order["symbol"].as_str().unwrap_or_default(),
             if ahead == 1 { "" } else { "s" }
