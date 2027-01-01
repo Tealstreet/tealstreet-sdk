@@ -1,12 +1,15 @@
-//! VENUE_STATE v3: the write-path facts a frame-fed Bitget engine needs and the
-//! store does not hold. `[3, flags]`, then plan types, trailing and execution
+//! VENUE_STATE v4: the write-path facts a frame-fed Bitget engine needs and the
+//! store does not hold. `[version, flags]`, then plan types, trailing and execution
 //! states by order id, and the ids of UTA stops that only close, sorted so equal
 //! state always encodes to equal bytes.
+//! The ids of entries whose attached stop loss and take profit are not known
+//! follow in version 4, sent only while there is one: an older page reads the rest.
 //! Once a host narrowed the tickers, the streamed symbols follow.
 //! Flags: bit 0 the account type is detected, bit 1 it is UTA.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
+const WITHOUT_PRESETS: u8 = 3;
 const DETECTED: u8 = 1;
 const UTA: u8 = 2;
 
@@ -17,6 +20,7 @@ pub(crate) struct VenueState {
     pub trailing: HashMap<String, (String, f64)>,
     pub execution_prices: HashMap<String, f64>,
     pub closing: HashSet<String>,
+    pub presets_unread: HashSet<String>,
     pub streams: Option<BTreeSet<String>>,
 }
 
@@ -27,9 +31,15 @@ pub(crate) fn encode(
     trailing: &HashMap<String, (String, f64)>,
     execution_prices: &HashMap<String, f64>,
     closing: &HashSet<String>,
+    presets_unread: &HashSet<String>,
 ) -> Vec<u8> {
     let flags = if detected { DETECTED } else { 0 } | if uta { UTA } else { 0 };
-    let mut out = vec![VERSION, flags];
+    let version = if presets_unread.is_empty() {
+        WITHOUT_PRESETS
+    } else {
+        VERSION
+    };
+    let mut out = vec![version, flags];
     let mut plans: Vec<_> = plans.iter().collect();
     plans.sort_unstable_by_key(|(id, _)| *id);
     out.extend_from_slice(&(plans.len() as u32).to_le_bytes());
@@ -52,11 +62,16 @@ pub(crate) fn encode(
         text(&mut out, id);
         out.extend_from_slice(&price.to_le_bytes());
     }
-    let mut closing: Vec<_> = closing.iter().collect();
-    closing.sort_unstable();
-    out.extend_from_slice(&(closing.len() as u32).to_le_bytes());
-    for id in closing {
-        text(&mut out, id);
+    let sorted = |ids: &HashSet<String>, out: &mut Vec<u8>| {
+        let ids: BTreeSet<&String> = ids.iter().collect();
+        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for id in ids {
+            text(out, id);
+        }
+    };
+    sorted(closing, &mut out);
+    if version == VERSION {
+        sorted(presets_unread, &mut out);
     }
     out
 }
@@ -102,6 +117,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<VenueState> {
     for _ in 0..if version >= 3 { reader.count()? } else { 0 } {
         closing.insert(reader.text()?);
     }
+    let mut presets_unread = HashSet::new();
+    for _ in 0..if version >= 4 { reader.count()? } else { 0 } {
+        presets_unread.insert(reader.text()?);
+    }
     let mut streams = None;
     if !reader.0.is_empty() {
         let named = streams.insert(BTreeSet::new());
@@ -116,6 +135,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<VenueState> {
         trailing,
         execution_prices,
         closing,
+        presets_unread,
         streams,
     })
 }
@@ -159,7 +179,16 @@ mod tests {
         let trailing = HashMap::from([("t".into(), ("percentage".into(), 0.5))]);
         let execution_prices = HashMap::from([("b".into(), 79.0)]);
         let closing = HashSet::from(["b".into(), "a".into()]);
-        let bytes = encode(true, true, &plans, &trailing, &execution_prices, &closing);
+        let none = HashSet::new();
+        let bytes = encode(
+            true,
+            true,
+            &plans,
+            &trailing,
+            &execution_prices,
+            &closing,
+            &none,
+        );
         assert_eq!(
             bytes,
             encode(
@@ -169,6 +198,7 @@ mod tests {
                 &trailing.clone(),
                 &execution_prices,
                 &closing.clone(),
+                &none,
             )
         );
         let state = decode(&bytes).unwrap();
@@ -178,6 +208,26 @@ mod tests {
         assert_eq!(state.execution_prices, execution_prices);
         assert_eq!(state.closing, closing);
         assert_eq!(state.streams, None);
+        assert!(state.presets_unread.is_empty());
+        assert_eq!(bytes[0], 3, "an older page still reads this");
+        let unread = HashSet::from(["e".into(), "d".into()]);
+        let mut told = encode(
+            true,
+            true,
+            &plans,
+            &trailing,
+            &execution_prices,
+            &closing,
+            &unread,
+        );
+        assert_eq!(told[0], 4);
+        assert_eq!(decode(&told).unwrap().presets_unread, unread);
+        encode_streams(&mut told, &BTreeSet::from(["BTCUSDT"]));
+        let read = decode(&told).unwrap();
+        assert_eq!(
+            (read.presets_unread, read.streams.unwrap().len()),
+            (unread, 1)
+        );
         for streams in [BTreeSet::new(), BTreeSet::from(["BTCUSDT", "ETHUSDT"])] {
             let mut narrowed = bytes.clone();
             encode_streams(&mut narrowed, &streams);
@@ -195,6 +245,7 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &HashMap::new(),
+            &HashSet::new(),
             &HashSet::new(),
         );
         assert!(decode(&[4, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());

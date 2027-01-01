@@ -1,0 +1,234 @@
+//! Bitget's open-orders list names an entry's attached stop loss and take profit. A private
+//! message that leaves them out says nothing: a classic edit, or a cancel of only one of them,
+//! first reads the entry from the list. Not known is never "none" (TEAL-1560).
+mod support;
+use safe_cex_engine::model::*;
+use safe_cex_engine::{Command, HttpRequest, Method, Outcome};
+use serde_json::{Value, json};
+use support::*;
+
+const UNREAD: &str = "Bitget hasn’t confirmed this order’s stop loss and take profit yet, so it wasn’t changed. Try again in a moment.";
+const LIST: &str = "/orders-pending?symbol=BTCUSDT";
+
+fn row(presets: Value) -> Value {
+    let mut row = json!({
+        "orderId":"7","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"90",
+        "side":"buy","orderType":"limit","status":"live"
+    });
+    for (key, value) in presets.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+fn stream(h: &mut Harness, presets: Value) {
+    h.private_message(&json!({"arg":{"channel":"orders"},"data":[row(presets)]}).to_string());
+}
+
+fn streamed(presets: Value) -> Harness {
+    let mut h = Harness::classic();
+    stream(&mut h, presets);
+    h.requests.clear();
+    h
+}
+
+fn amend(h: &mut Harness, command: u32, id: &str) {
+    h.command(Command::AmendOrder {
+        command,
+        id: id.into(),
+        price: Some(95.0),
+        amount: None,
+    });
+}
+
+fn listed(h: &mut Harness, read: &HttpRequest, rows: Vec<Value>) {
+    let body = json!({"code":"00000","data":{"entrustedList":rows,"endId":""}});
+    h.reply(read.id, 200, &body.to_string());
+}
+
+fn wrote_nothing(h: &Harness) {
+    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+}
+
+fn refused(h: &Harness, command: u32) {
+    wrote_nothing(h);
+    let (_, result) = h.done.iter().find(|(id, _)| *id == command).expect("done");
+    assert!(result.as_ref().unwrap_err().contains(UNREAD), "{result:?}");
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
+    let order = h.engine.store().order("7").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 90.0));
+}
+
+#[test]
+fn an_edit_reads_the_entry_first_and_then_keeps_its_stop() {
+    let mut h = streamed(json!({}));
+    amend(&mut h, 1, "7");
+    wrote_nothing(&h);
+    let read = h.take(LIST);
+    assert!(read.url.contains("orderId=7"), "{}", read.url);
+    assert_eq!((read.method, read.timeout_ms), (Method::Get, Some(2_000)));
+    listed(
+        &mut h,
+        &read,
+        vec![row(
+            json!({"presetStopLossPrice":"80","presetStopSurplusPrice":"120"}),
+        )],
+    );
+    let store = h.engine.store();
+    assert_eq!(store.order("7").unwrap().stop_loss, Some(80.0));
+    assert_eq!(store.order("7__stop_loss").unwrap().price, 80.0);
+    assert_eq!(store.order("7__take_profit").unwrap().price, 120.0);
+
+    // Known now: the edit goes out as one for an entry with both, and the next needs no read.
+    let modify = h.take("/modify-order");
+    h.reply(
+        modify.id,
+        200,
+        r#"{"code":"40017","msg":"refused","data":null}"#,
+    );
+    h.requests.clear();
+    amend(&mut h, 2, "7");
+    h.take("/modify-order");
+}
+
+#[test]
+fn an_entry_the_list_shows_without_any_is_edited() {
+    let mut h = streamed(json!({}));
+    amend(&mut h, 1, "7");
+    let read = h.take(LIST);
+    listed(&mut h, &read, vec![row(json!({}))]);
+    h.take("/modify-order");
+}
+
+#[test]
+fn a_message_that_names_both_needs_no_read() {
+    for presets in [
+        json!({"presetStopLossPrice":"","presetStopSurplusPrice":""}),
+        json!({"presetStopLossPrice":"80","presetStopSurplusPrice":""}),
+    ] {
+        let mut h = streamed(presets);
+        amend(&mut h, 1, "7");
+        h.take("/modify-order");
+    }
+}
+
+#[test]
+fn one_side_left_out_is_not_known_either() {
+    let mut h = streamed(json!({"presetStopLossPrice":"80"}));
+    amend(&mut h, 1, "7");
+    wrote_nothing(&h);
+    h.take(LIST);
+}
+
+#[test]
+fn a_later_message_that_leaves_out_a_known_stop_does_not_take_it_away() {
+    let mut h = streamed(json!({"presetStopLossPrice":"80","presetStopSurplusPrice":""}));
+    stream(&mut h, json!({}));
+    h.requests.clear();
+    amend(&mut h, 1, "7");
+    wrote_nothing(&h);
+    h.take(LIST);
+}
+
+#[test]
+fn a_read_that_proves_nothing_changes_nothing() {
+    let other = {
+        let mut row = row(json!({}));
+        row["orderId"] = json!("8");
+        row
+    };
+    for (status, body) in [
+        (503, String::new()),
+        (200, "{}".into()),
+        (
+            200,
+            r#"{"code":"40010","msg":"timeout","data":null}"#.into(),
+        ),
+        (
+            200,
+            r#"{"code":"00000","data":{"entrustedList":[]}}"#.into(),
+        ),
+        (
+            200,
+            json!({"code":"00000","data":{"entrustedList":[other]}}).to_string(),
+        ),
+    ] {
+        let mut h = streamed(json!({}));
+        amend(&mut h, 1, "7");
+        let read = h.take(LIST);
+        h.reply(read.id, status, &body);
+        refused(&h, 1);
+        h.requests.clear();
+        amend(&mut h, 2, "7");
+        h.take(LIST);
+    }
+}
+
+#[test]
+fn a_cancel_of_one_side_reads_the_other_before_it_names_it() {
+    let mut h = streamed(json!({"presetStopLossPrice":"80","presetStopSurplusPrice":"120"}));
+    // The stream's next message leaves both out; the legs are still listed.
+    stream(&mut h, json!({}));
+    h.requests.clear();
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["7__stop_loss".into()],
+    });
+    wrote_nothing(&h);
+    let read = h.take(LIST);
+    listed(
+        &mut h,
+        &read,
+        vec![row(
+            json!({"presetStopLossPrice":"80","presetStopSurplusPrice":"120"}),
+        )],
+    );
+    let modify = h.take("/modify-order");
+    let body: Value = serde_json::from_str(modify.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["newPresetStopLossPrice"], "0");
+    assert_eq!(body["newPresetStopSurplusPrice"], "120");
+}
+
+#[test]
+fn a_cancel_of_the_entry_needs_no_read() {
+    let mut h = streamed(json!({}));
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["7".into()],
+    });
+    h.take("/batch-cancel-orders");
+}
+
+#[test]
+fn a_page_learns_from_its_source_which_entries_to_read() {
+    for (presets, reads) in [
+        (json!({}), true),
+        (
+            json!({"presetStopLossPrice":"","presetStopSurplusPrice":""}),
+            false,
+        ),
+    ] {
+        let mut source = streamed(presets);
+        let mut page = Harness::started_configure(
+            FixtureOptions {
+                key: Some("key".into()),
+                secret: Some("secret".into()),
+                passphrase: Some("pass".into()),
+                ..FixtureOptions::default()
+            },
+            false,
+            |engine| engine.set_frame_fed().unwrap(),
+        );
+        page.respond("/contracts", 200, CONTRACTS);
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        page.engine.apply_frame(page.now, &frame, true).unwrap();
+        page.collect();
+        amend(&mut page, 1, "7");
+        if reads {
+            wrote_nothing(&page);
+            page.take(LIST);
+        } else {
+            page.take("/modify-order");
+        }
+    }
+}

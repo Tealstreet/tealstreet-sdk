@@ -209,7 +209,7 @@ fn a_cancel_replace_amend_past_the_band_is_refused_before_the_cancel() {
     // A limit with preset TP/SL amends by cancel-replace; a sell band from the higher reference is 95.
     let mut h = Harness::classic_with(BANDED);
     h.private_message(
-        &json!({"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"7","symbol":"BTCUSDT","size":"1","baseVolume":"0","price":"110","side":"sell","orderType":"limit","status":"live","presetStopLossPrice":"130"}]}).to_string(),
+        &json!({"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"7","symbol":"BTCUSDT","size":"1","baseVolume":"0","price":"110","side":"sell","orderType":"limit","status":"live","presetStopLossPrice":"130","presetStopSurplusPrice":""}]}).to_string(),
     );
     amend(&mut h, "7", 94.0);
     let error = h.done[0].1.clone().unwrap_err();
