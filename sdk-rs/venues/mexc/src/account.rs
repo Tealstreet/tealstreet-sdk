@@ -201,6 +201,73 @@ impl MexcFutures {
             }),
         );
     }
+    /// Takes over what the account answered for one coin, unless something newer is known by now.
+    pub(crate) fn apply_leverage(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        revision: u64,
+        rows: &[LeverageRow],
+    ) -> Rails {
+        let mut rails = (self.account.rails.get(symbol).copied()).unwrap_or_else(Rails::initial);
+        let mut sides = Vec::new();
+        for row in rows {
+            if row.position_type == 1.0 {
+                rails.long = row.leverage;
+                sides.push(PositionSide::Long);
+            } else if row.position_type == 2.0 {
+                rails.short = row.leverage;
+                sides.push(PositionSide::Short);
+            }
+            rails.isolated = row.open_type == 1.0;
+        }
+        // One-way has one leverage for both directions.
+        if !cx.store.hedged() {
+            match sides[..] {
+                [PositionSide::Long] => {
+                    rails.short = rails.long;
+                    sides.push(PositionSide::Short);
+                }
+                [PositionSide::Short] => {
+                    rails.long = rails.short;
+                    sides.push(PositionSide::Long);
+                }
+                _ => {}
+            }
+        }
+        if (self.account.settings_revision.get(symbol)).is_none_or(|&v| v <= revision) {
+            self.account.revision += 1;
+            let revision = self.account.revision;
+            (self.account.settings_revision).insert(symbol.to_owned(), revision);
+            for side in sides {
+                (self.account.rail_revision).insert((symbol.to_owned(), side), revision);
+            }
+            self.account.rails.insert(symbol.to_owned(), rails);
+            cx.store.update_setting(symbol, |s| {
+                s.leverage = rails.long;
+                s.buy_leverage = Some(rails.long);
+                s.sell_leverage = Some(rails.short);
+                s.margin_type = Some(if rails.isolated {
+                    MarginType::Isolated
+                } else {
+                    MarginType::Cross
+                });
+            });
+            let cap = rows
+                .iter()
+                .filter_map(|r| r.max_leverage_view.or(r.max_leverage))
+                .filter(|&n| n > 0.0)
+                .reduce(f64::min);
+            if let Some(cap) = cap {
+                cx.store.update_markets(|m| {
+                    if m.symbol == symbol {
+                        m.limits.leverage.max = cap;
+                    }
+                });
+            }
+        }
+        self.account.rails.get(symbol).copied().unwrap_or(rails)
+    }
     pub fn account_start(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.credentials.is_none() {
             return;
@@ -621,17 +688,22 @@ impl MexcFutures {
         self.account
             .settings_revision
             .insert(p.symbol.clone(), self.account.revision);
-        self.account
-            .rail_revision
-            .insert((p.symbol.clone(), p.side), self.account.revision);
+        for side in [PositionSide::Long, PositionSide::Short] {
+            if side == p.side || p.position_mode == Some(PositionMode::Oneway) {
+                (self.account.rail_revision).insert((p.symbol.clone(), side), self.account.revision);
+            }
+        }
         let r = self
             .account
             .rails
             .entry(p.symbol.clone())
             .or_insert_with(Rails::initial);
-        if p.side == PositionSide::Long {
+        // One-way has one leverage for both directions.
+        let oneway = p.position_mode == Some(PositionMode::Oneway);
+        if oneway || p.side == PositionSide::Long {
             r.long = p.leverage;
-        } else {
+        }
+        if oneway || p.side == PositionSide::Short {
             r.short = p.leverage;
         }
         r.isolated = p.margin_type == Some(MarginType::Isolated);
@@ -1163,65 +1235,7 @@ impl MexcFutures {
                     self.private_fail(cx, "Invalid MEXC leverage response", false);
                     return;
                 }
-                let mut rails = self
-                    .account
-                    .rails
-                    .get(&symbol)
-                    .copied()
-                    .unwrap_or_else(Rails::initial);
-                for row in &rows {
-                    if row.position_type == 1.0 {
-                        rails.long = row.leverage;
-                    } else if row.position_type == 2.0 {
-                        rails.short = row.leverage;
-                    }
-                    rails.isolated = row.open_type == 1.0;
-                }
-                if self
-                    .account
-                    .settings_revision
-                    .get(&symbol)
-                    .is_none_or(|&v| v <= revision)
-                {
-                    self.account.revision += 1;
-                    self.account
-                        .settings_revision
-                        .insert(symbol.clone(), self.account.revision);
-                    for row in &rows {
-                        let side = if row.position_type == 1.0 {
-                            PositionSide::Long
-                        } else {
-                            PositionSide::Short
-                        };
-                        self.account
-                            .rail_revision
-                            .insert((symbol.clone(), side), self.account.revision);
-                    }
-                    self.account.rails.insert(symbol.clone(), rails);
-                    cx.store.update_setting(&symbol, |s| {
-                        s.leverage = rails.long;
-                        s.buy_leverage = Some(rails.long);
-                        s.sell_leverage = Some(rails.short);
-                        s.margin_type = Some(if rails.isolated {
-                            MarginType::Isolated
-                        } else {
-                            MarginType::Cross
-                        });
-                    });
-                    let cap = rows
-                        .iter()
-                        .filter_map(|r| r.max_leverage_view.or(r.max_leverage))
-                        .filter(|&n| n > 0.0)
-                        .reduce(f64::min);
-                    if let Some(cap) = cap {
-                        cx.store.update_markets(|m| {
-                            if m.symbol == symbol {
-                                m.limits.leverage.max = cap;
-                            }
-                        });
-                    }
-                }
-                let rails = self.account.rails.get(&symbol).copied().unwrap_or(rails);
+                let rails = self.apply_leverage(cx, &symbol, revision, &rows);
                 #[derive(serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct ResultRails {

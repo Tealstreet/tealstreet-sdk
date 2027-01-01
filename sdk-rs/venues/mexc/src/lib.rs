@@ -750,6 +750,11 @@ impl MexcFutures {
             Pending::Protective(request) => {
                 self.protective_failed(cx, *request, VenueError::new(error))
             }
+            Pending::Trade(request)
+                if matches!(request.call, trading::Call::SettingRead { .. }) =>
+            {
+                self.setting_read_failed(cx, request.command, ErrorKind::Network);
+            }
             Pending::Trade(request) => {
                 let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
                     Some(trading::band_unreadable(symbol))
