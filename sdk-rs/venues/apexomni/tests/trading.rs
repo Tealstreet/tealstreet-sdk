@@ -1,6 +1,8 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[path = "trading/filled_part_stop.rs"]
 mod filled_part_stop;
+#[path = "trading/stop_first.rs"]
+mod stop_first;
 mod support;
 #[path = "trading/unknown_hook.rs"]
 mod unknown_hook;
@@ -2503,9 +2505,10 @@ fn unlisted_coded_placement_fence_clears_on_the_next_read() {
     );
 }
 
-/// A resting reduce-only sell stop at 55000 on the index, guarding a long.
+/// A resting reduce-only sell stop at 55000 on the index, guarding a long. A `STOP_LIMIT` is still cancelled before
+/// its replacement; a `STOP_MARKET` no longer is (TEAL-1158, `trading/stop_first.rs`).
 fn resting_stop(e: &mut TestEngine, socket: SocketId, filled: f64) {
-    resting_stop_of(e, socket, filled, "STOP_MARKET");
+    resting_stop_of(e, socket, filled, "STOP_LIMIT");
 }
 fn resting_stop_of(e: &mut TestEngine, socket: SocketId, filled: f64, kind: &str) {
     ws(
@@ -3014,11 +3017,12 @@ impl Signer for RefusesLaterPlacements {
     }
 }
 
-/// An edit or put-back keeps the original's native type: a STOP_MARKET stays
-/// one (a STOP_LIMIT may not fill through a gap); a STOP_LIMIT stays a limit.
+/// An edit or put-back keeps the original's native type. That a STOP_MARKET stays one (a STOP_LIMIT may not fill
+/// through a gap) is checked in `trading/stop_first.rs` since TEAL-1158: it has no put-back any more.
 #[test]
 fn a_stop_edit_and_its_put_back_keep_the_native_order_type() {
-    for kind in ["STOP_MARKET", "STOP_LIMIT"] {
+    {
+        let kind = "STOP_LIMIT";
         let (mut e, socket) = ready_with_socket();
         resting_stop_of(&mut e, socket, 0.0, kind);
         let cancel = amend_to(&mut e, "stop", 56000.0).remove(0);

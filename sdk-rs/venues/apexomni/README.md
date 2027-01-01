@@ -106,6 +106,22 @@ keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only k
 reports "Your … order was cancelled and its replacement was declined", with no
 `order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
 
+## Moving a stop (TEAL-1158)
+
+ApeX has no edit call. Two reduce-only `STOP_MARKET` orders rest side by side on one position (live on mainnet), so a stop
+that stands by itself moves with the new one first and the position always has one (`src/trading/stop_first.rs`):
+
+1. **Place** the new stop. Before it leaves, the old one must be unchanged, the position open and the new trigger not past
+   the price. A refusal changes nothing: the old stop is named as still in place.
+2. **Read** the new one every 250 ms for up to 10 s (`SHOWN_WAIT_MS`), since `PENDING` proves nothing. Without proof both
+   stops stay and the edit ends Unknown with both prices.
+3. **Cancel** the old one and read it until it has ended. A refused cancel is read too: the stop may just have fired.
+4. **If the old stop filled meanwhile**, the part it covered is closed, so the new one is cancelled and the trader is told.
+
+Every other edit still cancels first and puts the original back when its replacement is refused: a `STOP_LIMIT`, a take
+profit, a stop attached to an order, one that is not reduce-only (two of those could both open), one that has partly
+filled, and one too large for a single ApeX order. None of these was proven to rest beside another.
+
 ## Editing a partly filled order (TEAL-1431)
 
 Editing an ApeX order keeps the stop for the part that already filled (live 2026-12-30). ApeX has
