@@ -1600,6 +1600,7 @@ impl Venue for Hyperliquid {
             safe_cex_engine::Capabilities {
                 symbol_cancel_misses_unseen: true,
                 order_read_covers: true,
+                nuke_account_cancel: true,
                 ..safe_cex_engine::Capabilities::NO_HISTORY
             }
         } else {
