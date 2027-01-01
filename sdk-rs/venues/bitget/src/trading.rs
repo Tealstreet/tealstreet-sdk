@@ -3,6 +3,7 @@ use crate::gone_order::{Book, Target};
 use crate::wire::{Envelope, Identifier, Number, SymbolConfig, UtaSettings};
 use crate::{BitgetFutures, Pending, paths, sign};
 use safe_cex_engine::Level;
+use safe_cex_engine::beside::{self, Work};
 use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
@@ -15,8 +16,8 @@ use safe_cex_engine::model::{
 };
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
-    ConditionOwner, ConditionWait, Context, Credential, HttpOwnerRetirement, Operation, Plan,
-    Policy, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData, ResendGrant,
+    ConditionOwner, ConditionWait, Context, Credential, HttpOwnerRetirement, Operation, Owner,
+    Plan, Policy, Preflight, PreflightPolicy, PreflightPurpose, ReconciliationData, ResendGrant,
     RetryPolicy, WriteResult,
 };
 use safe_cex_engine::setting_holds::SettingKey;
@@ -26,7 +27,8 @@ use safe_cex_engine::write_plan::{
     AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
 };
 use safe_cex_engine::{
-    Command, CommandId, CredentialSlot, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, CredentialSlot, Cx, ErrorKind, Method, Outcome, Response, Store, Venue,
+    VenueError, num,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -211,16 +213,21 @@ pub struct Trading {
     /// Whole-position TP/SL accepted moments ago, whose rows may not have streamed yet, by
     /// symbol and `posSide`. This state belongs to one account.
     whole_placed: HashMap<(String, &'static str), WholePlaced>,
-    /// Commands behind the active job, each a Preflight parked with no I/O.
+    /// Commands waiting for those under way, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
-    active: Option<Job>,
+    /// The commands under way: one, and those that passed its unanswered write.
+    jobs: Vec<Job>,
     metadata_at: HashMap<String, f64>,
     references: HashMap<String, crate::protective::Quote>,
-    /// A released write whose Plan the engine sealed itself (unproven status):
-    /// restore and reconcile at the next callback that holds Cx.
-    retired_write: Option<(Planned, bool)>,
-    /// That command's refused stop, told at the same callback.
-    retired_gap: Option<(String, StopCover)>,
+    /// Commands the engine ended itself: settled at the next callback that holds Cx.
+    retired: Vec<Retired>,
+}
+
+struct Retired {
+    /// Its released write without a proven outcome, and whether it was a plain cancel.
+    write: Option<(Planned, bool)>,
+    /// Its refused stop.
+    gap: Option<(String, StopCover)>,
 }
 
 struct WholePlaced {
@@ -257,6 +264,7 @@ impl WholePlaced {
 struct Queued {
     preflight: Preflight,
     intent: Command,
+    work: Work,
     /// Detection expired while queued: fail NotSent in its ready custody.
     detection_failed: bool,
 }
@@ -301,6 +309,9 @@ struct Job {
     /// '; <note>' appended to the projected failure (a failed protection rollback).
     note: Option<String>,
     intent: Command,
+    work: Work,
+    /// The account type it was planned for.
+    uta: bool,
     original: Option<Order>,
     metadata: VecDeque<String>,
     waiting_positions: bool,
@@ -864,7 +875,8 @@ impl BitgetFutures {
         }) else {
             return;
         };
-        if self.trading.active.is_some() || !self.trading.queue.is_empty() {
+        let work = self.work(cx, &command);
+        if self.next_up(cx.store, Some(&work)) != Some(self.trading.queue.len()) {
             if let Err(reason) = cx.park_preflight_for(&preflight, None) {
                 let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
                 return;
@@ -872,11 +884,63 @@ impl BitgetFutures {
             self.trading.queue.push_back(Queued {
                 preflight,
                 intent: command,
+                work,
                 detection_failed: false,
             });
             return;
         }
-        self.start_job(cx, preflight, command);
+        self.start_job(cx, preflight, command, work);
+    }
+
+    /// What a command does, for the rule on what may pass an unanswered write.
+    fn work(&self, cx: &Cx<'_, Pending>, command: &Command) -> Work {
+        let capabilities = self.capabilities();
+        let mut work = Work::of(command, cx.store, &|order| {
+            capabilities.reduce_only_enforced(cx.store, order)
+        });
+        // Placing one leg of a whole-position order sends the other again, so the two never cross.
+        let mut pair =
+            |symbol: &str, side| work.names(format!("whole {symbol} {}", side_text(side)));
+        let mut row = |id: &str| {
+            if let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id))
+                && maybe_whole(order)
+            {
+                pair(&order.symbol, order.side);
+            }
+        };
+        match command {
+            Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+                ids.iter().for_each(|id| row(id));
+            }
+            Command::CancelOrdersWithSymbols { orders, .. } => {
+                orders.iter().for_each(|order| row(&order.id));
+            }
+            Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => row(id),
+            Command::CancelVisibleOrder { order, .. } if maybe_whole(order) => {
+                pair(&order.symbol, order.side);
+            }
+            Command::PlaceOrders { orders, .. } => {
+                for order in orders.iter().filter(|order| whole_position(order)) {
+                    pair(&order.symbol, order.side);
+                }
+            }
+            _ => {}
+        }
+        work
+    }
+
+    /// The queued command that may start now; `last` stands behind all of them.
+    fn next_up(&self, store: &Store, last: Option<&Work>) -> Option<usize> {
+        let under_way: Vec<_> = self.trading.jobs.iter().map(|job| &job.work).collect();
+        let queue: Vec<_> = (self.trading.queue.iter().map(|queued| &queued.work))
+            .chain(last)
+            .collect();
+        beside::next(&under_way, &queue, store, true)
+    }
+
+    fn take_job(&mut self, wanted: impl Fn(&Job) -> bool) -> Option<Job> {
+        let index = self.trading.jobs.iter().position(wanted)?;
+        Some(self.trading.jobs.swap_remove(index))
     }
 
     fn primary_credential(&self) -> Option<Credential> {
@@ -983,7 +1047,13 @@ impl BitgetFutures {
         Ok(())
     }
 
-    fn start_job(&mut self, cx: &mut Cx<'_, Pending>, preflight: Preflight, intent: Command) {
+    fn start_job(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: Preflight,
+        intent: Command,
+        work: Work,
+    ) {
         // Frame-fed: settings and hedge mode arrive as frames, never read here.
         let metadata = symbols(cx, &intent)
             .into_iter()
@@ -1021,6 +1091,8 @@ impl BitgetFutures {
                 None
             },
             intent,
+            work,
+            uta: self.account.uta,
             metadata,
             waiting_positions: false,
             positions_checked: false,
@@ -1052,6 +1124,9 @@ impl BitgetFutures {
     fn next_step(&mut self, cx: &mut Cx<'_, Pending>, job: &mut Job) -> Step {
         if !self.account.detected && !(job.planned && job.calls.is_empty()) {
             return Step::Wait(Condition::Detection);
+        }
+        if !job.planned {
+            job.uta = self.account.uta;
         }
         if job.waiting_positions {
             if self.positions_in_flight() {
@@ -1275,7 +1350,7 @@ impl BitgetFutures {
                     At::Entry => match cx.park_preflight_for(&job.preflight, bound) {
                         Ok(()) => {
                             job.parked = Some(Parked::Preflight(condition));
-                            self.trading.active = Some(job);
+                            self.trading.jobs.push(job);
                         }
                         Err(reason) => {
                             let error = not_sent(reason.venue_error().message);
@@ -1288,7 +1363,7 @@ impl BitgetFutures {
                         match cx.serial_plan_condition_wait(&plan, slot, context, next, bound) {
                             Ok(wait) => {
                                 job.parked = Some(Parked::Plan(wait, condition));
-                                self.trading.active = Some(job);
+                                self.trading.jobs.push(job);
                             }
                             Err(reason) => {
                                 let error = VenueError::new(reason.venue_error().message);
@@ -1371,7 +1446,15 @@ impl BitgetFutures {
         };
         let recipe = sign::Http::new(identity, request.path.clone());
         let url = [paths::REST, request.path.as_str()].concat();
-        cx.command_progress(job.id, request.call.identities());
+        let identities = request.call.identities();
+        for receipt in &identities {
+            job.work.names(receipt.identity.as_str());
+        }
+        job.work.more = !job.planned
+            || !job.calls.is_empty()
+            || job.fallback.is_some()
+            || job.rollback.is_some();
+        cx.command_progress(job.id, identities);
         let (context, method, body) = (
             request.context.clone(),
             request.method,
@@ -1379,20 +1462,12 @@ impl BitgetFutures {
         );
         let plan = job.plan.clone().expect("live Plan");
         let command = job.id;
-        self.trading.active = Some(job);
-        if self
-            .trading
-            .active
-            .as_ref()
-            .is_some_and(|job| job.error.is_some())
-        {
+        if job.error.is_some() {
             let _ = cx.present_plan_failure(&plan,
                 "The Bitget replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding another stop.");
         }
         // An unclear answer the engine seals itself must still name what stayed.
-        if let Some(job) = self.trading.active.as_ref()
-            && !job.stayed.is_empty()
-        {
+        if !job.stayed.is_empty() {
             let words = format!(
                 "{} {}",
                 job.stayed.join_with(" "),
@@ -1400,6 +1475,7 @@ impl BitgetFutures {
             );
             let _ = cx.present_plan_failure(&plan, words);
         }
+        self.trading.jobs.push(job);
         match cx.request_signed_managed(
             context,
             None,
@@ -1410,11 +1486,10 @@ impl BitgetFutures {
             Pending::Trade(Box::new(request)),
         ) {
             Ok(request) => {
-                if let Some(job) = self.trading.active.as_mut()
-                    && job.id == command
-                {
+                if let Some(job) = self.trading.jobs.iter_mut().find(|job| job.id == command) {
                     job.telemetry_request = Some(request);
                 }
+                self.next_job(cx);
             }
             Err((pending, reason)) => {
                 if let Pending::Trade(request) = pending {
@@ -1641,40 +1716,46 @@ impl BitgetFutures {
         }
     }
 
-    /// The active job ended: wake the oldest queued Preflight (FIFO).
+    /// Wakes the queued command that may start now, if any: a job ended or sent its last
+    /// write, or a position showed.
     #[inline(never)]
-    fn next_job(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(queued) = self.trading.queue.front() {
-            let _ = cx.request_preflight_ready(&queued.preflight);
+    pub(crate) fn next_job(&mut self, cx: &mut Cx<'_, Pending>) {
+        let queue = &self.trading.queue;
+        if queue.is_empty() {
+            return;
+        }
+        let failed = queue.iter().position(|queued| queued.detection_failed);
+        if let Some(index) = failed.or_else(|| self.next_up(cx.store, None)) {
+            let _ = cx.request_preflight_ready(&queue[index].preflight);
         }
     }
 
-    /// From a borrowed callback: release the active job's wait once its
-    /// condition holds. Never issues I/O itself.
+    /// From a borrowed callback: release each job's wait once its condition holds.
+    /// Never issues I/O itself.
     pub(crate) fn wake_trading(&mut self, cx: &mut Cx<'_, Pending>) {
         self.settle_retired_write(cx);
         let detected = self.account.detected;
         let positions = self.positions_in_flight();
-        let Some(job) = self.trading.active.as_mut() else {
-            return;
-        };
         let holds = |condition: &Condition| match condition {
             Condition::Detection => detected,
             Condition::Positions => !positions,
         };
-        match &job.parked {
-            Some(Parked::Preflight(condition))
-                if holds(condition) && cx.request_preflight_ready(&job.preflight).is_ok() =>
-            {
-                job.parked = None;
+        for job in &mut self.trading.jobs {
+            match &job.parked {
+                Some(Parked::Preflight(condition))
+                    if holds(condition) && cx.request_preflight_ready(&job.preflight).is_ok() =>
+                {
+                    job.parked = None;
+                }
+                Some(Parked::Plan(wait, condition))
+                    if holds(condition) && cx.release_condition_wait(wait).is_ok() =>
+                {
+                    job.parked = None;
+                }
+                _ => {}
             }
-            Some(Parked::Plan(wait, condition))
-                if holds(condition) && cx.release_condition_wait(wait).is_ok() =>
-            {
-                job.parked = None;
-            }
-            _ => {}
         }
+        self.next_job(cx);
     }
 
     pub(crate) fn trading_preflight_ready(
@@ -1682,46 +1763,37 @@ impl BitgetFutures {
         cx: &mut Cx<'_, Pending>,
         preflight: &Preflight,
     ) {
-        if let Some(mut job) = self.trading.active.take() {
-            if job.preflight.owner() == preflight.owner() {
-                job.parked = None;
-                return self.drive(cx, job, At::Entry);
-            }
-            self.trading.active = Some(job);
-            // Woken behind a live job: park again, still in FIFO order.
-            let _ = cx.park_preflight_for(preflight, None);
-            return;
+        let owner = preflight.owner();
+        if let Some(mut job) = self.take_job(|job| job.preflight.owner() == owner) {
+            job.parked = None;
+            return self.drive(cx, job, At::Entry);
         }
-        let front = self
-            .trading
-            .queue
-            .front()
-            .is_some_and(|queued| queued.preflight.owner() == preflight.owner());
-        if !front {
+        let index = (self.trading.queue.iter())
+            .position(|queued| queued.preflight.owner() == owner)
+            .filter(|index| {
+                self.trading.queue[*index].detection_failed
+                    || self.next_up(cx.store, None) == Some(*index)
+            });
+        let Some(queued) = index.and_then(|index| self.trading.queue.remove(index)) else {
+            // Another one is first by now.
             let _ = cx.park_preflight_for(preflight, None);
-            return;
-        }
-        let queued = self.trading.queue.pop_front().expect("queued front");
+            return self.next_job(cx);
+        };
         if queued.detection_failed {
             let _ = cx.fail_preflight(&queued.preflight, not_sent(DETECTION));
-            self.next_job(cx);
-            return;
+        } else {
+            self.start_job(cx, queued.preflight, queued.intent, queued.work);
         }
-        self.start_job(cx, queued.preflight, queued.intent);
+        self.next_job(cx);
     }
 
     pub(crate) fn trading_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {
-        let Some(mut job) = self.trading.active.take() else {
+        let Some(mut job) = self.take_job(|job| job.is_planned_by(plan.owner())) else {
             return;
         };
-        let slot = job
-            .plan
-            .as_ref()
-            .filter(|own| own.owner() == plan.owner())
-            .and_then(|_| cx.plan_slots(plan).ok())
-            .and_then(|slots| slots.into_iter().next());
+        let slot = (cx.plan_slots(plan).ok()).and_then(|slots| slots.into_iter().next());
         let Some(slot) = slot else {
-            self.trading.active = Some(job);
+            self.trading.jobs.push(job);
             return;
         };
         if let Some(retry) = job.retry.take() {
@@ -1738,46 +1810,37 @@ impl BitgetFutures {
         cx: &mut Cx<'_, Pending>,
         owner: &ConditionOwner,
     ) {
-        let ours = self.trading.active.as_ref().is_some_and(|job| match owner {
+        let job = self.take_job(|job| match owner {
             ConditionOwner::Preflight(preflight) => job.preflight.owner() == preflight.owner(),
-            ConditionOwner::Plan(plan) => job
-                .plan
-                .as_ref()
-                .is_some_and(|own| own.owner() == plan.owner()),
+            ConditionOwner::Plan(plan) => job.is_planned_by(plan.owner()),
         });
-        if !ours {
+        let Some(job) = job else {
             return;
-        }
+        };
         for queued in &mut self.trading.queue {
             queued.detection_failed = true;
         }
-        let job = self.trading.active.take().expect("active job");
         self.end(cx, job, None, not_sent(DETECTION));
     }
 
     /// The engine retired a trading owner itself: forget it and name the next
     /// queued Preflight to wake.
     pub(crate) fn trading_retired(&mut self, owner: &HttpOwnerRetirement) -> Option<Preflight> {
-        self.trading
-            .queue
-            .retain(|queued| !owner.matches_preflight(&queued.preflight));
-        if self
-            .trading
-            .active
-            .as_ref()
-            .is_some_and(|job| owner.matches_preflight(&job.preflight))
-        {
-            let job = self.trading.active.take().expect("retired job");
+        let queue = &mut self.trading.queue;
+        let waited = queue.len();
+        queue.retain(|queued| !owner.matches_preflight(&queued.preflight));
+        let mut ended = queue.len() < waited;
+        if let Some(job) = self.take_job(|job| owner.matches_preflight(&job.preflight)) {
             let plain_cancel = job.is_plain_cancel();
-            self.trading.retired_gap = job.gap;
-            self.trading.retired_write = job.live.map(|call| (call, plain_cancel));
-            return self
-                .trading
-                .queue
-                .front()
-                .map(|queued| queued.preflight.clone());
+            self.trading.retired.push(Retired {
+                write: job.live.map(|call| (call, plain_cancel)),
+                gap: job.gap,
+            });
+            ended = true;
         }
-        None
+        // Without the Store it cannot be said which may start: the first one finds out.
+        let front = self.trading.queue.front().filter(|_| ended);
+        front.map(|queued| queued.preflight.clone())
     }
 
     /// Engine-gated HTTP failure can retire the owner without response delivery.
@@ -1785,32 +1848,28 @@ impl BitgetFutures {
     pub(crate) fn take_retired_cancel_targets(
         &mut self,
     ) -> Vec<safe_cex_engine::model::CancelOrderRef> {
-        let Some((call, plain)) = self.trading.retired_write.as_mut() else {
-            return vec![];
-        };
-        if !std::mem::take(plain) {
-            return vec![];
+        let mut targets = vec![];
+        for (call, plain) in (self.trading.retired.iter_mut()).filter_map(|own| own.write.as_mut())
+        {
+            if !std::mem::take(plain) {
+                continue;
+            }
+            let orders = match &call.effect {
+                Effect::ConfirmPlanGone { order, .. } => std::slice::from_ref(order.as_ref()),
+                Effect::Cancel { orders, .. } => orders.as_slice(),
+                _ => &[],
+            };
+            targets.extend(
+                (orders.iter())
+                    .filter(|o| matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit))
+                    .take(64)
+                    .map(|o| safe_cex_engine::model::CancelOrderRef {
+                        id: o.id.clone(),
+                        symbol: o.symbol.clone(),
+                    }),
+            );
         }
-        match &call.effect {
-            Effect::ConfirmPlanGone { order, .. } => std::slice::from_ref(order.as_ref())
-                .iter()
-                .filter(|o| matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit))
-                .map(|o| safe_cex_engine::model::CancelOrderRef {
-                    id: o.id.clone(),
-                    symbol: o.symbol.clone(),
-                })
-                .collect(),
-            Effect::Cancel { orders, .. } => orders
-                .iter()
-                .filter(|o| matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit))
-                .take(64)
-                .map(|o| safe_cex_engine::model::CancelOrderRef {
-                    id: o.id.clone(),
-                    symbol: o.symbol.clone(),
-                })
-                .collect(),
-            _ => vec![],
-        }
+        targets
     }
 
     /// Native restore and reconcile for a write the engine sealed as Unknown.
@@ -1823,22 +1882,25 @@ impl BitgetFutures {
     /// The I/O-free half of the settle: exact Store restoration. Returns whether
     /// the order refresh is still owed.
     pub(crate) fn restore_retired_write(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
-        let gap = self.trading.retired_gap.take();
-        self.note_gap(cx, gap, true);
-        let Some((call, plain_cancel)) = self.trading.retired_write.take() else {
-            return false;
-        };
-        restore_canceling(cx, &call);
-        if plain_cancel && let Effect::Cancel { orders, .. } = &call.effect {
-            self.check_unknown_cancels(cx, orders);
+        let mut owed = false;
+        for retired in std::mem::take(&mut self.trading.retired) {
+            self.note_gap(cx, retired.gap, true);
+            let Some((call, plain_cancel)) = retired.write else {
+                continue;
+            };
+            restore_canceling(cx, &call);
+            if plain_cancel && let Effect::Cancel { orders, .. } = &call.effect {
+                self.check_unknown_cancels(cx, orders);
+            }
+            if let Effect::ConfirmPlanGone { order, .. } = &call.effect {
+                self.check_unknown_cancels(cx, std::slice::from_ref(order.as_ref()));
+            }
+            if matches!(call.effect, Effect::Place { .. }) {
+                self.account.orders_version = self.account.orders_version.wrapping_add(1);
+            }
+            owed = true;
         }
-        if let Effect::ConfirmPlanGone { order, .. } = &call.effect {
-            self.check_unknown_cancels(cx, std::slice::from_ref(order.as_ref()));
-        }
-        if matches!(call.effect, Effect::Place { .. }) {
-            self.account.orders_version = self.account.orders_version.wrapping_add(1);
-        }
-        true
+        owed
     }
 
     /// A dropped row's kept copy, when its cancel route is still proven: a trigger
@@ -2872,14 +2934,8 @@ impl BitgetFutures {
     }
 
     /// The engine's bound on the remaining legs ran out: say what was not sent.
-    pub(crate) fn placement_expired(
-        &mut self,
-        owner: safe_cex_engine::request_context::Owner,
-        mut error: VenueError,
-    ) -> VenueError {
-        let Some(job) = (self.trading.active.as_mut())
-            .filter(|job| job.plan.as_ref().is_some_and(|plan| plan.owner() == owner))
-        else {
+    pub(crate) fn placement_expired(&mut self, owner: Owner, mut error: VenueError) -> VenueError {
+        let Some(job) = (self.trading.jobs.iter_mut()).find(|job| job.is_planned_by(owner)) else {
             return error;
         };
         error.message = "Bitget did not answer in time".into();
@@ -3460,17 +3516,12 @@ impl BitgetFutures {
         let (Effect::Cancel { .. } | Effect::ProtectiveAmend { .. }) = &request.call.effect else {
             return Ok(());
         };
-        let Some(job) = self.trading.active.as_ref() else {
-            return Ok(());
-        };
+        let owner = request.context.owner();
+        let job = (self.trading.jobs.iter())
+            .find(|job| job.id == request.command && job.is_planned_by(owner));
         // Taking a copied leg off a put-back edits nothing the guard watches.
         if !request.call.trims_copied_leg()
-            && job.id == request.command
-            && job
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.owner() == request.context.owner())
-            && let Some(guard) = &job.guard
+            && let Some(guard) = job.and_then(|job| job.guard.as_ref())
         {
             if guard
                 .trailing
@@ -4020,16 +4071,13 @@ impl BitgetFutures {
         request: Request,
         response: Response<'_>,
     ) {
-        let Some(mut job) = self.trading.active.take() else {
+        let Some(mut job) = self.take_job(|job| job.id == request.command) else {
             return;
         };
-        let delivered = job.id == request.command
-            && job
-                .plan
-                .as_ref()
-                .is_some_and(|plan| cx.validate_plan_delivery(plan, &request.context).is_ok());
+        let delivered = (job.plan.as_ref())
+            .is_some_and(|plan| cx.validate_plan_delivery(plan, &request.context).is_ok());
         if !delivered {
-            self.trading.active = Some(job);
+            self.trading.jobs.push(job);
             return;
         }
         let current = Some((&request.slot, &request.context));
@@ -4062,7 +4110,8 @@ impl BitgetFutures {
         if serde_json::from_str::<Envelope<serde::de::IgnoredAny>>(response.body)
             .ok()
             .is_some_and(|r| r.code.0 == Some(40085.0))
-            && self.promote_uta(cx)
+            // The answer of a command beside this one may have switched the account already.
+            && (self.promote_uta(cx) || (!cx.frame_fed() && self.account.uta && !job.uta))
         {
             restore_canceling(cx, &request.call);
             // A 5xx proves nothing: the call's fact is Unknown and reconciles.
@@ -5366,8 +5415,8 @@ impl BitgetFutures {
         let id = native_id(row);
         if matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
             self.forget_whole(&id);
-            if let Some(job) = &mut self.trading.active {
-                job.ended.push(id);
+            for job in &mut self.trading.jobs {
+                job.ended.push(id.clone());
             }
             return;
         }
@@ -5663,8 +5712,7 @@ impl BitgetFutures {
         // Every managed write failure here passes through engine HttpFailed,
         // including the collector's integrity refusal for malformed bodies.
         if !request.call.read()
-            && let Some(job) = self.trading.active.as_mut()
-            && job.id == request.command
+            && let Some(job) = (self.trading.jobs.iter_mut()).find(|job| job.id == request.command)
         {
             job.engine_unknown_event = true;
         }
@@ -5681,13 +5729,10 @@ impl BitgetFutures {
         mut error: VenueError,
         released: bool,
     ) {
-        let Some(mut job) = self.trading.active.take() else {
+        let ours = |job: &Job| job.id == request.command && job.plan.is_some();
+        let Some(mut job) = self.take_job(ours) else {
             return;
         };
-        if job.id != request.command || job.plan.is_none() {
-            self.trading.active = Some(job);
-            return;
-        }
         let plan = job.plan.clone().expect("live Plan");
         if request.call.read() {
             if released && request.read_retries < 3 {
@@ -5706,7 +5751,7 @@ impl BitgetFutures {
                         read_retries: request.read_retries + 1,
                         ..request
                     });
-                    self.trading.active = Some(job);
+                    self.trading.jobs.push(job);
                     return;
                 }
             }
@@ -5788,7 +5833,7 @@ impl BitgetFutures {
                     read_retries: request.read_retries + 1,
                     ..request
                 });
-                self.trading.active = Some(job);
+                self.trading.jobs.push(job);
             }
             Err(reason) => {
                 let current = Some((&request.slot, &request.context));
@@ -6142,6 +6187,13 @@ fn whole_position(o: &PlaceOrderOpts) -> bool {
         && o.amount == 0.0
         && o.client_order_id.as_deref().is_some_and(is_whole_tag)
 }
+/// Whether a resting stop or target could be a leg of Bitget's one whole-position order, which a
+/// row never says: one it named itself could be, too.
+fn maybe_whole(order: &Order) -> bool {
+    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        && (order.amount == 0.0
+            || (order.client_order_id.as_ref()).is_none_or(|client| *client == native_id(order)))
+}
 fn side_text(side: OrderSide) -> &'static str {
     if side == OrderSide::Buy {
         "buy"
@@ -6253,7 +6305,7 @@ impl BitgetFutures {
     /// one's row can arrive before the reply that names the new one.
     pub(crate) fn replaced_by_edit(&self, id: &str) -> bool {
         !self.account.uta
-            && self.trading.active.as_ref().is_some_and(|job| {
+            && self.trading.jobs.iter().any(|job| {
                 job.planned
                     && matches!(job.intent, Command::AmendOrder { .. })
                     && job.original.as_ref().is_some_and(|o| native_id(o) == id)
@@ -7020,6 +7072,10 @@ impl Job {
         ));
         self.cancel_refused = true;
         true
+    }
+
+    fn is_planned_by(&self, owner: Owner) -> bool {
+        self.plan.as_ref().is_some_and(|plan| plan.owner() == owner)
     }
 
     fn is_plain_cancel(&self) -> bool {

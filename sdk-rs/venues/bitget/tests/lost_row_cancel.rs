@@ -384,10 +384,18 @@ fn another_nuke_preempts_an_unanswered_extra_cancel() {
     let snapshot = source.engine.snapshot_frame(source.now).to_vec();
     let mut h = page(Some(&snapshot));
     visible_cancel(&mut h, 90, &visible);
-    let mut queued = visible.clone();
-    queued.id = "queued".into();
-    visible_cancel(&mut h, 92, &queued);
+    // Two more go out beside it, and the last place under way is kept for a close.
+    for (command, id) in [(92, "second"), (93, "third"), (94, "queued")] {
+        let mut another = visible.clone();
+        another.id = id.into();
+        visible_cancel(&mut h, command, &another);
+    }
     let extra = h.take("/batch-cancel-orders");
+    for id in ["second", "third"] {
+        let sent = h.take("/batch-cancel-orders");
+        assert!(sent.body.unwrap().contains(id));
+    }
+    assert!(!(h.requests.iter()).any(|r| r.url.contains("/batch-cancel-orders")));
     let mut current = visible.clone();
     current.id = "2".into();
     h.engine.store_mut().set_orders(vec![current]);
@@ -402,7 +410,12 @@ fn another_nuke_preempts_an_unanswered_extra_cancel() {
             .iter()
             .map(|error| error.outcome)
             .collect::<Vec<_>>(),
-        [Some(Outcome::Unknown), Some(Outcome::NotSent)]
+        [
+            Some(Outcome::Unknown),
+            Some(Outcome::Unknown),
+            Some(Outcome::Unknown),
+            Some(Outcome::NotSent)
+        ]
     );
     assert!(
         h.done

@@ -51,3 +51,7 @@ A classic order row may have no price of its own for a fill, only the order's av
 step. It prices an order's first fill only, and every later one is "not known" (TEAL-1453, rule in
 packages/safe-cex/src/exchanges/CLAUDE.md). On inverse markets there is a second reason: contracts are worth dollars, so
 an average there is not the total in dollars over the size, and no difference of two averages is a price.
+
+**More than one command can be under way (TEAL-1372).** What closes or cancels passes a write without an answer
+(`engine/src/beside.rs`), so find a job in `Trading::jobs` by its command or Plan, never by position. The legs of one
+whole-position order wait for each other. README "A write without an answer".

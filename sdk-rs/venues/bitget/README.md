@@ -303,6 +303,20 @@ amend is refused `notSent` with `PROTECTIVE_AMEND_REFUSED`; it never borrows a
 live price or guesses market execution.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
+### A write without an answer (TEAL-1372)
+
+An account's commands go out one after the other, but a close, a stop, a target or a cancel passes one
+that nobody has answered. The rule is shared: `sdk-rs/README.md` "What may pass a write without an
+answer". What is Bitget's own:
+
+- `Trading::jobs` holds the commands under way, each found by its command ID or its Plan. A callback
+  takes its own job out and puts it back; none may ask for "the" active one.
+- **The two legs of a whole-position order never cross**, nor do a move or a cancel of one of them, since
+  each sends the other leg again. `BitgetFutures::work` gives them one shared name per side. A row that
+  Bitget named itself counts too, as it may be whole-position.
+- Two commands can both learn that the account was upgraded (`40085`). The second one is planned again as
+  well, from the account type it was planned for (`Job::uta`).
+
 ### Stops sent together with other orders (TEAL-1297)
 
 A batch goes out in three steps (`place_calls`): the orders that fill at once and the entries, then the

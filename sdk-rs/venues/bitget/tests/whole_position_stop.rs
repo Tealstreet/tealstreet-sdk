@@ -334,6 +334,28 @@ fn a_leg_placed_moments_ago_is_kept_before_its_row_arrives() {
     );
 }
 
+/// TEAL-1372: what closes passes an unanswered write, but never the other leg of the one order.
+#[test]
+fn the_second_leg_waits_for_the_answer_to_the_first() {
+    let mut h = uta();
+    place(&mut h, vec![order("stop_market", 80.0)]);
+    let (request, _) = sent(&mut h, "/place-strategy-order");
+    h.command(Command::PlaceOrders {
+        command: 901,
+        orders: vec![serde_json::from_value(order("take_profit_market", 120.0)).unwrap()],
+    });
+    assert!(
+        !(h.requests.iter()).any(|r| r.url.contains("/place-strategy-order")),
+        "the second leg would not know of the first"
+    );
+    accept(&mut h, request, "whole");
+    let (_, body) = sent(&mut h, "/place-strategy-order");
+    assert_eq!(
+        (&body["takeProfit"], &body["stopLoss"]),
+        (&json!("120"), &json!("80"))
+    );
+}
+
 #[test]
 fn both_legs_of_one_command_are_kept() {
     let mut h = uta();

@@ -1097,6 +1097,7 @@ impl Venue for BitgetFutures {
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account_mode_event(cx);
         self.observe_framed_close_bookings(cx);
+        self.next_job(cx);
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
         let Some(state) = venue_state::decode(state) else {
@@ -1274,6 +1275,8 @@ impl Venue for BitgetFutures {
         }
         if index == 3 {
             self.private_message(cx, text);
+            // A close may have waited for its position to show.
+            self.next_job(cx);
             self.account_mode_event(cx);
             self.sync_ticker_streams(cx);
         } else {
