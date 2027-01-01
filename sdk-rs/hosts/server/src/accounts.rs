@@ -1350,6 +1350,7 @@ fn resident_auto_stop_gate_when(
                 Arc::new(move || while_current(&account, &registry, |_, _| lease()));
             Some((hold, authority))
         }),
+        lease: None,
         holds,
     })
 }
@@ -3510,7 +3511,11 @@ impl Registry {
             &algo_owner,
             &self.accounts,
             self.resident_holds(user, registry_name),
-        );
+        )
+        .map(|gate| crate::resident_auto_stop::Gate {
+            lease: identity::page_lease(init),
+            ..gate
+        });
         let resident_auto_stop = algo_auto_stop.is_some();
         let (algos, algo_inbox) = if public_only {
             (None, None)

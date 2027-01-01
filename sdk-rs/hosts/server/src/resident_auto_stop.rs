@@ -67,7 +67,7 @@ use tealstreet_events::v1::{
 };
 use tokio::sync::mpsc;
 
-use crate::event_link::Page;
+use crate::event_link::{CoverTeller, Page};
 
 /// Confirms on the native account that the resident's order view is still current (TEAL-935).
 pub(crate) type OrderViewCheck = Box<dyn Fn() -> Pin<Box<dyn Future<Output = bool>>>>;
@@ -87,6 +87,8 @@ const WRITE_ANSWER: Duration = Duration::from_secs(60);
 /// After a client that maintained Auto SL stops writing, the resident waits this long before its
 /// first write, so a placement the page had in flight shows first (the web's takeover settle).
 const TAKEOVER_SETTLE: Duration = Duration::from_secs(2);
+/// Longer than any page waits for its turn to place a filled part's stop (`tabTurnMs`, 8.5 s at most).
+const PAGE_TURN: Duration = Duration::from_secs(10);
 /// How long the resident still says it places the stops while it waits for a current list, or for
 /// the outcome of a placement: a shorter gap never flips the maintainer (TEAL-1248).
 const COVER_KEPT_MS: f64 = 8_000.0;
@@ -377,6 +379,9 @@ pub struct Gate {
     /// the signer's hold until it settles, and the send authority the engine reads again before each
     /// signature. None once the account is retired or its resident key cannot sign.
     pub cover: Arc<Cover>,
+    /// The key the account's pages know it by, worked out from its init (`identity::page_lease`): a
+    /// phone names none, and no risk settings may have come (TEAL-1563). One a client names replaces it.
+    pub lease: Option<String>,
     /// The account's held placements, kept by the registry so a rebuilt account's resident
     /// (new settings, a replacement) inherits them on the same box; a restart or a move restores
     /// them from the ownership record (TEAL-875, `resident_held_record`).
@@ -954,8 +959,8 @@ pub(crate) struct Resident {
     /// Sends a frame to every live holder.
     broadcast: Box<dyn Fn(String)>,
     /// Tells pages that never attach to this box which stops it places (TEAL-1248).
-    cover: Option<crate::event_link::CoverTeller>,
-    /// The key those pages know the account by, from the policy a client delivered.
+    cover: Option<CoverTeller>,
+    /// The key those pages know the account by: from the policy a client delivered, else `Gate::lease`.
     lease: Option<String>,
     /// Sides, as `failed` keys them, whose latest placement did not land, with when the cover ends.
     unplaced: BTreeMap<(String, bool), f64>,
@@ -1019,8 +1024,12 @@ pub(crate) struct Resident {
     /// The resident's first write after taking over waits until then (epoch ms).
     settle_until: f64,
     /// No stop for a filled part goes out until then: a page that placed them until now may have one
-    /// on its way (epoch ms).
+    /// on its way, or has its turn first (epoch ms).
     cover_settle_until: f64,
+    /// The resident says, where it can, that it gives filled parts their stop.
+    says_parts: bool,
+    /// What it last had to say it places, the first kind of it.
+    leading: Option<StopCover>,
     /// A write waits on the venue: joiners hear the writer the resident acts as, and a change is
     /// sent once that write settles, so no page writes beside an unanswered stop.
     writing_out: bool,
@@ -1792,7 +1801,7 @@ impl Resident {
         risk: Box<dyn Fn(AccountBody)>,
         connection: Box<dyn Fn() -> Connection>,
     ) -> Self {
-        let unresolved = gate.holds.clone();
+        let (unresolved, lease) = (gate.holds.clone(), gate.lease.clone());
         Resident {
             port,
             account: account.to_owned(),
@@ -1802,7 +1811,7 @@ impl Resident {
             private_live,
             broadcast,
             cover: None,
-            lease: None,
+            lease,
             unplaced: BTreeMap::new(),
             blind_since: None,
             withheld: false,
@@ -1837,6 +1846,8 @@ impl Resident {
             client_may_write: false,
             settle_until: 0.0,
             cover_settle_until: 0.0,
+            says_parts: false,
+            leading: None,
             writing_out: false,
             // from zero: a maintaining client that came and went before the first read still counts
             maintaining_seen: Some(0),
@@ -1872,7 +1883,7 @@ impl Resident {
         }
     }
 
-    pub(crate) fn telling(mut self, cover: Option<crate::event_link::CoverTeller>) -> Self {
+    pub(crate) fn telling(mut self, cover: Option<CoverTeller>) -> Self {
         self.cover = cover;
         self
     }
@@ -1977,56 +1988,82 @@ impl Resident {
     /// starts, one of them may have a stop on its way: the first write waits its settle, and no
     /// stop found then is removed before both lists were read again.
     fn say_cover(&mut self, writer: Writer) {
-        if self.cover.is_none() {
-            return;
-        }
         // a round holds the policy: its own look says any change
         let on = match (&self.policy, writer) {
             (_, Writer::Client) => false,
             (Some(policy), Writer::Resident) => policy.state.auto_stop_setting_on(&self.account),
             (None, Writer::Resident) => return,
         };
+        let parts = self.covers_filled_parts();
         let mut covers = Vec::new();
         if on {
             covers.push(StopCover::AutoStop);
         }
-        if self.covers_filled_parts() {
+        if parts {
             covers.push(StopCover::FilledPart);
         }
-        let leading = covers.first().copied();
-        if leading.is_none() {
+        self.leading = covers.first().copied();
+        if self.leading.is_none() {
             self.blind_since = None;
         }
-        let cannot_place = leading.is_some() && self.cannot_place(executor::now_ms());
+        let now = executor::now_ms();
+        let cannot_place = self.leading.is_some() && self.cannot_place(now);
         let was_withheld = std::mem::replace(&mut self.withheld, cannot_place);
+        self.say_parts(parts && !self.blind_too_long(now), now);
+        let still = self.parts_still_said();
         let Some(cover) = &mut self.cover else {
             return;
         };
-        if let Some(leading) = leading.filter(|_| cannot_place) {
-            cover.asks(self.lease.as_deref(), leading);
+        if let Some(leading) = self.leading.filter(|_| cannot_place) {
+            cover.asks(self.lease.as_deref(), leading, still);
             return;
         }
         // with no page to have written, a wait that ends costs no settle of its own
         let no_page = was_withheld && !self.page_placed && cover.page() == Page::Free;
         if cover.says(self.lease.as_deref(), &covers) {
             self.client_may_write |= !no_page;
-            if !no_page {
-                self.cover_settle_until = executor::now_ms() + TAKEOVER_SETTLE.as_millis() as f64;
-            }
             self.maintainer
                 .take_over(executor::now_ms(), self.port.store().positions_undated);
         }
         self.page_placed = false;
     }
 
-    /// Whether the resident is to say it places no stop: a placement was refused, or its outcome or
-    /// a current list has been waited for too long. Once so, until each of them is settled.
+    /// A page with Auto SL off holds no lease, so the hub never names it: whenever this starts the first
+    /// stop waits for one it may have on its way, and when it ends such a page has its turn first.
+    fn say_parts(&mut self, says: bool, now: f64) {
+        if says == self.says_parts {
+            return;
+        }
+        self.says_parts = says;
+        let wait = if says { TAKEOVER_SETTLE } else { PAGE_TURN };
+        self.cover_settle_until = now + wait.as_millis() as f64;
+    }
+
+    /// What the resident goes on saying it places while it cannot place Auto SL's stops.
+    fn parts_still_said(&self) -> &'static [StopCover] {
+        if self.says_parts {
+            &[StopCover::FilledPart]
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the resident is to leave out the kind it leads with: a placement was refused, or its outcome or
+    /// a current list has been waited for too long. Once so, until each of them is settled. A filled
+    /// part's stop waits for the lists alone.
     fn cannot_place(&mut self, now: f64) -> bool {
         self.note_blind(now);
         if self.withheld {
-            return self.blind_since.is_some() || !self.unplaced.is_empty();
+            let unplaced = self.leading == Some(StopCover::AutoStop) && !self.unplaced.is_empty();
+            return self.blind_since.is_some() || unplaced;
         }
         self.cover_ends().is_some_and(|at| at <= now)
+    }
+
+    /// Whether a list has been out of date for longer than the resident says it places stops on it.
+    fn blind_too_long(&self, now: f64) -> bool {
+        self.waits_since()
+            .is_some_and(|since| since + COVER_KEPT_MS <= now)
     }
 
     /// Notes since when a list is out of date, on every venue: also where the resident still plans on
@@ -2044,8 +2081,10 @@ impl Resident {
     /// When the cover is to end if nothing changes.
     fn cover_ends(&self) -> Option<f64> {
         let blind = self.waits_since().map(|since| since + COVER_KEPT_MS);
-        self.unplaced
-            .values()
+        let unplaced = (self.leading == Some(StopCover::AutoStop)).then(|| self.unplaced.values());
+        unplaced
+            .into_iter()
+            .flatten()
             .copied()
             .chain(blind)
             .reduce(f64::min)
@@ -2054,7 +2093,7 @@ impl Resident {
     /// When `say_cover` has something new to say, or the page it leaves the stops to lets go.
     fn cover_due(&self, now: f64) -> Option<f64> {
         let cover = self.cover.as_ref()?;
-        if cover.covers_any() {
+        if cover.covers_all() {
             return self.cover_ends();
         }
         self.page_places()
@@ -2063,9 +2102,12 @@ impl Resident {
 
     /// The cover ended while a write waits on the venue, which holds the round.
     fn withhold_cover(&mut self) {
+        let now = executor::now_ms();
         self.withheld = true;
-        if let Some(cover) = &mut self.cover {
-            cover.asks_for_its_own(self.lease.as_deref());
+        self.say_parts(self.says_parts && !self.blind_too_long(now), now);
+        let still = self.parts_still_said();
+        if let (Some(cover), Some(leading)) = (&mut self.cover, self.leading) {
+            cover.asks(self.lease.as_deref(), leading, still);
         }
     }
 
@@ -2084,6 +2126,15 @@ impl Resident {
             Page::Places(left) => Some(left),
             Page::Free | Page::Unheard => None,
         }
+    }
+
+    /// Whether such a page gives filled parts their stop, so the resident leaves them to it. Never while
+    /// the resident says it does: that page then leaves them to the server.
+    fn page_places_parts(&self) -> bool {
+        let page = |cover: &CoverTeller| cover.page_for(StopCover::FilledPart);
+        self.withheld
+            && !self.says_parts
+            && matches!(self.cover.as_ref().map(page), Some(Page::Places(_)))
     }
 
     /// The stops the resident itself placed that guard a side proven flat, where reduce-only is not enforced:
@@ -2687,9 +2738,9 @@ impl Resident {
 
     /// Maintains Auto SL where the resident writes it, then gives filled parts their stop whoever does.
     async fn round(&mut self, woken: bool) {
-        let before = (self.acting, self.yielding);
+        let before = (self.acting, self.yielding, self.says_parts);
         self.maintain_round(woken).await;
-        if woken || before != (self.acting, self.yielding) {
+        if woken || before != (self.acting, self.yielding, self.says_parts) {
             self.cover_filled_parts().await;
         }
     }
@@ -3584,7 +3635,7 @@ impl Resident {
                 let cover_left = self
                     .cover
                     .as_ref()
-                    .filter(|cover| cover.covers_any())
+                    .filter(|cover| cover.covers_all())
                     .and_then(|_| self.cover_ends())
                     .map(|at| Duration::from_millis((at - executor::now_ms()).max(0.0) as u64));
                 let cover_ends = async {
@@ -3935,8 +3986,7 @@ impl Resident {
         self.rechecks.remove(COVER_RECHECK);
         while self.covers_filled_parts() {
             let now = executor::now_ms();
-            if self.page_places().is_some() {
-                self.page_placed = true;
+            if self.page_places_parts() {
                 self.recheck_cover(now + COVER_RETRY_MS);
                 return;
             }
@@ -3989,7 +4039,8 @@ impl Resident {
         // a stop that arrived meanwhile ends it; a delivery changes nothing here
         self.take_inputs();
         if !self.covers_filled_parts()
-            || self.page_places().is_some()
+            || self.page_places_parts()
+            || executor::now_ms() < self.cover_settle_until
             || !self.orders_read(&symbols)
         {
             return false;

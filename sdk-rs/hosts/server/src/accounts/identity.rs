@@ -387,6 +387,32 @@ pub(crate) fn venue_account(init: &InitPayload) -> Result<String, String> {
         .collect())
 }
 
+/// The opaque key the account's web pages know it by between devices: the same hash as the page's
+/// `autoStopLeaseKey` (tealstreet-next `order/autoStopMaintainerLease.ts`), whose test pins the same
+/// keys. A field a page saved as empty text never reaches the box, so that account gets another key here.
+pub(crate) fn page_lease(init: &InitPayload) -> Option<String> {
+    if init.key.is_empty() {
+        return None;
+    }
+    let account = (
+        &init.exchange_name,
+        init.testnet == Some(true),
+        &init.key,
+        &init.application_id,
+        &init.api_key_index,
+        &init.vault,
+        &init.subaccount,
+        &init.orderly_exchange_id,
+        &init.paradex_address,
+        &init.grvt_trading_account_id,
+        &init.bybit_site_id,
+        init.is_hyrotrader_demo(),
+    );
+    let input = serde_json::to_string(&("tealstreet-auto-stop-lease", account)).ok()?;
+    let digest = safe_cex_crypto::hex(&safe_cex_crypto::sha256(input.as_bytes()));
+    Some(format!("asl:{}", &digest[..40]))
+}
+
 pub(super) fn registry_name(user: &str, init: &InitPayload) -> Result<String, String> {
     Ok(actor_digest(user, init)?.unwrap_or_else(|| init.account_name.clone()))
 }

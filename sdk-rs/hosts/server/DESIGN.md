@@ -2041,9 +2041,15 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   `CoverFilledPart` at a time. **This does not follow the Auto SL writer (TEAL-1563):** no client connected to the
   box places these, so it also goes on while one writes Auto SL, and with the risk settings missing, incomplete or
   too large to send. It goes out under `Gate::cover`: the
-  account is the registry's current one, not disposed, and the resident key signs. It stays back only while a page on
-  another device says it places them (`page_places`), and for `TAKEOVER_SETTLE` after the cover starts being said. Should two
-  be placed after all, the engine takes the surplus one back (`sdk-rs/engine/src/cover.rs`). A failure is a `warning` to the clients. A refused or unknown one is told once
+  account is the registry's current one, not disposed, and the resident key signs. It always says so first
+  (`filledPart` in `say_cover`), also before any settings came: then under the key it works out from the init
+  (`Gate::lease`, `identity::page_lease`), since a phone names none. Whenever it starts saying so, the first stop waits
+  `TAKEOVER_SETTLE`. A page with Auto SL off holds no lease and is never named by the hub, so this wait always applies. Such a page
+  asks the hub before it places (`lease.read`, tealstreet-next `order/CLAUDE.md`); with no answer it places, since two stops beat
+  none. While the resident cannot place Auto SL's stops it still says `filledPart`, beside `asks`. Only lists out of date for
+  `COVER_KEPT_MS` end that: then a page that says it places them has them (`page_places_parts`), and otherwise the resident
+  tries again after `PAGE_TURN`, when any page has had its turn. Should two be placed after all, the engine takes the
+  surplus one back (`sdk-rs/engine/src/cover.rs`). A failure is a `warning` to the clients. A refused or unknown one is told once
   and tried again later; the command itself never sends a second stop while the first may still land. One
   that was not sent is only logged.
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`

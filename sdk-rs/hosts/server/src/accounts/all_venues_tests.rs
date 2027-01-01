@@ -12,6 +12,36 @@ fn digest(init: &InitPayload) -> String {
         .unwrap_or_else(|| panic!("hosted private identity: {}", init.exchange_name))
 }
 
+// TEAL-1563: tealstreet-next pins the same keys in `order/autoStopMaintainerLease.test.ts`
+#[test]
+fn an_accounts_key_is_the_one_its_pages_work_out() {
+    let main = json!({
+        "accountName": "any label",
+        "exchangeName": "hyperliquid",
+        "key": "0x1111111111111111111111111111111111111111",
+        "applicationId": "0x2222222222222222222222222222222222222222",
+    });
+    let mut vault = main.clone();
+    vault["vault"] = json!("0x3333333333333333333333333333333333333333");
+    let other = json!({
+        "accountName": "main",
+        "exchangeName": "bitunix",
+        "testnet": true,
+        "key": "synthetic \"key\" é",
+        "apiKeyIndex": "4",
+        "subaccount": "sub",
+    });
+    for (init, key) in [
+        (main, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
+        (vault, "asl:4ef860a3dd2b2a2bfcaa2010d42bc47f6376fde1"),
+        (other, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
+    ] {
+        let init: InitPayload = serde_json::from_value(init).unwrap();
+        assert_eq!(identity::page_lease(&init).as_deref(), Some(key));
+    }
+    assert_eq!(identity::page_lease(&init("bitunix", "")), None);
+}
+
 #[test]
 fn hosted_identity_covers_each_declared_remote_venue() {
     let rules: Value = serde_json::from_str(include_str!(
