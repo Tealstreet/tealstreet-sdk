@@ -21,8 +21,11 @@ const TIMEOUT_MS = 10_000;
 const SHOWN_WITHIN_MS = 10_000;
 const ASK_AGAIN_MS = 1_000;
 const LONGEST_MS = 180 * 86_400_000;
-/** API wallets with a name that Hyperliquid allows an account. */
-const MOST_NAMED = 3;
+/**
+ * Hyperliquid's refusal of one more API wallet with a name. How many it allows grows with what the account has traded,
+ * so only its answer tells: "Too many extra agents for cumulative volume traded. Current limit is 3".
+ */
+const NO_MORE_API_WALLETS = /^too many extra agents\b/i;
 /** So that a list in the wallet and at Hyperliquid shows all of it. */
 const LONGEST_NAME = 16;
 
@@ -98,7 +101,10 @@ export type HyperliquidApprovalErrorCode =
   | 'notAWallet'
   /** Another API wallet has this name, maybe only since the messages were made. To go on, give it as `replaces`. */
   | 'nameTaken'
-  /** All names are in use. To go on, give one of `apiWallets` as `replaces`. */
+  /**
+   * Hyperliquid allows this account no more API wallets, which it says only after the signature. To go on, prepare again
+   * with one of `apiWallets` as `replaces`, and have that signed: the first signature is used up.
+   */
   | 'noFreeApiWallet'
   /** Not every request was signed. Nothing was sent. */
   | 'signatureMissing'
@@ -169,10 +175,7 @@ export async function readHyperliquidApprovals(account: string): Promise<Hyperli
   return (await read(account)).state;
 }
 
-/**
- * Throws if an API wallet with this name would replace one that the visitor did not choose, or if there is no room for it.
- * `done` says what is approved already.
- */
+/** Throws if an API wallet with this name would replace one that the visitor did not choose. `done` says what is approved already. */
 function checkName(
   name: string,
   chosen: { name: string; address: string } | undefined,
@@ -180,17 +183,10 @@ function checkName(
   done = '',
 ): void {
   const holder = apiWallets.find((other) => other.name === name);
-  if (holder && holder.name === chosen?.name && same(holder.address, chosen.address)) return;
-  if (holder)
-    throw new HyperliquidApprovalError(
-      'nameTaken',
-      `This account has another API wallet called "${name}". A new one with that name makes its key stop working.${done}`,
-      apiWallets,
-    );
-  if (apiWallets.length < MOST_NAMED) return;
+  if (!holder || (holder.name === chosen?.name && same(holder.address, chosen.address))) return;
   throw new HyperliquidApprovalError(
-    'noFreeApiWallet',
-    `Hyperliquid allows ${MOST_NAMED} API wallets with a name, and this account uses all of them.${done}`,
+    'nameTaken',
+    `This account has another API wallet called "${name}". A new one with that name makes its key stop working.${done}`,
     apiWallets,
   );
 }
@@ -306,6 +302,19 @@ export async function prepareHyperliquidApprovals({
     return signature;
   }
 
+  function refusalOf(words: string, done: string, apiWallets: HyperliquidApiWallet[]): HyperliquidApprovalError {
+    if (words.startsWith('Must deposit'))
+      return new HyperliquidApprovalError('noDeposit', 'This account has no money at Hyperliquid yet. Deposit first.');
+    if (apiWallets.length && NO_MORE_API_WALLETS.test(words))
+      return new HyperliquidApprovalError(
+        'noFreeApiWallet',
+        'Hyperliquid allows this account no more API wallets, so a new one has to replace one of them. ' +
+          `That needs a second signature: the first one is used up and is not sent again.${done}`,
+        apiWallets,
+      );
+    return new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}${done}`);
+  }
+
   /** Without an answer, the same signatures can go on where this stopped. */
   const inBetween = <T>(question: Promise<T>) =>
     question.catch(() => {
@@ -320,8 +329,9 @@ export async function prepareHyperliquidApprovals({
     if (wasSent && (await inBetween(isApproved(step.kind)))) return;
     const done = step !== steps[0] ? ' The fee is approved already, but no API wallet.' : '';
     // Another device may have connected since the visitor saw the names, and this would end its key without a word.
+    let others: HyperliquidApiWallet[] = [];
     if (step.kind === 'apiWallet') {
-      const others = (await inBetween(namedApiWallets(user))).filter(({ address }) => !same(key, address));
+      others = (await inBetween(namedApiWallets(user))).filter(({ address }) => !same(key, address));
       checkName(name!, replaces, others, done);
     }
     step.wasSent = true;
@@ -330,14 +340,13 @@ export async function prepareHyperliquidApprovals({
     const answer = await postApproval(step.approval, { r, s, v }, step.context, AbortSignal.timeout(TIMEOUT_MS)).catch(
       () => undefined,
     );
-    if (answer?.status === 'err' && !wasSent) {
-      const words = String(answer.response);
-      refusal = words.startsWith('Must deposit')
-        ? new HyperliquidApprovalError('noDeposit', 'This account has no money at Hyperliquid yet. Deposit first.')
-        : new HyperliquidApprovalError('refused', `Hyperliquid refused: ${words}${done}`);
+    const isRefused = answer?.status === 'err';
+    // Sent before, it may have been taken then, and only this copy of it refused.
+    if ((!isRefused || wasSent) && (await shows(step.kind))) return;
+    if (isRefused) {
+      refusal = refusalOf(String(answer.response), done, others);
       throw refusal;
     }
-    if (await shows(step.kind)) return;
     throw new HyperliquidApprovalError(
       'unclear',
       'Hyperliquid does not show the approval yet, and it may still arrive. Try again with the same signatures.',

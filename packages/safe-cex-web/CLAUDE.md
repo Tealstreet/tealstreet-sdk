@@ -106,6 +106,9 @@ Usage is in [`README.md`](README.md).
   `submit` checks every signature before it sends the first, and after a lost answer it asks what is approved before
   it sends one again. Hyperliquid replaces an API wallet by name, so a used name needs the visitor's word (`replaces`, with
   the address that they saw). The names are read again right before the API wallet is sent: another device may have taken one.
+  **Never count the API wallets** (TEAL-1499): the limit grows with what the account has traded, so only Hyperliquid's
+  refusal of a signed one means `noFreeApiWallet`. It is known by its first words, never by the number. A refused
+  signature is used up ("duplicate nonce") and is never sent again; a lost answer stays `unclear`.
 - **`orderRouteOpen` / `onOrderRoute` report the trade tunnel's own connection** (`orderRoute.ts`): open and
   signed in. They inform the page and must never gate an order. Only a request signs that connection in,
   so the route signs in again by itself whenever it reopens. It is `undefined`, not `false`, until a first

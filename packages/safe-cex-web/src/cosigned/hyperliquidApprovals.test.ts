@@ -32,10 +32,14 @@ const venue = {
   fate: [] as ('answer lost' | 'lost')[],
   /** Runs after each approval that was taken, as something on another device. */
   onTaken: () => {},
+  /** How many API wallets this account may have. */
+  limit: 3,
   /** The words of the next refusal. */
   refusal: undefined as string | undefined,
   isDown: false,
 };
+
+const tooMany = (limit: number) => `Too many extra agents for cumulative volume traded. Current limit is ${limit}`;
 
 function take(action: Body, signature: { r: string; s: string; v: number }) {
   const { type, signatureChainId, ...message } = action;
@@ -57,7 +61,9 @@ function take(action: Body, signature: { r: string; s: string; v: number }) {
   if (type === 'approveBuilderFee') venue.fee = Number.parseFloat(action.maxFeeRate) * 1000;
   else {
     const [, agent, until] = /^(.*) valid_until (\d+)$/.exec(action.agentName)!;
-    venue.agents = venue.agents.filter(({ name: other }) => other !== agent);
+    const others = venue.agents.filter(({ name: other }) => other !== agent);
+    if (others.length >= venue.limit) return { status: 'err', response: tooMany(venue.limit) };
+    venue.agents = others;
     venue.agents.push({ name: agent!, address: action.agentAddress, validUntil: Number(until) });
   }
   venue.onTaken();
@@ -92,6 +98,7 @@ beforeEach(() => {
     sent: [],
     fate: [],
     isDown: false,
+    limit: 3,
     onTaken: () => {},
   });
   venue.refusal = undefined;
@@ -214,14 +221,78 @@ describe('prepareHyperliquidApprovals', () => {
       expect(venue.agents).toEqual([{ name: 'app', address: options!.key, validUntil }]);
     });
 
-    it('takes over the name of the chosen one when all three are in use', async () => {
+    it.each([3, 5])('asks to replace one only once Hyperliquid refuses a new one: it allows %i', async (limit) => {
+      venue.limit = limit;
+      venue.agents = Array.from({ length: limit - 1 }, (_, i) => other(`device ${i}`));
+      const fits = await prepare();
+      await settled(fits.submit(await sign(fits)));
+      expect(venue.agents).toHaveLength(limit);
+
+      venue.sent = [];
+      const full = [...venue.agents];
+      const prepared = await named({ name: 'one more' });
+      const signatures = await sign(prepared);
+      const error = {
+        code: 'noFreeApiWallet',
+        apiWallets: full,
+        message: expect.stringMatching(/needs a second signature: the first one is used up and is not sent again\.$/),
+      };
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+      expect([venue.sent.length, venue.agents]).toEqual([1, full]);
+
+      const again = await named({ name: 'one more', replaces: full[1] });
+      expect(again.requests.map(({ kind }) => kind)).toEqual(['apiWallet']);
+      const { options } = await settled(again.submit(await sign(again)));
+      expect(venue.agents).toHaveLength(limit);
+      expect(venue.agents.at(-1)).toEqual({ name: full[1]!.name, address: options!.key, validUntil });
+      expect(new Set(venue.sent.map(({ nonce }) => nonce)).size).toBe(2);
+    });
+
+    it('asks again when the chosen one is gone and there is still no room', async () => {
       venue.agents = ['one', 'two', 'three'].map((name) => other(name));
-      const error = { code: 'noFreeApiWallet', apiWallets: venue.agents };
-      await expect(prepare()).rejects.toMatchObject(error);
-      await expect(named({ replaces: other('gone') })).rejects.toMatchObject(error);
-      const prepared = await named({ replaces: other('two') });
-      await settled(prepared.submit(await sign(prepared)));
-      expect(venue.agents.map(({ name }) => name)).toEqual(['one', 'three', 'two']);
+      const prepared = await named({ replaces: other('gone') });
+      await expect(settled(prepared.submit(await sign(prepared)))).rejects.toMatchObject({
+        code: 'noFreeApiWallet',
+        apiWallets: venue.agents,
+      });
+    });
+
+    it.each([
+      ['Too many requests', 'refused'],
+      ['User has too many extra agents pending', 'refused'],
+      ['too many extra agents. The limit is twelve', 'noFreeApiWallet'],
+    ])('reads the refusal "%s" as %s', async (words, code) => {
+      venue.fee = 10;
+      venue.agents = [other('one')];
+      const prepared = await prepare();
+      venue.refusal = words;
+      await expect(settled(prepared.submit(await sign(prepared)))).rejects.toMatchObject({ code });
+    });
+
+    it('calls a lost answer unclear even if all are in use, and ends the signature once it was refused', async () => {
+      venue.fee = 10;
+      venue.agents = ['one', 'two', 'three'].map((name) => other(name));
+      const prepared = await prepare();
+      const signatures = await sign(prepared);
+      venue.fate = ['answer lost'];
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({ code: 'unclear' });
+      // Hyperliquid has seen it, and does not show it.
+      const error = { code: 'refused', message: expect.stringContaining('duplicate nonce') };
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject(error);
+      expect(venue.sent).toHaveLength(2);
+    });
+
+    it('reads the refusal of a second try whose first one never arrived', async () => {
+      venue.fee = 10;
+      venue.agents = ['one', 'two', 'three'].map((name) => other(name));
+      const prepared = await prepare();
+      const signatures = await sign(prepared);
+      venue.fate = ['lost'];
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({ code: 'unclear' });
+      venue.sent = [];
+      await expect(settled(prepared.submit(signatures))).rejects.toMatchObject({ code: 'noFreeApiWallet' });
     });
 
     it('does not count those that have run out, and keeps its own name if the chosen one is gone', async () => {
@@ -284,7 +355,8 @@ describe('prepareHyperliquidApprovals', () => {
           code: 'noFreeApiWallet',
           message: expect.stringContaining('The fee is approved already, but no API wallet.'),
         });
-        expect(venue.sent).toHaveLength(1);
+        expect(venue.sent.map(({ type }) => type)).toEqual(['approveBuilderFee', 'approveAgent']);
+        expect(venue.agents).toHaveLength(3);
       });
 
       it('goes on with the same signatures if it could not read the names', async () => {
