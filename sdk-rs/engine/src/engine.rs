@@ -4390,6 +4390,12 @@ impl<P> Cx<'_, P> {
         self.store.renew_currency_balances_gap(self.now);
     }
 
+    /// The venue refuses this account's streams, or sends nothing on them. Its lists stay out of
+    /// date until `false`, whatever a read shows: nobody would hear of the next change.
+    pub fn set_account_stream_refused(&mut self, refused: bool) {
+        self.io.core.sockets.account_refused = refused;
+    }
+
     /// A working order the venue reported but the SDK cannot read: the account's order list
     /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
     pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
@@ -7917,6 +7923,11 @@ impl<V: Venue> Engine<V> {
     }
 
     fn settle_stream_gap(&mut self) {
+        let sockets = &mut self.io.core.sockets;
+        if sockets.account_refused {
+            sockets.orders_stale |= !self.store.orders_stale_everywhere();
+            sockets.positions_stale |= !self.store.loaded().positions_stale;
+        }
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
             self.store.mark_orders_stale(self.io.core.dispatch_now);
         }
@@ -11450,6 +11461,8 @@ struct SocketRoles {
     orders_stale: bool,
     /// The same of its positions, which only a Private socket carries.
     positions_stale: bool,
+    /// `CoreCx::set_account_stream_refused`.
+    account_refused: bool,
 }
 
 impl SocketRoles {
