@@ -128,7 +128,10 @@ pub struct Trading {
     active: Option<Job>,
     waiting: bool,
     pub timer: Option<TimerId>,
-    /// Ends the active job's wait for a coin's setting.
+    /// The first queued job waits for its coin's setting. Only an order that gets out, a stop or a
+    /// cancel goes ahead of it.
+    reading: bool,
+    /// Ends that wait.
     setting_timer: Option<TimerId>,
     next_submit: f64,
     batch_denied: bool,
@@ -273,6 +276,15 @@ fn rail_side(opts: &PlaceOrderOpts) -> PositionSide {
     }
 }
 
+/// An order that closes, or protects, a position.
+fn gets_out(opts: &PlaceOrderOpts) -> bool {
+    let protects = matches!(
+        opts.kind,
+        OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+    );
+    opts.reduce_only.unwrap_or(protects)
+}
+
 impl MexcFutures {
     /// The read of MEXC's live limit-price band that must precede the cancel of an amend whose
     /// replacement is a limit at `price` (TEAL-29). Contracts publishing no band rate skip it.
@@ -386,15 +398,14 @@ impl MexcFutures {
             PositionSide::Short => r.short,
         }
     }
-    /// The first coin of the active job whose mode and leverage would be a guess: neither the
-    /// account nor a position has named them yet.
-    fn unread_setting(&self) -> Option<String> {
+    /// The first coin of the job whose mode and leverage would be a guess: neither the account nor
+    /// a position has named them yet.
+    fn unread_setting(&self, job: &Job) -> Option<String> {
         let unread = |symbol: &str, side: PositionSide| {
             let key = (symbol.to_owned(), side);
             (!self.account.rail_revision.contains_key(&key)).then_some(key.0)
         };
         let order = |opts: &PlaceOrderOpts| unread(&opts.symbol, rail_side(opts));
-        let job = self.trading.active.as_ref()?;
         job.steps.iter().find_map(|step| match &step.call {
             // A stop for the whole position names the position, not the setting.
             Call::Place {
@@ -417,9 +428,23 @@ impl MexcFutures {
             _ => None,
         })
     }
-    /// Reads a coin's setting before anything of the active job goes out.
+    /// Somebody getting out never waits for somebody getting in.
+    fn goes_ahead(&self, job: &Job) -> bool {
+        let out = |call: &Call| match call {
+            Call::Place { opts, .. } => gets_out(opts),
+            Call::Batch { orders } => orders.iter().all(gets_out),
+            Call::BandRead { .. }
+            | Call::Cancel { .. }
+            | Call::ProtectiveRead { .. }
+            | Call::ProtectivePlace { .. }
+            | Call::NativeEdit => true,
+            _ => false,
+        };
+        job.steps.iter().all(|step| out(&step.call)) && self.unread_setting(job).is_none()
+    }
+    /// Reads a coin's setting before anything of the first queued job goes out.
     fn read_setting(&mut self, cx: &mut Cx<'_, Pending>, symbol: String) {
-        let Some(job) = self.trading.active.as_mut() else {
+        let Some(job) = self.trading.queue.front_mut() else {
             return;
         };
         let command = job.command;
@@ -434,7 +459,7 @@ impl MexcFutures {
         if self.trading.setting_timer.is_none() {
             self.trading.setting_timer = Some(cx.set_timer(SETTING_READ_MS));
         }
-        self.trading.waiting = true;
+        self.trading.reading = true;
         self.signed(
             cx,
             Method::Get,
@@ -447,6 +472,9 @@ impl MexcFutures {
                 revision: self.account.revision,
             }),
         );
+    }
+    pub(crate) fn reads_for(&self, command: CommandId) -> bool {
+        (self.trading.queue.front()).is_some_and(|job| job.command == command)
     }
     fn setting_response(
         &mut self,
@@ -473,8 +501,11 @@ impl MexcFutures {
             return;
         };
         self.apply_leverage(cx, symbol, request.revision, &rows);
-        self.trading.waiting = false;
-        self.advance_trade(cx);
+        // A late answer is for a job that is gone.
+        if self.reads_for(request.command) {
+            self.trading.reading = false;
+            self.advance_trade(cx);
+        }
     }
     /// Nothing of the job was sent: an order is never sent with a mode or leverage nobody read.
     pub(crate) fn setting_read_failed(
@@ -483,15 +514,24 @@ impl MexcFutures {
         command: CommandId,
         kind: ErrorKind,
     ) {
-        let order = (self.trading.active.as_ref()).is_some_and(|job| {
-            job.total_orders > 0 && job.replaces.is_none() && job.protection.is_none()
-        });
-        let text = if order {
+        if !self.reads_for(command) {
+            return;
+        }
+        let job = self.trading.queue.pop_front().expect("the waiting job");
+        self.end_setting_wait(cx);
+        let text = if job.total_orders > 0 && job.replaces.is_none() && job.protection.is_none() {
             "The order wasn't sent. Please try again."
         } else {
             "The change wasn't sent. Please try again."
         };
-        self.trade_failed(cx, command, not_sent(text).kind(kind));
+        Self::job_failed(cx, job, not_sent(text).kind(kind));
+        self.advance_trade(cx);
+    }
+    fn end_setting_wait(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.trading.reading = false;
+        if let Some(timer) = self.trading.setting_timer.take() {
+            cx.clear_timer(timer);
+        }
     }
     fn regular_body(
         &mut self,
@@ -1386,7 +1426,24 @@ impl MexcFutures {
             return;
         }
         if self.trading.active.is_none() {
-            self.trading.active = self.trading.queue.pop_front();
+            let next = if self.trading.reading {
+                (self.trading.queue.iter()).position(|job| self.goes_ahead(job))
+            } else {
+                Some(0)
+            };
+            self.trading.active = next.and_then(|next| self.trading.queue.remove(next));
+            // Before the first step, so an edit does not cancel an order it could not place again.
+            let unread = (self.trading.active.as_ref()).and_then(|job| self.unread_setting(job));
+            if let Some(symbol) = unread {
+                let job = self.trading.active.take().expect("the next job");
+                self.trading.queue.push_front(job);
+                self.read_setting(cx, symbol);
+                self.advance_trade(cx);
+                return;
+            }
+            if !self.trading.reading {
+                self.end_setting_wait(cx);
+            }
         }
         if !self.protective_fifo_ready(cx) {
             return;
@@ -1410,14 +1467,6 @@ impl MexcFutures {
         };
         let native_next = matches!(&next.call, Call::NativeEdit);
         let submits = matches!(next.path, SUBMIT | BATCH);
-        // Before the first step, so an edit does not cancel an order it could not place again.
-        if let Some(symbol) = self.unread_setting() {
-            self.read_setting(cx, symbol);
-            return;
-        }
-        if let Some(timer) = self.trading.setting_timer.take() {
-            cx.clear_timer(timer);
-        }
         if (submits || native_next) && cx.now < self.trading.next_submit {
             let delay = self.trading.next_submit - cx.now;
             match self.protective_delay(cx, delay, Operation::Mutation) {
@@ -1552,7 +1601,7 @@ impl MexcFutures {
 
         if self.trading.setting_timer == Some(timer) {
             self.trading.setting_timer = None;
-            if let Some(command) = self.trading.active.as_ref().map(|job| job.command) {
+            if let Some(command) = self.trading.queue.front().map(|job| job.command) {
                 self.setting_read_failed(cx, command, ErrorKind::Timeout);
             }
             return;
@@ -1587,7 +1636,7 @@ impl MexcFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
-        mut error: VenueError,
+        error: VenueError,
     ) {
         if self
             .trading
@@ -1595,73 +1644,72 @@ impl MexcFutures {
             .as_ref()
             .is_none_or(|j| j.command != command)
         {
+            let kind = error.kind.unwrap_or(ErrorKind::VenueUnavailable);
+            self.setting_read_failed(cx, command, kind);
             return;
         }
         self.trading.waiting = false;
-        if let Some(timer) = self.trading.setting_timer.take() {
-            cx.clear_timer(timer);
-        }
         if let Some(job) = self.trading.active.take() {
-            if let Some(edit) = job.protection.as_ref()
-                && (edit.canceled || error.outcome == Some(Outcome::Unknown))
-                && error.protection.is_none()
-            {
-                error.presents = true;
-                if error.outcome == Some(Outcome::Unknown) {
-                    error.message = format!(
-                        "Your {} protection wasn’t confirmed: {}. Check your open orders and position before adding protection.",
-                        edit.observed.symbol, error.message
-                    );
-                } else {
-                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
-                    error.message = format!(
-                        "Your {} protection must be re-placed: {}; the original protection is no longer open",
-                        edit.observed.symbol, error.message
-                    );
-                }
-            }
-            if job.effective
-                && job.ids.is_empty()
-                && let Some(symbol) = &job.replaces
-            {
-                let gone = safe_cex_engine::error::order_gone_text(
-                    symbol,
-                    error.outcome == Some(Outcome::Unknown),
-                );
-                error.message = format!("{}; {gone}", error.message);
-            }
-            if (job.effective || !job.ids.is_empty())
-                && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
-            {
-                error.outcome = None;
-            }
-            let failed_index = job.failed_index.unwrap_or(job.ids.len());
-            // Engine-sealed managed failures never reach trade_failed; the hook reports them.
-            if error.outcome == Some(Outcome::Unknown)
-                && let Some(request) = job.telemetry_request
-            {
-                let event = crate::unknown_outcome::native(
-                    command,
-                    request,
-                    job.telemetry_status,
-                    &job.ids,
-                );
-                cx.event(event.level, event.code, event.message, event.fields);
-            }
-            if let Some(run) = job.managed {
-                Self::finish_protective(
-                    cx,
-                    run,
-                    Err(error.partial(&job.ids, job.total_orders, failed_index)),
-                );
-            } else {
-                cx.fail(
-                    command,
-                    error.partial(&job.ids, job.total_orders, failed_index),
-                );
-            }
+            Self::job_failed(cx, job, error);
         }
         self.advance_trade(cx);
+    }
+    fn job_failed(cx: &mut Cx<'_, Pending>, job: Job, mut error: VenueError) {
+        let command = job.command;
+        if let Some(edit) = job.protection.as_ref()
+            && (edit.canceled || error.outcome == Some(Outcome::Unknown))
+            && error.protection.is_none()
+        {
+            error.presents = true;
+            if error.outcome == Some(Outcome::Unknown) {
+                error.message = format!(
+                    "Your {} protection wasn’t confirmed: {}. Check your open orders and position before adding protection.",
+                    edit.observed.symbol, error.message
+                );
+            } else {
+                error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
+                error.message = format!(
+                    "Your {} protection must be re-placed: {}; the original protection is no longer open",
+                    edit.observed.symbol, error.message
+                );
+            }
+        }
+        if job.effective
+            && job.ids.is_empty()
+            && let Some(symbol) = &job.replaces
+        {
+            let gone = safe_cex_engine::error::order_gone_text(
+                symbol,
+                error.outcome == Some(Outcome::Unknown),
+            );
+            error.message = format!("{}; {gone}", error.message);
+        }
+        if (job.effective || !job.ids.is_empty())
+            && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
+        {
+            error.outcome = None;
+        }
+        let failed_index = job.failed_index.unwrap_or(job.ids.len());
+        // Engine-sealed managed failures never reach trade_failed; the hook reports them.
+        if error.outcome == Some(Outcome::Unknown)
+            && let Some(request) = job.telemetry_request
+        {
+            let event =
+                crate::unknown_outcome::native(command, request, job.telemetry_status, &job.ids);
+            cx.event(event.level, event.code, event.message, event.fields);
+        }
+        if let Some(run) = job.managed {
+            Self::finish_protective(
+                cx,
+                run,
+                Err(error.partial(&job.ids, job.total_orders, failed_index)),
+            );
+        } else {
+            cx.fail(
+                command,
+                error.partial(&job.ids, job.total_orders, failed_index),
+            );
+        }
     }
     /// The trading reads that precede a write: an amended order, or MEXC's band before a cancel.
     fn read_amend(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
@@ -1922,6 +1970,10 @@ impl MexcFutures {
         request: Request,
         response: Response<'_>,
     ) {
+        if let Call::SettingRead { .. } = &request.call {
+            self.setting_response(cx, request, response);
+            return;
+        }
         if !self
             .trading
             .active
@@ -1968,10 +2020,6 @@ impl MexcFutures {
         }
         if let Call::BandRead { .. } = &request.call {
             self.band_response(cx, request, response);
-            return;
-        }
-        if let Call::SettingRead { .. } = &request.call {
-            self.setting_response(cx, request, response);
             return;
         }
         let envelope = serde_json::from_str::<Envelope<'_>>(response.body);

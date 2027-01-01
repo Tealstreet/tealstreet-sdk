@@ -595,6 +595,11 @@ impl MexcFutures {
         cx: &Cx<'_, Pending>,
         request: &Request,
     ) -> Result<(), String> {
+        if let Call::SettingRead { .. } = request.call
+            && self.reads_for(request.command)
+        {
+            return Ok(());
+        }
         let Some(job) = self
             .trading
             .active

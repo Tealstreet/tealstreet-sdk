@@ -268,7 +268,8 @@ impl MexcFutures {
                 s.leverage = 20.0;
                 s.buy_leverage = Some(20.0);
                 s.sell_leverage = Some(20.0);
-                s.margin_type = Some(MarginType::Cross);
+                // Not known until the coin's setting is read, or a position names it (TEAL-1489).
+                s.margin_type = None;
             });
         }
         cx.store.set_hedged(true);

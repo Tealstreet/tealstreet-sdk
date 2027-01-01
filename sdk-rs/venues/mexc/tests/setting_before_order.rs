@@ -211,3 +211,112 @@ fn an_order_on_a_coin_with_a_position_needs_no_read() {
         assert_eq!(body["leverage"], 10.);
     }
 }
+
+/// Hedge mode: a long position names the long side only, so an order that opens a short reads.
+const HEDGED_LONG: &str = r#"[{"positionId":"p","symbol":"BTC_USDT","positionType":1,"positionMode":1,"holdVol":60,"holdAvgPrice":60000,"leverage":10,"openType":1}]"#;
+fn hedged(positions: &str) -> TestEngine {
+    let mut e = unread(positions);
+    e.store_mut().set_hedged(true);
+    e
+}
+fn close_long() -> PlaceOrderOpts {
+    PlaceOrderOpts {
+        reduce_only: Some(true),
+        ..order("sell")
+    }
+}
+
+#[test]
+fn getting_out_goes_ahead_of_an_order_that_waits_for_its_setting() {
+    let stop: PlaceOrderOpts = serde_json::from_value(
+        json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":60,"price":55000}),
+    )
+    .unwrap();
+    let cancel = Command::CancelOrders {
+        command: 2,
+        ids: vec!["resting".into()],
+    };
+    for out in [place(2, vec![close_long()]), place(2, vec![stop]), cancel] {
+        let mut e = hedged(HEDGED_LONG);
+        let read = setting_read(&act(&mut e, NOW, place(1, vec![order("sell")])));
+        let first = http(&act(&mut e, NOW + 10., out));
+        assert_eq!(first.len(), 1, "it goes out while the read runs: {first:?}");
+        assert_eq!(first[0].method, Method::Post);
+
+        // The order that waited follows, with the account's own setting.
+        let done = json!({"success":true,"code":0,"data":"done"}).to_string();
+        let mut later = http(&answer(&mut e, NOW + 100., &read, 200, ISOLATED));
+        assert!(later.is_empty(), "one write at a time: {later:?}");
+        let out = answer(&mut e, NOW + 200., &first[0], 200, &done);
+        later.extend(http(&out));
+        for action in &out {
+            if let Action::SetTimer { timer, at_ms } = action
+                && *at_ms < NOW + 1_000.
+            {
+                e.handle(*at_ms, Event::TimerFired { timer: *timer });
+                later.extend(http(&prepared(&mut e, *at_ms)));
+            }
+        }
+        let opening = later.iter().find(|r| r.url.ends_with("/order/submit"));
+        let body: Value = serde_json::from_str(opening.unwrap().body.as_deref().unwrap()).unwrap();
+        assert_eq!((&body["side"], &body["leverage"]), (&json!(3), &json!(8.)));
+    }
+}
+
+#[test]
+fn another_opening_order_keeps_its_place_behind_one_that_waits() {
+    let mut e = hedged(HEDGED_LONG);
+    setting_read(&act(&mut e, NOW, place(1, vec![order("sell")])));
+    // The long side is known, but it opens.
+    let next = act(&mut e, NOW + 10., place(2, vec![order("buy")]));
+    assert!(http(&next).is_empty());
+}
+
+/// The engine cancels what rests at once, and everything on the coin once the waiting order is placed.
+#[test]
+fn cancelling_a_coins_orders_covers_the_order_that_waits() {
+    let mut e = unread("[]");
+    let read = setting_read(&act(&mut e, NOW, place(1, vec![order("buy")])));
+    let cancel = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    };
+    let ids = |r: &HttpRequest| r.body.clone().unwrap();
+    let resting = http(&act(&mut e, NOW + 10., cancel)).remove(0);
+    assert!(resting.url.ends_with("/order/cancel") && ids(&resting).contains("resting"));
+    let done = r#"{"success":true,"code":0,"data":[{"orderId":"resting","errorCode":0}]}"#;
+    answer(&mut e, NOW + 20., &resting, 200, done);
+    let sent = http(&answer(&mut e, NOW + 100., &read, 200, ISOLATED)).remove(0);
+    assert!(sent.url.ends_with("/order/submit"));
+    let placed = r#"{"success":true,"code":0,"data":"placed"}"#;
+    let last = http(&answer(&mut e, NOW + 200., &sent, 200, placed)).remove(0);
+    assert!(last.url.ends_with("/order/cancel_all") && ids(&last).contains("BTC_USDT"));
+}
+
+#[test]
+fn hedge_mode_never_takes_one_sides_leverage_for_the_other() {
+    let long_only =
+        r#"{"success":true,"code":0,"data":[{"positionType":1,"leverage":5,"openType":1}]}"#;
+    let mut e = hedged("[]");
+    let read = setting_read(&act(&mut e, NOW, place(1, vec![order("sell")])));
+    // The short side is still unknown, so it is asked for once more, and then refused.
+    let again = setting_read(&answer(&mut e, NOW + 100., &read, 200, long_only));
+    let ended = answer(&mut e, NOW + 200., &again, 200, long_only);
+    assert!(http(&ended).is_empty());
+    let error = refusal(&ended, 1).expect("the trader is told");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    let sent = act(&mut e, NOW + 300., place(2, vec![order("buy")]));
+    assert_eq!(write(&sent, "/api/v1/private/order/submit")["leverage"], 5.);
+}
+
+#[test]
+fn a_coin_shows_no_margin_mode_until_it_is_read() {
+    let mut e = unread("[]");
+    let mode = |e: &TestEngine| e.store().setting("BTCUSDT").unwrap().margin_type;
+    assert_eq!(mode(&e), None);
+    let read = setting_read(&act(&mut e, NOW, place(1, vec![order("buy")])));
+    answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+    assert_eq!(mode(&e), Some(safe_cex_engine::model::MarginType::Isolated));
+    // A position names it as well.
+    assert!(mode(&hedged(HEDGED_LONG)).is_some());
+}
