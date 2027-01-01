@@ -1218,6 +1218,17 @@ fn legs_cancel_to_fill_read(
     );
     entry_cancel_to_fill_read(e, entry)
 }
+/// Answers the read of an entry only a private message listed, before it is changed (TEAL-1559).
+fn answer_legs_read(e: &mut TestEngine, entry: &str, qty: &str, legs: &str) {
+    let read = requests(e).remove(0);
+    let wanted = format!("get_pending_orders?orderId={entry}&symbol=BTCUSDT");
+    assert!(read.url.ends_with(&wanted), "{}", read.url);
+    let row = format!(
+        r#"{{"orderId":"{entry}","symbol":"BTCUSDT","qty":"{qty}","tradeQty":"0","price":"90","side":"BUY","orderType":"LIMIT","effect":"GTC","reduceOnly":false,"status":"NEW",{legs}}}"#
+    );
+    let list = format!(r#"{{"code":0,"data":{{"total":"1","orderList":[{row}]}}}}"#);
+    reply(e, read.id, &list);
+}
 /// Answers the cancel of `entry` alone, up to the read of what filled.
 fn entry_cancel_to_fill_read(e: &mut TestEngine, entry: &str) -> safe_cex_engine::HttpRequest {
     let cancel = parity_next_write(e);
@@ -1268,7 +1279,13 @@ fn cancelling_an_entrys_only_leg_keeps_the_entry() {
     ] {
         let (mut e, socket) = startup();
         list_second_entry(&mut e, socket, field);
-        let read = legs_cancel_to_fill_read(&mut e, 1130, "two", &[leg]);
+        let cancel = Command::CancelOrders {
+            command: 1130,
+            ids: vec![leg.into()],
+        };
+        e.handle(1.0, Event::Command(cancel));
+        answer_legs_read(&mut e, "two", "3", field);
+        let read = entry_cancel_to_fill_read(&mut e, "two");
         reply(&mut e, read.id, &second_unfilled());
         let place = parity_next_write(&mut e);
         assert!(place.url.ends_with("/place_order"));
@@ -2701,6 +2718,7 @@ fn after_failure_ws_only_attached_edit_uses_the_ts_fallback() {
             amount: None,
         }),
     );
+    answer_legs_read(&mut e, "stray", "1", r#""tpPrice":"120""#);
     let modify = requests(&mut e).remove(0);
     assert!(
         modify.url.ends_with("/trade/modify_order"),
