@@ -5967,7 +5967,10 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     let message = &h.failures.last().unwrap().message;
     assert_eq!(h.failures.last().unwrap().outcome, None, "{message}");
     for id in 100..110 {
-        assert!(message.contains(&format!("order {id} ")), "{message}");
+        assert!(
+            message.contains(&format!("Order {id} wasn’t cancelled")),
+            "{message}"
+        );
     }
     assert!(!message.contains("120"), "{message}");
     let status = |id: &str| h.e.store().order(id).unwrap().status;
