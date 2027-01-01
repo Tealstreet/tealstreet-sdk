@@ -184,6 +184,8 @@ pub(crate) struct Account {
     pub connection: Connection,
     pub margin: Option<MarginType>,
     pub mode_loaded: bool,
+    /// Hedge mode, as the exchange or the frame source last said.
+    pub hedge_mode: bool,
     /// Several positions may share a side, and one stream message may hold only one of them.
     multi_position: bool,
     pub positions_revision: u64,
@@ -1529,6 +1531,8 @@ impl Blofin {
                 .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                 .collect(),
         );
+        // A close may have waited for its position to show.
+        self.next_job(cx);
     }
     pub(crate) fn account_item(
         &mut self,
@@ -1927,7 +1931,8 @@ impl Blofin {
                         return;
                     }
                     if revision == self.account.settings_revision {
-                        cx.store.set_hedged(m.position_mode == "long_short_mode");
+                        self.account.hedge_mode = m.position_mode == "long_short_mode";
+                        cx.store.set_hedged(self.account.hedge_mode);
                         self.account.multi_position = m.multi_position();
                         self.account.mode_loaded = true;
                     }

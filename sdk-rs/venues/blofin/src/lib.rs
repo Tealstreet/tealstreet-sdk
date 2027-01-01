@@ -695,6 +695,9 @@ impl Venue for Blofin {
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.reapply_held_margin(cx);
+        self.account.hedge_mode = cx.store.hedged();
+        // A close may have waited for its position to show.
+        self.next_job(cx);
     }
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, _symbol: Option<&str>) {
         // The existing reads: margin and position mode, and positions (leverage).
@@ -725,6 +728,9 @@ impl Venue for Blofin {
             // Every census commits its covers and answers a refresh ask.
             order_read_covers: true,
             attached_stop_starts_when_whole: true,
+            // In hedge mode the side names what an order closes: one with no position, or larger than
+            // it, never opened (live 2027-01-01). One-way mode is unproven, so it stays refused.
+            closing_orders_only_close: self.account.mode_loaded && self.account.hedge_mode,
             ..safe_cex_engine::Capabilities::BASE
         }
     }

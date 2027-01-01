@@ -4,6 +4,7 @@ use super::*;
 mod cover;
 mod effects;
 use effects::{EffectRow, EffectWrite};
+use safe_cex_engine::beside::{self, Work};
 use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order, stops_the_rest};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
@@ -209,12 +210,13 @@ const fn gone(code: i64) -> Row {
 #[derive(Default)]
 pub(crate) struct Trading {
     acknowledged: HashMap<String, Target>,
-    /// Commands behind the active job, each a Preflight parked with no I/O.
+    /// Commands that may not start yet, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
-    active: Option<Active>,
-    /// A job whose Plan the engine sealed itself: restore its Store rows and
+    /// The job under way, and those that passed its unanswered write (TEAL-1372).
+    jobs: Vec<Active>,
+    /// Jobs whose Plan the engine sealed itself: restore their Store rows and
     /// reconcile at the next callback that holds Cx.
-    retired: Option<Job>,
+    retired: Vec<Job>,
     /// Orders put back under new ids after a refused replacement: (original
     /// native id, new native ids, symbol). A later cancel of the original or its
     /// market reaches them.
@@ -234,10 +236,12 @@ struct Queued {
     command: Command,
     /// The caller's wait, when it set one.
     deadline: Option<f64>,
+    work: Work,
 }
 struct Active {
     preflight: Preflight,
     plan: Option<Plan>,
+    work: Work,
     job: Job,
 }
 pub struct Request {
@@ -248,7 +252,7 @@ pub struct Request {
     write_index: Option<usize>,
     effect_write: Option<EffectWrite>,
 }
-/// Where the active job is driven from: entry custody, the current call's
+/// Where a job is driven from: entry custody, the current call's
 /// DATA, or a Plan-ready callback holding the next slot.
 enum At<'a> {
     Entry,
@@ -1177,6 +1181,19 @@ impl Job {
         }
     }
 
+    /// Whether a write may still follow the one on its way.
+    fn sends_more(&self) -> bool {
+        let waiting = [
+            &self.steps,
+            &self.amend_fallback,
+            &self.restore,
+            &self.after_cover,
+        ];
+        self.cover.is_some()
+            || self.amend_verify.is_some()
+            || waiting.iter().any(|steps| !steps.is_empty())
+    }
+
     /// The journal, a named cancel's rows by the orders the command names.
     fn rows(&self) -> Option<Vec<ElementOutcome>> {
         let mut rows = self.writes.as_ref()?.outcomes();
@@ -1697,8 +1714,8 @@ impl Blofin {
         request: &Request,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if let Some(active) = self.trading.active.as_ref()
-            && active.job.command == request.command
+        let mut jobs = self.trading.jobs.iter();
+        if let Some(active) = jobs.find(|active| active.job.command == request.command)
             && let Some(rows) = active.job.rows()
         {
             evidence.write_plan(&WritePlan::from(rows));
@@ -1706,9 +1723,8 @@ impl Blofin {
     }
 
     pub(crate) fn observe_unproven_trade(&mut self, request: &Request) {
-        if let Some(active) = self.trading.active.as_mut()
-            && active.job.command == request.command
-        {
+        let mut jobs = self.trading.jobs.iter_mut();
+        if let Some(active) = jobs.find(|active| active.job.command == request.command) {
             active.job.unproven_notice_owed = true;
         }
     }
@@ -2603,9 +2619,9 @@ impl Blofin {
         };
         let Some(active) = self
             .trading
-            .active
-            .as_ref()
-            .filter(|active| active.job.command == request.command && !active.job.restoring)
+            .jobs
+            .iter()
+            .find(|active| active.job.command == request.command && !active.job.restoring)
         else {
             return Ok(());
         };
@@ -3431,7 +3447,8 @@ impl Blofin {
             let _ = cx.fail_preflight(&preflight, not_sent(error).kind(ErrorKind::InvalidInput));
             return;
         }
-        if self.trading.active.is_some() || !self.trading.queue.is_empty() {
+        let work = self.work(cx, &command);
+        if self.next_up(cx.store, Some(&work)) != Some(self.trading.queue.len()) {
             if let Err(reason) = cx.park_preflight(&preflight) {
                 let _ = cx.fail_preflight(&preflight, not_sent(reason.venue_error().message));
                 return;
@@ -3440,10 +3457,58 @@ impl Blofin {
                 preflight,
                 command,
                 deadline,
+                work,
             });
             return;
         }
-        self.start_job(cx, preflight, command);
+        self.start_job(cx, preflight, command, work);
+    }
+    /// What a command does, for the rule on what may pass an unanswered write.
+    fn work(&self, cx: &Cx<'_, Pending>, command: &Command) -> Work {
+        let capabilities = self.capabilities();
+        let mut work = Work::of(command, cx.store, &|order| {
+            capabilities.reduce_only_enforced(cx.store, order)
+        });
+        // BloFin keeps both full-position legs of a side in one order, so writes to either never cross.
+        let whole = |symbol: &str, side| format!("whole {symbol} {side:?}");
+        let mut row = |id: &str| {
+            // The two legs of one TP/SL order share its native ID.
+            work.names(id.split("__").next().unwrap_or(id));
+            if let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id))
+                && order.amount <= 0.0
+                && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            {
+                work.names(whole(&order.symbol, order.side));
+            }
+        };
+        match command {
+            Command::CancelOrders { ids, .. } | Command::CancelOrdersWithoutStop { ids, .. } => {
+                ids.iter().for_each(|id| row(id));
+            }
+            Command::AmendOrder { id, .. } => row(id),
+            Command::PlaceOrders { orders, .. } => {
+                for order in orders.iter().filter(|order| {
+                    order.amount == 0.0
+                        && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                }) {
+                    work.names(whole(&order.symbol, order.side));
+                }
+            }
+            _ => {}
+        }
+        work
+    }
+    /// The queued command that may start now; `last` stands behind all of them.
+    fn next_up(&self, store: &safe_cex_engine::Store, last: Option<&Work>) -> Option<usize> {
+        let under_way: Vec<_> = self.trading.jobs.iter().map(|job| &job.work).collect();
+        let queue: Vec<_> = (self.trading.queue.iter().map(|queued| &queued.work))
+            .chain(last)
+            .collect();
+        beside::next(&under_way, &queue, store, true)
+    }
+    fn take_job(&mut self, wanted: impl Fn(&Active) -> bool) -> Option<Active> {
+        let index = self.trading.jobs.iter().position(wanted)?;
+        Some(self.trading.jobs.swap_remove(index))
     }
     fn plan_trade(
         &self,
@@ -3917,7 +3982,13 @@ impl Blofin {
         (command_id, plan)
     }
     /// Plans against the current Store, then admits the first call.
-    fn start_job(&mut self, cx: &mut Cx<'_, Pending>, preflight: Preflight, command: Command) {
+    fn start_job(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        preflight: Preflight,
+        command: Command,
+        mut work: Work,
+    ) {
         let mut job = match self.plan_trade(cx, command).1 {
             Ok(job) => job,
             Err(error) => {
@@ -3949,14 +4020,17 @@ impl Blofin {
             let _ = cx.done_empty_plan(&preflight, "[]".into());
             return self.next_job(cx);
         }
+        // A filled part's separate stop is sized by the position, which a close would change.
+        work.holds |= job.cover.is_some();
         let active = Active {
             preflight,
             plan: None,
+            work,
             job,
         };
         self.drive(cx, active, At::Entry);
     }
-    /// Advances the active job from `at`: abort on execution progress, admit
+    /// Advances a job from `at`: abort on execution progress, admit
     /// or continue the next call, or settle.
     fn drive(&mut self, cx: &mut Cx<'_, Pending>, mut active: Active, at: At<'_>) {
         let current = match &at {
@@ -4193,17 +4267,22 @@ impl Blofin {
             path.clone(),
             body.clone(),
         );
-        cx.command_progress(active.job.command, step.receipts.clone());
+        for receipt in &step.receipts {
+            active.work.names(receipt.identity.as_str());
+        }
+        let command = active.job.command;
+        cx.command_progress(command, step.receipts.clone());
         let url = format!("{}{}", self.host(), path);
         let request = Request {
-            command: active.job.command,
+            command,
             slot,
             context: context.clone(),
             step,
             write_index,
             effect_write,
         };
-        self.trading.active = Some(active);
+        active.work.more = active.job.sends_more();
+        self.trading.jobs.push(active);
         let issued = cx.request_signed_managed(
             context,
             None,
@@ -4215,9 +4294,11 @@ impl Blofin {
         );
         match issued {
             Ok(request) => {
-                if let Some(active) = &mut self.trading.active {
+                let mut jobs = self.trading.jobs.iter_mut();
+                if let Some(active) = jobs.find(|active| active.job.command == command) {
                     active.job.report.issued = Some(request);
                 }
+                self.next_job(cx);
             }
             Err((Pending::Trade(request), reason)) => {
                 self.trade_call_failed(cx, *request, reason.venue_error(), false);
@@ -4533,21 +4614,24 @@ impl Blofin {
             Commit::Mode(hedged) => {
                 self.account.settings_revision += 1;
                 self.account.positions_revision += 1;
+                self.account.hedge_mode = *hedged;
                 cx.store.set_hedged(*hedged);
                 cx.hold_setting(SettingKey::Hedged);
             }
         }
     }
-    /// The active job ended: wake the oldest queued Preflight (FIFO).
-    fn next_job(&mut self, cx: &mut Cx<'_, Pending>) {
-        while self.trading.active.is_none()
-            && let Some(queued) = self.trading.queue.front()
+    /// Wakes the queued command that may start now, if any: a job ended or sent a write,
+    /// or a position showed.
+    pub(crate) fn next_job(&mut self, cx: &mut Cx<'_, Pending>) {
+        while !self.trading.queue.is_empty()
+            && let Some(index) = self.next_up(cx.store, None)
         {
-            let Err(reason) = cx.request_preflight_ready(&queued.preflight) else {
+            let Err(reason) = cx.request_preflight_ready(&self.trading.queue[index].preflight)
+            else {
                 return;
             };
-            // A front that cannot wake must not stall the FIFO.
-            let queued = self.trading.queue.pop_front().expect("queued front");
+            // One that cannot wake must not stall the others.
+            let queued = self.trading.queue.remove(index).expect("queued command");
             let _ = cx.fail_preflight(&queued.preflight, not_sent(reason.venue_error().message));
         }
     }
@@ -4556,18 +4640,14 @@ impl Blofin {
         cx: &mut Cx<'_, Pending>,
         preflight: &Preflight,
     ) {
-        let front = self.trading.active.is_none()
-            && self
-                .trading
-                .queue
-                .front()
-                .is_some_and(|queued| queued.preflight.owner() == preflight.owner());
-        if !front {
-            // Woken out of turn: park again, still in FIFO order.
+        let index = (self.trading.queue.iter())
+            .position(|queued| queued.preflight.owner() == preflight.owner())
+            .filter(|index| self.next_up(cx.store, None) == Some(*index));
+        let Some(queued) = index.and_then(|index| self.trading.queue.remove(index)) else {
+            // Another one is first by now.
             let _ = cx.park_preflight(preflight);
-            return;
-        }
-        let queued = self.trading.queue.pop_front().expect("queued front");
+            return self.next_job(cx);
+        };
         if queued.deadline.is_some_and(|deadline| cx.now >= deadline) {
             let error = safe_cex_engine::request_context::Error::TimedOut
                 .venue_error()
@@ -4575,46 +4655,35 @@ impl Blofin {
             let _ = cx.fail_preflight(&queued.preflight, error);
             return self.next_job(cx);
         }
-        self.start_job(cx, queued.preflight, queued.command);
+        self.start_job(cx, queued.preflight, queued.command, queued.work);
     }
     /// A native pause ended: issue the next call on the slot it handed back.
     pub(crate) fn trading_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {
-        let Some(active) = self.trading.active.take() else {
+        let Some(active) = self.take_job(|active| {
+            (active.plan.as_ref()).is_some_and(|own| own.owner() == plan.owner())
+        }) else {
             return;
         };
-        let slot = active
-            .plan
-            .as_ref()
-            .filter(|own| own.owner() == plan.owner())
-            .and_then(|_| cx.plan_slots(plan).ok())
-            .and_then(|slots| slots.into_iter().next());
+        let slot = (cx.plan_slots(plan).ok()).and_then(|slots| slots.into_iter().next());
         match slot {
             Some(slot) => self.drive(cx, active, At::Ready(slot)),
-            None => self.trading.active = Some(active),
+            None => self.trading.jobs.push(active),
         }
     }
-    /// The engine retired a trading owner itself: forget it, keep an active
-    /// job for restoration, and name the queued Preflight to wake.
+    /// The engine retired a trading owner itself: forget it, keep its job for
+    /// restoration, and name the queued Preflight to wake.
     pub(crate) fn trading_retired(&mut self, owner: &HttpOwnerRetirement) -> Option<Preflight> {
-        self.trading
-            .queue
-            .retain(|queued| !owner.matches_preflight(&queued.preflight));
-        if self
-            .trading
-            .active
-            .as_ref()
-            .is_some_and(|active| owner.matches_preflight(&active.preflight))
-        {
-            let active = self.trading.active.take().expect("retired job");
-            self.trading.retired = Some(active.job);
+        let queue = &mut self.trading.queue;
+        let waited = queue.len();
+        queue.retain(|queued| !owner.matches_preflight(&queued.preflight));
+        let mut ended = queue.len() < waited;
+        if let Some(active) = self.take_job(|active| owner.matches_preflight(&active.preflight)) {
+            self.trading.retired.push(active.job);
+            ended = true;
         }
-        if self.trading.active.is_some() {
-            return None;
-        }
-        self.trading
-            .queue
-            .front()
-            .map(|queued| queued.preflight.clone())
+        // Without the Store it cannot be said which may start: the first one finds out.
+        let front = self.trading.queue.front().filter(|_| ended);
+        front.map(|queued| queued.preflight.clone())
     }
     /// Native restore and reconcile for a job the engine sealed as Unknown.
     pub(crate) fn settle_retired_trade(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -4629,13 +4698,16 @@ impl Blofin {
     }
     /// The I/O-free half of the settle. `Some(join)` when a refresh is owed.
     fn restore_retired(&mut self, cx: &mut Cx<'_, Pending>) -> Option<bool> {
-        let job = self.trading.retired.take()?;
-        if job.unproven_notice_owed {
-            unknown_event(cx, job.command, &unknown("").message);
+        let mut owed = None;
+        for job in std::mem::take(&mut self.trading.retired) {
+            if job.unproven_notice_owed {
+                unknown_event(cx, job.command, &unknown("").message);
+            }
+            self.cleanup_job(cx, &job);
+            cx.store.invalidate_order_snapshots();
+            owed = Some(owed == Some(true) || job.join);
         }
-        self.cleanup_job(cx, &job);
-        cx.store.invalidate_order_snapshots();
-        Some(job.join)
+        owed
     }
     /// A half-applied hedged join refreshes the account, as native's join did.
     fn refresh_retired(&mut self, cx: &mut Cx<'_, Pending>, join: bool) {
@@ -4662,7 +4734,7 @@ impl Blofin {
             VERIFY_PAUSE_MS,
             next,
         ) {
-            Ok(()) => self.trading.active = Some(active),
+            Ok(()) => self.trading.jobs.push(active),
             Err(reason) => {
                 let error = VenueError::new(reason.venue_error().message);
                 self.end(cx, active, Some((&request.slot, &request.context)), error)
@@ -4677,17 +4749,12 @@ impl Blofin {
         mut error: VenueError,
         released: bool,
     ) {
-        let Some(mut active) = self.trading.active.take() else {
-            return;
-        };
-        let Some(plan) = active
-            .plan
-            .clone()
-            .filter(|_| active.job.command == request.command)
+        let Some(mut active) =
+            self.take_job(|active| active.job.command == request.command && active.plan.is_some())
         else {
-            self.trading.active = Some(active);
             return;
         };
+        let plan = active.plan.clone().expect("live Plan");
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
@@ -4756,16 +4823,16 @@ impl Blofin {
         request: Request,
         response: Response<'_>,
     ) {
-        let Some(mut active) = self.trading.active.take() else {
+        // An answer goes to its own job, whichever passed it meanwhile.
+        let Some(mut active) = self.take_job(|active| active.job.command == request.command) else {
             return;
         };
-        let delivered = active.job.command == request.command
-            && active
-                .plan
-                .as_ref()
-                .is_some_and(|plan| cx.validate_plan_delivery(plan, &request.context).is_ok());
+        let delivered = active
+            .plan
+            .as_ref()
+            .is_some_and(|plan| cx.validate_plan_delivery(plan, &request.context).is_ok());
         if !delivered {
-            self.trading.active = Some(active);
+            self.trading.jobs.push(active);
             return;
         }
         let current = Some((&request.slot, &request.context));
@@ -4796,7 +4863,7 @@ impl Blofin {
                     VERIFY_PAUSE_MS,
                     next,
                 ) {
-                    Ok(()) => self.trading.active = Some(active),
+                    Ok(()) => self.trading.jobs.push(active),
                     Err(reason) => {
                         let error = VenueError::new(reason.venue_error().message);
                         self.end(cx, active, current, error)
@@ -4849,7 +4916,7 @@ impl Blofin {
                     VERIFY_PAUSE_MS,
                     next,
                 ) {
-                    Ok(()) => self.trading.active = Some(active),
+                    Ok(()) => self.trading.jobs.push(active),
                     Err(reason) => {
                         let error = VenueError::new(reason.venue_error().message);
                         self.end(cx, active, current, error)
@@ -4928,7 +4995,7 @@ impl Blofin {
                         VERIFY_PAUSE_MS,
                         next,
                     ) {
-                        Ok(()) => self.trading.active = Some(active),
+                        Ok(()) => self.trading.jobs.push(active),
                         Err(reason) => {
                             let error = VenueError::new(reason.venue_error().message);
                             self.end(cx, active, current, error)
@@ -5062,7 +5129,7 @@ impl Blofin {
                 delay,
                 next,
             ) {
-                Ok(()) => self.trading.active = Some(active),
+                Ok(()) => self.trading.jobs.push(active),
                 Err(reason) => {
                     let error = VenueError::new(reason.venue_error().message);
                     self.end(cx, active, current, error)
