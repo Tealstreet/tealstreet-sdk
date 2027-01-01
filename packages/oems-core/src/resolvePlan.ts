@@ -920,11 +920,14 @@ const amendFatFingerProblem = (
   next: PlannedOrder,
 ): string | undefined => {
   if (!(context.fatFingerNotional > 0)) return undefined;
-  if (order.reduceOnly || order.closesPosition === true || order.type === 'take_profit_market') return undefined;
   const isStop = order.type === 'stop_market' || order.type === 'trailing_stop_market';
-  // Moving a stop's trigger is never refused, only raising its size.
+  const isTakeProfit = order.type === 'take_profit_market';
+  // Spot has no short to close, so a stop or take profit buy there opens: its trigger is its price (TEAL-1428).
+  const isSpotStopBuy = (isStop || isTakeProfit) && isSpotBuy(market, order.side);
+  if (!isSpotStopBuy && (order.reduceOnly || order.closesPosition === true || isTakeProfit)) return undefined;
+  // Moving any other stop's trigger is never refused, only raising its size.
   const raisesSize = next.total > current.total;
-  const raisesPrice = next.price > current.price && !isStop;
+  const raisesPrice = next.price > current.price && (!isStop || isSpotStopBuy);
   if (!raisesSize && !raisesPrice) return undefined;
   const notional = quoteNotional(next.total, next.price, market);
   if (!Number.isFinite(notional) || (!market.isInverse && !(next.price > 0))) {

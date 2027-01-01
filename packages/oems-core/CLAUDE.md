@@ -318,7 +318,9 @@ the result is over the limit, so an order already over it can be lowered.
 Exempt: reduce-only orders, take profits, and stops that can only close
 (`closesPosition`, set by the producer for a whole-position stop or an entry's
 attached leg). Any other stop opens a position, so raising its size is checked;
-moving its trigger is not. Steps on one order add up, because a size and a price
+moving its trigger is not. The exception is a stop or take profit BUY on Spot
+(TEAL-1428): it can only buy, so it is never exempt and raising its trigger is
+checked like raising a limit price. Steps on one order add up, because a size and a price
 change are two steps. The host checks each amend again on the live order.
 
 **An opening order with no price reference is REFUSED, not waved through.** A
