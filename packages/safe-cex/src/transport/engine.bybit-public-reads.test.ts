@@ -140,9 +140,16 @@ describe('Bybit keyless chart reads leave the trading fleet through the public C
   });
 
   it('keeps a host the public proxy does not list for the venue on the exchange proxy', async () => {
+    const testnet = KLINE.replace('api.bybit.com', 'api-testnet.bybit.com');
+    const request = await sent('bybit', chartSource({ tealstreetTunnel: false }), testnet);
+    expect(request?.url).toBe(`${getPrivateProxyHost('asia')}/${testnet}`);
+  });
+
+  // Was the example above until Bybit demo joined PUBLIC_PROXY_READ_HOSTS for signed-out pages (TEAL-1483).
+  it('routes bybitdemo through the public proxy on its own host', async () => {
     const demo = KLINE.replace('api.bybit.com', 'api-demo.bybit.com');
-    const request = await sent('bybitdemo', chartSource({ tealstreetTunnel: false }), demo);
-    expect(request?.url).toBe(`${getPrivateProxyHost('asia')}/${demo}`);
+    expect((await sent('bybitdemo', chartSource(), demo))?.url).toBe(`${getPublicCorsProxy()}/${demo}`);
+    expect(tunnelFrames()).toBe(0);
   });
 
   it('routes a managed public read on a tunnel account the same way', async () => {

@@ -214,6 +214,7 @@ fn started(testnet: bool, identity: bool) -> Engine<Hyperliquid> {
             if let Action::Http(request) = action {
                 let body = match support::kind(&request).as_str() {
                     "perpDexs" => "[null]",
+                    "userRole" => r#"{"role":"missing"}"#,
                     "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                     other => panic!("unexpected bootstrap read {other}"),
                 };

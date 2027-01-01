@@ -98,15 +98,20 @@ export const PUBLIC_CORS_HOSTS: readonly string[] = [
  */
 export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly string[]>> = {
   apexomni: ['omni.apex.exchange', 'testnet.omni.apex.exchange'],
+  asterdex: ['fapi.asterdex.com'],
   backpack: ['api.backpack.exchange'],
+  binanceinverse: ['dapi.binance.com'],
+  binancespot: ['api.binance.com'],
   bingx: ['open-api.bingx.com'],
   bingxspot: ['open-api.bingx.com'],
   bitget: ['api.bitget.com'],
   bitgetinverse: ['api.bitget.com'],
   bitgetusdc: ['api.bitget.com'],
+  bitunix: ['fapi.bitunix.com'],
   blofin: ['openapi.blofin.com'],
-  // Linear, spot and inverse share one REST host; demo and testnet keep the exchange proxy.
+  // Linear, spot and inverse share one REST host; testnet keeps the exchange proxy.
   bybit: ['api.bybit.com'],
+  bybitdemo: ['api-demo.bybit.com'],
   bybitinverse: ['api.bybit.com'],
   bybitspot: ['api.bybit.com'],
   coinbase: ['api.coinbase.com', 'api.international.coinbase.com', 'drb.coinbase.com'],
@@ -119,8 +124,26 @@ export const PUBLIC_PROXY_READ_HOSTS: Partial<Record<ExchangeName, readonly stri
     'trades.grvt.io',
     'trades.testnet.grvt.io',
   ],
+  kraken: ['futures.kraken.com', 'demo-futures.kraken.com'],
+  kucoin: ['api-futures.kucoin.com'],
+  kucoinspot: ['api.kucoin.com'],
   mexc: ['api.mexc.com'],
+  okxeu: ['eea.okx.com'],
+  okxeudemo: ['eea.okx.com'],
+  paradex: ['api.prod.paradex.trade', 'api.testnet.paradex.trade'],
   phemex: ['api.phemex.com', 'testnet-api.phemex.com'],
+};
+
+/**
+ * Venues whose public REST host the public proxy does not carry but which answers any browser
+ * (`access-control-allow-origin`). Only an engine without a key reads them directly: an account
+ * with a key keeps its proxy, and a signed-out page has no token for the exchange proxy (TEAL-1483).
+ */
+export const KEYLESS_DIRECT_READ_HOSTS: Partial<Record<ExchangeName, readonly string[]>> = {
+  krakenspot: ['api.kraken.com'],
+  // The engine reads OKX's demo markets on this host, not on www.okx.com.
+  okxdemo: ['openapi.okx.com'],
+  okxdemospot: ['openapi.okx.com'],
 };
 
 const hostOf = (url: string): string | undefined => {
@@ -135,4 +158,10 @@ const hostOf = (url: string): string | undefined => {
 export const readsViaPublicProxy = (exchange: ExchangeName, url: string): boolean => {
   const host = hostOf(url);
   return host !== undefined && (PUBLIC_PROXY_READ_HOSTS[exchange]?.includes(host) ?? false);
+};
+
+/** Whether an engine without a key reads `url` directly on `exchange`. */
+export const readsKeylessDirect = (exchange: ExchangeName, url: string): boolean => {
+  const host = hostOf(url);
+  return host !== undefined && (KEYLESS_DIRECT_READ_HOSTS[exchange]?.includes(host) ?? false);
 };

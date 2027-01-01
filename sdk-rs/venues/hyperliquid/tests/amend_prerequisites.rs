@@ -43,6 +43,7 @@ fn boot(approved: bool) -> (Engine<Hyperliquid>, SocketId, Vec<HttpRequest>) {
                         "userAbstraction" => "\"disabled\"",
                         "clearinghouseState" => STATE,
                         "frontendOpenOrders" => "[]",
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "maxBuilderFee" => "30",
                         "referral" => r#"{"referredBy":null}"#,

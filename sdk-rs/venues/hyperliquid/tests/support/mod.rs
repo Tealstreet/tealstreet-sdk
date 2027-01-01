@@ -32,6 +32,10 @@ pub fn reply(e: &mut Engine<Hyperliquid>, r: &HttpRequest, status: u16, body: &s
         answer_listing(e, &row["oid"].to_string(), size("origSz"), size("sz"));
     }
 }
+/// `userRole` of the tests' signer: an API wallet of the tests' main wallet.
+#[allow(dead_code)]
+pub const OWNER: &str =
+    r#"{"role":"agent","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325"}}"#;
 pub fn kind(r: &HttpRequest) -> String {
     serde_json::from_str::<serde_json::Value>(r.body.as_deref().unwrap()).unwrap()["type"]
         .as_str()
@@ -308,7 +312,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),"userRole"=>OWNER.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {

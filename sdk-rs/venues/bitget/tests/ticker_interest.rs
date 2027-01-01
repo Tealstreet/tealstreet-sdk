@@ -843,3 +843,52 @@ fn an_hour_of_changes_stays_under_the_allowance_and_a_held_symbol_still_streams(
     advance(&mut h, 15.0 * 60_000.0);
     assert!(streaming(&h).contains(waiting));
 }
+
+#[test]
+fn a_page_engine_agrees_with_its_worker_on_which_prices_are_live() {
+    let mut worker = account(Some(only(&["BTC"])));
+    tick(&mut worker, "BTC", "200");
+    advance(&mut worker, 250.0);
+    let snapshot = worker.engine.snapshot_frame(worker.now).to_vec();
+    let mut page =
+        Harness::started_configure(signed_in(), false, |engine| engine.set_frame_fed().unwrap());
+    page.respond("/contracts", 200, &contracts(Product::Usdt));
+    page.now = worker.now;
+    page.engine.apply_frame(page.now, &snapshot, true).unwrap();
+    let follow = |worker: &mut Harness, page: &mut Harness| {
+        page.now = worker.now;
+        if let Some(frame) = worker.engine.take_frame_owned(worker.now, false) {
+            page.engine.apply_frame(page.now, &frame, false).unwrap();
+        }
+    };
+    let stale = |h: &Harness, base: &str| h.engine.ticker_stale(&format!("{base}USDT"), h.now);
+    follow(&mut worker, &mut page);
+    assert!(
+        stale(&page, "ETH"),
+        "a bulk row is old the moment it arrives"
+    );
+
+    // A quiet market whose stream is up stays live; a bulk row just delivered does not become so.
+    advance(&mut worker, 20_000.0);
+    worker.respond("/market/tickers", 200, &tickers(Product::Usdt, "101"));
+    follow(&mut worker, &mut page);
+    assert_eq!(last(&page, "ETH"), 101.0);
+    for h in [&worker, &page] {
+        assert!(!stale(h, "BTC") && stale(h, "ETH"));
+        let last = StopTriggerType::LastPrice;
+        assert_eq!(
+            fresh_reference(h.engine.store(), "ETHUSDT", last, h.now),
+            None
+        );
+    }
+
+    // The stream moves to ETH, and the page follows without being told.
+    name(&mut worker, only(&["ETH"]));
+    advance(&mut worker, 40_000.0);
+    tick(&mut worker, "ETH", "102");
+    advance(&mut worker, 6_000.0);
+    follow(&mut worker, &mut page);
+    for h in [&worker, &page] {
+        assert!(stale(h, "BTC") && !stale(h, "ETH"));
+    }
+}
