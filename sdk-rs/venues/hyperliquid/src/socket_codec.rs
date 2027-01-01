@@ -28,7 +28,7 @@ const PUBLIC_STREAMS: &[&str] = &[
 ];
 /// Refusals named per socket; a capped IP refuses every later subscription.
 const REFUSAL_NOTICES: u8 = 3;
-const ACCOUNT_REFUSED: &str = "No live updates from Hyperliquid right now. Positions and orders may be out of date; we keep reconnecting.";
+const ACCOUNT_REFUSED: &str = "No live updates from Hyperliquid right now. Auto SL and algos may not react in time; you can still close and set stops yourself.";
 
 /// Only public market data proves the public streams alive; account frames
 /// sharing the socket and subscription replies are delivered without counting.

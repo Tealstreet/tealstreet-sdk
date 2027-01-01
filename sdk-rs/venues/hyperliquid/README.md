@@ -300,7 +300,8 @@ size of 0 as the whole position. Only a stop that asks for no size at all is sen
 Hyperliquid can refuse an account's topics while reads still answer. Orders and positions then stay stale
 (`CoreCx::set_account_stream_refused`) until the account's state streams again and none of its topics waits for an
 answer: a read alone never makes them current.
-- Auto SL, algos and hosts go by those flags, as after a lost stream. Orders a trader sends are never held back by them.
+- Auto SL, grids and hosts go by those flags, as after a lost stream; Auto SL still places a missing first stop after
+  its wait. Chase and TWAP do not read them. Orders a trader sends are never held back by them.
 - The account asks again on a new socket after 30 s, then each time later, up to 5 minutes. The trader is told once.
 - A perps socket that opens but brings no account state is treated the same. Spot is read again every 10 s, so silence
   alone leaves it current.
