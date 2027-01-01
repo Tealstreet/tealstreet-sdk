@@ -1,4 +1,4 @@
-//! Which classic entries' attached stop loss and take profit are not known (TEAL-1560). Bitget's
+//! Which classic entries' attached stop loss and take profit are not known. Bitget's
 //! open-orders list names the ones an entry has. A private message that does not name them says
 //! nothing, and an edit that took it for "none" would leave them out.
 use crate::account::{is_algo, is_preset_child};
@@ -51,13 +51,15 @@ impl BitgetFutures {
     /// no answer either, as the message may be about one just added elsewhere, unless it tells of a fill.
     pub(crate) fn presets_untold(&mut self, store: &Store, named: &Named) {
         let first_of_ours = self.account.plain_entries.remove(&named.id).is_some();
+        // One that shows a stop loss or take profit tells of a change, whatever else it says.
+        let shows_none = named.stop_loss.is_none() && named.take_profit.is_none();
         let only_filled = (store.order(&named.id)).is_some_and(|order| {
             order.stop_loss.is_none()
                 && order.take_profit.is_none()
                 && order.filled < named.filled
                 && (order.price, order.amount) == (named.price, named.amount)
         });
-        if !named.told && !first_of_ours && !only_filled {
+        if !named.told && !(shows_none && (first_of_ours || only_filled)) {
             self.account.presets_unread.insert(named.id.clone());
         }
     }

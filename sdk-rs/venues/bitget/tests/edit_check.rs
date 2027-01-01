@@ -1,6 +1,6 @@
 //! A classic entry's price or size edit does not name its stop loss and take profit. Bitget
 //! documents them as kept, so the new order is read back: one that is gone is set again, or goes
-//! on the position if the order has filled, and the trader is told (TEAL-1560).
+//! on the position if the order has filled, and the trader is told.
 mod support;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Command, HttpRequest, Method, Outcome};
@@ -9,6 +9,8 @@ use support::*;
 
 const LIST: &str = "/orders-pending?symbol=BTCUSDT&productType=usdt-futures&orderId=2";
 const DETAIL: &str = "/detail?symbol=BTCUSDT&productType=usdt-futures&orderId=2";
+/// Bitget's own clock: it took the edit at 1000, and a plan of these tests is from 2000.
+const TAKEN: &str = r#"{"code":"00000","requestTime":1000,"data":{"orderId":"2"}}"#;
 const PLANS: &str =
     "/orders-plan-pending?symbol=BTCUSDT&productType=usdt-futures&planType=profit_loss";
 
@@ -52,7 +54,7 @@ fn edited(presets: Value) -> Harness {
     });
     let modify = h.take("/modify-order");
     assert!(!modify.body.as_deref().unwrap().contains("Preset"));
-    h.reply(modify.id, 200, r#"{"code":"00000","data":{"orderId":"2"}}"#);
+    h.reply(modify.id, 200, TAKEN);
     assert!(h.done.is_empty());
     h
 }
@@ -83,7 +85,7 @@ fn plans(h: &mut Harness, rows: Vec<Value>) {
 
 fn plan(kind: &str, price: &str) -> Value {
     json!({"orderId":"9","symbol":"BTCUSDT","size":"2","planType":kind,"triggerPrice":price,
-        "side":"sell","holdSide":"buy","posSide":"net","planStatus":"live","orderType":"market"})
+        "side":"sell","holdSide":"buy","posSide":"net","planStatus":"live","orderType":"market","cTime":"2000"})
 }
 
 fn write(h: &mut Harness, path: &str) -> (HttpRequest, Value) {
@@ -665,4 +667,112 @@ fn one_dropped_and_one_gone_are_told_apart() {
             "Your BTCUSDT order was changed. Bitget dropped its stop loss at 80 with the change, so we set it again. Its take profit at 120 went away after the change. If you didn’t remove it, please add it again.",
         ),
     );
+}
+
+fn filled(size: &str, presets: Value) -> Value {
+    with(
+        row("2", presets),
+        json!({"baseVolume":size,"status":"partially_filled"}),
+    )
+}
+
+/// The stop was dropped and set again while this much had filled: the position's stops are read.
+fn set_again_at(h: &mut Harness, size: &str) {
+    listed(h, vec![filled(size, stops("", ""))]);
+    let (modify, _) = write(h, "/modify-order");
+    accept(h, &modify, "2");
+    listed(h, vec![filled(size, stops("80", ""))]);
+}
+
+const NOT_CONFIRMED: &str = "Your BTCUSDT order was changed, but Bitget dropped its stop loss at 80, and we couldn’t confirm that it went back. Check your open orders and position, and add it if missing.";
+
+/// A stop from before the edit, or of another entry, covers other fills.
+#[test]
+fn a_stop_from_before_the_edit_covers_nothing_of_the_new_order() {
+    for (earlier, size) in [
+        (json!({"size":"0.5","cTime":"999"}), "0.3"),
+        (json!({"size":"0.2","cTime":"1000"}), "0.1"),
+    ] {
+        let mut h = edited(stops("80", ""));
+        set_again_at(&mut h, "0.3");
+        plans(&mut h, vec![with(plan("loss_plan", "80"), earlier)]);
+        let (_, body) = write(&mut h, "/place-tpsl-order");
+        assert_eq!(body["size"], size);
+    }
+    // One for the whole position covers all, whenever it is from.
+    let mut h = edited(stops("80", ""));
+    set_again_at(&mut h, "0.3");
+    plans(
+        &mut h,
+        vec![with(plan("pos_loss", "80"), json!({"cTime":"999"}))],
+    );
+    assert!(h.done[0].1.is_ok());
+    wrote_nothing_more(&h);
+    // Nothing says when this one is from.
+    let mut h = edited(stops("80", ""));
+    set_again_at(&mut h, "0.3");
+    plans(
+        &mut h,
+        vec![with(plan("loss_plan", "80"), json!({"cTime":""}))],
+    );
+    told(&h, Some(NOT_CONFIRMED));
+}
+
+/// An entry that had partly filled: its new order may count those fills, which have their stop.
+#[test]
+fn fills_from_before_the_edit_get_no_second_stop() {
+    for (first, last, size) in [
+        // Seen with less than had filled before, so it counts its own.
+        ("0", "0.3", Some("0.3")),
+        ("0.5", "0.8", None),
+    ] {
+        let mut h = Harness::classic();
+        stream(
+            &mut h,
+            with(
+                row("1", stops("80", "")),
+                json!({"price":"90","baseVolume":"0.5","status":"partially_filled"}),
+            ),
+        );
+        h.requests.clear();
+        h.events.clear();
+        h.command(Command::AmendOrder {
+            command: 7,
+            id: "1".into(),
+            price: Some(95.0),
+            amount: None,
+        });
+        let (modify, _) = write(&mut h, "/modify-order");
+        h.reply(modify.id, 200, TAKEN);
+        listed(&mut h, vec![filled(first, stops("", ""))]);
+        let (modify, _) = write(&mut h, "/modify-order");
+        accept(&mut h, &modify, "2");
+        listed(&mut h, vec![filled(last, stops("80", ""))]);
+        plans(
+            &mut h,
+            vec![with(
+                plan("loss_plan", "80"),
+                json!({"size":"0.5","cTime":"900"}),
+            )],
+        );
+        match size {
+            Some(size) => assert_eq!(write(&mut h, "/place-tpsl-order").1["size"], size),
+            None => told(&h, Some(NOT_CONFIRMED)),
+        }
+    }
+}
+
+/// A size that never stands still is never used.
+#[test]
+fn an_order_that_keeps_filling_gets_a_warning_and_no_stop() {
+    let mut h = edited(stops("80", ""));
+    set_again_at(&mut h, "0.5");
+    for size in ["0.6", "0.7", "0.8", "0.9"] {
+        stream(&mut h, filled(size, stops("80", "")));
+        plans(
+            &mut h,
+            vec![with(plan("loss_plan", "80"), json!({"size":"0.1"}))],
+        );
+    }
+    told(&h, Some(NOT_CONFIRMED));
 }

@@ -1,6 +1,6 @@
-//! After a classic entry's price or size edit: does it still carry its stop loss and take profit
-//! (TEAL-1560)? The edit leaves them out, which Bitget documents as "the original value will be
-//! kept". That is not proven, so the new order is read back, and one Bitget dropped is set again.
+//! After a classic entry's price or size edit: does it still carry its stop loss and take profit?
+//! The edit leaves them out, which Bitget documents as "the original value will be kept". That is
+//! not proven, so the new order is read back, and one Bitget dropped is set again.
 use super::*;
 use crate::wire::OrderRow;
 use safe_cex_engine::log::code;
@@ -40,6 +40,11 @@ pub(super) struct Edited {
     unplaced: Vec<OrderType>,
     /// Those the new order showed first and then no longer had.
     gone: Vec<OrderType>,
+    before: Before,
+    /// When Bitget took the edit, by its own clock.
+    taken: Option<f64>,
+    /// The least it was seen filled.
+    least_filled: f64,
     filled: f64,
     /// Times the position's stops were read again because more had filled.
     filled_on: u8,
@@ -59,6 +64,20 @@ const FILLED_ON: u8 = 3;
 
 type Stops = [Option<f64>; 2];
 
+/// The entry as the edit found it.
+pub(super) struct Before {
+    id: String,
+    stops: Stops,
+    filled: f64,
+}
+
+/// One listed order, whether its row names both fields, and when Bitget created it.
+struct Listed {
+    order: Order,
+    told: bool,
+    created: Option<f64>,
+}
+
 impl crate::account::Account {
     pub(crate) fn note_shown(&mut self, id: &str, stops: Stops) {
         let shown = self.presets_shown.entry(id.to_owned()).or_default();
@@ -77,6 +96,17 @@ fn index(kind: OrderType) -> usize {
 }
 
 impl Edited {
+    fn note_filled(&mut self, filled: f64) {
+        self.least_filled = self.least_filled.min(filled);
+        self.filled = filled;
+    }
+
+    /// Whether its filled size is the new order's alone. Seen less filled than the entry was before
+    /// the edit, it counts from 0.
+    fn own_fills(&self) -> bool {
+        self.before.filled == 0.0 || self.least_filled < self.before.filled
+    }
+
     fn words(&self, kinds: &[OrderType]) -> String {
         let legs: Vec<_> = (self.legs.iter())
             .filter(|leg| kinds.contains(&leg.kind))
@@ -94,12 +124,20 @@ impl Edited {
 }
 
 impl BitgetFutures {
-    /// What the entry carried when Bitget took the edit: a change that reached us meanwhile counts.
-    pub(super) fn stops_at_edit(&self, store: &Store, job: &Job, id: &str) -> Stops {
-        (store.order(id))
-            .filter(|order| order.status == OrderStatus::Open)
-            .or(job.original.as_ref())
-            .map_or([None; 2], stops_of)
+    /// The entry when Bitget took the edit: a change that reached us meanwhile counts.
+    pub(super) fn before_edit(&self, store: &Store, job: &Job, id: &str) -> Before {
+        let now = store.last_known_order(id);
+        let original = job.original.as_ref();
+        Before {
+            id: id.to_owned(),
+            stops: (now.filter(|order| order.status == OrderStatus::Open))
+                .or(original)
+                .map_or([None; 2], stops_of),
+            filled: [now, original]
+                .map(|order| order.map_or(0.0, |order| order.filled))
+                .into_iter()
+                .fold(0.0, f64::max),
+        }
     }
 
     /// A page sees no messages of Bitget's, only the rows its source made of them.
@@ -123,13 +161,13 @@ impl BitgetFutures {
         job: &mut Job,
         next: &str,
         presets: &[Order],
-        stops: Stops,
+        before: Before,
     ) {
         let amount = store.order(next).map(|order| order.amount);
         let legs: Vec<_> = (presets.iter().filter(|leg| is_preset_child(leg)))
             .filter_map(|leg| {
                 let mut leg = leg.clone();
-                leg.price = stops[index(leg.kind)]?;
+                leg.price = before.stops[index(leg.kind)]?;
                 leg.id = format!(
                     "{next}{}",
                     ["__stop_loss", "__take_profit"][index(leg.kind)]
@@ -153,6 +191,9 @@ impl BitgetFutures {
             placing: Vec::new(),
             unplaced: Vec::new(),
             gone: Vec::new(),
+            before,
+            taken: job.edit_taken,
+            least_filled: f64::INFINITY,
             filled: 0.0,
             filled_on: 0,
             placed: 0.0,
@@ -202,7 +243,10 @@ impl BitgetFutures {
         let Some(rows) = self.rows(cx, body) else {
             return;
         };
-        let Some((entry, told)) = rows.into_iter().find(|(order, _)| order.id == edited.id) else {
+        let Some(Listed {
+            order: entry, told, ..
+        }) = rows.into_iter().find(|row| row.order.id == edited.id)
+        else {
             job.calls
                 .push_back(Planned::edit_read(EditRead::Detail, &edited.id, &symbol));
             return;
@@ -215,7 +259,18 @@ impl BitgetFutures {
             // A row that does not name them says nothing of them.
             _ => return,
         };
-        edited.filled = entry.filled;
+        edited.note_filled(entry.filled);
+        if !newer {
+            // The stored row was copied from the one the edit replaced, fills and all.
+            let inverse = self.inverse();
+            let legs = edited.legs.iter().map(|leg| &leg.id);
+            for id in legs.chain([&entry.id]) {
+                cx.store.update_order(id, |order| {
+                    order.filled = entry.filled;
+                    amend_remaining(order, inverse);
+                });
+            }
+        }
         let missing = self.missing(edited, now);
         edited.gone = self.gone(edited, now, &missing);
         if missing.is_empty() {
@@ -347,7 +402,7 @@ impl BitgetFutures {
             }
             return;
         }
-        edited.filled = entry.filled;
+        edited.note_filled(entry.filled);
         if edited.filled <= 0.0 {
             // Cancelled unfilled: there is nothing left to protect.
             if entry.status == OrderStatus::Canceled {
@@ -384,43 +439,61 @@ impl BitgetFutures {
         };
         // Fills since the order was read have their own stops in this answer, so count them too.
         let filled = (cx.store.last_known_order(&edited.id)).map_or(0.0, |order| order.filled);
-        if filled > edited.filled && edited.filled_on < FILLED_ON {
-            edited.filled = filled;
-            edited.filled_on += 1;
-            let symbol = &edited.legs[0].symbol;
-            job.calls
-                .push_back(Planned::edit_read(EditRead::Plans, &edited.id, symbol));
+        if filled > edited.filled {
+            if edited.filled_on < FILLED_ON {
+                edited.note_filled(filled);
+                edited.filled_on += 1;
+                let symbol = &edited.legs[0].symbol;
+                job.calls
+                    .push_back(Planned::edit_read(EditRead::Plans, &edited.id, symbol));
+            }
             return;
         }
+        // The last of it may have reached us only after the edit.
+        if let Some(before) = cx.store.last_known_order(&edited.before.id) {
+            edited.before.filled = edited.before.filled.max(before.filled);
+        }
         let lot = (cx.store.market(&edited.legs[0].symbol)).map_or(0.0, |m| m.precision.amount);
+        let like = |leg: &Order| {
+            let (kind, side, price) = (leg.kind, leg.side, leg.price);
+            let symbol = leg.symbol.clone();
+            rows.iter().filter(move |row| {
+                let plan = &row.order;
+                (plan.kind, plan.side, plan.price) == (kind, side, price) && plan.symbol == symbol
+            })
+        };
+        let whole = |leg: &Order| like(leg).any(|row| row.order.amount == 0.0);
+        // Whether each one is from after the edit, and so for what the new order filled.
+        let after = |row: &Listed| Some(row.created? >= edited.taken?);
         // Each part that fills can have a stop of its own. One for the whole position covers all.
-        let bare_size = |leg: &Order| {
-            let covers = (rows.iter().map(|(plan, _)| plan)).filter(|plan| {
-                plan.kind == leg.kind
-                    && plan.symbol == leg.symbol
-                    && plan.side == leg.side
-                    && plan.price == leg.price
-            });
-            let covered: f64 = covers
-                .map(|plan| match plan.amount {
-                    0.0 => f64::INFINITY,
-                    amount => amount,
-                })
-                .sum();
-            floor_lot((edited.filled - covered).max(0.0), lot)
+        let bare_size = |leg: &Order| -> Option<f64> {
+            if whole(leg) {
+                return Some(0.0);
+            }
+            let mut covered = 0.0;
+            for row in like(leg) {
+                if after(row)? {
+                    covered += row.order.amount;
+                }
+            }
+            Some(floor_lot((edited.filled - covered).max(0.0), lot))
         };
         let proven = !edited.dropped.is_empty();
-        let bare: Vec<_> = (edited.legs.iter())
+        let sizes: Option<Vec<_>> = (edited.legs.iter())
             .filter(|leg| !proven || edited.dropped.contains(&leg.kind))
-            .map(|leg| (leg.clone(), bare_size(leg)))
-            .filter(|(_, size)| *size > 0.0)
+            .map(|leg| Some((leg.clone(), bare_size(leg)?)))
             .collect();
+        let Some(mut bare) = sizes else {
+            return;
+        };
+        bare.retain(|(_, size)| *size > 0.0);
         if bare.is_empty() {
             edited.found = if proven { Found::SetAgain } else { Found::Kept };
             return;
         }
         // Nothing said that Bitget dropped them: a second stop could close too much.
-        if !proven {
+        // Nor is one placed for what may have filled, and got its stop, before the edit.
+        if !proven || !edited.own_fills() {
             return;
         }
         edited.placing = bare.iter().map(|(leg, _)| leg.kind).collect();
@@ -461,7 +534,7 @@ impl BitgetFutures {
         Ok(call)
     }
 
-    fn rows(&self, cx: &Cx<'_, Pending>, body: &str) -> Option<Vec<(Order, bool)>> {
+    fn rows(&self, cx: &Cx<'_, Pending>, body: &str) -> Option<Vec<Listed>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct List<'a> {
@@ -476,7 +549,11 @@ impl BitgetFutures {
             .map(|raw| {
                 let row = serde_json::from_str::<OrderRow<'_>>(raw.get()).ok()?;
                 let order = self.map_order(cx, &row).ok()?.into_iter().next()?;
-                Some((order, row.names_presets()))
+                Some(Listed {
+                    order,
+                    told: row.names_presets(),
+                    created: row.c_time.0,
+                })
             })
             .collect()
     }

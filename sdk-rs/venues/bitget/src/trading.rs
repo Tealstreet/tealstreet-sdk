@@ -318,6 +318,8 @@ struct Job {
     presets_read: Vec<String>,
     /// The accepted edit whose stops are not settled yet.
     edited: Option<Box<Edited>>,
+    /// When Bitget took that edit, by its own clock.
+    edit_taken: Option<f64>,
     planned: bool,
     calls: VecDeque<Planned>,
     fallback: Option<VecDeque<Planned>>,
@@ -446,9 +448,9 @@ enum Effect {
     },
     /// Before a Classic TP/SL amend with no recorded execution price: its plan row.
     ExecutionRead(Box<Order>),
-    /// An entry's own row of the open-orders list, before a change that depends on its presets (TEAL-1560).
+    /// An entry's own row of the open-orders list, before a change that depends on its presets.
     PresetRead(Box<Order>),
-    /// After an edit of a classic entry: does the new order still carry its stops (TEAL-1560)?
+    /// After an edit of a classic entry: does the new order still carry its stops?
     EditCheck {
         read: EditRead,
         id: String,
@@ -1060,6 +1062,7 @@ impl BitgetFutures {
             execution_checked: false,
             presets_read: Vec::new(),
             edited: None,
+            edit_taken: None,
             planned: false,
             calls: VecDeque::new(),
             fallback: None,
@@ -5310,6 +5313,7 @@ impl BitgetFutures {
                 presets,
                 ..
             } => {
+                job.edit_taken = parsed.as_ref().ok().and_then(|r| r.request_time.0);
                 let next = parsed
                     .as_ref()
                     .ok()
@@ -5317,7 +5321,7 @@ impl BitgetFutures {
                     .map(|d| d.order_id.text().into_owned())
                     .filter(|s| !s.is_empty() && s != id);
                 if let Some(next) = next {
-                    let stops = self.stops_at_edit(cx.store, &job, id);
+                    let before = self.before_edit(cx.store, &job, id);
                     self.commit_amend(
                         cx,
                         id,
@@ -5333,7 +5337,7 @@ impl BitgetFutures {
                     self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                     answer = Answer::Accepted(vec![next.clone()]);
                     job.ids.push(next.clone());
-                    self.check_edit(cx.store, &mut job, &next, presets, stops);
+                    self.check_edit(cx.store, &mut job, &next, presets, before);
                 } else {
                     // Frame-fed too: this read is part of the amend's own sequence, as LOCAL.
                     job.calls.push_front(Planned {
@@ -5374,7 +5378,7 @@ impl BitgetFutures {
                     return;
                 };
                 let newer_stream = self.order_revision(&next) > request.stream_revision;
-                let stops = self.stops_at_edit(cx.store, &job, id);
+                let before = self.before_edit(cx.store, &job, id);
                 self.commit_amend(
                     cx,
                     id,
@@ -5411,7 +5415,7 @@ impl BitgetFutures {
                 }
                 self.commit_amended_presets(cx, id, &next, presets, request.stream_revision);
                 job.ids.push(next.clone());
-                self.check_edit(cx.store, &mut job, &next, presets, stops);
+                self.check_edit(cx.store, &mut job, &next, presets, before);
             }
             effect @ (Effect::Leverage { .. } | Effect::Margin { .. } | Effect::Mode(_)) => {
                 self.apply_setting(cx, effect)
@@ -5908,10 +5912,11 @@ impl BitgetFutures {
         }
         let plan = job.plan.clone().expect("live Plan");
         if request.call.read() {
-            if released
-                && request.read_retries < 3
-                && !matches!(request.call.effect, Effect::EditCheck { .. })
-            {
+            let once = matches!(
+                &request.call.effect,
+                Effect::PresetRead(_) | Effect::EditCheck { .. }
+            );
+            if released && !once && request.read_retries < 3 {
                 let delay = 250 * (u32::from(request.read_retries) + 1);
                 if cx
                     .continue_serial_plan_after(
@@ -5953,8 +5958,9 @@ impl BitgetFutures {
             if matches!(request.call.effect, Effect::ExecutionRead(_)) {
                 return self.end(cx, job, None, execution_unavailable());
             }
-            if matches!(request.call.effect, Effect::PresetRead(_)) {
-                return self.end(cx, job, None, not_sent(presets::UNREAD));
+            // Planning keeps what depends on it. Another order of the same cancel does not.
+            if let Effect::PresetRead(_) = request.call.effect {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             let resolve = request.call.is_resolve();
             let error = if resolve {
