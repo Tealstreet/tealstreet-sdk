@@ -81,14 +81,23 @@ function runClose(name, contractsNative, options = {}) {
     __getStoreSnapshot:
       options.snapshot || (() => ({ [accountName]: { orders: [], positions: [position(contractsNative)] } })),
   };
+  // Cypress inserts commands scheduled by a callback ahead of the rest
+  // of the queue. Drain them in that order so retries precede convergence.
+  const enqueue = (callback) => {
+    pending.push(callback);
+  };
+  async function drain() {
+    while (pending.length) {
+      const next = pending.shift();
+      const rest = pending.splice(0);
+      await next(win);
+      pending.push(...rest);
+    }
+  }
   const cy = {
-    window: () => ({
-      then: (callback) => {
-        const result = Promise.resolve().then(() => callback(win));
-        pending.push(result);
-        return result;
-      },
-    }),
+    log() {},
+    wait() {},
+    window: () => ({ then: enqueue, should: enqueue }),
     wrap: (value) => Promise.resolve(value),
     task: (_name, message) => {
       logs.push(message);
@@ -98,7 +107,18 @@ function runClose(name, contractsNative, options = {}) {
     source.indexOf('const allowForeignFlatten ='),
     source.indexOf('const closeAllPositionsViaController ='),
   );
-  runInNewContext(`${sizeHelper}; ${guard}; ${declaration(name)}; ${name}('long');`, {
+  const helpers = name.startsWith('flatten')
+    ? source.slice(
+        source.indexOf('const closeAllPositionsViaController ='),
+        source.indexOf('const getOpenOrderAmountFromStore ='),
+      ) + declaration('flattenOrders')
+    : declaration(name);
+  runInNewContext(`${sizeHelper}; ${guard}; ${helpers}; ${name}('long');`, {
+    actionWaitTime: 0,
+    slowUpdateExtraWaitTime: 0,
+    recoverHostedOpenOrdersForE2E() {},
+    recoverHostedSymbolPositionsForE2E() {},
+    expect: (actual) => ({ to: { eq: (expected) => assert.equal(actual, expected) } }),
     Cypress: { env: () => options.maintenance },
     getAccount: () => ({ name: accountName }),
     cy,
@@ -110,7 +130,7 @@ function runClose(name, contractsNative, options = {}) {
     OrderTimeInForce: { ImmediateOrCancel: 'ImmediateOrCancel' },
     adjust: (amount) => Math.floor(amount),
   });
-  return { done: Promise.all(pending), orders, logs };
+  return { done: drain(), orders, logs };
 }
 
 test('cleanup logs a refusal and sends no close order when native size is unknown', async () => {
@@ -219,3 +239,29 @@ test('a change during asynchronous close preparation prevents submission', async
   assert.equal(result.orders.length, 0);
   assert.ok(result.logs.some((message) => message.includes('stale or incomplete')));
 });
+
+for (const action of ['flattenOrders', 'flattenPositions']) {
+  test(action + ' stops when the account changes between retry scheduling and execution', async () => {
+    let reads = 0;
+    const result = runClose(action, 1, {
+      snapshot: () => (++reads <= 2 ? snapshot() : { other: snapshot()['synthetic-account'] }),
+    });
+    await assert.rejects(result.done, /Refusing cleanup/);
+    assert.equal(reads, 3);
+    assert.equal(result.orders.length, 1);
+  });
+
+  test(action + ' requires a fresh final snapshot even after the retry sees empty tables', async () => {
+    let reads = 0;
+    const loaded = {};
+    const result = runClose(action, 1, {
+      loaded,
+      snapshot: () => {
+        if (++reads === 3) loaded.positions = false;
+        return snapshot({ orders: [], positions: [] });
+      },
+    });
+    await assert.rejects(result.done, /stale or incomplete/);
+    assert.equal(result.orders.length, 0);
+  });
+}
