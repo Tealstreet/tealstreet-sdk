@@ -276,8 +276,9 @@ its position; following a size change was not checked there. A one-way row for a
 - **Cancelling one leg** edits it to `"0"` and resends the other; an empty value is ignored. That holds for a
   pair with a fixed size too, as one entry brings (TEAL-1540): `cancel-strategy-order` would end both legs.
   Live 2027-01-01, hedge mode: the other leg keeps its order id, size and trigger source, and a
-  whole-position one still follows the position. No size is sent, except where the pair is larger than the
-  position: Bitget then refuses any edit with `25157`, and takes the position's size in the same one. A
+  whole-position one still follows the position. No size is sent. Where the pair is larger than
+  the position, Bitget refuses any edit with `25157` and takes the position's size in the same one: only then
+  is the position read from Bitget and the edit sent once more with that size. A
   refused or unanswered edit is reported and never followed by a cancel of the whole order.
   Then the other leg is listed under the order's own id, without `__stop_loss` or `__take_profit`; a cancel or
   edit that still names the old id reaches that row. Cancelling it within 10 s of an unanswered edit ends the whole order,

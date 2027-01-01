@@ -774,24 +774,73 @@ fn cancelling_one_leg_of_a_sized_pair_keeps_the_other() {
     }
 }
 
+const LARGER: &str = r#"{"code":"25157","msg":"quantity exceeds the position","data":null}"#;
+const HELD: &str = "/current-position?category=USDT-FUTURES&symbol=BTCUSDT";
+
+fn holds(h: &mut Harness, long: f64) {
+    let request = h.take(HELD).id;
+    let row =
+        |side: &str, size: f64| json!({"symbol":"BTCUSDT","posSide":side,"total":size.to_string()});
+    let list = json!({"code":"00000","data":{"list":[row("short", 900.0), row("long", long)]}});
+    h.reply(request, 200, &list.to_string());
+}
+
+/// Bitget takes no change to a pair larger than the position, unless the position's size comes with it.
 #[test]
 fn a_sized_pair_larger_than_the_position_takes_its_size_with_the_change() {
     for listed_before_the_answer in [false, true] {
         let mut h = uta();
         let size = held(&h);
-        row(&mut h, "pair", "pair", size * 2.0, "80", "120");
+        row(&mut h, "pair", "pair", size * 4.0, "80", "120");
         cancel(&mut h, 911, &["pair__take_profit"]);
+        let (request, body) = sent(&mut h, "/modify-strategy-order");
+        assert!(body.get("qty").is_none(), "{body}");
+        h.reply(request, 400, LARGER);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        // The size Bitget holds now, not the smaller one the store still shows.
+        holds(&mut h, size * 2.0);
         let (request, body) = sent(&mut h, "/modify-strategy-order");
         assert_eq!(
             (&body["stopLoss"], &body["takeProfit"], &body["qty"]),
-            (&json!("80"), &json!("0"), &json!(size.to_string()))
+            (&json!("80"), &json!("0"), &json!((size * 2.0).to_string()))
         );
         if listed_before_the_answer {
-            row(&mut h, "pair", "pair", size, "80", "");
+            row(&mut h, "pair", "pair", size * 2.0, "80", "");
         }
         accept(&mut h, request, "pair");
-        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size * 2.0)]);
     }
+}
+
+/// The trader added and the store does not show it yet: the stop that stays keeps its size.
+#[test]
+fn a_position_the_store_shows_too_small_never_makes_the_stop_that_stays_smaller() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size * 2.0, "80", "120");
+    cancel(&mut h, 921, &["pair__take_profit"]);
+    let (request, body) = sent(&mut h, "/modify-strategy-order");
+    assert!(body.get("qty").is_none(), "{body}");
+    accept(&mut h, request, "pair");
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size * 2.0)]);
+}
+
+/// Nothing is sent for a half that is gone already, so its stop is not sent again either.
+#[test]
+fn a_second_cancel_of_the_same_half_sends_nothing() {
+    let mut h = uta();
+    let size = held(&h);
+    row(&mut h, "pair", "pair", size, "80", "120");
+    cancel(&mut h, 922, &["pair__take_profit"]);
+    cancel(&mut h, 923, &["pair__take_profit"]);
+    let (request, _) = sent(&mut h, "/modify-strategy-order");
+    accept(&mut h, request, "pair");
+    assert_eq!(asks(&h, "/modify-strategy-order"), 0);
+    assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert_eq!(legs(&h), [(OrderType::StopLoss, 80.0, size)]);
 }
 
 #[test]
@@ -909,13 +958,15 @@ fn cancelling_the_other_half_after_an_unanswered_cancel_ends_the_order() {
 
 #[test]
 fn a_refused_leg_cancel_never_cancels_the_pair() {
-    for (status, reply, outcome) in [
-        (
-            400,
-            r#"{"code":"25157","msg":"quantity exceeds the position","data":null}"#,
-            safe_cex_engine::error::Outcome::Rejected,
-        ),
-        (502, "", safe_cex_engine::error::Outcome::Unknown),
+    use safe_cex_engine::error::Outcome;
+    const REFUSED: &str = r#"{"code":"40762","msg":"refused","data":null}"#;
+    // The position read after 25157 can fail, show none, or show one the pair is not larger than.
+    for (status, reply, position, outcome) in [
+        (200, REFUSED, None, Outcome::Rejected),
+        (400, LARGER, Some((500, 0.0)), Outcome::Rejected),
+        (400, LARGER, Some((200, 0.0)), Outcome::Rejected),
+        (400, LARGER, Some((200, 1000.0)), Outcome::Rejected),
+        (502, "", None, Outcome::Unknown),
     ] {
         let mut h = uta();
         let size = held(&h);
@@ -923,6 +974,14 @@ fn a_refused_leg_cancel_never_cancels_the_pair() {
         cancel(&mut h, 915, &["pair__take_profit"]);
         let (request, _) = sent(&mut h, "/modify-strategy-order");
         h.reply(request, status, reply);
+        match position {
+            Some((200, held)) => holds(&mut h, held),
+            Some((status, _)) => {
+                let request = h.take(HELD).id;
+                h.reply(request, status, "");
+            }
+            None => assert_eq!(asks(&h, HELD), 0),
+        }
         let error = h.failures.last().expect("the cancel did not go through");
         assert_eq!(error.outcome, Some(outcome), "{error:?}");
         assert_eq!(asks(&h, "/cancel-strategy-order"), 0);
