@@ -3429,8 +3429,8 @@ impl Lighter {
             .map(|_| ())
     }
 
-    /// The next job once no other is active. While some are parked, a cancel that no close or stop was
-    /// queued before (`Trading::next_cancel`) goes first, then one whose next order may go, then the one that waits longest; other commands wait for them all.
+    /// The next job once no other is active. While some are parked, `Trading::next_cancel` goes first,
+    /// then one whose next order may go, then the one that waits longest; others wait for them all.
     fn trade_wake_next(&mut self, cx: &mut Cx<'_, Pending>) {
         let trading = &self.trading;
         if trading.aside.is_some() || trading.active.is_some() {
