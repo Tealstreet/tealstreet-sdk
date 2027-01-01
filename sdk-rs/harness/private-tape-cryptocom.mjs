@@ -70,6 +70,10 @@ post('private/advanced/cancel-order', { order_id: '2001' }, {});
 ws(PRIVATE, message('user.advance.order', [{ ...stop, status: 'CANCELED', update_time: 1610000006000 }]));
 command({ op: 'cancelSymbolOrders', symbol: 'ETHUSD-PERP' });
 post('private/cancel-all-orders', { instrument_name: 'ETHUSD-PERP' }, {});
+// Rust-only: it then reads both lists, which no longer show the two orders cancelled above (TEAL-1215).
+const cancelled = { impl: 'rust', afterCommand: records.filter((r) => r.type === 'command').length };
+post('private/get-open-orders', {}, { data: [resting] }, cancelled);
+post('private/advanced/get-open-orders', {}, { data: [] }, cancelled);
 ws(PRIVATE, message('user.positions', [{ instrument_name: 'ETHUSD-PERP', quantity: '-1', cost: '2999.2', leverage: '10', isolation_type: 'ISOLATED_MARGIN', liquidation_price: '4000', open_position_pnl: '1.8', update_timestamp_ms: 1610000007000 }]));
 ws(PRIVATE, message('user.balance', [{ ...balance, total_margin_balance: '5020', total_available_balance: '4900', total_initial_margin: '120', total_session_unrealized_pnl: '20' }]));
 ws(PRIVATE, { id: 1587523073344, method: 'public/heartbeat', code: 0 });

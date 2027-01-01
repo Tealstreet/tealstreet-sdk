@@ -1465,3 +1465,59 @@ pub fn cancel_all_after<V: Venue>(
     }
     run
 }
+
+/// Cancels all of `symbol` right after the exchange accepted `order` there as `id`, which no list shows
+/// yet. `answer` answers the placement too, but never a request that names `id`.
+pub fn cancel_all_after_placing<V: Venue>(
+    engine: &mut Engine<V>,
+    now: f64,
+    mut timers: Vec<(TimerId, f64)>,
+    order: &str,
+    id: &str,
+    answer: impl Fn(&HttpRequest) -> Option<String>,
+) -> CancelAllRun {
+    const PLACED: crate::CommandId = 90_000;
+    drop(prepared_actions(engine, now));
+    let order: crate::model::PlaceOrderOpts = serde_json::from_str(order).unwrap();
+    let symbol = order.symbol.clone();
+    let place = Command::PlaceOrders {
+        command: PLACED,
+        orders: vec![order],
+    };
+    engine.handle(now, Event::Command(place));
+    let mut placed = false;
+    for _ in 0..40 {
+        for action in prepared_actions(engine, now) {
+            match action {
+                Action::Http(request) => {
+                    let Some(body) = answer(&request) else {
+                        continue;
+                    };
+                    let response = crate::Response {
+                        status: 200,
+                        headers: "",
+                        body: &body,
+                    };
+                    let request = request.id;
+                    engine.handle(now, Event::HttpResponse { request, response });
+                }
+                Action::SetTimer { timer, at_ms } => timers.push((timer, at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(own, _)| *own != timer),
+                Action::Notice(crate::Notice::CommandDone {
+                    command: PLACED, ..
+                }) => placed = true,
+                Action::Notice(crate::Notice::CommandFailed { command, error }) => {
+                    panic!("{command} failed: {error:?}")
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(placed, "the order was not accepted");
+    let names = |r: &HttpRequest| {
+        r.url.contains(id) || r.body.as_deref().is_some_and(|body| body.contains(id))
+    };
+    cancel_all_after(engine, now, timers, &symbol, |r| {
+        if names(r) { None } else { answer(r) }
+    })
+}

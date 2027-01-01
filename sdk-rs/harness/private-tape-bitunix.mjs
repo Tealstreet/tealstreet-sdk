@@ -88,6 +88,9 @@ http('POST', 'trade/cancel_orders', '', { successList: [{ orderId: '1004' }, { o
 // Rust-only: the symbol cancel then sweeps the venue for orders the store has not seen (#2831).
 http('POST', 'trade/cancel_all_orders', '', { successList: [], failureList: [] }, { symbol: 'ETHUSDT' }, undefined, { impl: 'rust' });
 read('trade/get_pending_orders', '', { orderList: [resting] }, t);
+// Rust-only: it then reads both lists whole, for orders its own list lacks (TEAL-1215).
+http('GET', 'trade/get_pending_orders', 'limit=100', { orderList: [resting] }, undefined, t, { impl: 'rust' });
+http('GET', 'tpsl/get_pending_orders', 'limit=100', [protection], undefined, t, { impl: 'rust' });
 ws(PRIVATE, orderEvent('CLOSE', { ...batchA, orderStatus: 'CANCELED' }));
 ws(PRIVATE, orderEvent('CLOSE', { ...batchB, orderStatus: 'CANCELED' }));
 command({ op: 'setLeverage', symbol: 'BTCUSDT', leverage: 30 });

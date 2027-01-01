@@ -3719,14 +3719,23 @@ fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
     .is_done_within(20.);
 }
 
-/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
 #[test]
 fn a_cancel_all_never_calls_an_unlisted_order_done() {
-    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "9001000001";
     let (mut e, _) = ready_engine();
-    cancel_all_beside_an_unlisted_order(&mut e, 5., Vec::new(), "BTCUSDT", "9001000001", |r| {
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000}"#;
+    cancel_all_after_placing(&mut e, 5., Vec::new(), order, ID, |r| {
+        if r.method == safe_cex_engine::Method::Post && r.url.ends_with("/trade/order") {
+            let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let row =
+                serde_json::json!({"ordId":ID,"clOrdId":sent["clOrdId"],"sCode":"0","sMsg":""});
+            return Some(serde_json::json!({"code":"0","msg":"","data":[row]}).to_string());
+        }
         let reads = r.url.contains("-pending") || r.url.contains("/account/");
         reads.then(|| r#"{"code":"0","msg":"","data":[]}"#.to_owned())
     })
-    .cancels_by_id_first("9001000001");
+    .cancels_by_id_first(ID);
 }

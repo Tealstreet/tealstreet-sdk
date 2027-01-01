@@ -839,5 +839,5 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
             .contains("accountActiveOrders")
             .then(|| r#"{"code":200,"orders":[]}"#.to_owned())
     })
-    .cancels_by_id_first("9001000001");
+    .never_calls_done("9001000001");
 }

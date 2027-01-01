@@ -712,7 +712,8 @@ impl Splits {
             // A venue may take the row of a leg for that of its entry.
             let legs = |row: &Order| row.parent_id.as_ref() == Some(&landed.id);
             let named = shape.names_accepted && !store.orders().iter().any(legs);
-            own.expect(landed, misses && !named, alone);
+            // One whose request leaves stops may leave this order, which may be one.
+            own.expect(landed, (misses || shape.needs_list) && !named, alone);
         }
         if shape.needs_list {
             own.look = Look::Owed;

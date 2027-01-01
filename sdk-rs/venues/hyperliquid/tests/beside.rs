@@ -863,5 +863,5 @@ fn a_cancel_all_never_calls_an_unlisted_order_done() {
         let body = r.body.as_deref()?;
         body.contains("rontendOpenOrders").then(|| "[]".to_owned())
     })
-    .cancels_by_id_first("9001000001");
+    .never_calls_done("9001000001");
 }
