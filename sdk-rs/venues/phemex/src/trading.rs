@@ -2075,7 +2075,7 @@ impl PhemexPerpetuals {
                     if cx.store.market(&symbol).is_some() {
                         // The orders known here go by ID first, which says how each of them ended.
                         self.cancel_plan(cx, ids).map(|mut steps| {
-                            steps.extend(Self::sweep_steps(Some(&self.native_symbol(&symbol))));
+                            steps.extend(Self::sweep_steps(Some(self.native_symbol(&symbol))));
                             steps
                         })
                     } else {

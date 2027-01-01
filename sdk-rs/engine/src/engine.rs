@@ -14211,18 +14211,16 @@ mod streaming_tests {
         let (early, _) = asked(&mut engine);
         cancel_all(&mut engine, 5);
         answer(&mut engine, 5, "ok");
-        let timer = {
-            let _ = engine.has_actions();
-            let actions: Vec<_> = engine.drain_actions().collect();
-            let timers = actions.iter().filter_map(|action| match action {
-                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
-                _ => None,
-            });
-            timers.last().expect("a deadline for the list")
-        };
+        let _ = engine.has_actions();
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let mut timers = actions.iter().filter_map(|action| match action {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        });
+        let timer = timers.next_back().expect("a deadline for the list");
         assert_eq!(timer.1, 1. + crate::cancel_split::LIST_WAIT_MS);
         lists(&mut engine, early[0], &[]);
-        assert_eq!(asked(&mut engine).1, []);
+        assert!(asked(&mut engine).1.is_empty());
         engine.handle(timer.1, Event::TimerFired { timer: timer.0 });
         let text = crate::error::UNLISTED_AFTER_CANCEL_ALL.to_owned();
         assert_eq!(asked(&mut engine).1, [(5, text)]);

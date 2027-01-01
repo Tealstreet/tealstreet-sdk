@@ -929,6 +929,17 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   another client after the last request by ID was made. It counts as placed after the cancel-all.
 - TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
   row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
+- **A cancel built from our own list looks at the exchange's list too** (TEAL-1215). A venue declares
+  `Venue::symbol_cancel_needs_list` when its cancel of a symbol names our own rows, or when the exchange's
+  request leaves stops. What is known is cancelled at once; then the engine has the list read
+  (`reconcile_uncertain`), cancels what that adds, stops included, and looks again. Only a list that adds
+  nothing ends it as done. A closing order that only a later list shows may be new, so it stays
+  (`KEPT_AFTER_CANCEL_ALL`). Without a whole list within 5 s, or when three lists in a row each showed another
+  order, it ends `unknown` (`UNLISTED_AFTER_CANCEL_ALL`).
+- **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
+  could not prove (`unproven`, refused symbols) counts for it as well, and a venue whose list may have been
+  cut short reports `orders_reconciled_cut`. A page engine has its source read and takes only a read
+  cover sent after the question; a source without covers leaves it `unknown` at once.
 - A cancel that waits asks for its host's send authority again when its turn comes.
 - Two changes to one order still exclude each other.
 
