@@ -318,7 +318,7 @@ fn a_list_overtaken_by_another_order_is_read_again() {
 #[test]
 fn a_placement_with_a_stop_its_answer_leaves_out_is_read_first() {
     let mut e = engine();
-    let mut order = opts("mine");
+    let mut order = opts("");
     (order.amount, order.stop_loss) = (0.1, Some(68000.));
     let actions = command(
         &mut e,
