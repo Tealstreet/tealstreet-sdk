@@ -493,6 +493,21 @@ async fn a_cut_is_always_shown() {
 #[tokio::test(start_paused = true)]
 async fn closing_one_of_two_positions_on_a_side_says_the_other_is_still_open() {
     use safe_cex_engine::model::{MarginType, SecondPosition};
+    let second = || {
+        vec![SecondPosition {
+            id: "XLMUSDT".into(),
+            symbol: "XLMUSDT".into(),
+            side: PositionSide::Long,
+            margin_type: MarginType::Isolated,
+            contracts: 40.,
+        }]
+    };
+    // After a partial close the listed position still stands for both.
+    let venue = Venue::new(&["XLMUSDT"]);
+    venue.store.borrow_mut().second_positions = second();
+    let (sent, result) = run(venue, "close 50%").await;
+    assert_eq!(result["success"], true);
+    assert_eq!(said(&sent), "Partial close placed");
     for (command, closed) in [
         ("close", "Positions closed"),
         ("close all", "Closed 1 open position(s)"),
@@ -504,13 +519,7 @@ async fn closing_one_of_two_positions_on_a_side_says_the_other_is_still_open() {
                 {
                     let mut store = venue.store.borrow_mut();
                     store.positions[0].margin_type = Some(MarginType::Cross);
-                    store.second_positions = vec![SecondPosition {
-                        id: "XLMUSDT".into(),
-                        symbol: "XLMUSDT".into(),
-                        side: PositionSide::Long,
-                        margin_type: MarginType::Isolated,
-                        contracts: 40.,
-                    }];
+                    store.second_positions = second();
                 }
                 let other = "Your other XLMUSDT long position (isolated, 40) is still open.";
                 let (sent, result) = run(venue, command).await;

@@ -91,7 +91,8 @@ struct Closes {
     placed: usize,
     ids: Vec<Value>,
     cuts: Vec<String>,
-    /// The positions the closes did not touch, each behind a closed one.
+    /// The positions behind fully closed ones, which the closes did not touch. After a partial close the
+    /// listed one still stands for both.
     others: Vec<SecondPosition>,
     failures: Vec<(String, Value)>,
 }
@@ -364,7 +365,6 @@ impl Adapter {
             closes.others.retain(|p| {
                 p.symbol != symbol || side_text(p.side) != side || !named(p.margin_type)
             });
-            closes.others.extend(other);
             let leg = protection::prepare_close(position, scope["size"].as_str(), &self.snapshot())
                 .map_err(|message| json!({"message":message,"outcome":"notSent"}));
             let placement = match leg {
@@ -381,6 +381,7 @@ impl Adapter {
                     if full {
                         let before = position["contracts"].as_f64().unwrap_or(0.).abs();
                         closes.accepted_full(symbol, side, margin, before);
+                        closes.others.extend(other);
                     }
                 }
                 Err(error) => closes.failures.push((symbol.into(), error)),

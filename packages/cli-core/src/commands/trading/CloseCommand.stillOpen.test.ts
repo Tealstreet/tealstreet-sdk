@@ -139,19 +139,19 @@ describe('close claims success only when the position is gone', () => {
     expect(result.success).toBe(true);
   });
 
+  const other: SecondPosition = {
+    id: 'XLMUSDT:long',
+    symbol: 'XLMUSDT',
+    side: PositionSide.Long,
+    marginType: MarginType.Isolated,
+    contracts: 40,
+  };
   // TEAL-1317: OKX holds cross and isolated apart. Once the listed one is closed the other takes its place.
   it.each([
     ['close', 'Positions closed', undefined],
     ['close', 'Positions closed', async (open: unknown[]) => ({ open, skipped: [] })],
     ['close all', 'Closed 1 open position(s)', undefined],
   ])('%s beside a second position closes the listed one and names the other', async (command, said, read) => {
-    const other = {
-      id: 'XLMUSDT:long',
-      symbol: 'XLMUSDT',
-      side: PositionSide.Long,
-      marginType: MarginType.Isolated,
-      contracts: 40,
-    };
     const { run, placeOrder } = fixture({
       positions: [{ ...long('XLMUSDT'), marginType: MarginType.Cross }],
       second: [other],
@@ -161,6 +161,13 @@ describe('close claims success only when the position is gone', () => {
     expect(placeOrder).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ amount: 100 }));
     expect(result.success).toBe(true);
     expect(printed).toBe(`${said}\nYour other XLMUSDT long position (isolated, 40) is still open.`);
+  });
+
+  it('a partial close beside a second position says nothing of it: the listed one still stands for both', async () => {
+    const { run } = fixture({ positions: [{ ...long('XLMUSDT'), marginType: MarginType.Cross }], second: [other] });
+    const { result, printed } = await run('close 50%');
+    expect(result.success).toBe(true);
+    expect(printed).toBe('Partial close placed');
   });
 
   it.each([

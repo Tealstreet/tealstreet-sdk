@@ -29,7 +29,7 @@ interface Closes {
   readonly refused: SerializedCommandError[];
   /** Orders the exchange accepted, also those of partial closes. */
   readonly orderIds: string[];
-  /** The positions these closes did not touch, each behind a closed one. */
+  /** The positions behind fully closed ones, which these closes did not touch. */
   others: SecondPosition[];
   placed: number;
 }
@@ -253,7 +253,6 @@ export class CloseCommand extends TradingBaseCommand {
     const other = secondPositionOf(exchange.secondPositions, position);
     // In one-way mode it can be on the other side, which a sweep closes next.
     closes.others = closes.others.filter((p) => legOf(p) !== legOf(position) || p.marginType !== position.marginType);
-    if (other) closes.others.push(other);
     let sending = false;
     try {
       const { order, full } = this.closeOrder(exchange, position, sizeArg);
@@ -262,7 +261,10 @@ export class CloseCommand extends TradingBaseCommand {
       const orderIds = await exchange.placeOrder!(prepared);
       closes.placed++;
       closes.orderIds.push(...(orderIds ?? []));
-      if (order.amount >= full) closes.full.push(sentClose(position, orderIds, other));
+      if (order.amount >= full) {
+        closes.full.push(sentClose(position, orderIds, other));
+        if (other) closes.others.push(other);
+      }
       return undefined;
     } catch (e) {
       const error = serializeCommandError(e);
