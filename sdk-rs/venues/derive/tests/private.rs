@@ -897,6 +897,8 @@ fn a_list_with_a_row_the_table_cannot_show_is_not_complete() {
         let mut h = loaded(&odd);
         assert_eq!(held(&mut h), (0, false), "{odd}");
         assert_eq!(h.e.store().positions_complete_except().join(","), missing);
+        // Each of these rows was read, so none is told as unreadable (TEAL-1557).
+        assert!(h.e.unreadable_events().is_empty(), "{odd}");
         assert_eq!(
             held(&mut loaded(&format!("{POSITION},{odd}"))),
             (1, false),
