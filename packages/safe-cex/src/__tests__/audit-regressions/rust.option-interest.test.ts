@@ -295,7 +295,8 @@ describe('setTickerInterest', () => {
     await expect(exchange.fetchTicker(ETH)).rejects.toThrow('no ETHUSDT price');
   });
 
-  it("asks the worker for a price when the page has no engine to say it is live", async () => {
+  // A page that names nothing may share its worker with one that does.
+  it.each([[[BTC]], [undefined]])('asks the worker when the page has no engine, naming %j', async (named) => {
     const mirror = new RustEngineExchange(
       'bybit',
       { key: '', secret: '', publicDataOnly: true, workerMirror: true, tuning: { consoleLogging: false } } as never,
@@ -307,7 +308,7 @@ describe('setTickerInterest', () => {
       asked(method, args);
       mirror.emitter.emit('callMethod:done', { requestId, success: true, result: { symbol: ETH, last: 5 } });
     });
-    mirror.setTickerInterest([BTC]);
+    if (named) mirror.setTickerInterest(named);
     expect(await mirror.fetchTicker(ETH)).toEqual({ symbol: ETH, last: 5 });
     expect(asked.mock.calls).toEqual([['fetchTicker', [ETH]]]);
   });

@@ -24,6 +24,8 @@ What differs from Bybit, measured live 2026-12-24:
   endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.
 - The end of `VENUE_STATE` names the streamed symbols, so a page engine agrees on what is live
   (see the Bybit note).
+  A Bitget page built before that list was added rejects the whole section, unlike Bybit's. That is
+  safe only while a page and a worker that narrows come from the same build.
 - A public engine that names no symbol at all has no reader (the page's candle source, the
   CLI's book recorder): it reads nothing either.
 

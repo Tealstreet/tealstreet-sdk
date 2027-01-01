@@ -61,9 +61,14 @@ anything read them. `setTickerInterest` lets a host say what it reads.
   the stored price may be old, and `await fetchTicker(symbol)` returns a current one: the stored row
   while it streams, else one read from the venue, which works when Bitget's hourly allowance is
   spent. It rejects when the price could not be read, so show that and do not fall back to the row.
-  Both answer from the store where every ticker streams, so no venue check is needed.
+  Both answer from the store where every ticker streams, DELEGATED accounts included, so no venue
+  check is needed.
 - **One worker can serve several pages.** Each page's list is kept apart and the worker streams what
   any of them reads. Disposing a page's exchange releases its list.
+  A page that names nothing gets old rows too once another page on its worker named some, so
+  `isTickerStale` asks the engine, never the page's own list. A SharedWorker is not told that a tab
+  closed, so a page that ends without disposing leaves its list there until the worker stops. That
+  only streams more than needed.
 - **Options** are not named here. They stream for `setActiveTickerSymbols` and
   `setOptionInterest`, as before (`option-tickers.md`).
 - **Hosts that name nothing keep every ticker.** The CLI, exchange-mcp and the hosted server

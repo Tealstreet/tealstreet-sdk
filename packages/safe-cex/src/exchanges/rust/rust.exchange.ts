@@ -1728,7 +1728,10 @@ export class RustEngineExchange extends BaseExchange {
    * `fetchTicker` before sizing or pricing an order from it. Always false where every ticker streams.
    */
   isTickerStale = (symbol: string): boolean => {
-    if (this.declaredTickers === undefined || this.helperCapabilities.tickerInterest !== true) return false;
+    // A hosted account streams every ticker, and its server cannot read one on request.
+    if (this.helperCapabilities.tickerInterest !== true || this.isDelegatedMirror) return false;
+    // Another page on the same worker may have narrowed it, so this page's own list says nothing there.
+    if (!this.routesToWorker && this.declaredTickers === undefined) return false;
     // Without a page engine only the worker can tell; it answers at once for a live price.
     if (this.routesToWorker && !this.frameFed) return true;
     return this.host?.tickerStale(symbol) ?? true;
