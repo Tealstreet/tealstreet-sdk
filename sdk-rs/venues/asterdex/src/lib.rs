@@ -1062,6 +1062,8 @@ impl Venue for AsterDex {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             stp_controls: self.version == Version::V3,
+            // Proven live in both position modes on V3 only; a connection that names no version is V1.
+            closing_orders_only_close: self.version == Version::V3,
             isolated_book_subscriptions: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             account: safe_cex_engine::AccountLookup::Query,

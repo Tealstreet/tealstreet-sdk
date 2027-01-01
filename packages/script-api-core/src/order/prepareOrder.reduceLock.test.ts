@@ -174,14 +174,19 @@ describe('a full market close beside resting reduce-only orders', () => {
     ['bitget', 'uta'],
     ['bitgetusdc', 'uta'],
     ['bitunix', undefined],
-  ] as const)('sends the whole %s position in hedge mode, whatever rests', (name, mode) => {
+  ] as const)('sends the whole %s position, whatever rests', (name, mode) => {
     for (const held of [
       [limit(size / 2)],
       [limit(size)],
       [limit(size / 2, 49000)],
       [plan('x', OrderType.TrailingStopLoss, 0.2), limit(0.1)],
     ]) {
-      expect(send(name, held, { mode })).toEqual({ sent: size, cuts: [] });
+      // Bitunix one-way: our own request there is unmeasured, so it keeps the cut (TEAL-1520).
+      for (const positionMode of name === 'bitunix'
+        ? [PositionMode.Hedged]
+        : [PositionMode.Hedged, PositionMode.OneWay]) {
+        expect(send(name, held, { mode, positionMode })).toEqual({ sent: size, cuts: [] });
+      }
     }
   });
 
@@ -193,7 +198,7 @@ describe('a full market close beside resting reduce-only orders', () => {
     ['a partial close', { mode: 'uta', amount: 0.4 }, 0.2872],
     ['a Classic account', { mode: 'classic' }, 0.2872],
     ['an unknown account mode', {}, 0.2872],
-    ['one-way mode, which is unmeasured', { mode: 'uta', positionMode: PositionMode.OneWay }, 0.2872],
+    ['a partial close in one-way mode', { mode: 'uta', amount: 0.4, positionMode: PositionMode.OneWay }, 0.2872],
   ] as const)('leaves room for the limit, and says so, on %s', (_name, options, expected) => {
     const { sent, cuts } = send('bitget', [limit(0.2)], options);
     expect(sent).toBeCloseTo(expected, 9);

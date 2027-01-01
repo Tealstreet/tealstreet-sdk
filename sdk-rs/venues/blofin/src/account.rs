@@ -78,6 +78,8 @@ pub struct Source {
     pub inst_id: String,
     pub margin_mode: String,
     pub position_side: String,
+    /// BloFin's own flag. In one-way mode it alone says an order can only close; hedge mode ignores it.
+    pub reduce_only: bool,
     pub order_id: String,
     pub tpsl_id: String,
     pub algo_id: String,
@@ -1342,6 +1344,7 @@ impl Blofin {
             inst_id: o.inst_id.to_string(),
             margin_mode: o.margin_mode.to_string(),
             position_side: o.position_side.to_string(),
+            reduce_only: o.reduce_only.0,
             order_id: o.order_id.to_string(),
             tpsl_id: o.tpsl_id.to_string(),
             algo_id: o.algo_id.to_string(),

@@ -476,6 +476,9 @@ Orderly, Derive, Bitrue) must also let every other command run between two legs 
 end the ladder when one of its orders is cancelled by id (`Cx::stop_ladder`), and refuse a queued job
 whose `Cx::command_deadline` has passed. `test_support::interrupted` drives all of this in tests.
 
+A venue that needs no spacing but sends a placement in several requests (Lighter) declares
+`OrderLimit::UNSPACED`: a cancel of everything then ends it in the same way, unless it only closes.
+
 A command whose plan is reserved whole (Backpack, Binance, ApeX with room for one resend each) holds
 at most `MAX_PLANNED_ORDERS`; past it `too_many_orders` refuses the whole command `NotSent`.
 

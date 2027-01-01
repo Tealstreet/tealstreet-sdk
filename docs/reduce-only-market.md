@@ -4,7 +4,7 @@
 order for this market. Native metadata always sets it; the TypeScript field is
 optional so existing callers' Market and capability literals stay valid. It is
 independent of `enforcesReduceOnly`, which covers enforcement across order
-shapes. Hosts must
+shapes, and of `closingOrdersOnlyClose`, which covers plain orders only. Hosts must
 read the market field; a venue capability alone cannot distinguish a mixed
 catalogue's spot and derivative markets. Missing or older metadata is false,
 including `reduceOnlyMarket(undefined)` and absent SCXF market flags.
@@ -124,3 +124,35 @@ These venues still rest on the API evidence above:
   spot, options, USD-M and COIN-M, Bybit spot, HyroTrader, linear, inverse and
   option, and OKX swap and X-Perp futures. OKX loads no other instrument type,
   so it has no `false` row.
+
+## A full close beside resting reduce-only orders
+
+Does a resting stop or reduce-only limit take size away from a full market close?
+Reviewed 2027-01-01. "Live" was measured with orders, "docs" is the venue's own
+text, and "not known" means neither was found. What the SDK sends per venue is
+pinned by `packages/script-api-core/src/order/fullCloseBesideResting.test.ts`.
+
+| Venue                                  | Resting orders take size from the close                                                                                   | Basis                                                                                                                                             |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bitget unified, hedge and one-way mode | no; it fills whole and cancels them                                                                                       | live; one-way 2027-01-01                                                                                                                          |
+| Bitget Classic, hedge mode             | yes; only the free part fills and the order reports success, but a limit holding the whole position is canceled           | [docs](https://www.bitget.com/docs/catalog/classic-contract-trade/classic-contract-trade)                                                         |
+| Bitget Classic, one-way mode           | yes as recorded in `sdk-rs/venues/bitget/tests/close_locked.rs`; the docs say older reduce-only orders are canceled first | live and docs disagree                                                                                                                            |
+| Bitunix, hedge mode                    | no; it fills whole and cancels them                                                                                       | live                                                                                                                                              |
+| Bitunix, one-way mode                  | not for a plain reduce-only close; the SDK also sends `positionId` and `tradeSide`, which is not measured                 | live 2027-01-01, but not the request the SDK sends                                                                                                |
+| Hyperliquid                            | no; it fills whole and cancels them (`reduceOnlyCanceled`)                                                                | live 2027-01-01                                                                                                                                   |
+| OKX                                    | no; the better price wins, the others are cut or canceled                                                                 | [docs](https://www.okx.com/en-us/help/x-basic-order-types)                                                                                        |
+| Bybit                                  | no; the order furthest from the market is cut or canceled                                                                 | [docs](https://www.bybit.com/en/help-center/article/Reduce-Only-Order)                                                                            |
+| Binance                                | probably not; a market order of the position's size or more goes before reduce-only limits                                | [docs](https://www.binance.com/en/support/faq/detail/360039707291), search excerpt only; the text for -2022 also names conflicts with open orders |
+| Paradex                                | no; resting ones larger than what is left are canceled                                                                    | [docs](https://docs.paradex.trade/trading/orders/order-instructions)                                                                              |
+| KuCoin                                 | probably not; resting ones larger than what is left are canceled after the fill                                           | [docs](https://www.kucoin.com/support/4415374025497)                                                                                              |
+| BloFin                                 | not clear; it may adjust the new order or a resting one                                                                   | [docs](https://docs.blofin.com/index.html), amend result 3                                                                                        |
+| MEXC                                   | probably; positions report `frozenVol`                                                                                    | [docs](https://mexcdevelop.github.io/apidocs/contract_v1_en/) name the field, not the rule                                                        |
+| Bitrue                                 | probably; positions report `pendingCloseVolume`                                                                           | [docs](https://www.bitrue.com/api_docs_includes_file/futures/index.html) name the field, not the rule                                             |
+| Every other venue                      | not known                                                                                                                 | nothing found                                                                                                                                     |
+
+The 2027-01-01 checks opened a small long (LTC, about $16), rested a reduce-only stop
+and limit, then sent a reduce-only market order of the full size: once with a stop of a
+quarter to two thirds and a limit of half to two thirds, once with both at the full
+size. Every position went flat in one order and nothing stayed resting. In one-way mode
+Bitget unified and Bitunix accept that close without naming an order: `orderId` is null,
+on Bitunix `clientId` too, so the engine answers with the client ID it sent.

@@ -212,6 +212,9 @@ impl Sweep {
     fn row_mut(&mut self, id: &str) -> Option<&mut Row> {
         self.rows.iter_mut().find(|row| row.id == id)
     }
+    pub(super) fn proof_token(&self) -> u64 {
+        self.token
+    }
     fn undecided(&self) -> bool {
         self.rows.iter().any(Row::undecided)
     }
@@ -762,9 +765,10 @@ impl Lighter {
             // The reads share Lighter's limit: the first one waits too.
             sweep.polls = POLL_MS.len();
             self.sweep_schedule(cx);
-            return;
+        } else {
+            self.sweep_poll(cx);
         }
-        self.sweep_poll(cx);
+        self.trade_give_way(cx);
     }
 
     /// One read of the orders not yet shown ended: by client index where they have one,
@@ -950,12 +954,9 @@ impl Lighter {
         }
         // An expired order is noted too: `Closed` alone does not say it filled.
         let cancelled = self.account.cancelled.contains(id);
-        let queued = self.trading.queue.iter_mut();
         for row in self
             .trading
-            .active
-            .iter_mut()
-            .chain(queued)
+            .jobs_mut()
             .filter_map(|job| job.sweep.as_mut())
             .flat_map(|sweep| sweep.rows.iter_mut())
             .filter(|row| row.id == id || row.client.is_some() && client == Some(row.id.as_str()))
@@ -967,11 +968,12 @@ impl Lighter {
             };
             row.end = row.end.or(end);
         }
-        let parked = self.trading.active.as_ref().is_some_and(|job| {
-            job.condition.is_some() && job.sweep.as_ref().is_some_and(|s| !s.undecided())
-        });
-        if parked {
-            self.sweep_proven(cx);
+        for job in self.trading.jobs() {
+            if job.sweep.as_ref().is_some_and(|sweep| !sweep.undecided())
+                && let Some(wait) = &job.condition
+            {
+                let _ = cx.release_condition_wait(wait);
+            }
         }
     }
 
@@ -1000,9 +1002,8 @@ impl Lighter {
         error: VenueError,
     ) -> VenueError {
         self.trading
-            .active
-            .as_ref()
-            .filter(|job| job.preflight.owner() == owner)
+            .jobs()
+            .find(|job| job.preflight.owner() == owner)
             .and_then(|job| job.sweep.as_ref())
             .and_then(|sweep| sweep.verdict(Some(&error)).err())
             .unwrap_or(error)
@@ -1048,7 +1049,7 @@ impl Lighter {
             }
         }
         if unproven {
-            self.trading.next_nonce.invalidate();
+            self.trading.doubt_nonce_from(job.sent_nonce);
         }
         let verdict = sweep.verdict(unsent);
         if verdict.is_err() {

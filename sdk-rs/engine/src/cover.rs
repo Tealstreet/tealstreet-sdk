@@ -45,6 +45,10 @@ impl Rules {
         tag.and_then(|tag| tag.get(self.keep..))
             .is_some_and(|rest| rest.starts_with(&mark(entry)))
     }
+    /// Ties a venue's own separate stop to its entry, so `Cover` counts it and takes it back.
+    pub fn tied(&self, id: String, entry: &str) -> String {
+        self.tie(id, entry, 0)
+    }
     /// Ties a new client ID to the entry, with the lots of the smaller stops it replaced: any
     /// client can then tell from the venue's own rows what the filled part was given.
     fn tie(&self, mut id: String, entry: &str, replaced: u32) -> String {
