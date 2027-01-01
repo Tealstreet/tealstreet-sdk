@@ -33,6 +33,9 @@ mod not_open;
 #[path = "partial_stops/part_filled_entry.rs"]
 mod part_filled_entry;
 
+#[path = "partial_stops/unanswered_write.rs"]
+mod unanswered_write;
+
 use safe_cex_engine::model::{OrderStatus, OrderType};
 use safe_cex_engine::{Command, Event, HttpRequest};
 use safe_cex_venue_bybit::{Endpoints, Variant};

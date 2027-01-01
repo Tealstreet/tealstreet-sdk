@@ -10421,6 +10421,12 @@ impl<V: Venue> Engine<V> {
         self.io.core.dispatch_now
     }
 
+    /// The request deadline already announced, for fixtures that begin after it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn execution_timer(&self) -> Option<(TimerId, f64)> {
+        self.io.core.execution_timer
+    }
+
     /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn space_orders(&mut self, spaced: bool) {

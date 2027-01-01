@@ -16,6 +16,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[path = "legacy_unanswered_write.rs"]
+mod unanswered_write;
+
 struct DeferredSigner {
     local: Provider,
     deferred: Arc<AtomicBool>,

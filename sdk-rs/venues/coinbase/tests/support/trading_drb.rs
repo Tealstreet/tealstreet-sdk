@@ -7,6 +7,9 @@ use safe_cex_engine::{
 };
 use serde_json::{Value, json};
 
+#[path = "drb_unanswered_write.rs"]
+mod unanswered_write;
+
 const SYMBOL: &str = "BTC_USDC-PERPETUAL";
 fn fixtures() -> Value {
     serde_json::from_str(include_str!("../fixtures/drb-trading.json")).unwrap()
