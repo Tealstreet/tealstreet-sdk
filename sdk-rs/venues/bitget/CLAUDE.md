@@ -54,5 +54,7 @@ an average there is not the total in dollars over the size, and no difference of
 
 Every order carries the coin's margin mode, so it is never sent with a guessed one (TEAL-1489). An engine that
 reads its own account reads the setting before the order. A frame-fed page engine takes it from the frames and
-reads it itself only for a coin no frame has named. No usable answer means nothing is sent. On a unified account a
+reads it itself only for a coin no frame has named, and holds that answer (`hold_read`): the next settings frame
+replaces the whole table and may not know the coin. An open position names its own mode, so a close reads nothing.
+No usable answer means nothing is sent. On a unified account a
 coin missing from a complete answer is cross: that is Bitget's documented default.

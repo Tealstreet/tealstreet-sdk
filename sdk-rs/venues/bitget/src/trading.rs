@@ -42,6 +42,7 @@ const CALL_MS: u32 = 20_000;
 /// Native wait for Classic/UTA account detection (scoped engine condition wait).
 const DETECTION_MS: u32 = 10_000;
 const DETECTION: &str = "Bitget account detection did not complete";
+const MODE_UNRESOLVED: &str = "Bitget position mode or margin type could not be resolved";
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -990,7 +991,7 @@ impl BitgetFutures {
             .into_iter()
             .filter(|symbol| {
                 if cx.frame_fed() {
-                    return mode_unread(cx, symbol);
+                    return margin_of(cx, symbol).is_none();
                 }
                 cx.store.setting(symbol).is_none()
                     || (!cx
@@ -1112,6 +1113,12 @@ impl BitgetFutures {
                         effect: Effect::ExecutionRead(Box::new(order)),
                     },
                 );
+            }
+            // The job may have waited since its read: never plan with a guess.
+            if cx.frame_fed()
+                && (symbols(cx, &job.intent).iter()).any(|symbol| margin_of(cx, symbol).is_none())
+            {
+                return Step::Fail(not_sent(MODE_UNRESOLVED));
             }
             if let Err(error) = self.plan_job(cx, job) {
                 return Step::Fail(error.outcome(Outcome::NotSent));
@@ -1690,7 +1697,8 @@ impl BitgetFutures {
                 job.parked = None;
                 // The frames it waited for may have named the margin mode.
                 if cx.frame_fed() {
-                    job.metadata.retain(|symbol| mode_unread(cx, symbol));
+                    job.metadata
+                        .retain(|symbol| margin_of(cx, symbol).is_none());
                 }
                 return self.drive(cx, job, At::Entry);
             }
@@ -2617,10 +2625,7 @@ impl BitgetFutures {
             for chunk in orders.chunks(50) {
                 let mut payload = self.classic(cx, &symbol)?;
                 payload.margin_mode = Some(margin_text(
-                    cx.store
-                        .setting(&symbol)
-                        .and_then(|s| s.margin_type)
-                        .unwrap_or(MarginType::Cross),
+                    margin_of(cx, &symbol).unwrap_or(MarginType::Cross),
                 ));
                 payload.order_list = Some(chunk.to_vec());
                 calls.push(Planned {
@@ -2713,10 +2718,7 @@ impl BitgetFutures {
                 opening_side(o.side)
             });
             p.margin_mode = Some(margin_text(
-                cx.store
-                    .setting(&o.symbol)
-                    .and_then(|s| s.margin_type)
-                    .unwrap_or(MarginType::Cross),
+                margin_of(cx, &o.symbol).unwrap_or(MarginType::Cross),
             ));
             p.reduce_only = (!hedge).then_some(if reduce { "yes" } else { "no" });
             p.time_in_force = (o.kind == OrderType::Limit).then_some(tif(o.time_in_force));
@@ -2948,10 +2950,7 @@ impl BitgetFutures {
             p.trade_side = cx.store.hedged().then_some("close");
             p.order_type = Some("market");
             p.margin_mode = Some(margin_text(
-                cx.store
-                    .setting(&o.symbol)
-                    .and_then(|s| s.margin_type)
-                    .unwrap_or(MarginType::Cross),
+                margin_of(cx, &o.symbol).unwrap_or(MarginType::Cross),
             ));
             p.callback_ratio = Some(num::format(ratio));
         } else {
@@ -3160,10 +3159,7 @@ impl BitgetFutures {
                     qty: Some(num::format(size)),
                     reduce_only: (!cx.store.hedged()).then_some("yes"),
                     margin_mode: Some(margin_text(
-                        cx.store
-                            .setting(&o.symbol)
-                            .and_then(|s| s.margin_type)
-                            .unwrap_or(MarginType::Cross),
+                        margin_of(cx, &o.symbol).unwrap_or(MarginType::Cross),
                     )),
                     // UTA only accepts clientOid for tpsl. Distance avoids an
                     // undocumented ratio unit conversion and keeps chart prices exact.
@@ -3224,9 +3220,8 @@ impl BitgetFutures {
                     .map_or_else(|| mint(cx), Ok)?,
             ),
             // Without it an isolated position is not found: 31008.
-            margin_mode: (cx.store.setting(&o.symbol).and_then(|s| s.margin_type)
-                == Some(MarginType::Isolated))
-            .then(|| margin_text(MarginType::Isolated)),
+            margin_mode: (margin_of(cx, &o.symbol) == Some(MarginType::Isolated))
+                .then(|| margin_text(MarginType::Isolated)),
             ..Payload::default()
         };
         let trigger = o.stop_trigger().map(|v| number(v, m.precision.price));
@@ -4196,10 +4191,13 @@ impl BitgetFutures {
                 match parsed {
                     Some(settings) if !settings.hold_mode.is_empty() => {
                         self.apply_settings(cx, &settings);
-                        if cx.store.setting(symbol).is_none() {
+                        // A coin missing from the complete list is on Bitget's default.
+                        if margin_of(cx, symbol).is_none() {
                             cx.store.update_setting(symbol, |s| {
-                                s.leverage = 1.0;
                                 s.margin_type = Some(MarginType::Cross);
+                                if s.leverage <= 0.0 {
+                                    s.leverage = 1.0;
+                                }
                             });
                         }
                         Ok(())
@@ -4216,11 +4214,12 @@ impl BitgetFutures {
                         self.apply_symbol_config(cx, symbol, &row);
                         Ok(())
                     }
-                    _ => Err("Bitget position mode or margin type could not be resolved"),
+                    _ => Err(MODE_UNRESOLVED),
                 }
             };
             return match resolved {
                 Ok(()) => {
+                    hold_read(cx, symbol);
                     self.trading.metadata_at.insert(symbol.clone(), cx.now);
                     self.drive(cx, job, At::Data(&request.slot, &request.context))
                 }
@@ -6070,9 +6069,29 @@ fn command_id(command: &Command) -> Option<u32> {
         _ => None,
     }
 }
-/// Nothing has named the coin's margin mode yet, so an order would carry a guess.
-fn mode_unread(cx: &Cx<'_, Pending>, symbol: &str) -> bool {
-    (cx.store.setting(symbol)).is_none_or(|setting| setting.margin_type.is_none())
+/// The coin's own margin mode: its setting's, or its open position's.
+fn margin_of(cx: &Cx<'_, Pending>, symbol: &str) -> Option<MarginType> {
+    let setting = cx.store.setting(symbol).and_then(|s| s.margin_type);
+    setting.or_else(|| {
+        let mut held = cx.store.positions().iter();
+        held.find(|p| p.symbol == symbol && p.contracts > 0.0)?
+            .margin_type
+    })
+}
+/// Keeps the setting a frame-fed engine just read over its source's frames, which replace the
+/// whole table and may not know this coin. It also asks the source to read the coin.
+fn hold_read(cx: &mut Cx<'_, Pending>, symbol: &str) {
+    if !cx.frame_fed() {
+        return;
+    }
+    // As a frame names them: a side equal to the scalar is unset, so the source can agree.
+    cx.store.update_setting(symbol, |s| {
+        let scalar = s.leverage;
+        s.buy_leverage = s.buy_leverage.filter(|side| *side != scalar);
+        s.sell_leverage = s.sell_leverage.filter(|side| *side != scalar);
+    });
+    cx.hold_setting(SettingKey::MarginType(symbol.to_owned()));
+    cx.hold_setting(SettingKey::Leverage(symbol.to_owned()));
 }
 fn symbols(cx: &Cx<'_, Pending>, command: &Command) -> Vec<String> {
     let mut result = match command {

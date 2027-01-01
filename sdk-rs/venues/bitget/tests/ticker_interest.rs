@@ -780,6 +780,98 @@ fn a_frame_fed_engine_named_an_interest_opens_and_reads_nothing_but_an_old_price
     );
 }
 
+/// A page whose worker has read no coin's setting, and the worker's whole state, which a later
+/// frame brings again.
+fn page_without_settings() -> (Harness, Vec<u8>) {
+    let mut source = account(None);
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h =
+        Harness::started_configure(signed_in(), false, |engine| engine.set_frame_fed().unwrap());
+    h.respond("/contracts", 200, &contracts(Product::Usdt));
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    name(&mut h, all(&["BTC"]));
+    advance(&mut h, 20_000.0);
+    (h, frame)
+}
+const ISOLATED: &str = r#"{"code":"00000","data":{"marginMode":"isolated","posMode":"one_way_mode","isolatedLongLever":"7","isolatedShortLever":"7"}}"#;
+fn margin_mode(h: &mut Harness, path: &str) -> Vec<Value> {
+    let mut modes = vec![];
+    while h.requests.iter().any(|r| r.url.contains(path)) {
+        let sent: Value = serde_json::from_str(h.take(path).body.as_deref().unwrap()).unwrap();
+        modes.push(sent["marginMode"].clone());
+    }
+    modes
+}
+
+#[test]
+fn a_frame_that_does_not_know_a_coin_cannot_take_back_the_setting_the_page_read() {
+    // A trailing order waits for a fresh price after the setting.
+    let (mut h, frame) = page_without_settings();
+    trailing_order(&mut h, "ETHUSDT");
+    h.respond("/account/account?symbol=ETHUSDT", 200, ISOLATED);
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    let body = json!({"code":"00000","data":[row(Product::Usdt, "ETH", "200")]}).to_string();
+    h.respond("/market/ticker?symbol=ETHUSDT", 200, &body);
+    assert_eq!(margin_mode(&mut h, "place-plan-order"), ["isolated"]);
+    // The next order on the coin needs no second read.
+    h.engine.apply_frame(h.now, &frame, true).unwrap();
+    h.collect();
+    let setting = h.engine.store().setting("ETHUSDT").unwrap();
+    assert_eq!(setting.leverage, 7.0);
+    assert!(
+        h.engine
+            .store()
+            .setting("ETHUSDT")
+            .unwrap()
+            .margin_type
+            .is_some()
+    );
+
+    // The first coin of a batch waits while the second one is read.
+    let (mut h, frame) = page_without_settings();
+    let orders = ["ETHUSDT", "SOLUSDT"].map(|symbol| {
+        serde_json::from_value(
+            json!({"symbol":symbol,"type":"limit","side":"buy","amount":1,"price":90}),
+        )
+        .unwrap()
+    });
+    h.command(Command::PlaceOrders {
+        command: 74,
+        orders: orders.into(),
+    });
+    for symbol in ["ETHUSDT", "SOLUSDT"] {
+        h.respond(&format!("/account/account?symbol={symbol}"), 200, ISOLATED);
+        if symbol == "ETHUSDT" {
+            h.engine.apply_frame(h.now, &frame, true).unwrap();
+            h.collect();
+        }
+    }
+    assert_eq!(margin_mode(&mut h, "batch-place-order"), ["isolated"]);
+}
+
+#[test]
+fn a_position_names_its_coins_margin_mode_so_a_close_reads_nothing() {
+    let (mut h, _) = page_without_settings();
+    let mut position = Harness::classic().engine.store().positions()[0].clone();
+    position.symbol = "ETHUSDT".into();
+    position.margin_type = Some(safe_cex_engine::model::MarginType::Isolated);
+    h.engine.store_mut().set_positions(vec![position]);
+    let close =
+        json!({"symbol":"ETHUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true});
+    h.command(Command::PlaceOrders {
+        command: 75,
+        orders: vec![serde_json::from_value(close).unwrap()],
+    });
+    assert!(
+        h.requests
+            .iter()
+            .all(|r| !r.url.contains("/account/account?"))
+    );
+    assert_eq!(margin_mode(&mut h, "batch-place-order"), ["isolated"]);
+}
+
 #[test]
 fn an_hour_of_changes_stays_under_the_allowance_and_a_held_symbol_still_streams() {
     let mut h = account(Some(only(&["BTC"])));
