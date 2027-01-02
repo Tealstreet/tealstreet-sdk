@@ -33,6 +33,8 @@ pub struct Placed {
     closes: bool,
     /// The exchange itself never lets it close more than is open.
     enforced: bool,
+    /// It sells coins already held on Spot, so the balance says how much is open.
+    holding: bool,
     grids_stop: bool,
 }
 
