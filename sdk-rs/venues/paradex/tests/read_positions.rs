@@ -108,7 +108,7 @@ fn a_read_in_flight_is_followed_by_a_new_one() {
     h.respond(stale, 200, &format!("{{\"results\":[{POSITION}]}}"));
     assert_eq!(
         h.result(39),
-        Ok(r#"{"skipped":[],"open":[{"symbol":"BTC-USD-PERP","side":"long","contracts":2.0}]}"#),
+        Ok(r#"{"skipped":[],"open":[{"symbol":"BTC-USD-PERP","side":"long","contracts":2.0,"marginType":"cross"}]}"#),
         "its own read answers it"
     );
     assert!(!finished(&h, 41), "the older read cannot");

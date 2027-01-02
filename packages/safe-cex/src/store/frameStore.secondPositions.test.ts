@@ -45,6 +45,16 @@ describe('FrameStore.secondPositions', () => {
     expect(store.secondPositions).toEqual([]);
   });
 
+  it('tells an engine with none from one that does not write them', () => {
+    const store = new FrameStore();
+    expect(store.secondPositionsKnown).toBe(false);
+    store.ingest(frame(bytes()), { snapshot: true });
+    expect(store.secondPositionsKnown).toBe(false);
+    store.ingest(frame(bytes([])));
+    expect(store.secondPositionsKnown).toBe(true);
+    expect(store.secondPositions).toEqual([]);
+  });
+
   it('is empty on another version', () => {
     const store = new FrameStore();
     store.ingest(frame([2, ...bytes([ROW]).slice(1)]), { snapshot: true });
@@ -60,6 +70,16 @@ it.each([
 ])('RustEngineExchange.secondPositions on %s', (name, rows) => {
   const store = { secondPositions: [ROW] };
   expect(Reflect.get(RustEngineExchange.prototype, 'secondPositions', { name, store })).toEqual(rows);
+});
+
+it.each([
+  ['okx', false, false],
+  ['okx', true, true],
+  // Only OKX has them, so elsewhere "none" is always known.
+  ['bybit', false, true],
+])('RustEngineExchange.secondPositionsKnown on %s with %s', (name, written, known) => {
+  const store = { secondPositionsKnown: written };
+  expect(Reflect.get(RustEngineExchange.prototype, 'secondPositionsKnown', { name, store })).toBe(known);
 });
 
 it('finds the one behind a listed position by the ID they share', () => {

@@ -112,7 +112,7 @@ fn a_read_issued_after_the_command_commits_then_it_succeeds() {
     assert_eq!(h.open(), 2.0, "the store row is updated");
     assert_eq!(
         h.result(40).unwrap().as_deref(),
-        Ok(r#"{"skipped":[],"open":[{"symbol":"PF_XBTUSD","side":"long","contracts":2.0}]}"#)
+        Ok(r#"{"skipped":[],"open":[{"symbol":"PF_XBTUSD","side":"long","contracts":2.0,"marginType":"cross"}]}"#)
     );
 }
 

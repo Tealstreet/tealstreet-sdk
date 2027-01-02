@@ -399,10 +399,14 @@ export class FrameStore {
     if ((version !== 1 && version !== 2) || !(flags & 1)) return undefined;
     return flags & 2 ? 'uta' : 'classic';
   }
+  /** Whether the engine behind an OKX stream writes `secondPositions` at all. An older server does not. */
+  get secondPositionsKnown(): boolean {
+    return this.venueState?.[0] === 1 && this.venueState.length > 2;
+  }
   private secondPositionsOf?: { state: Uint8Array; rows: readonly SecondPosition[] };
   /**
    * OKX's `SecondPosition` rows: JSON behind the two VENUE_STATE bytes (`export_venue_state` in `sdk-rs/venues/okx`).
-   * Meaningful on an OKX stream only. An engine that does not write them has none.
+   * Meaningful on an OKX stream only. Empty also for an engine that does not write them: `secondPositionsKnown`.
    */
   get secondPositions(): readonly SecondPosition[] {
     const state = this.venueState;

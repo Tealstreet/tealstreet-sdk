@@ -518,6 +518,25 @@ fn a_second_position_that_closes_leaves_the_listed_one() {
     assert_eq!(e.store().balance().used, 200.);
 }
 
+/// An older server writes nothing after the account level, so "none" has to be said (TEAL-1317).
+#[test]
+fn the_page_is_told_of_a_second_position_and_of_having_none() {
+    let written = |e: &Engine<Okx>| {
+        let state = safe_cex_engine::Venue::export_venue_state(e.venue()).unwrap();
+        String::from_utf8(state[2..].to_vec()).unwrap()
+    };
+    let (mut e, private) = holding(false, "cross");
+    assert_eq!(written(&e), "[]");
+    push_position(&mut e, private, false, "isolated", "5");
+    assert!(
+        written(&e).contains(r#""marginType":"isolated""#),
+        "{}",
+        written(&e)
+    );
+    push_position(&mut e, private, false, "isolated", "0");
+    assert_eq!(written(&e), "[]");
+}
+
 /// A reload reads the lists again, in any order, and must list the same one: where an order of ours
 /// closes only the isolated position, that one.
 #[test]
