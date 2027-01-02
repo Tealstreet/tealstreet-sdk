@@ -239,6 +239,8 @@ fn read_with_broken(broken: usize, field: &str, before: [Value; 2]) -> Harness {
     );
     h.collect();
     h.reply("account/positions", &list(&rows));
+    assert_eq!(h.failures.len(), 1, "the read itself says it is incomplete");
+    h.failures.clear();
     h
 }
 
