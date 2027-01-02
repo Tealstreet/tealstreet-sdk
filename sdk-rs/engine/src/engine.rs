@@ -7723,7 +7723,15 @@ impl<V: Venue> Engine<V> {
     pub fn capabilities(&self) -> Capabilities {
         self.assert_retirement_safe();
         self.assert_command_entry_safe();
-        self.venue.capabilities()
+        self.capability_record()
+    }
+
+    /// The venue's record with what the engine knows of it.
+    fn capability_record(&self) -> Capabilities {
+        Capabilities {
+            fences_command_writes: V::fences_command_writes() || V::names_command_writes(),
+            ..self.venue.capabilities()
+        }
     }
 
     /// [`Venue::ticker_stale`], for a host about to price an order.
@@ -10996,7 +11004,7 @@ impl<V: Venue> Engine<V> {
         if let Some(state) = self.venue.export_venue_state_for(&self.store) {
             w.venue_state(&state);
         }
-        self.venue.capabilities().write(&mut w);
+        self.capability_record().write(&mut w);
         for (symbol, book) in self.books() {
             if let Some(market) = self.store.market_index(symbol) {
                 // Recovering consumers may have missed the original invalidation frame.

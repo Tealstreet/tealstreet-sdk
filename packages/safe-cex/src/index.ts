@@ -481,4 +481,5 @@ export {
   linksRestingExits,
   reduceOnlyMarket,
   refusesRestingEntryLegs,
+  serverRunsAutoStop,
 } from './exchanges/base';

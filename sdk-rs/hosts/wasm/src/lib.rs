@@ -3227,6 +3227,28 @@ mod tests {
                     venue,
                 ),
                 referrer: any(&["hyperliquid"], venue),
+                // TEAL-1617: each venue's own declaration, where a server cannot run Auto SL by itself
+                fences_command_writes: !any(
+                    &[
+                        "coinbase",
+                        "coinbasespot",
+                        "grvt",
+                        "kraken",
+                        "krakenspot",
+                        "kucoinspot",
+                        "mexc",
+                        "orderly",
+                        "kodiakfi",
+                        "mode",
+                        "what",
+                        "woofi",
+                        "paradex",
+                        "phemex",
+                        "polymarket",
+                        "woo",
+                    ],
+                    venue,
+                ),
             };
             let Ok(engine) = super::WasmEngine::new(venue, &engine_options(venue, ""), None) else {
                 panic!("{venue} engine constructs");
