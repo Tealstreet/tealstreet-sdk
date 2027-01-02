@@ -139,6 +139,11 @@ export function fakeHyperliquid({ coin = 'ETH', szDecimals = 4, bid = 2000, ask 
       return { status: 'ok', response: { type: 'order', data: { statuses } } };
     }
     if (action.type === 'cancel') return { status: 'ok', response: { type: 'cancel', data: { statuses: action.cancels.map(({ o }) => cancel(o)) } } };
+    // Of several open orders with one client ID the venue ends the newest (seen live 2027-01-02).
+    if (action.type === 'cancelByCloid') {
+      const named = ({ cloid }) => [...orders.values()].findLast((order) => open(order) && order.cloid === cloid)?.oid;
+      return { status: 'ok', response: { type: 'cancel', data: { statuses: action.cancels.map((row) => cancel(named(row))) } } };
+    }
     throw new Error(`Unscripted write: ${action.type}`);
   };
   return {
