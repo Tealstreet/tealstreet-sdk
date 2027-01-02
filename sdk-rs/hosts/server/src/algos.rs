@@ -4118,11 +4118,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let told = told.borrow();
-        let writers = told
+        let last = told
             .iter()
-            .filter(|frame| frame["d"]["op"] == "auto-stop-writer");
-        writers.last().expect("the joiner is told who writes")["d"]["data"]["autoStopWriter"]
-            .clone()
+            .rev()
+            .find(|frame| frame["d"]["op"] == "auto-stop-writer");
+        last.expect("the joiner is told who writes")["d"]["data"]["autoStopWriter"].clone()
     }
 
     /// TEAL-1287: a placement waits for Paradex's decision, heard on the algo feed before or after
