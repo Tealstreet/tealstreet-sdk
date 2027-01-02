@@ -805,9 +805,9 @@ impl Venue for LegacyQueue {
 }
 
 #[derive(Clone, Default)]
-struct LegacySends(Arc<Mutex<Vec<(RequestId, String)>>>);
+pub(crate) struct LegacySends(pub(crate) Arc<Mutex<Vec<(RequestId, String)>>>);
 impl LegacySends {
-    fn paths(&self) -> Vec<String> {
+    pub(crate) fn paths(&self) -> Vec<String> {
         let sent = self.0.lock().unwrap();
         sent.iter()
             .map(|(_, url)| url.rsplit('/').next().unwrap().to_owned())
@@ -906,15 +906,17 @@ async fn an_unmanaged_write_queued_behind_a_session_refresh_is_never_sent_after_
 }
 
 /// One command, two writes: an edit that cancels before it places, or two cancels (TEAL-1617).
-enum TwoWrites {
+pub(crate) enum TwoWrites {
     First(safe_cex_engine::CommandId),
     Second(safe_cex_engine::CommandId),
     /// An order write its venue forgot to name.
     Nameless,
 }
 #[derive(Default)]
-struct TwoWriteVenue {
+pub(crate) struct TwoWriteVenue {
     refused: Vec<VenueError>,
+    /// Sends the second write also after a first one that was refused.
+    goes_on: bool,
 }
 impl TwoWriteVenue {
     fn post(cx: &mut Cx<'_, TwoWrites>, path: &str, step: TwoWrites) {
@@ -960,12 +962,15 @@ impl Venue for TwoWriteVenue {
     }
     fn on_http_preparation_failed(
         &mut self,
-        _: &mut Cx<'_, TwoWrites>,
-        _: TwoWrites,
+        cx: &mut Cx<'_, TwoWrites>,
+        step: TwoWrites,
         _: Error,
         error: VenueError,
     ) {
         self.refused.push(error);
+        if let (true, TwoWrites::First(command)) = (self.goes_on, step) {
+            Self::post(cx, "second", TwoWrites::Second(command));
+        }
     }
     fn on_request_failed(&mut self, _: &mut Cx<'_, TwoWrites>, _: TwoWrites, error: &str) {
         panic!("a refused write is not a transport failure: {error}");
@@ -1030,14 +1035,14 @@ fn two_writes(
     (sent.paths(), host.engine.venue().refused.clone())
 }
 
-fn two_cancels(first: &str) -> Command {
+pub(crate) fn two_cancels(first: &str) -> Command {
     Command::CancelOrders {
         command: 7,
         ids: vec![first.into(), "other".into()],
     }
 }
 
-fn two_step_edit() -> Command {
+pub(crate) fn two_step_edit() -> Command {
     Command::AmendOrder {
         command: 7,
         id: "stop".into(),
@@ -1097,6 +1102,7 @@ async fn other_commands_are_never_asked_while_a_guarded_one_waits() {
 async fn a_write_that_names_no_command_is_refused_only_while_a_guarded_command_waits() {
     let (sent, refused) = two_writes(two_cancels("nameless"), Some((8, usize::MAX)));
     assert_eq!(sent, Vec::<String>::new());
+    assert_eq!(refused.len(), 1);
     assert!(refused[0].message.contains("could not be matched"));
     assert_eq!(
         refused[0].outcome,
@@ -1116,4 +1122,48 @@ fn an_edit_whose_first_write_never_left_is_asked_again() {
     assert!(!asked(1), "the write after it finishes the edit");
     guard.not_sent(RequestId(0));
     assert!(asked(1), "nothing had begun");
+}
+
+// The budget's refusal proves that nothing left, so the edit's next write is its first: asked, not waved through.
+#[tokio::test]
+async fn an_edit_whose_first_write_had_no_budget_is_asked_again() {
+    for holds in [true, false] {
+        let sent = LegacySends::default();
+        let venue = TwoWriteVenue {
+            goes_on: true,
+            ..Default::default()
+        };
+        let mut host = Host::new(
+            safe_cex_engine::test_support::seeded_engine(venue),
+            sent.clone(),
+        );
+        host.engine.start(0.);
+        let authority = safe_cex_engine::test_support::Revocable::default();
+        host.command_guards
+            .insert(7, WriteGuard::new(authority.authority(), &two_step_edit()));
+        host.engine
+            .handle(now_ms(), Event::Command(two_step_edit()));
+        host.execute(&mut |_| {});
+        assert_eq!(sent.paths(), ["first"]);
+        assert!(holds || authority.revoke());
+        let first = sent.0.lock().unwrap()[0].0;
+        host.dispatch(HostEvent::HttpBudgetRefused(first));
+        host.execute(&mut |_| {});
+        while let Ok(event) = host.inbox.try_recv() {
+            host.dispatch(event);
+            host.execute(&mut |_| {});
+        }
+        let refused = &host.engine.venue().refused;
+        if holds {
+            assert_eq!(sent.paths(), ["first", "second"]);
+            assert_eq!(refused.len(), 1, "{refused:?}");
+        } else {
+            assert_eq!(sent.paths(), ["first"], "the account had changed");
+            assert_eq!(refused.len(), 2, "{refused:?}");
+            assert_eq!(
+                refused[1].outcome,
+                Some(safe_cex_engine::error::Outcome::NotSent)
+            );
+        }
+    }
 }

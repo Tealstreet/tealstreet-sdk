@@ -580,9 +580,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 },
             ),
             HostEvent::HttpEnd(request) => engine.handle(now, Event::HttpEnd { request }),
-            HostEvent::HttpBudgetRefused(request) => {
-                engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
-            }
+            HostEvent::HttpBudgetRefused(request) => self.settle_budget_refused(now, request),
             HostEvent::HttpNotSent(request, refusal) => self.settle_not_sent(now, request, refusal),
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
