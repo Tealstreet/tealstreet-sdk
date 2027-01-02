@@ -54,6 +54,9 @@ impl Call {
     fn confirms_cancel(&self) -> bool {
         matches!(self, Call::ConfirmCancel(_))
     }
+    fn cancels(&self) -> bool {
+        matches!(self, Call::Cancel { .. } | Call::CancelAll { .. })
+    }
 }
 #[derive(Clone)]
 struct Replacement {
@@ -1637,11 +1640,11 @@ impl Kucoin {
                 _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
-            let cancelling = matches!(
-                request.step.call,
-                Call::Cancel { .. } | Call::CancelAll { .. }
-            )
-            .then(|| request.step.call.clone());
+            let cancelling = request
+                .step
+                .call
+                .cancels()
+                .then(|| request.step.call.clone());
             if let Call::ConfirmCancel(mut replacement) = request.step.call
                 && replacement.read_retries < 2
             {
