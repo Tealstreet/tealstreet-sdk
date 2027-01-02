@@ -1,0 +1,342 @@
+//! Closes and stops beside an order without an answer. The fence holds every new order on that
+//! symbol until a complete order read, which may take long or never come. An order that can only
+//! close needs no order read: a fresh position read says how much is open, so it goes out with no
+//! more than that. The host reads, hands the answer to `Engine::positions_read` and sends again.
+use crate::model::{MarginType, Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
+use crate::order_locks::OrderLocks;
+use crate::{Command, Store, num, order_minimum};
+use serde::Deserialize;
+
+/// How long a read speaks for what is open, from when it was asked for.
+pub(crate) const FRESH_MS: f64 = 2_000.;
+/// The unconfirmed order may be a close itself, so a second one could open the other side.
+pub(crate) const NOT_LISTED: &str = "Your position wasn’t loaded yet, so nothing was sent. Check the position, then close it again.";
+pub(crate) const EARLIER_CLOSE: &str =
+    "Your earlier close isn’t confirmed yet. Check your open orders before closing again.";
+pub(crate) const NOTHING_OPEN: &str =
+    "There is nothing left to close on this position. Nothing was sent.";
+
+/// A `readPositions` answer and when it was asked for, on the engine's clock.
+#[cfg_attr(test, derive(Clone))]
+pub(crate) struct PositionsRead {
+    asked_at: f64,
+    answer: Answer,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Clone))]
+struct Answer {
+    /// Symbols the read could not represent: unknown, never flat.
+    skipped: Vec<String>,
+    open: Vec<Open>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Clone))]
+#[serde(rename_all = "camelCase")]
+struct Open {
+    symbol: String,
+    side: PositionSide,
+    contracts: f64,
+    /// Older engines do not name it.
+    margin_type: Option<MarginType>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Beside {
+    /// Nothing new is known: the fence decides.
+    Fenced,
+    /// It only closes what is open, its size cut to that.
+    Closes,
+    EarlierClose,
+    /// The close was pressed before its position was listed, and it may mean one of two.
+    NotListed,
+    NothingOpen,
+}
+
+impl PositionsRead {
+    pub(crate) fn parse(asked_at: f64, body: &str) -> Option<Self> {
+        let answer = serde_json::from_str(body).ok()?;
+        Some(Self { asked_at, answer })
+    }
+
+    /// What an order like `order` can close, in coins; `None` when this read cannot tell.
+    fn open(&self, locks: &OrderLocks, order: &PlaceOrderOpts) -> Option<f64> {
+        let symbol = &order.symbol;
+        if self.answer.skipped.contains(symbol) || locks.wrote_after(symbol, self.asked_at) {
+            return None;
+        }
+        Some(self.rows(order).map(|row| row.contracts.abs()).sum())
+    }
+
+    /// The margin modes it names, for the test that reads an engine's own answer.
+    #[cfg(test)]
+    pub(crate) fn margin_types(&self) -> Vec<Option<MarginType>> {
+        self.answer.open.iter().map(|row| row.margin_type).collect()
+    }
+
+    /// The positions `order` closes.
+    fn rows(&self, order: &PlaceOrderOpts) -> impl Iterator<Item = &Open> {
+        (self.answer.open.iter())
+            .filter(move |row| row.symbol == order.symbol && row.side == closes(order.side))
+    }
+}
+
+/// The last position read, and the positions the closes waiting for one were meant for.
+#[derive(Default)]
+pub(crate) struct Reads {
+    pub last: Option<PositionsRead>,
+    meant: Vec<Meant>,
+    /// `Venue::holds_both_margin_modes`.
+    pub both_modes: bool,
+}
+
+/// The positions listed on one side of a symbol.
+#[derive(Clone, PartialEq)]
+struct Listed {
+    any: bool,
+    /// Their margin modes; empty: not known.
+    modes: Vec<MarginType>,
+}
+
+impl Listed {
+    fn beside(store: &Store, order: &PlaceOrderOpts) -> Self {
+        let rows = || {
+            store.positions().iter().filter(|row| {
+                row.symbol == order.symbol && row.side == closes(order.side) && row.contracts != 0.
+            })
+        };
+        Self {
+            any: rows().next().is_some(),
+            modes: rows().filter_map(|row| row.margin_type).collect(),
+        }
+    }
+}
+
+/// The positions that closes held back on one side of a symbol were meant for. A venue that keeps a
+/// cross and an isolated position on one side may list one of them at a time.
+struct Meant {
+    symbol: String,
+    side: OrderSide,
+    /// What was listed when the first of these closes was held.
+    listed: Listed,
+    /// A later one saw others, and the answer does not say which close it is for.
+    mixed: bool,
+    /// When the last of them was held. After `WAIT_MS`, or once a read has judged them, the next close
+    /// held without a read starts anew.
+    at: f64,
+    judged: bool,
+}
+
+/// No held close waits longer for its reads.
+const WAIT_MS: f64 = 5_000.;
+
+impl Reads {
+    /// The last read, while it speaks for what is open.
+    fn fresh(&self, now: f64) -> Option<&PositionsRead> {
+        let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
+        self.last.as_ref().filter(fresh)
+    }
+
+    fn meant(&self, order: &PlaceOrderOpts) -> Option<usize> {
+        (self.meant.iter())
+            .position(|meant| meant.symbol == order.symbol && meant.side == order.side)
+    }
+
+    /// `orders` are refused for now: the read that lets them out has to find the positions listed.
+    /// `judged`: a read was there and did not let them out. One it could not judge, as it is older
+    /// than a write, is for the next read.
+    fn hold(&mut self, store: &Store, orders: &[PlaceOrderOpts], judged: bool, now: f64) {
+        for order in orders {
+            let listed = Listed::beside(store, order);
+            let known = self.meant(order).map(|at| &mut self.meant[at]);
+            match known {
+                Some(meant) if now - meant.at <= WAIT_MS && (judged || !meant.judged) => {
+                    if judged {
+                        meant.judged = true;
+                    } else {
+                        meant.mixed |= meant.listed != listed;
+                        meant.at = now;
+                    }
+                }
+                known => {
+                    let new = Meant {
+                        symbol: order.symbol.clone(),
+                        side: order.side,
+                        listed,
+                        mixed: false,
+                        at: now,
+                        judged: false,
+                    };
+                    match known {
+                        Some(meant) => *meant = new,
+                        None => self.meant.push(new),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `orders` went out: what comes next is meant for what is listed then.
+    fn sent(&mut self, orders: &[PlaceOrderOpts]) {
+        for order in orders {
+            if let Some(at) = self.meant(order) {
+                self.meant.swap_remove(at);
+            }
+        }
+    }
+
+    /// Whether `read` shows the position `order` was meant for: the one listed when it was held, or
+    /// now if it never was.
+    fn finds(
+        &self,
+        store: &Store,
+        read: &PositionsRead,
+        order: &PlaceOrderOpts,
+        now: f64,
+    ) -> Result<(), Beside> {
+        let held = self.meant(order).map(|at| &self.meant[at]);
+        let held = held.filter(|meant| now - meant.at <= WAIT_MS);
+        let listed = held.map_or_else(|| Listed::beside(store, order), |held| held.listed.clone());
+        let mut found = read.rows(order).filter_map(|row| row.margin_type);
+        if held.is_some_and(|held| held.mixed)
+            || !listed.modes.is_empty() && found.any(|mode| !listed.modes.contains(&mode))
+        {
+            return Err(Beside::Fenced);
+        }
+        // A stop has to get out, so only a close waits for its position to be listed.
+        let unknown = self.both_modes && !listed.any && trades_now(order);
+        if unknown && read.rows(order).next().is_some() {
+            return Err(Beside::NotListed);
+        }
+        Ok(())
+    }
+
+    /// A close pressed too early was refused and its trader told. The host may send that one again
+    /// once; after that, one is pressed for what is listed then.
+    fn not_listed(&mut self, store: &Store, orders: &[PlaceOrderOpts], now: f64) {
+        for order in orders {
+            match self.meant(order) {
+                Some(at) => drop(self.meant.swap_remove(at)),
+                None => self.hold(store, std::slice::from_ref(order), false, now),
+            }
+        }
+    }
+}
+
+/// The side of the positions an order on `side` closes.
+fn closes(side: OrderSide) -> PositionSide {
+    match side {
+        OrderSide::Sell => PositionSide::Long,
+        OrderSide::Buy => PositionSide::Short,
+    }
+}
+
+/// Whether the fence lets `command` by on what the last read says, cutting its orders to what is
+/// open.
+// Out of line: one copy for every venue (wasm size budget).
+#[inline(never)]
+pub(crate) fn beside(
+    store: &Store,
+    locks: &OrderLocks,
+    command: &mut Command,
+    reads: &mut Reads,
+    now: f64,
+) -> Beside {
+    let Command::PlaceOrders { command, orders } = command else {
+        return Beside::Fenced;
+    };
+    if locks.contains(*command)
+        || orders.iter().any(|order| order.reduce_only != Some(true))
+        || !orders.iter().any(|order| locks.holds(&order.symbol))
+    {
+        return Beside::Fenced;
+    }
+    match sizes(store, locks, orders, reads, now) {
+        Ok(sizes) => {
+            for (order, size) in orders.iter_mut().zip(sizes) {
+                order.amount = size;
+            }
+            reads.sent(orders);
+            Beside::Closes
+        }
+        Err(said) => {
+            if said == Beside::Fenced {
+                let judged = reads.fresh(now).is_some();
+                reads.hold(store, orders, judged, now);
+            }
+            if said == Beside::NotListed {
+                reads.not_listed(store, orders, now);
+            }
+            said
+        }
+    }
+}
+
+/// How much of each order may go out, or why none does.
+fn sizes(
+    store: &Store,
+    locks: &OrderLocks,
+    orders: &[PlaceOrderOpts],
+    reads: &Reads,
+    now: f64,
+) -> Result<Vec<f64>, Beside> {
+    let read = reads.fresh(now).ok_or(Beside::Fenced)?;
+    let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
+    for order in orders {
+        let opens = match order.side {
+            OrderSide::Sell => OrderSide::Buy,
+            OrderSide::Buy => OrderSide::Sell,
+        };
+        // An inverse order is sized from the position's value, which the read does not carry.
+        let sized =
+            |market: &&Market| market.is_spot != Some(true) && market.is_inverse != Some(true);
+        let market = store.market(&order.symbol).filter(sized);
+        let market = market.ok_or(Beside::Fenced)?;
+        let open = read.open(locks, order).ok_or(Beside::Fenced)?;
+        reads.finds(store, read, order, now)?;
+        let mut open = order_minimum::per_contract(market, open);
+        // A stop waits beside the closes; a market or limit order takes its part now.
+        if open > 0. && trades_now(order) {
+            if !locks.never_trades(&order.symbol, order.side) {
+                return Err(Beside::EarlierClose);
+            }
+            let taken: f64 = (orders.iter().zip(&sizes))
+                .filter(|(other, _)| {
+                    trades_now(other) && other.symbol == order.symbol && other.side == order.side
+                })
+                .map(|(_, size)| size)
+                .sum();
+            open = num::significant15(open - taken);
+            if open <= 0. {
+                return Err(Beside::NothingOpen);
+            }
+        }
+        if open <= 0. {
+            // The unconfirmed order may still open what this one is for.
+            return Err(if locks.never_trades(&order.symbol, opens) {
+                Beside::NothingOpen
+            } else {
+                Beside::Fenced
+            });
+        }
+        // One that rests would stay too small if the unconfirmed order still adds to the position.
+        if order.kind != OrderType::Market
+            && order.amount > open
+            && !locks.never_trades(&order.symbol, opens)
+        {
+            return Err(Beside::Fenced);
+        }
+        // Zero is a whole-position stop's own size.
+        sizes.push(order.amount.min(open));
+    }
+    Ok(sizes)
+}
+
+fn trades_now(order: &PlaceOrderOpts) -> bool {
+    matches!(order.kind, OrderType::Market | OrderType::Limit)
+}
+
+#[cfg(test)]
+#[path = "close_read_tests.rs"]
+mod tests;

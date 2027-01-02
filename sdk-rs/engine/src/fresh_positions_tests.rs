@@ -402,3 +402,27 @@ fn a_proven_list_is_dated_by_its_request() {
     assert!(engine.store().positions_complete());
     assert_eq!(engine.store().positions_requested_at(), Some(5.));
 }
+
+/// The margin-mode rule of a held close lives on what this answer says.
+#[cfg(feature = "order-locks")]
+#[test]
+fn a_held_close_reads_the_margin_mode_from_this_answer() {
+    use crate::model::MarginType;
+    let isolated = crate::model::Position {
+        margin_type: Some(MarginType::Isolated),
+        ..row("ISOLATED", 2.5)
+    };
+    let mut engine = crate::test_support::seeded_engine(Probe {
+        capable: true,
+        commits: vec![isolated],
+        ..Probe::default()
+    });
+    let (mut done, mut requests) = (Vec::new(), Vec::new());
+    read_positions(&mut engine, 0., 1);
+    drain(&mut engine, &mut done, &mut requests);
+    reply(&mut engine, 1., requests[0], 200);
+    drain(&mut engine, &mut done, &mut requests);
+    let body = done[0].1.as_ref().unwrap();
+    let read = crate::close_read::PositionsRead::parse(0., body).unwrap();
+    assert_eq!(read.margin_types(), [Some(MarginType::Isolated)]);
+}
