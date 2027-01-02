@@ -28,7 +28,7 @@ caller IDs before any engine command.
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
 | Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts` + 30 alnum     | header               | `info.clientOid`                                          |
-| KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`               | header               | `info.clientOid` † (WS)                                   |
+| KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`; futures sized stops and entries with a stop `ts-…` | header               | `info.clientOid` † (WS)                                   |
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | WEEX                         | `[.A-Z:/a-z0-9_-]{1,36}` | `ts…`               | none                 | `info.clientOrderId` †                                    |

@@ -22,6 +22,7 @@ const policies = new Set([
   'isolatedBookSubscriptions', 'inverseClosedPositions', 'orderHistoryNeedsSymbol',
   'symbolCancelMissesUnseen', 'orderReadCovers', 'enforcesReduceOnly', 'reduceOnlyMarket',
   'refusesRestingEntryLegs', 'attachedStopStartsWhenWhole', 'linkedSellExits', 'linksRestingExits', 'closingOrdersOnlyClose',
+  'resizesOversizedStops',
 ]);
 const conditional = {
   account: (v) => v !== 'unsupported' ? [{ op: 'fetchAccount' }] : [],

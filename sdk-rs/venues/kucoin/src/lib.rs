@@ -1010,6 +1010,10 @@ impl Venue for Kucoin {
     fn display_name(&self) -> Option<&str> {
         Some("KuCoin")
     }
+
+    fn oversized_stops_due(&mut self, store: &safe_cex_engine::Store, now: f64) -> String {
+        self.oversized_stops(store, now)
+    }
     // KuCoin futures orders and `minOrderQty` count lots.
     fn order_minimum(
         &self,
@@ -1118,6 +1122,8 @@ impl Venue for Kucoin {
             // `placement` sends `reduceOnly` on every shape and mode: "If the order would result in an
             // increased position, it will be rejected" (KuCoin, Add Order). Attached legs carry none.
             closing_orders_only_close: true,
+            // Measured with real orders, see `trading/fit_stops.rs` and the README (TEAL-1543).
+            resizes_oversized_stops: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1825,6 +1831,7 @@ impl Venue for Kucoin {
                     Command::PlaceOrders { command, .. }
                     | Command::CancelOrders { command, .. }
                     | Command::AmendOrder { command, .. }
+                    | Command::CoverFilledPart { command, .. }
                     | Command::CancelSymbolOrders { command, .. }
                     | Command::SetLeverage { command, .. }
                     | Command::SetMarginType { command, .. }

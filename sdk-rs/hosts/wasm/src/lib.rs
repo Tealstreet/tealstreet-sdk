@@ -3169,6 +3169,7 @@ mod tests {
                 // TEAL-1409: docs or a live check, cited at each. OKX says so once it has read the
                 // account's level, AsterDEX on a V3 connection.
                 closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
+                resizes_oversized_stops: venue == "kucoin",
                 reduce_only_market: any(
                     &[
                         "bingx",

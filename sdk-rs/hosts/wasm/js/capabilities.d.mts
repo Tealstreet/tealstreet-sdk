@@ -108,6 +108,12 @@ export interface EngineCapabilities {
    */
   closingOrdersOnlyClose: boolean;
   /**
+   * The venue cancels a stop larger than the position instead of closing with it (TEAL-1543).
+   * `filledPartsDue` names the stops this app placed that have become too large, and
+   * `coverFilledPart` replaces one with a smaller stop before the old one goes.
+   */
+  resizesOversizedStops: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */

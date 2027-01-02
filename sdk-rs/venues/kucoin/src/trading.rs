@@ -1,5 +1,6 @@
 //! Preflighted write plans; a lost response never resends a mutation.
 pub(crate) mod entry_stops;
+pub(crate) mod fit_stops;
 pub(crate) mod protective;
 pub(crate) mod side_stop;
 use crate::wire::{
@@ -247,6 +248,7 @@ pub struct Trading {
     pub(crate) protective: protective::State,
     side_stops: side_stop::State,
     entry_stops: entry_stops::State,
+    fit_stops: fit_stops::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
     active: bool,
@@ -641,10 +643,6 @@ impl Kucoin {
         } else {
             setting.leverage
         };
-        let oid = match &order.client_order_id {
-            Some(id) => id.clone(),
-            None => safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))?,
-        };
         let price = |n: f64| num::format(num::adjust(n, market.precision.price));
         let (up, down) = if order.side == OrderSide::Buy {
             (order.take_profit, order.stop_loss)
@@ -652,6 +650,16 @@ impl Kucoin {
             (order.stop_loss, order.take_profit)
         };
         let has_attached = up.is_some() || down.is_some();
+        let oid = match &order.client_order_id {
+            Some(id) => id.clone(),
+            None => {
+                let id = safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))?;
+                match has_attached || is_stop && reduce && !close {
+                    true => format!("{}{id}", fit_stops::MARK),
+                    false => id,
+                }
+            }
+        };
         let payload = Placement {
             symbol: market.id.clone(),
             kind: if limit { "limit" } else { "market" },
@@ -1132,7 +1140,11 @@ impl Kucoin {
         id: CommandId,
         input: Command,
     ) {
-        if protective::handles(cx.store, &input) {
+        let fits = match &input {
+            Command::CoverFilledPart { id, .. } => Some(self.fit_asked(cx.store, cx.now, id)),
+            _ => None,
+        };
+        if fits == Some(Ok(())) || protective::handles(cx.store, &input) {
             self.protective_command(cx, id, input);
             return;
         }
@@ -1141,7 +1153,7 @@ impl Kucoin {
             Command::AmendOrder {
                 id, price, amount, ..
             } => self.replacement(cx, id, *price, *amount).map(|_| ()),
-            _ => Ok(()),
+            _ => fits.unwrap_or(Ok(())),
         };
         if let Err(error) = validation {
             let Ok(context) = cx.admit_http_command(crate::local_mutation_command_policy()) else {

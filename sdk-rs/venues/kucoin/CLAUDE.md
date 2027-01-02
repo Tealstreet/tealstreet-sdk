@@ -20,6 +20,10 @@ fill when it turns a position around (`src/trading/entry_stops.rs`); every other
 legs of a resting `st-orders` entry, so an edit of one we did not place is refused (TEAL-1560).
 See the README's "Stops and take profits for the whole position".
 
+Our own sized stops that became larger than the position are made smaller (`src/trading/fit_stops.rs`, capability
+`resizes_oversized_stops`): new one first, then the old one is cancelled. The client ID prefix `ts-` marks them, so a new way
+to place a sized stop must carry it. See the README's "Stops that became larger than the position".
+
 Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live
 2026-12-30). `allTickers` has none, and its `size` is one trade, so both start at 0. Never seed them from
 `contracts/active`: its `volumeOf24h` and `turnoverOf24h` are twice what the stream and the candles show.

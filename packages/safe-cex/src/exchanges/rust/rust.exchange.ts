@@ -4604,7 +4604,8 @@ export class RustEngineExchange extends BaseExchange {
 
   /**
    * The partly filled entries due a stop of their own, where the attached one starts only once the entry
-   * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292). Only the holder of the account's Auto SL lease asks.
+   * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292), and the stops larger than their position where
+   * the venue would cancel those (`resizesOversizedStops`, TEAL-1543). Only the holder of the account's Auto SL lease asks.
    */
   filledPartsDue = (): Promise<FilledPartsDue> => this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
 

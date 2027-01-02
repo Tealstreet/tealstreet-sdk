@@ -108,6 +108,11 @@ or off: the hosted resident, or the page. It asks the engine `filledPartsDue` (`
 entries are due and when to ask again, checks its lease right before each send, and sends one at a time.
 Unknown or older records read `false`.
 
+The capability `resizesOversizedStops` (TEAL-1543, extension word bit 6; KuCoin futures) says the venue cancels a stop
+larger than the position instead of closing with it. There `filledPartsDue` names our own stops that became too large, and
+`coverFilledPart` replaces each with one of the position's size, under the same lease and one at a time. A host that gates
+those two commands reads both flags. Unknown or older records read `false`.
+
 The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a
 stop-loss and a take-profit, and no price or trigger of its own, is placed as one linked pair (OCO). The
 engine refuses that shape `NotSent` for a buy and on every other venue, and never sends it as two orders,

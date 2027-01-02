@@ -1,0 +1,350 @@
+//! Our own stops that became larger than their position (TEAL-1543).
+use super::*;
+use safe_cex_engine::{Notice, VenueAction};
+
+const DUE: u32 = 900;
+const LIMIT: &str = r#"{"symbol":"BTCUSDT","type":"limit","price":99,"side":"buy","amount":20,"stopLoss":80,"takeProfit":120}"#;
+
+/// A resting stop for a size, as KuCoin lists it.
+fn sized(id: &str, client: &str, lots: u32) -> String {
+    leg_row(id, "down", "80")
+        .replace(&format!("{id}-client"), client)
+        .replace(r#""closeOrder":true"#, r#""closeOrder":false"#)
+        .replace(r#""size":0"#, &format!(r#""size":{lots}"#))
+        .replace(r#""status":"done""#, r#""status":"open""#)
+}
+fn ours(lots: u32) -> String {
+    sized("old", "ts-sent", lots)
+}
+fn stops(rows: &[String]) -> String {
+    Harness::page(&rows.join(","), 1)
+}
+fn long(lots: u32) -> String {
+    long_position().replace(r#""currentQty":10"#, &format!(r#""currentQty":{lots}"#))
+}
+
+/// The stops to make smaller now, and when to ask again.
+fn due(h: &mut Harness) -> serde_json::Value {
+    h.event(Event::Command(Command::Venue {
+        command: DUE,
+        action: VenueAction::FilledPartsDue,
+    }));
+    let done = |action: &Action| matches!(action, Action::Notice(Notice::CommandDone { command, .. }) if *command == DUE);
+    let index = h.actions.iter().position(done).expect("answered at once");
+    let Action::Notice(Notice::CommandDone { result, .. }) = h.actions.remove(index) else {
+        unreachable!()
+    };
+    serde_json::from_str(&result).unwrap()
+}
+fn nothing(h: &mut Harness) -> bool {
+    due(h)["due"] == serde_json::json!([])
+}
+fn one(id: &str, again: bool) -> serde_json::Value {
+    serde_json::json!([{ "id": id, "again": again }])
+}
+
+/// Reads the account for this long, and asks after each read, as the owner of the stops does.
+fn watch(h: &mut Harness, stops: &str, positions: &str, ms: f64) {
+    let end = h.now + ms;
+    while h.now < end {
+        due(h);
+        read_account(h, stops, positions);
+    }
+}
+
+/// An account whose stop has been larger than its position for long enough.
+fn oversized(stops: &str, positions: &str) -> Harness {
+    let mut h = listed(positions);
+    read_account(&mut h, stops, positions);
+    watch(&mut h, stops, positions, 10_000.0);
+    h
+}
+
+fn fit(h: &mut Harness, id: &str) {
+    h.engine
+        .store_mut()
+        .observe_ticker_fields("BTCUSDT", 1 << 2 | 1 << 3 | 1 << 4);
+    h.event(Event::Command(Command::CoverFilledPart {
+        command: 7,
+        id: id.into(),
+    }));
+}
+
+/// Answers the reads before a write until the new stop goes out.
+fn new_stop(h: &mut Harness, hedged: bool) -> (HttpRequest, serde_json::Value) {
+    let mode = format!(
+        r#"{{"code":"200000","data":{{"positionMode":{}}}}}"#,
+        u32::from(hedged)
+    );
+    for _ in 0..20 {
+        for (path, body) in [
+            (
+                "getMarginMode",
+                r#"{"code":"200000","data":{"marginMode":"CROSS"}}"#,
+            ),
+            ("getPositionMode", mode.as_str()),
+            (
+                "getCrossUserLeverage",
+                r#"{"code":"200000","data":{"leverage":5}}"#,
+            ),
+        ] {
+            if requested(h, path) > 0 {
+                h.reply(path, body);
+            }
+        }
+        if placements(h) > 0 {
+            return placement(h);
+        }
+        settle(h, 20.0);
+    }
+    panic!("no new stop was sent: {:?}", h.failures);
+}
+
+#[test]
+fn a_stop_larger_than_its_position_is_due_once_things_are_quiet() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = listed(&long(20));
+    read_account(&mut h, &listed_stops, &long(20));
+    let seen = h.now;
+    assert!(nothing(&mut h), "it has the size of the position");
+
+    // A stop just placed or edited is left alone first.
+    read_account(&mut h, &listed_stops, &long(10));
+    let answer = due(&mut h);
+    assert_eq!(answer["due"], serde_json::json!([]), "{answer}");
+    assert_eq!(answer["next"], seen + 10_000.0, "{answer}");
+    watch(&mut h, &listed_stops, &long(10), 10_000.0);
+    assert_eq!(due(&mut h)["due"], one("old", false));
+
+    // Each further change starts the short wait again.
+    read_account(&mut h, &listed_stops, &long(9));
+    let changed = h.now;
+    assert_eq!(due(&mut h)["next"], changed + 3_000.0);
+    watch(&mut h, &listed_stops, &long(9), 3_000.0);
+    assert_eq!(due(&mut h)["due"], one("old", false));
+
+    // A position that grew back needs nothing.
+    read_account(&mut h, &listed_stops, &long(20));
+    assert!(nothing(&mut h));
+}
+
+#[test]
+fn a_position_that_keeps_changing_puts_it_off_for_half_a_minute_at_most() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = listed(&long(10));
+    read_account(&mut h, &listed_stops, &long(10));
+    let since = h.now;
+    let mut lots = 10;
+    while nothing(&mut h) {
+        assert!(h.now - since < 35_000.0, "never due");
+        lots = 19 - lots;
+        read_account(&mut h, &listed_stops, &long(lots));
+    }
+    assert!(h.now - since >= 30_000.0, "after {} ms", h.now - since);
+}
+
+#[test]
+fn only_a_current_list_of_positions_makes_a_stop_due() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = oversized(&listed_stops, &long(10));
+    assert_eq!(due(&mut h)["due"], one("old", false));
+    h.now += 16_000.0;
+    assert!(nothing(&mut h), "the list is old");
+    fit(&mut h, "old");
+    assert_eq!(failed(&h).outcome, Some(Outcome::NotSent));
+    assert_eq!(placements(&h), 0);
+
+    let mut h = oversized(&listed_stops, &long(10));
+    let socket = h.socket;
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(nothing(&mut h), "the account's stream is down");
+}
+
+#[test]
+fn the_smaller_stop_rests_before_the_old_one_is_cancelled() {
+    for hedged in [false, true] {
+        let (held, row) = if hedged {
+            let row = ours(20).replace(r#""positionSide":"BOTH""#, r#""positionSide":"LONG""#);
+            (hedged_long(), row)
+        } else {
+            (long(10), ours(20))
+        };
+        let mut h = oversized(&stops(&[row]), &held);
+        assert_eq!(due(&mut h)["due"], one("old", false));
+        fit(&mut h, "old");
+        let (request, body) = new_stop(&mut h, hedged);
+        assert!(request.url.ends_with("/api/v1/orders"), "{}", request.url);
+        assert_eq!(body["size"], "10", "{body}");
+        assert_eq!(body["side"], "sell", "{body}");
+        assert_eq!(body["stop"], "down", "{body}");
+        assert_eq!(body["stopPrice"], "80", "{body}");
+        assert_eq!(body["reduceOnly"], true, "{body}");
+        assert_ne!(body["closeOrder"], true, "{body}");
+        let client = body["clientOid"].as_str().unwrap();
+        assert!(
+            client.starts_with("ts-fit-") && client.len() <= 40,
+            "{client}"
+        );
+        assert_eq!(requested(&h, "/orders/old"), 0, "the old one still rests");
+        assert!(nothing(&mut h), "one at a time");
+
+        accept(&mut h, &request, "new");
+        let cancel = h.http("/api/v1/orders/old");
+        assert_eq!(cancel.method, Method::Delete);
+        assert!(notices(&h).is_empty(), "{:?}", notices(&h));
+        h.respond(&cancel, 200, CANCELLED);
+        settle(&mut h, 30.0);
+        let proof = h.http("/api/v1/orders/old");
+        assert_eq!(proof.method, Method::Get);
+        h.respond(&proof, 200, r#"{"code":"200000","data":{"id":"old","isActive":false,"cancelExist":true,"size":20,"filledSize":0}}"#);
+        assert_eq!(done(&h), Some(r#"["new"]"#), "{:?}", h.failures);
+        assert_eq!(
+            notices(&h),
+            [
+                "Your BTCUSDT stop was larger than your position, and KuCoin would have cancelled it \
+                 without closing anything. It is now 0.01 BTC instead of 0.02 BTC."
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_refused_smaller_stop_keeps_the_old_one_and_is_tried_again_later() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = oversized(&listed_stops, &long(10));
+    fit(&mut h, "old");
+    let (request, _) = new_stop(&mut h, false);
+    h.respond(&request, 200, REFUSED);
+    settle(&mut h, 30.0);
+    let error = failed(&h);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert!(
+        error
+            .message
+            .starts_with("Your BTCUSDT stop is larger than your position")
+            && error.message.contains("Balance insufficient")
+            && error.message.ends_with("Check your position and its stop."),
+        "{}",
+        error.message
+    );
+    assert_eq!(requested(&h, "/orders/old"), 0);
+    assert!(notices(&h).is_empty(), "{:?}", notices(&h));
+    assert!(nothing(&mut h), "not at once");
+    watch(&mut h, &listed_stops, &long(10), 6_000.0);
+    assert_eq!(due(&mut h)["due"], one("old", true));
+}
+
+#[test]
+fn a_smaller_stop_without_an_answer_is_never_sent_twice() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = oversized(&listed_stops, &long(10));
+    fit(&mut h, "old");
+    let (request, _) = new_stop(&mut h, false);
+    unanswered(&mut h, &request);
+    settle(&mut h, 30.0);
+    assert_eq!(failed(&h).outcome, Some(Outcome::Unknown));
+    for _ in 0..60 {
+        read_account(&mut h, &listed_stops, &long(10));
+        assert!(nothing(&mut h));
+    }
+    fit(&mut h, "old");
+    assert_eq!(failed(&h).outcome, Some(Outcome::NotSent));
+    assert_eq!(placements(&h), 0);
+    assert_eq!(requested(&h, "/orders/old"), 0);
+}
+
+#[test]
+fn every_other_stop_is_left_alone() {
+    let whole = |price| leg_row("other", "down", price);
+    for (name, rows, left) in [
+        ("from elsewhere", vec![sized("old", "site", 20)], true),
+        ("no client ID", vec![sized("old", "", 20)], true),
+        ("for the whole position", vec![whole("80")], true),
+        ("no larger", vec![ours(10)], true),
+        ("smaller", vec![ours(4)], true),
+        (
+            "a take profit",
+            vec![
+                ours(20)
+                    .replace(r#""stop":"down""#, r#""stop":"up""#)
+                    .replace(r#""stopPrice":"80""#, r#""stopPrice":"120""#),
+            ],
+            true,
+        ),
+        (
+            "another closes all before it",
+            vec![ours(20), whole("85")],
+            true,
+        ),
+        (
+            "another closes all after it",
+            vec![ours(20), whole("75")],
+            false,
+        ),
+    ] {
+        let mut h = oversized(&stops(&rows), &long(10));
+        assert_eq!(nothing(&mut h), left, "{name}");
+        if left {
+            fit(&mut h, "old");
+            assert_eq!(failed(&h).outcome, Some(Outcome::NotSent), "{name}");
+            settle(&mut h, 100.0);
+            assert_eq!(placements(&h), 0, "{name}");
+        }
+    }
+}
+
+/// KuCoin makes the stop of a limit entry itself, without a client ID.
+#[test]
+fn the_attached_stop_of_our_own_entry_is_made_smaller_too() {
+    for (filled_at, found) in [
+        ("1610000020000000000", true),
+        ("1610000900000000000", false),
+    ] {
+        let mut h = listed(NO_POSITION);
+        place(&mut h, &[LIMIT]);
+        let (entry, body) = placement(&mut h);
+        assert!(entry.url.contains("/api/v1/st-orders"), "{}", entry.url);
+        let client = body["clientOid"].as_str().unwrap().to_owned();
+        assert!(client.starts_with("ts-"), "{client}");
+        accept(&mut h, &entry, "entry");
+        h.ws(
+            "/contractMarket/tradeOrders",
+            &entry_event(&client, "filled", 20)
+                .replace(r#""size":10"#, r#""size":20"#)
+                .replace("1610000020000000000", filled_at),
+        );
+        let leg = sized("old", "", 20)
+            .replace(r#""clientOid":"""#, r#""clientOid":null"#)
+            .replace("1610000000000", "1610000020030");
+        let listed_stops = stops(&[leg]);
+        watch(&mut h, &listed_stops, &long(20), 10_000.0);
+        assert!(nothing(&mut h));
+        watch(&mut h, &listed_stops, &long(10), 4_000.0);
+        let expected = match found {
+            true => one("old", false),
+            false => serde_json::json!([]),
+        };
+        assert_eq!(due(&mut h)["due"], expected);
+    }
+}
+
+/// Only orders that may need a smaller stop later carry the mark.
+#[test]
+fn sized_stops_and_entries_with_a_stop_are_marked() {
+    let stop = |lots| WHOLE_LONG_STOP.replace(r#""amount":10"#, &format!(r#""amount":{lots}"#));
+    for (order, marked) in [
+        (stop(4), true),
+        (stop(10), false),
+        (LIMIT.to_owned(), true),
+        (
+            r#"{"symbol":"BTCUSDT","type":"limit","price":99,"side":"buy","amount":4}"#.to_owned(),
+            false,
+        ),
+    ] {
+        let mut h = listed(&long(10));
+        place(&mut h, &[&order]);
+        let (_, body) = placement(&mut h);
+        let client = body["clientOid"].as_str().unwrap();
+        assert_eq!(client.starts_with("ts-"), marked, "{body}");
+    }
+}

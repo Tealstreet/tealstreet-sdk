@@ -7,9 +7,9 @@ use safe_cex_engine::protective_amend::{attached_leg_refusal, fresh_reference};
 use safe_cex_engine::{Level, Store};
 
 /// How long a list of positions may be behind an order, and KuCoin behind a stop it cancels.
-const SETTLE_MS: f64 = 3_000.0;
+pub(super) const SETTLE_MS: f64 = 3_000.0;
 /// A list of positions older than this decides nothing.
-const LISTED_MS: f64 = 15_000.0;
+pub(super) const LISTED_MS: f64 = 15_000.0;
 const MOST: usize = 64;
 
 #[derive(Clone)]
@@ -50,7 +50,7 @@ pub(crate) struct State {
     entries: VecDeque<Entry>,
     fired: VecDeque<Fired>,
     /// When an order last may have changed a symbol's position.
-    moved: HashMap<String, f64>,
+    pub(super) moved: HashMap<String, f64>,
 }
 
 fn word(kind: OrderType) -> &'static str {
@@ -63,7 +63,7 @@ fn word(kind: OrderType) -> &'static str {
 fn words(kinds: impl Iterator<Item = OrderType>) -> String {
     kinds.map(word).collect::<Vec<_>>().join(" and ")
 }
-fn bounded<T>(list: &mut VecDeque<T>, item: T) {
+pub(super) fn bounded<T>(list: &mut VecDeque<T>, item: T) {
     list.push_back(item);
     if list.len() > MOST {
         list.pop_front();
@@ -91,7 +91,7 @@ fn rests(store: &Store, symbol: &str, side: OrderSide, kind: OrderType) -> bool 
             && (order.reduce_only || order.close == Some(true))
     })
 }
-fn fields(symbol: &str) -> Vec<(&'static str, safe_cex_engine::Value)> {
+pub(super) fn fields(symbol: &str) -> Vec<(&'static str, safe_cex_engine::Value)> {
     vec![("symbol", symbol.into())]
 }
 
@@ -107,16 +107,20 @@ impl Kucoin {
         moved.insert(symbol.into(), now);
     }
 
-    /// Every push about a position marks the list incomplete until the next read, but keeps it current.
+    /// When the list of positions was asked for, while it is current. Every push about a position
+    /// marks the list incomplete until the next read, but keeps it current.
+    pub(super) fn positions_asked(&self, store: &Store) -> Option<f64> {
+        let loaded = store.loaded();
+        (self.account.mode_known && loaded.positions && !loaded.positions_stale)
+            .then(|| store.positions_requested_at())
+            .flatten()
+    }
+
     fn entry_position_known(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
-        let loaded = cx.store.loaded();
         let moved = self.trading.entry_stops.moved.get(symbol);
-        self.account.mode_known
-            && loaded.positions
-            && !loaded.positions_stale
-            && cx.store.positions_requested_at().is_some_and(|asked| {
-                cx.now - asked <= LISTED_MS && moved.is_none_or(|at| asked >= at + SETTLE_MS)
-            })
+        self.positions_asked(cx.store).is_some_and(|asked| {
+            cx.now - asked <= LISTED_MS && moved.is_none_or(|at| asked >= at + SETTLE_MS)
+        })
     }
 
     /// The steps of a market entry whose legs are orders of their own; None for one that goes out with
@@ -546,6 +550,7 @@ impl Kucoin {
         let client = client.filter(|id| !id.is_empty());
         if let Some(client) = client {
             if filled {
+                self.trading.fit_stops.entry_filled(client, order);
                 let now = cx.now;
                 if let Some(entry) = self.entry(client) {
                     entry.settled.get_or_insert(now);
@@ -563,7 +568,10 @@ impl Kucoin {
         // KuCoin's event has neither the client ID nor the reduce-only flag; the listed order has both.
         if event == "triggered"
             && let Some(listed) = cx.store.order(&order.id)
-            && listed.client_order_id.as_deref().unwrap_or("").is_empty()
+            && listed
+                .client_order_id
+                .as_deref()
+                .is_none_or(|client| client.is_empty() || client.starts_with(fit_stops::FITTED))
             && listed.reduce_only
             && listed.close != Some(true)
             && matches!(listed.kind, OrderType::StopLoss | OrderType::TakeProfit)

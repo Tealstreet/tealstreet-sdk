@@ -1,4 +1,6 @@
 //! Market entries whose stop and take profit go out as orders of their own (TEAL-1543, TEAL-1560).
+#[path = "fit_stops.rs"]
+mod fit_stops;
 use super::*;
 use safe_cex_engine::Method;
 use safe_cex_engine::error::Outcome;
@@ -501,11 +503,14 @@ fn a_position_left_without_a_stop_by_an_attached_leg_is_told() {
         .replace(r#""status":"done""#, r#""status":"open""#);
     let ours = attached.replace(r#""clientOid":null"#, r#""clientOid":"ours""#);
     let other = leg_row("other", "down", "70");
+    let fitted = ours.replace("ours", "ts-fit-made");
     let message = "Your BTCUSDT stop loss closed only its own size. Your position of 0.01 BTC is still \
                    open without a stop. Check your position and its stop.";
     for (leg, after, told) in [
         (&attached, EMPTY.to_owned(), 1),
         (&attached, Harness::page(&other, 1), 0),
+        // One we made smaller, on a position that grew again.
+        (&fitted, EMPTY.to_owned(), 1),
         // A stop for part of the position is the trader's own choice.
         (&ours, EMPTY.to_owned(), 0),
     ] {

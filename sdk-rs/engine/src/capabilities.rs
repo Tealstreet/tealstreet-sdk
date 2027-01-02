@@ -103,6 +103,10 @@ pub struct Capabilities {
     /// every position mode this account can use (TEAL-1409). Narrower than `enforces_reduce_only`:
     /// trailing stops and attached legs stay out. Cite the code and the venue's docs beside a `true`.
     pub closing_orders_only_close: bool,
+    /// The venue cancels a stop larger than the position instead of closing with it (TEAL-1543).
+    /// `FilledPartsDue` then also names the stops this app placed that have become too large, and
+    /// `CoverFilledPart` replaces one: the smaller stop first, then the old one goes.
+    pub resizes_oversized_stops: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -371,6 +375,7 @@ impl Capabilities {
         linked_sell_exits: false,
         links_resting_exits: false,
         closing_orders_only_close: false,
+        resizes_oversized_stops: false,
         referrer: false,
     };
 
@@ -474,7 +479,8 @@ impl Capabilities {
             | u32::from(self.attached_stop_starts_when_whole) << 2
             | u32::from(self.linked_sell_exits) << 3
             | u32::from(self.links_resting_exits) << 4
-            | u32::from(self.closing_orders_only_close) << 5;
+            | u32::from(self.closing_orders_only_close) << 5
+            | u32::from(self.resizes_oversized_stops) << 6;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -810,6 +816,24 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 2);
         assert_eq!(
             serde_json::to_value(record).unwrap()["refusesRestingEntryLegs"],
+            true
+        );
+    }
+
+    #[test]
+    fn resizes_oversized_stops_defaults_false_and_takes_extension_bit_six() {
+        assert!(!Capabilities::default().resizes_oversized_stops);
+        let record = Capabilities {
+            resizes_oversized_stops: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 64);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["resizesOversizedStops"],
             true
         );
     }

@@ -2049,9 +2049,11 @@ impl Resident {
         }
     }
 
-    /// Whether a partly filled entry's own stop does not work here, so the resident gives that part one.
+    /// Whether the engine names stops to place here: for a partly filled entry whose own does not
+    /// work yet, or a smaller one for a stop larger than its position.
     fn covers_filled_parts(&self) -> bool {
-        self.port.capabilities().attached_stop_starts_when_whole
+        let capabilities = self.port.capabilities();
+        capabilities.attached_stop_starts_when_whole || capabilities.resizes_oversized_stops
     }
 
     /// While the resident cannot place its stops, how long a page on another device still says it
