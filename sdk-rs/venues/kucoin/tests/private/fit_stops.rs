@@ -249,14 +249,16 @@ fn settled(id: &str, size: u32, filled: u32) -> String {
 
 #[test]
 fn a_position_that_changed_meanwhile_keeps_its_old_stop() {
-    for (name, held, filled, fired) in [
-        ("it grew, but less than the old stop", 15, false, false),
-        ("it grew past the old stop", 30, false, false),
-        ("an order was just filled", 10, true, false),
-        ("the smaller one fired first", 15, false, true),
+    for (name, since, held, filled, fired) in [
+        ("it grew, but less than the old stop", 0, 15, false, false),
+        ("it grew past the old stop", 0, 30, false, false),
+        ("an order was just filled", 0, 10, true, false),
+        ("filled after a long time too large", 31, 10, true, false),
+        ("the smaller one fired first", 0, 15, false, true),
     ] {
         let listed_stops = stops(&[ours(20)]);
         let mut h = oversized(&listed_stops, &long(10));
+        watch(&mut h, &listed_stops, &long(10), f64::from(since) * 1_000.0);
         fit(&mut h, "old");
         let (request, _) = new_stop(&mut h, false);
         read_account(&mut h, &listed_stops, &long(held));
