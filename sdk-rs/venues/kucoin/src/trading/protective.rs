@@ -984,6 +984,28 @@ impl Kucoin {
             let _ = cx.fail_plan(&pending.plan, error);
         }
     }
+    /// The cancel has not settled yet: reads again, 30 times at most.
+    fn protective_proof_again(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: &Request,
+        mut run: Run,
+    ) {
+        let replacement = run.replacement.as_mut().unwrap();
+        if replacement.polls >= 30 {
+            let _ = cx.inherit_plan_uncertainty(&pending.plan);
+            let error = unknown(words(&run, At::Proof));
+            native_unknown(cx, pending.command, &run, &error);
+            let _ = cx.fail_plan(&pending.plan, error);
+            return;
+        }
+        replacement.polls += 1;
+        let step = confirm_cancel(
+            replacement.clone(),
+            &api_symbol(cx.store, &run.original.symbol),
+        );
+        self.protective_next(cx, pending, run, At::Proof, step, 100);
+    }
     fn protective_next(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1026,6 +1048,14 @@ impl Kucoin {
         let success =
             (200..300).contains(&status) && envelope.as_ref().is_some_and(|e| e.code == "200000");
         if pending.at == At::Proof {
+            // right after a cancel KuCoin may deny the order for a moment, then show it cancelled
+            if envelope
+                .as_ref()
+                .is_some_and(|e| e.code == "100001" && e.msg == "error.getOrder.orderNotExist")
+            {
+                self.protective_proof_again(cx, &pending, run);
+                return;
+            }
             self.protective_proof(cx, pending, run, envelope.filter(|_| success));
             return;
         }
@@ -1307,19 +1337,7 @@ impl Kucoin {
                 // a fired whole-position stop may read back without a size
                 || (run.first && filled > 0.0));
         if !cancelled && !fully_filled {
-            if replacement.polls >= 30 {
-                let _ = cx.inherit_plan_uncertainty(&pending.plan);
-                let error = unknown(words(&run, At::Proof));
-                native_unknown(cx, pending.command, &run, &error);
-                let _ = cx.fail_plan(&pending.plan, error);
-                return;
-            }
-            replacement.polls += 1;
-            let step = confirm_cancel(
-                replacement.clone(),
-                &api_symbol(cx.store, &run.original.symbol),
-            );
-            self.protective_next(cx, &pending, run, At::Proof, step, 100);
+            self.protective_proof_again(cx, &pending, run);
             return;
         }
         self.account_order_terminal(cx, &replacement.id);
