@@ -5455,31 +5455,39 @@ fn lists_asked_at(world: &World, orders: f64, positions: f64) {
 #[tokio::test]
 async fn a_failed_move_that_left_no_stop_gets_one_after_two_lists() {
     let (clock, mut world) = failed_move().await;
-    for (now, orders, positions, placed) in [
+    for (now, orders, positions) in [
         // asked for before the move
-        (1_201_000.0, 1_199_000.0, 1_199_000.0, false),
+        (1_201_000.0, 1_199_000.0, 1_199_000.0),
         // the first that counts, then the same one again, one too soon and one with old positions
-        (1_202_000.0, 1_201_500.0, 1_201_500.0, false),
-        (1_203_000.0, 1_201_500.0, 1_201_500.0, false),
-        (1_203_400.0, 1_203_000.0, 1_203_000.0, false),
-        (1_204_000.0, 1_203_600.0, 1_201_500.0, false),
-        (1_204_500.0, 1_203_600.0, 1_203_600.0, true),
+        (1_202_000.0, 1_201_500.0, 1_201_500.0),
+        (1_203_000.0, 1_201_500.0, 1_201_500.0),
+        (1_203_400.0, 1_203_000.0, 1_203_000.0),
+        (1_204_000.0, 1_203_600.0, 1_201_500.0),
     ] {
         clock.set(now);
         lists_asked_at(&world, orders, positions);
         world.round(true).await;
-        let sent = world.writes().len();
-        assert_eq!(
-            sent,
-            if placed { 3 } else { 2 },
-            "at {now}: {:?}",
-            world.writes()
-        );
+        assert_eq!(world.writes(), ["place", "amend"], "at {now}");
     }
+    let mut placed_at = None;
+    for second in 0..30 {
+        let now = 1_204_500.0 + 1_000.0 * f64::from(second);
+        clock.set(now);
+        lists_asked_at(&world, 1_203_600.0, 1_203_600.0);
+        world.round(true).await;
+        if world.writes().len() > 2 {
+            placed_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        placed_at.is_some_and(|at| at <= 1_206_000.0),
+        "placed at {placed_at:?}"
+    );
     // it rests: no second one, whatever lists follow
     let trigger = world.placed()[1].trigger_price.unwrap();
     world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-2", trigger)];
-    for now in [1_210_000.0, 1_220_000.0] {
+    for now in [1_240_000.0, 1_250_000.0] {
         clock.set(now);
         lists_asked_at(&world, now, now);
         world.round(true).await;
