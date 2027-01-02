@@ -526,7 +526,8 @@ fn reordered_updates_cannot_regress_fills_prices_or_native_protection() {
     event(
         &mut e,
         s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","qty":"3","dealAmount":"2","price":"105","tpPrice":"81","mtime":"2025-04-05T16:05:40Z"}}"#,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","qty":"3","dealAmount":"2","price":"105","tpPrice":"81","slPrice":"110","mtime":"2025-04-05T16:05:40Z"}}"#,
     );
     event(
         &mut e,

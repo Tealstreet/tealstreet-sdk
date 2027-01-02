@@ -525,16 +525,20 @@ fn an_edit_is_refused_while_the_list_lacks_the_leg_an_update_told_of() {
     assert_eq!(refusal(&mut e).outcome, Some(Outcome::NotSent));
 }
 
-/// Neither a fill nor a change of an order without legs costs a read.
+/// A fill's message looks the same, and a change from outside may be in it.
 #[test]
-fn a_fill_and_an_order_without_legs_need_no_read() {
+fn an_edit_after_a_fill_reads_the_legs_first() {
     let (mut e, socket) = with_known_legs(None);
     changed(&mut e, socket, "1", true);
     edit(&mut e, ENTRY, Some(92.0), None);
-    let write = requests(&mut e).remove(0);
-    assert!(write.url.ends_with("/modify_order"), "{}", write.url);
-    assert_eq!(body(&write)["slPrice"], "80");
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, Some("82")));
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "82");
+}
 
+/// A change of an order without legs costs no read.
+#[test]
+fn an_order_without_legs_needs_no_read() {
     let (mut e, socket) = with_entry_on("");
     edit(&mut e, ENTRY, Some(91.0), None);
     let read = read_of_entry(&mut e);
@@ -669,5 +673,62 @@ fn a_list_asked_for_right_after_a_change_does_not_settle_the_legs() {
         edit(&mut e, ENTRY, Some(92.0), None);
         let first = requests(&mut e).remove(0);
         assert_eq!(first.url.contains("orderId="), reads, "{}", first.url);
+    }
+}
+
+/// A change of another entry meanwhile, or an edit of ours there, does not make an early answer a good one.
+#[test]
+fn another_entrys_change_does_not_make_an_early_answer_count() {
+    for ours in [false, true] {
+        let (mut e, socket) = with_known_legs(Some("120"));
+        let other = |message: String| message.replace(ENTRY, "other").replace("elsewhere", "b");
+        event(&mut e, socket, &other(created("elsewhere", STOP_ONLY)));
+        prepared_now(&mut e);
+        let change = Command::AmendOrder {
+            command: 8,
+            id: "other".into(),
+            price: Some(91.0),
+            amount: None,
+        };
+        let at = now(&e) + SETTLED;
+        e.handle(at, Event::Command(change));
+        let read = requests(&mut e).remove(0);
+        reply(&mut e, read.id, &other(listed(None, Some("80"))));
+        let others_edit = requests(&mut e).remove(0);
+        assert!(others_edit.url.ends_with("/modify_order"));
+        if !ours {
+            reply(&mut e, others_edit.id, &other(EDITED.into()));
+            prepared_now(&mut e);
+        }
+
+        // A stop is added to the first entry, and the read for its edit goes out too early to have it.
+        changed(&mut e, socket, "0", true);
+        edit_after(&mut e, 50.0, ENTRY, Some(92.0), None);
+        let early = read_of_entry(&mut e);
+        let at = now(&e) + SETTLED;
+        if ours {
+            let response = safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: &other(EDITED.into()),
+            };
+            let request = others_edit.id;
+            e.handle(at, Event::HttpResponse { request, response });
+        } else {
+            let text = other(created("elsewhere", STOP_ONLY)).replace("CREATE", "UPDATE");
+            e.handle(
+                at,
+                Event::WsMessage {
+                    socket,
+                    text: &text,
+                },
+            );
+        }
+        prepared_now(&mut e);
+        answer_after(&mut e, 10.0, early.id, &listed(Some("120"), None));
+        let read = read_of_entry(&mut e);
+        reply(&mut e, read.id, &listed(Some("120"), Some("80")));
+        let sent = body(&requests(&mut e).remove(0));
+        assert_eq!(sent["slPrice"], "80", "{sent}");
     }
 }

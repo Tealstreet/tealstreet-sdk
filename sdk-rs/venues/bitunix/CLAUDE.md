@@ -27,8 +27,9 @@ been moved or added outside this engine) or leaves out one we know.
 
 **A change made outside this engine (a leg added, moved or removed) arrives as an UPDATE without any leg price (live
 2027-01-01, changed through Bitunix's API).** While the order has any leg it names both `tpStopType` and `slStopType`,
-whichever leg it is; once the last one is gone it names neither. So after an UPDATE that is no fill, an entry that has
-or is named as having legs is `legs_unread` until the next list, about 1.2 s. Our own edits cause the same message. The
+whichever leg it is; once the last one is gone it names neither. So after an UPDATE, an entry that has
+or is named as having legs is `legs_unread` until the next list, about 1.2 s. Our own edits and fills cause the same
+message; after a mere fill (`LegHints::fill`) only an edit reads, and the filled part's stop waits for nothing. The
 list has the change within about 150 ms of Bitunix's answer, so a list or read asked for within 400 ms of a change
 (`LEGS_SETTLE_MS`, our own accepted edits included) proves nothing about the legs: an edit reads again, for 2 s in all. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
 

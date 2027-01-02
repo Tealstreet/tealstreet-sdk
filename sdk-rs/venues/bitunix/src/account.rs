@@ -287,6 +287,7 @@ pub struct NativeOrder {
 /// How long after a change of an entry's legs Bitunix's lists may still show the old ones. Live
 /// 2027-01-01 they had every change within 150 ms of its answer.
 pub(crate) const LEGS_SETTLE_MS: f64 = 400.0;
+const LEGS_KEPT_MS: f64 = 5.0 * 60_000.0;
 /// The legs such a message names without their price, so a list without them proves nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LegHints {
@@ -294,6 +295,9 @@ pub struct LegHints {
     pub sl: bool,
     /// An update names a type for both as soon as the order has one of them, so only one need show.
     pub either: bool,
+    /// Only a fill's message raised the doubt. An edit reads first; the filled part's stop, which must
+    /// not wait, goes by the legs as known.
+    pub fill: bool,
 }
 /// The legs an entry of this session was sent with.
 #[derive(Clone, Default)]
@@ -410,7 +414,8 @@ pub struct AccountState {
 }
 impl AccountState {
     pub(crate) fn note_legs_changed(&mut self, raw: &str, now: f64) {
-        self.legs_changed.retain(|_, at| now - *at < LEGS_SETTLE_MS);
+        // A stamp outlives every read that was under way when it was made.
+        self.legs_changed.retain(|_, at| now - *at < LEGS_KEPT_MS);
         self.legs_changed.insert(raw.to_owned(), now);
     }
     /// Whether a list asked for at `asked` shows the legs as they last changed.
@@ -2240,7 +2245,7 @@ impl BitunixFutures {
             .then(|| LegHints {
                 tp: o.tp_price.is_none() && names_tp,
                 sl: o.sl_price.is_none() && names_sl,
-                either: false,
+                ..LegHints::default()
             })
             .filter(|_| o.tp_price.is_none() || o.sl_price.is_none());
         let legs = legs.unwrap_or_default();
@@ -2536,17 +2541,18 @@ impl BitunixFutures {
                         .filter(|row| row.symbol == o.symbol.as_ref())
                         .map(|row| (row.side, row.price > 0.0));
                     // A change made outside this engine arrives like this, never with a leg's price (live
-                    // 2027-01-01): a leg may have been added, moved or removed. A fill changes none.
+                    // 2027-01-01): a leg may have been added, moved or removed. A fill's message
+                    // looks the same and may carry such a change as well.
                     let named = !o.tp_stop_type.is_empty() || !o.sl_stop_type.is_empty();
                     let unread = (!tpsl
                         && o.event == "UPDATE"
-                        && !advancing_execution
                         && (o.tp_price.is_none() || o.sl_price.is_none())
                         && (named
                             || (self.account.native.values())
                                 .any(|n| n.raw_id == raw && (n.tp.is_some() || n.sl.is_some()))))
                     .then_some(LegHints {
                         either: named && o.tp_price.is_none() && o.sl_price.is_none(),
+                        fill: advancing_execution,
                         ..LegHints::default()
                     });
                     if unread.is_some() {
@@ -2554,7 +2560,13 @@ impl BitunixFutures {
                     }
                     if !stale_timestamp {
                         for n in self.account.native.values_mut().filter(|n| n.raw_id == raw) {
-                            n.legs_unread = unread.or(n.legs_unread);
+                            let before = n.legs_unread;
+                            n.legs_unread = unread
+                                .map(|new| LegHints {
+                                    fill: new.fill && before.is_none_or(|old| old.fill),
+                                    ..new
+                                })
+                                .or(before);
                             if let Some(p) = o.tp_price {
                                 n.tp = Some(p.0);
                             }
