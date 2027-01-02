@@ -3982,6 +3982,33 @@ impl Resident {
         sent
     }
 
+    /// The venue answered the move of our stop `target` with other orders in its place: they are ours too.
+    fn keep_replacement(
+        &mut self,
+        state: &mut AutoStopState,
+        symbol: &str,
+        side: engine::OrderSide,
+        target: &str,
+        ids: &BTreeSet<String>,
+    ) {
+        let ids: Vec<&String> = ids.iter().filter(|id| *id != target).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let (side, now) = (guarded(side), executor::now_ms());
+        for id in &ids {
+            state.remember_own_auto_stop_on(id, &self.account, symbol, side, now);
+        }
+        let k = format!(
+            "{}\0{}\0{symbol}\0{}",
+            self.owner,
+            self.account,
+            side_name(side)
+        );
+        self.maintainer
+            .note_stop_replaced(&k, target, ids.into_iter().cloned());
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
@@ -4497,6 +4524,11 @@ impl Resident {
                 }
             }
         } else if uncertain {
+            // KuCoin: the new order rests and the cancel of the old one was not confirmed (TEAL-1537)
+            if let Some((_, symbol, side, target)) = &amended {
+                let ids = placed_ids.unwrap_or_default();
+                self.keep_replacement(state, symbol, *side, target, &ids);
+            }
             // an amend or cancel that may be in effect keeps its holds until the store shows it
             report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
         } else if let Some((key, symbol, side, target)) = amended
@@ -4508,14 +4540,7 @@ impl Resident {
         {
             // #4464 review B1: the venue replaced the stop (a Bitget UTA whole stop): the new
             // order is the resident's, held as a placement until the store shows it
-            let now = executor::now_ms();
-            for id in &ids {
-                state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
-            }
-            let side_name = side_name(guarded(side));
-            let k = format!("{}\0{}\0{symbol}\0{side_name}", self.owner, self.account);
-            self.maintainer
-                .note_stop_replaced(&k, &target, ids.iter().cloned());
+            self.keep_replacement(state, &symbol, side, &target, &ids);
             let token = ours[&key];
             self.hold(key, token, Unresolved::new(&symbol, side, ids));
         } else {

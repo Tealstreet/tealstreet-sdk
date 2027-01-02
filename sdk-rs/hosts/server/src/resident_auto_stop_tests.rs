@@ -6916,6 +6916,47 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
     assert_eq!(placements_after(true).await, 1);
 }
 
+// TEAL-1537, live on KuCoin 2027-01-02: the new stop rested, the cancel of the old one was not confirmed, and the error
+// named the new one. Without that name the stop it finds there is the trader's.
+#[tokio::test]
+async fn a_new_stop_named_by_a_half_confirmed_move_is_the_residents_own() {
+    for (named, moves_it) in [(true, true), (false, false)] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ if named => Err(refusal(Some(Outcome::Unknown), &["auto-2"])),
+            _ => Err(refusal(Some(Outcome::Unknown), &[])),
+        }))
+        .await;
+        world.round(true).await;
+        let moved = match &world.venue.sent.borrow()[1] {
+            Command::AmendOrder { price, .. } => price.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-2", moved)];
+        for at in [1_201_000.0, 1_260_000.0, 1_400_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_000.0;
+        for at in [1_500_000.0, 1_600_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        let sent = world.venue.sent.borrow();
+        let amended = sent
+            .iter()
+            .any(|command| matches!(command, Command::AmendOrder { id, .. } if id == "auto-2"));
+        assert_eq!(amended, moves_it, "{named}: {sent:?}");
+        assert_eq!(
+            sent.iter()
+                .filter(|command| matches!(command, Command::PlaceOrders { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
 /// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.
 pub(crate) fn confirm(holds: &Holds, id: &str) {
     let stop = ScopedStop {
