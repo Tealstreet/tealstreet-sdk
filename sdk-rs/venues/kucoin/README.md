@@ -149,10 +149,15 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   not reduce-only are still cancelled before they are replaced.
 - A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
 - KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
-  that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop once, when a complete list asked at least
-  2 s after the stop was first listed shows its position gone, and reports `STOP_WITHOUT_POSITION`. It does so only for stops this
-  engine sent: one from KuCoin's site, or from before a reload, stays. So does one placed before any position, until
-  a position was seen. An account with a position on an unlisted market has no complete list, so nothing is cancelled.
+  that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop when a complete list, asked at least 2 s
+  after the stop was first listed or last had its position, shows that position gone. It reports `STOP_WITHOUT_POSITION`.
+  A cancel KuCoin does not confirm is told once and sent again by the next such list: it names one order ID, so it can
+  be repeated. Only stops this engine sent are cancelled: one from KuCoin's site, or from before a reload, stays. So does
+  one placed before any position, until a position was seen. An account with a position on an unlisted market has no
+  complete list, so nothing is cancelled. Until the cancel, a stop left resting can still fire against a position opened
+  the other way.
+- Measured in one-way mode: a `closeOrder` sell stop placed with no position stays when a long or a short is opened, and
+  KuCoin cancels it within 0.2 s of that position being closed, for the short too.
 - `GET /api/v1/stopOrders` lists a resting `closeOrder` stop with `status: "done"` and size 0. Only `cancelExist` and
   `stopTriggered` say it has ended.
 - KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
