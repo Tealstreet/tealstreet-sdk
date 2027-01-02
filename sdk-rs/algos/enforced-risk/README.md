@@ -285,6 +285,7 @@ position is open, such a stop is never resized or cancelled; what it leaves open
 after a close (`may_leave_stops_after_close`), and one would close the next position at the old price. So one that still rests 3 s on a
 flat side is cancelled, but only after `Action::ReadPosition`: a host answers `Done` only where the exchange itself, asked after this,
 shows the side flat, because the position list may not show one that just opened. Nothing is remembered for it, so a restart changes nothing.
+It asks again with growing waits, once a minute in the end. After five tries without an answer the trader is told of the stop and its price.
 
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may

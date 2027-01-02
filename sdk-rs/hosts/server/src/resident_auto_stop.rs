@@ -4008,16 +4008,15 @@ impl Resident {
                     }
                     false => None,
                 };
-                let flat = read.is_some_and(|read| {
-                    matches!(side_position(&read, symbol, *side), SidePosition::Flat)
-                });
-                return match flat {
-                    true => SendResult::Done { ids: Vec::new() },
-                    false => SendResult::Failed {
-                        message: "nothing proves the side flat".into(),
-                        may_have_taken_effect: false,
-                        fields: FailureFields::default(),
-                    },
+                let message = match read.map(|read| side_position(&read, symbol, *side)) {
+                    Some(SidePosition::Flat) => return SendResult::Done { ids: Vec::new() },
+                    Some(SidePosition::Open) => String::new(),
+                    _ => "nothing says whether the side is flat".into(),
+                };
+                return SendResult::Failed {
+                    message,
+                    may_have_taken_effect: false,
+                    fields: FailureFields::default(),
                 };
             }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}

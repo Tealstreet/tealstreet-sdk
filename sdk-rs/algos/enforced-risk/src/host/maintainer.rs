@@ -253,7 +253,8 @@ pub enum Action {
     /// orders sent after this ask; `Failed` where the engine can prove none.
     ReadOrders { symbol: String },
     /// TS readSidePosition, no write either. `Done` only where the exchange's own answer, asked for after
-    /// this, shows the side flat; `Failed` where it is open or nothing proves it.
+    /// this, shows the side flat; `Failed` with an empty message where it shows the side open, and with any other where
+    /// nothing came that says either.
     ReadPosition { symbol: String, side: PositionSide },
 }
 
@@ -772,6 +773,8 @@ pub struct MaintainerState {
     leftover_seen: BTreeMap<String, (Vec<String>, f64)>,
     /// TS: leftoverRetry. A refused cancel's delay, and when it is sent again.
     leftover_retry: BTreeMap<String, (f64, f64)>,
+    /// TS: leftoverRetry's `unread`. Reads of a flat side in a row that brought no answer.
+    leftover_unread: BTreeMap<String, u32>,
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
     stop_awaiting_frame: BTreeMap<String, SentStop>,
     /// TS: unseenStops. No host here can ask for the orders read it looks with, so a new placement
@@ -2601,6 +2604,7 @@ impl MaintainerState {
     fn forget_leftovers(&mut self, k: &str) {
         self.leftover_seen.remove(k);
         self.leftover_retry.remove(k);
+        self.leftover_unread.remove(k);
     }
 
     fn forget_consolidation(&mut self, m: &str) {
@@ -3768,6 +3772,8 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
 
 /// How often a larger size may be refused before the missing part gets a stop of its own (TEAL-1535).
 const GROWTH_TRIES: u32 = 2;
+/// TS: LEFTOVER_UNREAD_TOLD. About half a minute of tries.
+const LEFTOVER_UNREAD_TOLD: u32 = 5;
 
 /// TS: sharesSize. A new size for this stop would be the trader's take profit's too, so it keeps the one it
 /// has and is never cancelled while the position is open (TEAL-1535, TEAL-1571).
@@ -4871,18 +4877,35 @@ impl SidePass {
         PassStep::Send(action)
     }
 
-    /// The answer to [`Self::clear_leftovers`]'s read: cancels what still rests where it proved the side flat.
+    /// The answer to [`Self::clear_leftovers`]'s read: cancels what still rests where it proved the side flat. Without
+    /// one the trader is told once: such a stop would close the next position at the old price.
     fn flat_answered(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
         left: Vec<Rc<Order>>,
-        proven: bool,
+        result: &SendResult,
     ) -> PassStep {
-        let (k, view) = (self.k.clone(), ctx.view);
-        if !proven {
-            ctx.maintainer.back_off_leftovers(&k, ctx.now);
+        let (k, m, view) = (self.k.clone(), self.m.clone(), ctx.view);
+        if !matches!(result, SendResult::Done { .. }) {
+            let maintainer = &mut *ctx.maintainer;
+            maintainer.back_off_leftovers(&k, ctx.now);
+            let shows_open =
+                matches!(result, SendResult::Failed { message, .. } if message.is_empty());
+            if shows_open {
+                maintainer.leftover_unread.remove(&k);
+                return PassStep::Finished;
+            }
+            let unread = maintainer.leftover_unread.entry(k).or_default();
+            *unread += 1;
+            if *unread >= LEFTOVER_UNREAD_TOLD {
+                let reason = Param::reason(messages::auto_move_unanswered().into());
+                let at = left[0].price;
+                let message = messages::auto_unneeded_stop(&self.symbol, self.side, at, reason);
+                maintainer.warn_once(&m, message, ctx.now);
+            }
             return PassStep::Finished;
         }
+        ctx.maintainer.leftover_unread.remove(&k);
         let rests = |o: &Rc<Order>| {
             let listed = view.orders.iter().find(|row| row.id == o.id);
             listed.is_some_and(|row| is_working(row))
@@ -5776,10 +5799,7 @@ impl SidePass {
                 Ok(after)
             }
             Stage::AwaitLeftovers(left) => return self.leftovers_answered(ctx, &left, result),
-            Stage::AwaitFlatProof(left) => {
-                let proven = matches!(result, SendResult::Done { .. });
-                return self.flat_answered(ctx, left, proven);
-            }
+            Stage::AwaitFlatProof(left) => return self.flat_answered(ctx, left, &result),
             Stage::AwaitOutlived(left) => return self.outlived_answered(ctx, &left, result),
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {

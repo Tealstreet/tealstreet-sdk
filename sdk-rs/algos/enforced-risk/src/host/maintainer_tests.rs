@@ -4898,7 +4898,7 @@ fn blofin_closed_world(flat: bool) -> World {
     let mut world = blofin_pair_world(0.0, orders);
     world.positions = Vec::new();
     world.venue = Box::new(move |action, orders| match action {
-        Action::ReadPosition { .. } if !flat => fail("open"),
+        Action::ReadPosition { .. } if !flat => fail(""),
         _ => ok_venue(action, orders),
     });
     world.pass();
@@ -4937,6 +4937,49 @@ fn blofin_cancels_nothing_on_a_side_the_exchange_does_not_prove_flat() {
     }
     assert!(position_reads(&world) > 1);
     assert!(world.cancelled().is_empty() && world.placed().is_empty());
+}
+
+// TS: "while BloFin does not answer"
+#[test]
+fn blofin_names_a_stop_left_on_a_flat_side_while_it_does_not_answer() {
+    let answering = |message: &'static str| -> VenueAnswer {
+        Box::new(move |action, orders| match action {
+            Action::ReadPosition { .. } => fail(message),
+            _ => ok_venue(action, orders),
+        })
+    };
+    let minute = |world: &mut World| {
+        world.advance(60_000.0);
+        world.pass();
+    };
+    let mut world = blofin_closed_world(false);
+    for _ in 0..8 {
+        minute(&mut world);
+    }
+    assert!(
+        world.warnings().is_empty(),
+        "it answers that the side is open"
+    );
+
+    world.venue = answering("no answer");
+    for _ in 0..4 {
+        minute(&mut world);
+        assert!(world.warnings().is_empty());
+    }
+    for _ in 0..6 {
+        minute(&mut world);
+        let warned = world.warnings();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let text = &warned[0].text;
+        assert!(text.contains("58000 is no longer needed"), "{text}");
+    }
+    assert!(world.cancelled().is_empty());
+
+    world.venue = Box::new(ok_venue);
+    minute(&mut world);
+    let mut cancelled = world.cancelled();
+    cancelled.sort();
+    assert_eq!(cancelled, ["7__stop_loss", "9"]);
 }
 
 #[test]

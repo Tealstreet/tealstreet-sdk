@@ -91,10 +91,10 @@ fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
 }
 
 /// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
-/// A read that proved nothing.
+/// A read that brought no answer.
 fn unread() -> SendResult {
     SendResult::Failed {
-        message: String::new(),
+        message: "no answer".to_owned(),
         may_have_taken_effect: false,
         fields: FailureFields::default(),
     }
