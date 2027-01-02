@@ -479,7 +479,8 @@ impl Capabilities {
             | u32::from(self.linked_sell_exits) << 3
             | u32::from(self.links_resting_exits) << 4
             | u32::from(self.closing_orders_only_close) << 5
-            | u32::from(self.fences_command_writes) << 6;
+            // bit 6: SDK #5181
+            | u32::from(self.fences_command_writes) << 7;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -802,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn fences_command_writes_defaults_false_and_takes_extension_bit_six() {
+    fn fences_command_writes_defaults_false_and_takes_extension_bit_seven() {
         assert!(!Capabilities::default().fences_command_writes);
         let record = Capabilities {
             fences_command_writes: true,
@@ -812,7 +813,7 @@ mod tests {
         record.write(&mut writer);
         let frame = writer.finish();
         let (_, bytes) = sections(&frame).next().unwrap();
-        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 128);
         let json = serde_json::to_value(record).unwrap();
         assert_eq!(json["fencesCommandWrites"], true);
     }
