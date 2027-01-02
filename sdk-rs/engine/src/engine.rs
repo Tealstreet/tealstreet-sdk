@@ -6099,7 +6099,13 @@ pub trait Venue {
     fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
         None
     }
-    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// Whether this order's family is an entry and its stops. False for orders that only end
+    /// together: none of them waits for an entry to be cancelled first.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family_has_entry(&self, _order: &crate::model::Order) -> bool {
+        true
+    }
+    /// `cancel_family` for an order whose placement the venue accepted but whose row has not arrived,
     /// when it can be cancelled by this ID. `None` for any other ID.
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
@@ -7712,6 +7718,18 @@ impl<V: Venue> Engine<V> {
         self.venue.ticker_stale(&self.store, symbol, now)
     }
 
+    /// A connection that brought prices ended or went silent (`Store::quotes_ended`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_ended(&mut self, socket: SocketId) {
+        self.store.quotes_ended(socket);
+    }
+
+    /// Where the prices in the events until the next call come from.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_come_from(&mut self, source: crate::store::QuoteSource) {
+        self.store.quotes_come_from(source);
+    }
+
     /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
         let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);
@@ -7738,6 +7756,7 @@ impl<V: Venue> Engine<V> {
     pub fn start(&mut self, now: f64) {
         self.assert_live();
         self.io.core.dispatch_now = now;
+        self.store.set_clock(now);
         self.expire_read_roots(now);
         if std::mem::replace(&mut self.started, true) {
             return;
@@ -9110,7 +9129,11 @@ impl<V: Venue> Engine<V> {
                     };
                     let begun = match all {
                         Begun::Waits => Begun::Waits,
-                        _ => splits.begin(&command, cx.store, shape, busy, group, family),
+                        _ => {
+                            splits.begin(&command, cx.store, shape, busy, group, family, |order| {
+                                venue.cancel_family_has_entry(order)
+                            })
+                        }
                     };
                     let shared = command.completion_id().map(|id| splits.shared(id));
                     // Known to wait for them first: the venue may end one at once.

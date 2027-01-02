@@ -1149,6 +1149,61 @@ parity), never here. A client starts it by reporting its whole risk policy (`ris
 "Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
 records never does. The settings route raises no revision for those records, so never drop an equal one.
 
+## Old prices (TEAL-1577, TEAL-1578)
+
+A price connection can drop while the account's own updates stay current, and nothing in the store
+changes when it does. `AlgoStore::price_is_old(symbol)` tells; `safe_cex_engine::price_state` alone
+decides. A symbol has no current price when:
+
+- it never had one;
+- **the connection that brought it ended.** The store remembers which connection brought each price
+  (`Store::quotes_ended`). Only the exchange reporting that coin again makes it current, never time and
+  never another message of the new connection. A coin that another connection brought stays current. A
+  price that only a read brought ends with any price connection, as which one carries the coin is not
+  known;
+- that connection is silent for 45 s (`hosts/native/src/price_sockets.rs`). It ends the prices of its own
+  coins only, just as a closed one does, so a silent connection never pauses a coin of another;
+- no connection has brought anything yet and the price is over 5 s old.
+
+A price of zero is none, and a frame of a connection that our side has closed makes nothing current.
+
+Never judge by age alone: on a connection that stays up, a quiet coin does not have an old price, and a
+heartbeat is enough to show that it is up. What each exchange sends when nothing trades, at most every:
+
+| Exchange                                                                              | Heartbeat                                                                                                                                  |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| AsterDEX, Backpack, Binance (where it is probed), BingX, Bitget, BloFin, GRVT, Phemex | 5 s                                                                                                                                        |
+| WOO                                                                                   | 6 s                                                                                                                                        |
+| MEXC                                                                                  | 8 s                                                                                                                                        |
+| ApeX, Bybit, Lighter, OKX                                                             | 10 s                                                                                                                                       |
+| Bitunix, Hyperliquid, Kraken Spot                                                     | 15 s                                                                                                                                       |
+| KuCoin                                                                                | 18 s                                                                                                                                       |
+| Coinbase, Kraken futures (a heartbeat channel)                                        | 1 s                                                                                                                                        |
+| Derive, Crypto.com                                                                    | 30 s                                                                                                                                       |
+| Bitrue, Paradex, Binance's unprobed sockets                                           | interval not verified; one socket carries many coins, and no recording pauses over 1 s. Bitrue and Binance end one that is silent for 20 s |
+
+An exchange slower than 45 s would pause its quiet coins: raise `SILENT_MS` with it. An adapter with a
+shorter silence limit ends the connection itself, and the rule above applies.
+
+Date a price by the engine's receipt, never by when a host read or copied it. After a connection ended, a
+price the new one repeats unchanged counts as heard: `Store::update_ticker` finds out itself which
+prices a message wrote, by a second pass on a scratch row, without telling the page (TEAL-1578). That
+pass runs only until the coin is heard, so never while no connection has ended: `quoted_at` is not the
+age of an unchanged price. An adapter writes only what the message brought, never skips a row because
+nothing changed while `Store::awaits_quote` holds, and uses `Store::carry_ticker` for a row that may hold
+earlier values. `hosts/native/tests/repeated_prices.rs` proves it on every exchange's recorded session;
+add a new exchange there. A page is told nothing of this, so the actor sends the algo host an empty frame
+(`Store::quote_news`).
+
+An opening chase, and a TWAP whose parts are priced from the quote (limit or chaser parts), wait and
+go on by themselves; the trader is told after 30 s. A closing one goes on. Auto SL moves a resting stop
+only on a current price, by whatever write the venue moves one: the planner holds it
+(`StoreView::price_is_old`), the trader is told after 30 s, and a position that grew is still covered at
+once by the stop where it rests. A side without a stop asks the exchange for the price once, for at most
+2 s, and then gets its stop on the best price there is; only Bybit and Bitget have that read, elsewhere it
+goes at once. The browser's `ticker-interest` staleness is another thing (a symbol nobody subscribed to):
+never turn it on here.
+
 ## Sizes on the phone's Lock Screen card and widget (TEAL-1388)
 
 Both show coins. `Position::contracts` is in the coin on every venue, inverse included (converted

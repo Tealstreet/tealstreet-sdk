@@ -91,6 +91,15 @@ fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
 }
 
 /// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
+/// A read that proved nothing.
+fn unread() -> SendResult {
+    SendResult::Failed {
+        message: String::new(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    }
+}
+
 fn positions_of(wire: &Wire) -> Vec<HostPosition> {
     wire.arr()
         .unwrap()
@@ -489,6 +498,7 @@ fn planned_stops(input: &Wire) -> Wire {
             live_book: None,
             remaining_native: &|_| None,
             count_may_be_low: false,
+            price_is_old: false,
         };
         let mut result = Wire::Null;
         let mut warned = Vec::new();
@@ -718,6 +728,7 @@ fn placement_amount(input: &Wire) -> Wire {
         live_book: None,
         remaining_native: &remaining_native,
         count_may_be_low: false,
+        price_is_old: false,
     };
     placement_amount_of(&view, &order, input.get("size").num().unwrap())
         .map_or(Wire::Null, Wire::Num)
@@ -1221,6 +1232,7 @@ impl Replay {
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
                 count_may_be_low: false,
+                price_is_old: false,
             },
             settings_current: true,
             now: T0 + self.now,
@@ -1278,6 +1290,7 @@ impl Replay {
                 | Event::NearLiquidation { .. }
                 | Event::ReadOrders { .. }
                 | Event::FirstStopUnproven { .. }
+                | Event::MoveWaitsForPrice { .. }
                 | Event::JudgedPending { .. } => {}
             }
         }
@@ -1285,13 +1298,12 @@ impl Replay {
 
     /// The oracle's venue: the answers it drew, in order, and its echo of each landed write; with how late one came.
     fn answer(&mut self, action: &Action) -> (SendResult, Option<f64>) {
-        if matches!(action, Action::ReadOrders { .. }) {
-            let unread = SendResult::Failed {
-                message: String::new(),
-                may_have_taken_effect: false,
-                fields: FailureFields::default(),
-            };
-            return (unread, None);
+        // nor has the oracle's engine a positions read: a flat side stays unproven there (TEAL-1571)
+        if matches!(
+            action,
+            Action::ReadOrders { .. } | Action::ReadPosition { .. }
+        ) {
+            return (unread(), None);
         }
         let (kind, ids, price, amount) = match action {
             Action::Amend {
@@ -1308,7 +1320,9 @@ impl Replay {
                 None,
                 None,
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => unreachable!("no venue write"),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                unreachable!("no venue write")
+            }
         };
         let mut send = vec![
             ("at", Wire::Num(self.now)),
@@ -1400,7 +1414,7 @@ impl Replay {
                     self.orders.push(Rc::new(stop));
                 }
             }
-            Action::Pause { .. } | Action::ReadOrders { .. } => {}
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {}
         }
     }
 }

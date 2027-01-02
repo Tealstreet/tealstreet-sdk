@@ -19,7 +19,7 @@ const RULES: Rules = Rules {
 /// Reads of one answer, [`VERIFY_PAUSE_MS`] apart, before it counts as never given.
 const READS: u8 = 10;
 /// The most rows BloFin puts on one page.
-const PAGE: usize = 100;
+pub(super) const PAGE: usize = 100;
 
 /// What a cancel reads before and after it is sent.
 #[derive(Clone, PartialEq)]
@@ -168,7 +168,7 @@ pub(super) fn read_step(read: CoverRead) -> Step {
         delay: 0.0,
     }
 }
-fn rows<'a, T: Deserialize<'a>>(response: &Response<'a>) -> Option<Vec<T>> {
+pub(super) fn rows<'a, T: Deserialize<'a>>(response: &Response<'a>) -> Option<Vec<T>> {
     if check(response).is_err() {
         return None;
     }
