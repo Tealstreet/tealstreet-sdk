@@ -1,0 +1,25 @@
+name: Subset tests
+on:
+  push:
+    branches: ['ci/subset-*']
+permissions:
+  contents: read
+jobs:
+  subset:
+    name: ${{ matrix.args }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        args: ["test --locked --no-fail-fast -p safe-cex-venue-blofin", "test --locked --no-fail-fast -p safe-cex-engine", "test --locked --no-fail-fast -p safe-cex-venue-okx", "test --locked --no-fail-fast -p safe-cex-venue-hyperliquid -p safe-cex-venue-apexomni", "clippy --locked -p safe-cex-engine -p safe-cex-venue-blofin --all-targets -- -D warnings", "fmt --all -- --check"]
+    defaults:
+      run:
+        working-directory: sdk-rs
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show
+      - run: RUSTFLAGS=-Dwarnings cargo ${{ matrix.args }}
+        env:
+          CARGO_INCREMENTAL: 0
+          CARGO_PROFILE_DEV_DEBUG: 0
