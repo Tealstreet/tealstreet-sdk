@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-02 — #5079 raises combined for the look at the exchange's own order list
+
+The same code as in the ApeX entry below, compiled for every venue: it adds about 104 KB here. Master `c4f79727` measures
+[25585029 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53248960977/job/164901797206), 55931 B under the cap. CI measured
+#5079 (`40fc059b`) at the size below, 48288 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. #5110,
+merged into this branch since, is not in that size; the reserve holds it.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25689248](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53257494657/job/164928924955) | 25640960 | 25821184 |
+
 ## 2027-01-02 — #5079 raises ApeX for the look at the exchange's own order list
 
 A cancel of every order on a symbol now also reads the exchange's own order list, cancels what ours lacks and says so when that
