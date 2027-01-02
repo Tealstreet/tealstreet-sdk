@@ -425,22 +425,76 @@ fn other_orders_go_out_while_a_new_stop_is_awaited() {
     assert_eq!(cancelled_oids(&action(&cancel)), [9]);
     // Already gone when the cancel lands: the move still ends cleanly.
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
-    assert!(done(&m.answer(&cancel, gone)));
+    let actions = m.answer(&cancel, gone);
+    assert!(done(&old_stop_is(&mut m, &actions, "canceled", &[])));
+}
+/// The client ID a status read names, if it names one.
+fn asked_by(read: &HttpRequest) -> Value {
+    let body: Value = serde_json::from_str(read.body.as_deref().unwrap()).unwrap();
+    Some(body["oid"].clone())
+        .filter(Value::is_string)
+        .unwrap_or_default()
+}
+/// Answers what the old stop's own status says, and then the open orders.
+fn old_stop_is(m: &mut Moving, actions: &[Action], status: &str, open: &[Value]) -> Vec<Action> {
+    let read = actions.iter().find_map(|a| match a {
+        Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+        _ => None,
+    });
+    let mut old = stop(9, "80", "0", &Value::Null);
+    old["cloid"] = asked_by(read.as_ref().expect("its final status is read"));
+    let body = json!({"status":"order","order":{"order":old,"status":status}});
+    reply(&mut m.e, &read.unwrap(), 200, &body.to_string());
+    let mut actions = prepared_now(&mut m.e);
+    actions.extend(answer_open_orders(&mut m.e, &actions, open));
+    actions
 }
 
-/// An old stop without a client ID may rest under a new order ID after an edit elsewhere (TEAL-1596).
+/// An edit elsewhere may rest the old stop under a new order ID, without its client ID (TEAL-1596).
 #[test]
-fn an_old_stop_the_cancel_could_not_find_may_still_be_open() {
-    let mut m = moving(&Value::Null);
-    m.accept();
-    m.show();
-    let actions = m.until(5000.);
-    let cancel = writes(&actions)[0].clone();
-    assert_eq!(cancelled_oids(&action(&cancel)), [9]);
+fn an_old_stop_the_cancel_could_not_find_is_looked_for() {
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
-    let actions = m.answer(&cancel, gone);
-    let error = failure(&actions).expect("the old stop is not proven gone");
-    assert!(error.message.contains("may still be open"), "{error:?}");
+    let mut edited = stop(1_013, "79", "0", &Value::Null);
+    edited["timestamp"] = 0.into();
+    // (what its status reads, or nothing; whether an edited one is listed; whether the move is done)
+    for (status, listed, moved) in [
+        (Some("canceled"), true, false),
+        (Some("canceled"), false, true),
+        (Some("filled"), false, true),
+        (Some("triggered"), false, true),
+        (None, false, false),
+    ] {
+        for cloid in [json!(TRADERS), Value::Null] {
+            let mut m = moving(&cloid);
+            m.accept();
+            m.show();
+            let actions = m.until(5000.);
+            let cancel = writes(&actions)[0].clone();
+            assert_eq!(cancelled_oids(&action(&cancel)), [9]);
+            let actions = m.answer(&cancel, gone);
+            let case = format!("{status:?} {listed} {cloid}");
+            let actions = match status {
+                Some(status) => {
+                    let open = if listed { vec![edited.clone()] } else { vec![] };
+                    old_stop_is(&mut m, &actions, status, &open)
+                }
+                None => {
+                    m.clock.0.extend(actions);
+                    m.until(20_000.)
+                }
+            };
+            if moved {
+                assert!(done(&actions), "{case}: {actions:?}");
+                continue;
+            }
+            let error = failure(&actions).unwrap_or_else(|| panic!("{case}: {actions:?}"));
+            assert!(
+                error.message.contains("may still be open"),
+                "{case}: {}",
+                error.message
+            );
+        }
+    }
 }
 
 #[test]

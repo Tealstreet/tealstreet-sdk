@@ -20,7 +20,6 @@ pub(crate) struct GoneCheck {
     check: AmendRead,
     timer: TimerId,
     rows: Vec<Gone>,
-    by_cloid: bool,
     /// The dexes whose open orders are still to answer, once they are asked for.
     lists: Option<Vec<String>>,
     receipt: Option<PendingCancel>,
@@ -44,6 +43,8 @@ struct Gone {
     /// The order's row in the cancel's write.
     row: usize,
     retry: Option<TimerId>,
+    /// The last answer was that there is no such order.
+    never_known: bool,
     ended: Option<Ended>,
 }
 struct Trace {
@@ -58,12 +59,15 @@ impl Trace {
     /// Whether this open order may be the cancelled one after an edit, or proves the list old. An
     /// edit ends the old ID and rests the new one in the same block, so at one time.
     fn may_be(&self, row: &OrderRow<'_>) -> bool {
+        // An edit keeps the client ID or leaves it out. One with another client ID is another order,
+        // such as an algo's next one in the same block.
+        let (own, other) = (self.cloid.as_deref(), row.cloid.as_deref());
+        let named = own == other || own.is_none() || other.is_none();
         let same = row.coin == self.coin
             && row.side == self.side
             && row.oid > self.oid
-            && (row.timestamp == self.ended_at
-                || (row.timestamp > self.ended_at
-                    && row.cloid.as_deref() == self.cloid.as_deref()));
+            && named
+            && (row.timestamp == self.ended_at || (row.timestamp > self.ended_at && own == other));
         let child = |raw: &&serde_json::value::RawValue| {
             serde_json::from_str::<OrderRow>(raw.get()).is_ok_and(|row| self.may_be(&row))
         };
@@ -85,11 +89,14 @@ enum Ended {
 }
 
 impl Job {
-    /// Whether this cancel must prove its own gone orders. An amend, a stop move, a protection
+    /// Whether this cancel must prove its own gone orders. An amend, a protection
     /// job and a cancel ending the entry it covers read theirs themselves.
     pub(super) fn plain_cancel(&self) -> bool {
+        // A stop move cancels last, and must know that the old stop is gone.
+        if self.stop_move.is_some() {
+            return true;
+        }
         self.amend_source.is_none()
-            && self.stop_move.is_none()
             && self.protection.is_none()
             && !self.cover.as_ref().is_some_and(|cover| cover.ends_entry())
     }
@@ -106,15 +113,18 @@ impl Job {
 /// HL's words stay in the message: readers matching them still see the order ended.
 pub(super) const SAID: &str = "Hyperliquid: Order was never placed, already canceled, or filled";
 
+/// Hyperliquid has no such order. Right after an edit it can say so for half a second.
+pub(crate) const NEVER_KNOWN: &str = "Hyperliquid does not know the order";
+pub(super) const MAYBE_OPEN: &str = " order may still be open: ";
 /// An order that may rest under a new ID. The app keeps "may still be open" on screen.
 pub(super) fn maybe_open(symbol: &str, edited: bool) -> VenueError {
     let text = if edited {
         format!(
-            "Your {symbol} order may still be open: it looks like it was changed in another window or device just before the cancel. Check Open Orders and cancel it there."
+            "Your {symbol}{MAYBE_OPEN}it looks like it was changed in another window or device just before the cancel. Check Open Orders and cancel it there."
         )
     } else {
         format!(
-            "Your {symbol} order may still be open: Hyperliquid did not confirm the cancel. Check Open Orders and your fills."
+            "Your {symbol}{MAYBE_OPEN}Hyperliquid did not confirm the cancel. Check Open Orders and your fills."
         )
     };
     let mut error = unproven(text);
@@ -176,10 +186,10 @@ impl Hyperliquid {
                     order,
                     row,
                     retry: None,
+                    never_known: false,
                     ended: None,
                 })
                 .collect(),
-            by_cloid,
             lists: None,
             receipt,
             error: None,
@@ -214,6 +224,7 @@ impl Hyperliquid {
         else {
             return;
         };
+        row.never_known = read.as_ref().is_err_and(|error| *error == NEVER_KNOWN);
         let status = read.map(|read| (read.status.as_ref(), read.order.orig_sz, read.order.sz));
         let ended = match status {
             Ok(("filled", orig, open)) => {
@@ -375,16 +386,30 @@ impl Hyperliquid {
         };
         cx.clear_timer(gone.timer);
         let mut errors = Vec::new();
-        let by_cloid = gone.by_cloid;
+        // Whether it fired or was cancelled, an old stop that is gone leaves the move done.
+        let moving = job.stop_move.as_ref().map(stop_move::StopMove::maybe_open);
         for row in &gone.rows {
-            let error = match row.ended {
+            let ended = match row.ended {
+                Some(Ended::Filled(_) | Ended::Triggered) if moving.is_some() => {
+                    Some(Ended::Cancelled)
+                }
+                ended => ended,
+            };
+            let error = match ended {
+                Some(Ended::Edited | Ended::Unlisted | Ended::Unread) | None
+                    if moving.is_some() =>
+                {
+                    moving.clone().unwrap()
+                }
                 Some(Ended::Filled(amount)) => already_filled(&row.order.symbol, amount),
                 Some(Ended::Edited) => maybe_open(&row.order.symbol, true),
                 Some(Ended::Unlisted) => maybe_open(&row.order.symbol, false),
-                // Nothing says even that its ID has ended for good.
-                Some(Ended::Unread) | None if !by_cloid => maybe_open(&row.order.symbol, false),
+                Some(Ended::Unread) | None if row.never_known => {
+                    closed_unconfirmed(&row.order.symbol, SAID, false)
+                }
+                // Nothing was read, so it is not called closed.
+                Some(Ended::Unread) | None => maybe_open(&row.order.symbol, false),
                 Some(Ended::Triggered) => closed_unconfirmed(&row.order.symbol, SAID, true),
-                Some(Ended::Unread) | None => closed_unconfirmed(&row.order.symbol, SAID, false),
                 Some(Ended::Cancelled) => {
                     let cancelled = ElementResult::Applied {
                         effect: AppliedEffect::Cancel,

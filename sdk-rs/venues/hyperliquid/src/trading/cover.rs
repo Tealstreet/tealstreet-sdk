@@ -82,6 +82,20 @@ pub(super) struct Cover {
     asked: f64,
 }
 
+/// An end that comes before the entry was looked for says that it may still be open.
+fn unlooked(job: &mut Job, mut error: VenueError) -> VenueError {
+    let entry = job.cover.as_mut().and_then(|cover| cover.look_for.take());
+    let Some(entry) = entry else {
+        return error;
+    };
+    let open = cancel_check::maybe_open(&entry.symbol, false);
+    error.message = format!("{} {}", error.message, open.message);
+    error.outcome = Some(Outcome::Unknown);
+    error.presents = true;
+    let own = Box::new(open);
+    (job.journal).revise_cancel(&entry.id, ElementResult::Unknown { error: own });
+    error
+}
 fn is_stop(row: &OrderRow<'_>) -> bool {
     row.order_type.starts_with("Stop")
 }
@@ -111,8 +125,8 @@ impl Cover {
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         self.plan.note_cancelled(order);
     }
-    pub(super) fn note_gone(&mut self, by_cloid: bool) {
-        self.unsure = !by_cloid;
+    pub(super) fn note_gone(&mut self) {
+        self.unsure = true;
         self.plan.note_gone();
     }
     pub(super) fn ended_first(&mut self, error: VenueError) {
@@ -483,7 +497,17 @@ impl Hyperliquid {
             return;
         }
         let whole = cover.reading_whole();
+        // Nothing was read of an entry its cancel did not find.
+        let unsure = std::mem::take(&mut cover.unsure);
+        let entry = cover.plan.now.as_ref().map(|part| part.entry.clone());
         cover.plan.end_unread(whole, cancel_check::SAID);
+        if let Some(entry) = entry.filter(|_| unsure && !whole) {
+            let error = cancel_check::maybe_open(&entry.symbol, false);
+            cover.plan.retell_last(error);
+        }
+        let Some(cover) = self.cover() else {
+            return;
+        };
         tell(cx, &mut cover.plan);
         self.release_trade_builder(cx);
     }
@@ -700,6 +724,7 @@ impl Hyperliquid {
             None => self.park_trade_builder(cx),
         };
         if let Err(error) = parked {
+            let error = self.active_unlooked(error);
             self.finish_trade(cx, Err(error));
             return;
         }
@@ -748,6 +773,7 @@ impl Hyperliquid {
             return;
         }
         let error = cover.plan.unconfirmed().partial_ids(&job.ids);
+        let error = unlooked(&mut job, error);
         self.finish_trade_owner(cx, &job, Err(error), UnknownReporter::Venue);
         self.pump_trades(cx);
     }
@@ -850,10 +876,25 @@ impl Hyperliquid {
     }
     /// Once, for at most `LIST_MS`. The filled part has its stop by now, so this only adds a warning.
     fn look_for_entry(&mut self, cx: &mut Cx<'_, Pending>, entry: Order) {
-        if let Err(error) = self.park_trade_builder(cx) {
-            self.tell_maybe_open(&entry, false);
-            self.finish_trade(cx, Err(error));
+        let Some(job) = self.trading.active.as_ref() else {
             return;
+        };
+        // Held since the entry's cancel; else since its stop was accepted. That may be the end, and
+        // a settled plan can still go on.
+        if !job.custody.as_ref().is_some_and(custody::Custody::parked) {
+            let context = job.custody.as_ref().and_then(custody::Custody::answered);
+            let held = match context {
+                Some(context) => self.settle_trade_write(cx, &context, cancel_check::LIST_MS),
+                None => self.park_trade_builder(cx),
+            };
+            if let Err(error) = held {
+                if let Some(cover) = self.cover() {
+                    cover.look_for = Some(entry);
+                }
+                let error = self.active_unlooked(error);
+                self.finish_trade(cx, Err(error));
+                return;
+            }
         }
         let dex = self.dex_of(cx, &entry.symbol).to_owned();
         let Some(job) = self.trading.active.as_mut() else {
@@ -895,6 +936,12 @@ impl Hyperliquid {
         self.release_trade_builder(cx);
         true
     }
+    fn active_unlooked(&mut self, error: VenueError) -> VenueError {
+        match self.trading.active.as_mut() {
+            Some(job) => unlooked(job, error),
+            None => error,
+        }
+    }
     fn tell_maybe_open(&mut self, entry: &Order, edited: bool) {
         if let Some(job) = self.trading.active.as_mut() {
             let error = cancel_check::maybe_open(&entry.symbol, edited);
@@ -928,7 +975,15 @@ impl Hyperliquid {
         if let Closed::Place(stop) = next {
             job.steps.push_back(Step::Place(*stop));
         }
-        tell(cx, &mut job.cover.as_mut().unwrap().plan);
+        let cover = job.cover.as_mut().unwrap();
+        tell(cx, &mut cover.plan);
+        // No stop goes out first, so the entry is looked for while the plan is still held.
+        if job.steps.is_empty()
+            && let Some(entry) = cover.look_for.take()
+        {
+            self.look_for_entry(cx, entry);
+            return;
+        }
         self.release_trade_builder(cx);
     }
     /// The entry filled whole. Its own stop still listed is the one that stays.
