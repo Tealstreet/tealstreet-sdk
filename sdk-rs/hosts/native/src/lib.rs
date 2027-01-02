@@ -16,6 +16,7 @@ mod price_sockets;
 pub mod report;
 mod routing;
 mod server;
+pub mod shared_feed;
 mod socket_health;
 pub mod stream_addresses;
 mod transport;
@@ -473,10 +474,25 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
     }
 
-    /// A silent connection looks like a quiet market, so its coins' prices end with it.
-    fn end_silent_prices(&mut self) {
-        for socket in self.socket_health.gone_silent() {
-            self.engine.quotes_ended(socket);
+    /// A silent connection looks like a quiet market, so its coins' prices end with it. True when it
+    /// was the feed shared with other accounts.
+    fn end_silent_prices(&mut self) -> bool {
+        let silent = self.socket_health.gone_silent();
+        for socket in &silent {
+            self.engine.quotes_ended(*socket);
+        }
+        silent.contains(&SHARED_FEED)
+    }
+
+    /// What the account read off the board it shares. Without a sign of life the source's silence
+    /// goes on counting.
+    fn take_shared(&mut self, taken: shared_feed::Taken) {
+        if taken.alive && self.socket_health.feed_heard() {
+            self.engine.quotes_ended(SHARED_FEED);
+        }
+        let now = (self.clock)();
+        if let Err(error) = self.engine.apply_public_feed(now, taken.update) {
+            self.engine.report_public_feed_error(error);
         }
     }
 

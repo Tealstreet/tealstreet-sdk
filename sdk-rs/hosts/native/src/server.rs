@@ -93,6 +93,11 @@ pub struct ServerConfig {
     /// Who signs this account (`hosted_cosign`, or `public` with no key), named on
     /// its start-failure line; None outside the Hosted server.
     pub signing_mode: Option<&'static str>,
+    /// Where this account reads its exchange's public data. Its engine must be built for it
+    /// (`PublicFeedPolicy::Shared`).
+    pub shared_feed: Option<Arc<crate::shared_feed::Board>>,
+    /// Where this engine brings its public data for others: it is that board's source.
+    pub feeds: Option<Arc<crate::shared_feed::Board>>,
     /// Optional deployment-owned observation of actual upstream socket topics.
     pub interest_observer: Option<safe_cex_engine::socket_lifecycle::InterestObserver>,
     /// In-process facts from trusted local setup, never deserialized from account JSON.
@@ -120,6 +125,8 @@ impl Default for ServerConfig {
             log_label: None,
             report_user: None,
             signing_mode: None,
+            shared_feed: None,
+            feeds: None,
             interest_observer: None,
             #[cfg(feature = "venues")]
             trusted_signer_state: None,
@@ -1019,6 +1026,29 @@ fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
 /// reconnects costs hundreds of subscriptions otherwise.
 const NARROW_PRICES_AFTER: Duration = Duration::from_secs(120);
 
+/// How long a coin whose price an algo asked for stays among the needed ones.
+const LOOKED_AT_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// The account's side of the board it shares with its exchange's other accounts.
+struct SharedFeed {
+    reader: crate::shared_feed::Reader,
+    /// The account's markets when it last read everything.
+    catalogue: Option<safe_cex_engine::store::ReadMark>,
+    looked_at: HashMap<String, tokio::time::Instant>,
+}
+
+struct Feeds {
+    publisher: crate::shared_feed::Publisher,
+    told: Option<safe_cex_engine::store::ReadMark>,
+}
+
+async fn feed_changed(shared: &mut Option<SharedFeed>) {
+    match shared {
+        Some(shared) => shared.reader.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 enum Control {
     /// Some client provably received the standing notice of this order.
     NoticeHeard(String),
@@ -1189,6 +1219,8 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    shared: Option<SharedFeed>,
+    feeds: Option<Feeds>,
     /// Since when no page has listened.
     unheard_since: Option<tokio::time::Instant>,
     /// The algos' markets the price streams are narrowed to; `None` while all stream.
@@ -1204,6 +1236,15 @@ struct Account<V: Venue, T: Transport> {
 impl<V: Venue, T: Transport> Account<V, T> {
     fn new(mut host: Host<V, T>, config: ServerConfig) -> Self {
         host.engine.set_book_deltas(true);
+        let shared = config.shared_feed.as_ref().map(|board| SharedFeed {
+            reader: board.reader(),
+            catalogue: None,
+            looked_at: HashMap::new(),
+        });
+        let feeds = config.feeds.as_ref().map(|board| Feeds {
+            publisher: board.publisher(),
+            told: None,
+        });
         Self {
             #[cfg(feature = "address-nonce")]
             host: crate::SetupRunOwner {
@@ -1226,6 +1267,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            shared,
+            feeds,
             unheard_since: None,
             streamed_for: None,
             quote_news: 0,
@@ -1367,6 +1410,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     None => break,
                 },
                 Some(event) = self.host.inbox.recv() => self.host.dispatch(event),
+                () = feed_changed(&mut self.shared) => self.take_feed(),
                 _ = flush.tick() => {
                     let gone: Vec<_> = self.peers.iter().filter(|(_, peer)| peer.outgoing.is_closed()).map(|(id, _)| *id).collect();
                     for client in gone { self.leave(client); }
@@ -1454,6 +1498,67 @@ impl<V: Venue, T: Transport> Account<V, T> {
     /// once none has for a while: its algos' markets, beside what the venue itself keeps (positions,
     /// orders, books and candles). A venue without `on_ticker_interest` streams all either way.
     fn follow_listeners(&mut self) {
+        self.narrow_to_listeners();
+        self.narrow_feed();
+    }
+
+    /// The same for prices off a shared board, where the venue streams nothing itself.
+    fn narrow_feed(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let needed = self.streamed_for.as_ref().map(|algos| {
+            let now = tokio::time::Instant::now();
+            (shared.looked_at).retain(|_, at| now.duration_since(*at) < LOOKED_AT_FOR);
+            let held = safe_cex_engine::ticker_interest::account_symbols(self.host.engine.store());
+            (held.map(str::to_owned))
+                .chain(algos.iter().cloned())
+                .chain(shared.looked_at.keys().cloned())
+                .chain(self.books.keys().cloned())
+                .chain(self.candles.keys().map(|(symbol, _)| symbol.clone()))
+                .collect()
+        });
+        let dropped = shared.reader.want_prices(needed);
+        if !dropped.is_empty() {
+            self.host.take_shared(crate::shared_feed::Taken {
+                update: safe_cex_engine::PublicFeedUpdate {
+                    ended_tickers: dropped,
+                    ..Default::default()
+                },
+                alive: false,
+            });
+        }
+    }
+
+    fn take_feed(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let store = self.host.engine.store();
+        // A row of a market the account does not know yet would be lost.
+        if !store.loaded().markets {
+            return;
+        }
+        if (shared.catalogue).is_none_or(|read| store.catalogue_changed_since(read)) {
+            shared.catalogue = Some(store.read_mark());
+            shared.reader.read_again();
+        }
+        if let Some(taken) = shared.reader.take() {
+            self.host.turn(|host| host.take_shared(taken));
+        }
+    }
+
+    /// The source says what its prices, books and candles are now, before the frame takes them.
+    fn bring(&mut self) {
+        if let Some(feeds) = &mut self.feeds {
+            let engine = &self.host.engine;
+            let update = engine.shared_update(feeds.told);
+            feeds.told = Some(engine.store().read_mark());
+            feeds.publisher.publish(update);
+        }
+    }
+
+    fn narrow_to_listeners(&mut self) {
         if self.page_listens() {
             self.unheard_since = None;
             return self.stream_every_price();
@@ -2060,7 +2165,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.startup_failure = None;
         }
-        self.host.end_silent_prices();
+        if self.host.end_silent_prices()
+            && let Some(shared) = &mut self.shared
+        {
+            shared.reader.read_again();
+        }
+        self.take_feed();
+        self.bring();
         let frame = self.host.turn(|host| {
             let now = (host.clock)();
             host.engine
@@ -2317,6 +2428,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn handle(&mut self, command: Command) {
+        if let Some(SharedFeed { reader, .. }) = &mut self.shared {
+            match &command {
+                Command::SubscribeOrderBook { symbol } => reader.want_book(symbol, true),
+                Command::UnsubscribeOrderBook { symbol } => reader.want_book(symbol, false),
+                Command::SubscribeCandles { symbol, interval } => {
+                    reader.want_candles(symbol, *interval, true);
+                }
+                Command::UnsubscribeCandles { symbol, interval } => {
+                    reader.want_candles(symbol, *interval, false);
+                }
+                _ => {}
+            }
+        }
         self.host
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
@@ -2498,6 +2622,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
             });
             self.send(client, Outgoing::Text(self.bounded_done(command, text)));
             return;
+        }
+        if let Some(shared) = &mut self.shared
+            && let Command::Venue {
+                action: safe_cex_engine::VenueAction::ReadTicker { symbol },
+                ..
+            } = &command
+        {
+            let now = tokio::time::Instant::now();
+            shared.looked_at.insert(symbol.clone(), now);
         }
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;

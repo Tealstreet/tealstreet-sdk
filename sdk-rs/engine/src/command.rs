@@ -1828,6 +1828,7 @@ pub fn decode_host_input(json: &str) -> Result<HostInput, serde_json::Error> {
             books: control.books,
             candles: control.candles,
             message_handler_stats: control.message_handler_stats,
+            ..Default::default()
         }));
     }
     if header.op == "networkRestored" {

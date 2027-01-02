@@ -141,7 +141,9 @@ pub use model::{OrderIdentityKind, OrderIdentityReceipt};
 pub use order_pace::{MAX_PLANNED_ORDERS, OrderLimit, OrderTurn, stopped_early, too_many_orders};
 pub use store::{OrderSnapshotToken, Store};
 
-pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate, SHARED_FEED};
+pub use public_feed::{
+    PublicBook, PublicCandle, PublicFeedPolicy, PublicFeedUpdate, PublicTicker, SHARED_FEED,
+};
 
 #[cfg(feature = "address-nonce")]
 pub use engine::{AddressSetupCleanup, AddressSetupProgress, SetupHostSupport};

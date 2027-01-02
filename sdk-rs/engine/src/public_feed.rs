@@ -53,7 +53,7 @@ pub struct PublicMessageStat {
     pub age_ms: Option<f64>,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicTicker {
     pub symbol: String,
@@ -125,6 +125,27 @@ impl PublicFeedUpdate {
 }
 
 impl PublicTicker {
+    /// The whole row.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(row: &Ticker) -> Self {
+        Self {
+            symbol: row.symbol.clone(),
+            observed_at: None,
+            bid: Some(row.bid),
+            ask: Some(row.ask),
+            last: Some(row.last),
+            mark: Some(row.mark),
+            index: Some(row.index),
+            percentage: Some(row.percentage),
+            open_interest: Some(row.open_interest),
+            funding_rate: Some(row.funding_rate),
+            funding_time: Some(row.funding_time),
+            volume: Some(row.volume),
+            quote_volume: Some(row.quote_volume),
+            mid_price: Some(row.mid_price),
+        }
+    }
+
     pub(crate) fn has_values(&self) -> bool {
         [
             self.bid,
@@ -231,7 +252,7 @@ impl PublicTicker {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicBook {
     pub symbol: String,
@@ -239,7 +260,7 @@ pub struct PublicBook {
     pub asks: Vec<(f64, f64)>,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicCandle {
     pub symbol: String,
@@ -253,6 +274,20 @@ pub struct PublicCandle {
 }
 
 impl PublicCandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(symbol: &str, interval: crate::model::Interval, candle: &Candle) -> Self {
+        Self {
+            symbol: symbol.to_owned(),
+            interval,
+            timestamp: candle.timestamp,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            volume: candle.volume,
+        }
+    }
+
     pub(crate) fn candle(&self) -> Candle {
         Candle {
             timestamp: self.timestamp,

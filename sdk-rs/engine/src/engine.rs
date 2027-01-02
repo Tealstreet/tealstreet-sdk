@@ -7379,7 +7379,7 @@ impl<V: Venue> Engine<V> {
             self.end_shared_feed(now);
         }
         // Rows the venue wrote meanwhile are restored first, so each row below only adds its update.
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
         for symbol in &update.ended_tickers {
             self.shared_tickers.remove(symbol);
             #[cfg(not(target_arch = "wasm32"))]
@@ -7422,13 +7422,44 @@ impl<V: Venue> Engine<V> {
     }
 
     #[inline]
-    fn restore_shared_tickers(&mut self, force: bool, now: f64) {
+    fn restore_shared_tickers(&mut self, now: f64) {
         if self.public_feed_policy() != PublicFeedPolicy::Shared
-            || (!force && self.shared_ticker_revision == self.store.ticker_revision())
+            || self.shared_ticker_revision == self.store.ticker_revision()
         {
             return;
         }
         self.apply_shared_tickers(now);
+    }
+
+    /// What this engine's public data brought since `mark`, for the accounts that share it
+    /// (`apply_public_feed`): whole rows, and the coins and books that are no longer current. To be
+    /// asked before [`Self::take_frame`], which takes the books and candles.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shared_update(&self, mark: Option<crate::store::ReadMark>) -> PublicFeedUpdate {
+        use crate::public_feed::{PublicBook, PublicCandle, PublicTicker};
+        let mut update = PublicFeedUpdate::default();
+        for row in self.store.tickers_since(mark).1 {
+            if self.store.awaits_quote(&row.symbol) {
+                update.ended_tickers.push(row.symbol);
+            } else {
+                update.tickers.push(PublicTicker::of(&row));
+            }
+        }
+        let core = &self.io.core;
+        for symbol in &core.changed_books[..core.changed_books_active] {
+            match self.book(symbol) {
+                Some(book) => update.books.push(PublicBook {
+                    symbol: symbol.clone(),
+                    bids: book.bids().to_vec(),
+                    asks: book.asks().to_vec(),
+                }),
+                None => update.ended_books.push(symbol.clone()),
+            }
+        }
+        update.candles = (core.candles.iter())
+            .map(|(symbol, interval, candle)| PublicCandle::of(symbol, *interval, candle))
+            .collect();
+        update
     }
 
     /// Writes only the rows this update names: a feed brings a few at a time, of hundreds.
@@ -7842,7 +7873,7 @@ impl<V: Venue> Engine<V> {
         self.flush_http_plans(now);
         self.startup_started_at = now.is_finite().then_some(now);
         self.startup_watch_at = Some(now + STARTUP_WATCH_MS);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
         self.flush_http_owner_retirements();
     }
 
@@ -9713,7 +9744,7 @@ impl<V: Venue> Engine<V> {
         self.flush_bearer_fences(now);
         self.flush_http_owner_retirements();
         self.finish_deferred_commands(now);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
         self.flush_http_owner_retirements();
         self.flush_http_plans(now);
     }
@@ -9786,7 +9817,7 @@ impl<V: Venue> Engine<V> {
         }
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
     }
 
     /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
