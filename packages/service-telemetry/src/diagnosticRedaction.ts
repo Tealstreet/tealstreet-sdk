@@ -152,6 +152,106 @@ const redactValueShapes = (value: string): string => redactOutsideOrderIds(value
 // Snake-case words, so a long field name is not mistaken for a long value.
 const plainFieldName = /^[a-z]{1,15}(?:_[a-z]{1,15})+$/;
 
+// What an exchange's sentence says about the account and not about the order: unlabelled keys, user and
+// account numbers, addresses and the rest of a signed request. The Rust copy is
+// `sdk-rs/engine/src/diagnostic/account_facts.rs`; both are tested on `accountFactCases.json`.
+const MARKER = '[REDACTED]';
+// Whole names, lowercase without separators, whose number names the account.
+const accountLabels = new Set([
+  'uid', 'userid', 'subuid', 'subaccount', 'subaccountno', 'accountindex', 'accountno', 'accountnumber', 'memberid',
+]);
+// Parameters of a signed request that name the account, the order or the request's time.
+const requestNames = new Set([
+  ...accountLabels,
+  'account', 'accountid', 'subaccountid', 'orderid', 'clientorderid', 'recvwindow', 'timestamp', 'nonce',
+]);
+const plainWord = (word: string): string => word.replace(/[^a-z\d]/gi, '').toLowerCase();
+// `lead` is an address's own `::`, which is no punctuation.
+const trimEdges = (word: string, lead = ''): string =>
+  lead + word.replace(/^["'`()[\]{}<>,;:.!?#]+|["'`()[\]{}<>,;:.!?#]+$/g, '');
+const isUuid = (word: string): boolean => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(word);
+// 16 or more letters and digits in mixed case, as exchanges issue keys. A hex id has one case.
+const isKeyShaped = (word: string): boolean =>
+  /^[A-Za-z\d]{16,}$/.test(word) && /\d/.test(word) && /[a-z]/.test(word) && /[A-Z]/.test(word);
+const isV4 = (word: string): boolean => {
+  const parts = word.split('.');
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) < 256);
+};
+const isAddress = (word: string): boolean => {
+  if (isV4(word)) return true;
+  // `fe80::1%eth0` names its interface and `::ffff:192.0.2.1` ends in the older form.
+  const parts = word.replace(/%[a-z\d]+$/i, '').split(':');
+  const last = parts.at(-1) ?? '';
+  const count = isV4(last) ? parts.length + 1 : parts.length;
+  return (
+    (count === 8 || (word.includes('::') && count >= 3 && count <= 8)) &&
+    parts.every((part, index) => /^[\da-f]{0,4}$/i.test(part) || (index === parts.length - 1 && isV4(part)))
+  );
+};
+// Whether this word, alone or after the one before it, names an order: "order", "order id".
+const namesOrder = (word: string): boolean => /^orders?$|orderids?$/.test(word);
+
+// `a=1&uid=2&recvWindow=3`, with or without the address before it.
+const redactRequest = (word: string): string | undefined => {
+  if (!word.includes('&')) return undefined;
+  const clean = word
+    .split('&')
+    .map((part) => {
+      const at = part.indexOf('=');
+      const name = part.slice(0, at);
+      if (at < 0 || at === part.length - 1 || !requestNames.has(plainWord(name.slice(name.lastIndexOf('?') + 1)))) return part;
+      return `${name}=${MARKER}`;
+    })
+    .join('&');
+  return clean === word ? undefined : clean;
+};
+
+/**
+ * Removes the account facts from a sentence. One word alone is an id or a code, and stays, as does an id that the
+ * sentence names as an order's or a request's.
+ */
+const redactAccountFacts = (text: string): string => {
+  if (!/\s/.test(text.trim())) return text;
+  const aboutKeys = text.split(/\s+/).some((word) => /key|passphrase/.test(plainWord(word)));
+  const aboutAddresses = /(?<![a-z\d])ips?(?![a-z\d])/i.test(text);
+  let [earlier, before, order] = ['', '', false];
+  return text.replace(/\S+/g, (word) => {
+    const request = redactRequest(word);
+    if (request !== undefined) {
+      [earlier, before, order] = ['', '', false];
+      return request;
+    }
+    const core = trimEdges(word, /^::/.test(word) ? '::' : '');
+    const at = isAddress(core) ? -1 : core.search(/[:=]/);
+    const name = at < 0 ? '' : plainWord(core.slice(0, at));
+    const value = at < 0 ? core : trimEdges(core.slice(at + 1));
+    const label = name || before;
+    const account =
+      /^\d+$/.test(value) &&
+      (accountLabels.has(label) ||
+        (!name && accountLabels.has(earlier + before)) ||
+        (/^(?:user|account)$/.test(label) && value.length >= 4));
+    const key = !order && !namesOrder(name) && (isKeyShaped(value) || (aboutKeys && isUuid(value)));
+    const plain = plainWord(core);
+    // "Signing request aB3…" names our own request; "Bad request: aB3…" names nothing.
+    order =
+      namesOrder(plain) ||
+      (plain === 'request' && word === core) ||
+      namesOrder(name) ||
+      (order && (/^(?:|ids?|and)$/.test(plain) || /\d/.test(plain)));
+    [earlier, before] = [before, plain];
+    if (!account && !key && !(aboutAddresses && isAddress(value))) return word;
+    const start = word.lastIndexOf(value);
+    return word.slice(0, start) + MARKER + word.slice(start + value.length);
+  });
+};
+
+// A parser's message without the input it repeats.
+const withoutParserInput = (text: string): string =>
+  text
+    .replace(/(?:Unexpected token|")[\s\S]*is not valid JSON/, 'invalid JSON')
+    .replace(/(invalid (?:type|value): string )"(?:[\s\S]*"|[\s\S]*$)/, `$1${MARKER}`);
+
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
 
@@ -484,7 +584,7 @@ export function redactDiagnosticDataWithOutcome<T>(
         }
       }
     }
-    const safe = sanitizeText(value);
+    const safe = sanitizeText(redactAccountFacts(withoutParserInput(value)));
     if (/\bSyntaxError\b/.test(safe)) return '[REDACTED]';
     return scrubCredentialTail(safe) ?? redactValueShapes(redactEncodedCredentials(safe));
   };

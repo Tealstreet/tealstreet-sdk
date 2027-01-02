@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import accountFactCases from './accountFactCases.json';
 import { diagnosticConsole, diagnosticText, redactDiagnosticData } from './diagnosticRedaction';
 
 const hex32 = '1f2e3d4c5b6a79880011223344556677';
@@ -260,4 +261,15 @@ it.each([
   "Can't edit BTC-PERP: price 97250.5 is too far from the market",
 ])('keeps the market, the price and the reason before a labelled value: %s', (reason) => {
   expect(diagnosticText(`${reason} signature=made-up-value`)).toBe(`${reason} signature=[REDACTED]`);
+});
+
+// The Rust cleaner runs the same cases (`sdk-rs/engine/tests/credential_diagnostics.rs`).
+it.each(accountFactCases)('keeps the reason and drops the account from: %s', (said, shown) => {
+  expect(diagnosticText(said)).toBe(shown);
+  expect(diagnosticText(shown)).toBe(shown);
+});
+
+it('keeps an id that stands alone', () => {
+  const record = { intentId: '1f2e3d4c-5b6a-4798-8011-223344556677', instance: 'aB3dE6gH9jK2mN5pQ8' };
+  expect(redactDiagnosticData(record)).toEqual(record);
 });

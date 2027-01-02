@@ -176,3 +176,18 @@ fn admission_correlation_keeps_only_validated_attempt_ids_in_its_event() {
         assert!(!clean.contains("fixture-secret"));
     }
 }
+
+/// The TypeScript cleaner runs the same cases (`diagnosticReadability.test.ts`).
+#[test]
+fn a_reason_loses_what_it_says_about_the_account() {
+    let cases: Vec<(String, String)> = serde_json::from_str(include_str!(
+        "../../../packages/service-telemetry/src/accountFactCases.json"
+    ))
+    .unwrap();
+    for (said, shown) in cases {
+        let shown = shown.replace("[REDACTED]", "[redacted]");
+        let clean = safe_cex_engine::diagnostic::scrub_text(&said);
+        assert_eq!(clean, shown);
+        assert_eq!(safe_cex_engine::diagnostic::scrub_text(&clean), shown);
+    }
+}
