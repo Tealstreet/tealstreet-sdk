@@ -176,12 +176,18 @@ device or server finds nothing and the old ID still reads cancelled. The client 
   `cancel_group` keeps orders with and without a client ID in separate requests;
 - a "never placed" answer then reads `orderStatus` by client ID, which names the newest order that had
   it: an edited order that filled reads `filled`, where its old ID reads `canceled` (live 2027-01-02);
-- an order without a client ID (placed on Hyperliquid's own site) still goes by order ID. If that finds
-  nothing and its status is `canceled`, the dex's open orders are read once, for at most 2 s, before
+- an order without a client ID (placed on Hyperliquid's own site) still goes by order ID, and so does an
+  entry whose filled part gets a stop first: only the order that was read is protected, so an edit of
+  it since must not go with the cancel. The same holds for an entry the read lists with fills under a new ID;
+- a cancel that finds nothing and reads `canceled` is no proof either way: an edit that leaves the client ID
+  out drops it (live 2027-01-02). The dex's open orders are then read once, for at most 2 s, before
   the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
   ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
-  "may still be open". It is never cancelled on that match: several orders can share the time. An entry
-  with a filled part is looked for the same way; a whole-stop move says it without the list.
+  "may still be open". It is never cancelled on that match: several orders can share the time;
+- an entry with a filled part is looked for the same way, but only after the stop for what filled has gone
+  out. That read only adds the warning;
+- a whole-stop move whose old stop went by order ID and was not found says both may be open, without the
+  list. An old stop edited in that second by a client that drops the client ID is not noticed.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only

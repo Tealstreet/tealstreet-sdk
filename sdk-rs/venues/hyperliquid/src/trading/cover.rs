@@ -70,8 +70,12 @@ pub(super) struct Cover {
     ended: Option<(String, f64)>,
     /// The entry's cancel found nothing under its order ID, which an edit may have changed.
     unsure: bool,
-    /// What that entry had filled, while the open orders are read for it.
-    looked_for: Option<f64>,
+    /// That entry, to look for among the open orders once its filled part has its stop.
+    look_for: Option<Order>,
+    /// The entry the open orders are being read for.
+    looking: Option<Order>,
+    /// Entries that were listed with fills under another order ID, which no one has judged.
+    edited: Vec<String>,
     wait: Option<Wait>,
     reading: Option<CoverRead>,
     /// When that read was asked for.
@@ -117,6 +121,10 @@ impl Cover {
     pub(super) fn ends_entry(&self) -> bool {
         self.plan.ends_entry()
     }
+    /// Whether these orders go by order ID, so that only what was read is cancelled.
+    pub(super) fn cancels_as_read(&self, orders: &[Order]) -> bool {
+        self.ends_entry() || orders.iter().any(|order| self.edited.contains(&order.id))
+    }
     pub(super) fn finishing(&self) -> bool {
         self.plan.finishing()
     }
@@ -130,9 +138,7 @@ impl Cover {
         self.plan.outcomes(&journal.cancelled(), stop_unproven)
     }
     fn reading_whole(&self) -> bool {
-        self.plan.stage == Stage::Closing
-            && self.looked_for.is_none()
-            && matches!(self.reading, Some(CoverRead::Orders(_)))
+        self.plan.stage == Stage::Closing && matches!(self.reading, Some(CoverRead::Orders(_)))
     }
     /// Whether `older` is still placing a stop this one has to count.
     pub(super) fn follows(&self, older: &Self) -> bool {
@@ -203,7 +209,9 @@ impl Hyperliquid {
                 gone: None,
                 ended: None,
                 unsure: false,
-                looked_for: None,
+                look_for: None,
+                looking: None,
+                edited: Vec::new(),
                 wait: None,
                 reading: None,
                 asked: 0.,
@@ -238,7 +246,9 @@ impl Hyperliquid {
             gone: None,
             ended: None,
             unsure: false,
-            looked_for: None,
+            look_for: None,
+            looking: None,
+            edited: Vec::new(),
             wait: None,
             reading: None,
             asked: 0.,
@@ -296,6 +306,10 @@ impl Hyperliquid {
             }
             // The stop for the late fills was accepted.
             _ => {
+                if let Some(entry) = cover.look_for.take() {
+                    self.look_for_entry(cx, entry);
+                    return true;
+                }
                 let gone = job.gone.as_mut();
                 if let Some(error) = gone.and_then(cancel_check::GoneCheck::take_error) {
                     cover.plan.ended_first(error);
@@ -437,6 +451,10 @@ impl Hyperliquid {
         }
     }
     pub(crate) fn cover_read_failed(&mut self, cx: &mut Cx<'_, Pending>, error: &str) {
+        // Looked for once.
+        if !self.trading.amend_issuing && self.cover_look_unread(cx) {
+            return;
+        }
         // A read refused inside another's callback can be asked again once that returns.
         let wait = if std::mem::take(&mut self.trading.amend_issuing) {
             1.0
@@ -450,6 +468,9 @@ impl Hyperliquid {
     /// The bound passed with no answer. Before the cancel, nothing unread is cancelled; after it,
     /// the trader is told what could not be checked.
     pub(super) fn cover_unread(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.cover_look_unread(cx) {
+            return;
+        }
         self.end_cover_read(cx);
         let Some(cover) = self.cover() else {
             return;
@@ -480,15 +501,18 @@ impl Hyperliquid {
             self.cover_read_failed(cx, "the open orders read was unreadable");
             return;
         };
+        if let Some(entry) = self.cover().and_then(|cover| cover.looking.take()) {
+            if self.lists_entry(cx, &entry, &rows) {
+                self.tell_maybe_open(&entry, true);
+            }
+            self.end_cover_read(cx);
+            self.release_trade_builder(cx);
+            return;
+        }
         if self
             .cover()
             .is_some_and(|cover| cover.plan.stage == Stage::Closing)
         {
-            if let Some(total) = self.cover().and_then(|cover| cover.looked_for.take()) {
-                self.look_for_entry(cx, &rows);
-                self.cover_closed(cx, total);
-                return;
-            }
             self.drop_separate_stop(cx, &rows);
             return;
         }
@@ -546,6 +570,14 @@ impl Hyperliquid {
                     })
             };
             let Some(row) = rows.iter().find(|row| row.oid.to_string() == entry.id) else {
+                let filled_since = |row: &&OrderRow<'_>| {
+                    row.cloid.is_some()
+                        && row.cloid.as_deref() == entry.client_order_id.as_deref()
+                        && row.orig_sz > row.sz
+                };
+                if rows.iter().any(|row| filled_since(&row)) {
+                    cover.edited.push(entry.id.clone());
+                }
                 let resting: Vec<_> = guards(entry.side).collect();
                 let ours = |guard: &Guard| RULES.marks(guard.tag.as_deref(), &entry.id);
                 if cover.plan.keeps() && resting.iter().any(ours) {
@@ -816,32 +848,58 @@ impl Hyperliquid {
             Err(error) => self.cover_read_failed(cx, error),
         }
     }
-    /// An edit elsewhere rests the entry under a new, higher order ID.
-    fn look_for_entry(&mut self, cx: &Cx<'_, Pending>, rows: &[OrderRow<'_>]) {
-        let Some(job) = self.trading.active.as_ref() else {
+    /// Once, for at most `LIST_MS`. The filled part has its stop by now, so this only adds a warning.
+    fn look_for_entry(&mut self, cx: &mut Cx<'_, Pending>, entry: Order) {
+        if let Err(error) = self.park_trade_builder(cx) {
+            self.tell_maybe_open(&entry, false);
+            self.finish_trade(cx, Err(error));
+            return;
+        }
+        let dex = self.dex_of(cx, &entry.symbol).to_owned();
+        let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let part = job.cover.as_ref().and_then(|cover| cover.plan.now.as_ref());
-        let Some(entry) = part.map(|part| part.entry.clone()) else {
-            return;
-        };
+        if let Some(cover) = job.cover.as_mut() {
+            cover.looking = Some(entry);
+        }
+        job.amend_deadline = Some(cx.now + cancel_check::LIST_MS);
+        let amend = job.amend_owner().unwrap();
+        self.trading.amend_wait = Some((cx.set_timer(cancel_check::LIST_MS), amend));
+        self.read_cover(cx, CoverRead::Orders(dex));
+    }
+    /// Whether the entry still rests, or an edit elsewhere rests it under a new, higher order ID.
+    fn lists_entry(&self, cx: &Cx<'_, Pending>, entry: &Order, rows: &[OrderRow<'_>]) -> bool {
         let (coin, oid) = (self.coin(cx, &entry.symbol), entry.id.parse::<u64>().ok());
         let own = match entry.side {
             OrderSide::Buy => "B",
             OrderSide::Sell => "A",
         };
-        let found = rows.iter().any(|row| {
-            let edited = row.cloid.as_deref() == entry.client_order_id.as_deref();
+        rows.iter().any(|row| {
+            let edited =
+                row.cloid.is_none() || row.cloid.as_deref() == entry.client_order_id.as_deref();
             Some(row.oid) == oid
                 || (Some(row.oid) > oid
                     && edited
+                    && row.reduce_only != Some(true)
                     && Some(row.coin.as_ref()) == coin
                     && row.side == own)
-        });
-        if let Some(job) = self.trading.active.as_mut().filter(|_| found) {
-            let error = cancel_check::maybe_open(&entry.symbol, true);
+        })
+    }
+    /// The open orders did not answer. `false` when they were read for something else.
+    fn cover_look_unread(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+        let Some(entry) = self.cover().and_then(|cover| cover.looking.take()) else {
+            return false;
+        };
+        self.tell_maybe_open(&entry, false);
+        self.end_cover_read(cx);
+        self.release_trade_builder(cx);
+        true
+    }
+    fn tell_maybe_open(&mut self, entry: &Order, edited: bool) {
+        if let Some(job) = self.trading.active.as_mut() {
+            let error = cancel_check::maybe_open(&entry.symbol, edited);
             let own = Box::new(error.clone());
-            (job.journal).revise_last(0, ElementResult::Unknown { error: own });
+            (job.journal).revise_cancel(&entry.id, ElementResult::Unknown { error: own });
             if let Some(cover) = job.cover.as_mut() {
                 cover.plan.ended_first(error);
             }
@@ -855,10 +913,7 @@ impl Hyperliquid {
             return;
         };
         if std::mem::take(&mut cover.unsure) && total < entry.amount {
-            cover.looked_for = Some(total);
-            let dex = self.dex_of(cx, &entry.symbol).to_owned();
-            self.read_cover(cx, CoverRead::Orders(dex));
-            return;
+            cover.look_for = Some(entry.clone());
         }
         let next = cover
             .plan
@@ -899,6 +954,10 @@ impl Hyperliquid {
         cx: &mut Cx<'_, Pending>,
         error: VenueError,
     ) -> Option<VenueError> {
+        // Its stop failed first, so the entry is not looked for any more.
+        if let Some(entry) = self.cover().and_then(|cover| cover.look_for.take()) {
+            self.tell_maybe_open(&entry, false);
+        }
         let Some(job) = self.trading.active.as_mut() else {
             return Some(error);
         };

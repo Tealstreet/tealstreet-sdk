@@ -656,6 +656,70 @@ fn an_entry_its_cancel_could_not_find_may_still_be_open() {
     assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
+/// What filled is known, so its stop goes out before the entry is looked for, whatever that says.
+#[test]
+fn the_stop_for_what_filled_never_waits_for_the_open_orders() {
+    for answer in [Some("unreadable"), Some("[]"), None] {
+        let (mut run, actions) = bare(GONE);
+        let last = read(&actions, "orderStatus").unwrap();
+        let actions = run.answer(&last, &ended("canceled", "2"));
+        assert!(read(&actions, "frontendOpenOrders").is_none());
+        let (place, _) = run.separate(&actions, "1");
+        let actions = run.answer(&place, RESTING);
+        let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+        let actions = match answer {
+            Some(body) => run.answer(&list, body),
+            None => run.later(2_000.),
+        };
+        assert!(writes(&actions).is_empty());
+        assert!(
+            read(&actions, "frontendOpenOrders").is_none(),
+            "looked for once"
+        );
+        assert!(said(&actions).contains("A separate stop at 80 covers"));
+        if answer == Some("[]") {
+            assert!(done(&actions), "{actions:?}");
+            continue;
+        }
+        let error = failure(&actions).expect("never called cancelled");
+        assert!(error.message.contains("may still be open"), "{error:?}");
+        assert_eq!(results(&error), ["unknown"]);
+    }
+}
+
+/// The stop itself fails: both that and the entry that may still be open are told.
+#[test]
+fn a_refused_stop_for_what_filled_does_not_hide_an_entry_that_may_be_open() {
+    let (mut run, actions) = bare(GONE);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    let (place, _) = run.separate(&actions, "1");
+    let actions = run.answer(&place, &refused("Invalid TP/SL price. asset=0"));
+    let error = failure(&actions).expect("never called cancelled");
+    assert!(error.message.contains("may still be open"), "{error:?}");
+    let told = said(&actions);
+    assert!(told.contains("was refused by Hyperliquid"), "{told}");
+}
+
+/// Edited elsewhere and filled in part since: only the order that was read may be cancelled, or the
+/// new one would go with its stop and leave the filled part without one.
+#[test]
+fn an_entry_listed_under_a_new_id_with_fills_is_not_cancelled_unread() {
+    let named = |mut row: Value| {
+        row["cloid"] = TRADERS.into();
+        row
+    };
+    let mut run = Run::new(&[
+        named(entry(9, "3", &[stop(10, "80", "3", "")])),
+        stop(10, "80", "3", ""),
+    ]);
+    let actions = run.cancel(&["9"]);
+    let edited = named(entry(12, "2", &[stop(10, "80", "3", "")]));
+    let actions = run.judge(&actions, &[edited, stop(10, "80", "3", "")], "2");
+    let sent = writes(&actions);
+    assert_eq!(action(&sent[0])["cancels"], json!([{"a":0,"o":9}]));
+}
+
 #[test]
 fn a_small_part_that_stays_small_names_all_that_has_no_stop() {
     let (mut run, actions) = bare(CANCELLED);

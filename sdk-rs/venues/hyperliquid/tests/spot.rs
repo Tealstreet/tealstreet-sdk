@@ -785,6 +785,12 @@ fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
         let r = take_http(&mut e);
         let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
         assert_eq!(p["action"]["cancels"][0]["asset"], 10001, "{own_orders}");
+        let cloid = e.store().order("101").unwrap().client_order_id.clone();
+        assert!(cloid.is_some());
+        assert_eq!(
+            p["action"]["cancels"][0]["cloid"].as_str(),
+            cloid.as_deref()
+        );
     }
 }
 
@@ -803,6 +809,12 @@ fn cancel_uses_the_same_shifted_native_asset_id_and_removes_acknowledged_order()
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["type"], "cancelByCloid");
     assert_eq!(p["action"]["cancels"][0]["asset"], 10001);
+    let cloid = e.store().order("101").unwrap().client_order_id.clone();
+    assert!(cloid.is_some());
+    assert_eq!(
+        p["action"]["cancels"][0]["cloid"].as_str(),
+        cloid.as_deref()
+    );
     acknowledge(
         &mut e,
         &r,

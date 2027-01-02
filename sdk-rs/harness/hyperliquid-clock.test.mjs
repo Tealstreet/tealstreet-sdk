@@ -79,3 +79,27 @@ for (const spot of [false, true]) {
     }
   });
 }
+
+for (const spot of [false, true]) {
+  test(`Hyperliquid ${spot ? 'embedded Spot' : 'perp'} tapes differ between the sides only in how a cancel names its order`, () => {
+    const records = generate(spot);
+    const bodyOf = (record) => JSON.parse(record.requestBody);
+    // The order ID behind each client ID, as the tape's own open orders list it.
+    const oids = new Map(records.filter((record) => record.type === 'http' && bodyOf(record).type === 'frontendOpenOrders')
+      .flatMap((record) => JSON.parse(record.body)).map((row) => [row.cloid, row.oid]));
+    const side = (impl) => records.filter((record) => !record.impl || record.impl === impl)
+      // Rust alone asks who referred the account (PR #4501).
+      .filter((record) => !(record.impl === 'rust' && bodyOf(record).type === 'referral'))
+      .map(({ impl: _, ...record }) => record);
+    let cancels = 0;
+    const byOrderId = side('rust').map((record) => {
+      if (record.type !== 'http' || bodyOf(record).action?.type !== 'cancelByCloid') return record;
+      const { action, ...rest } = bodyOf(record);
+      cancels++;
+      return { ...record, requestBody: JSON.stringify({ action: { type: 'cancel',
+        cancels: action.cancels.map(({ asset, cloid, ...more }) => ({ a: asset, o: oids.get(cloid), ...more })) }, ...rest }) };
+    });
+    assert.equal(cancels, spot ? 4 : 3);
+    assert.deepEqual(byOrderId, side('ts'));
+  });
+}
