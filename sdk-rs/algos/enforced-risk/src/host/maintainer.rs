@@ -3801,7 +3801,8 @@ fn side_late_ownership_read(
     wait
 }
 
-/// TS: sideOwnershipPending. Ms until the side's undetermined stops are worth a look again.
+/// TS: placementOwnershipWait, its part for a side that holds one whole stop. Ms until the side's undetermined stops
+/// are worth a look again.
 pub fn side_ownership_pending(
     state: &mut AutoStopState,
     account: &str,
