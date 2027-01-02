@@ -15537,6 +15537,7 @@ mod streaming_tests {
             );
             // "You can add a new stop" would be untrue of one for the whole position.
             assert!(!published.plain_stops_enforced(&engine.store, "A"));
+            let before = engine.venue.commands.len();
             engine.handle(
                 0.,
                 Event::Command(Command::PlaceOrders {
@@ -15547,9 +15548,11 @@ mod streaming_tests {
             let fenced = engine.drain_actions().any(|action| {
                 matches!(action, Action::Notice(Notice::CommandFailed { command: 2, error })
                     if error.outcome == Some(crate::Outcome::NotSent)
-                        && error.legacy_text().contains("still being confirmed"))
+                        && error.cause_code == Some(crate::ErrorCause::OrderFenced))
             });
             assert_eq!(fenced, !passes, "{case}");
+            let sent = engine.venue.commands.len() > before;
+            assert_eq!(sent, passes, "{case}");
         }
     }
 
