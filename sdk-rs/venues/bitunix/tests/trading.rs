@@ -1195,7 +1195,7 @@ fn no_stop_warnings(actions: &[Action]) -> Vec<String> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "setting.caution" => {
+            Action::Notice(Notice::Event(event)) if event.code == "order.without_stop" => {
                 assert_eq!(event.level, safe_cex_engine::Level::Warn);
                 Some(event.message.to_string())
             }

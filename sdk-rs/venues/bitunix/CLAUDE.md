@@ -40,7 +40,7 @@ nothing: Bitunix's own stop appears once the entry has ended, whole or cut, and 
 "A stop for the filled part".
 
 Only a cancel of the entry itself ends it: an entry that loses its last attached leg is placed again without legs,
-as one that loses one of two is (TEAL-1183). A `setting.caution` warning says so once the order is accepted
+as one that loses one of two is (TEAL-1183). An `order.without_stop` warning, which every host shows, says so once the order is accepted
 without the stop loss it had. A command that takes legs off several entries finishes each one's cancel, read and
 placement before it cancels the next, so a refused placement leaves the later entries as they were.
 
@@ -59,6 +59,11 @@ sizes a leg it does not hold (a positive `tpQty` with a null `tpPrice`, or the S
 TEAL-960). Bitunix nulls that size on every sized TP/SL, even one sent with it or left by clearing a leg.
 A row with both legs priced at one size is either kind (an edit can give a sized TP/SL a second leg), so it is
 listed whole until something proves it sized; see [`README.md`](README.md#two-leg-tpsl-after-a-reload-teal-972).
+
+The REST pending TP/SL list names no side either; a push does, and it is the closing one. `closing_side` takes it
+from the position its `positionId` names, else from the push, and never guesses (TEAL-1509). A row whose position is
+not known yet keeps the list unproven and asks for the positions; one that a later, fully readable positions list
+leaves out too is left out with a warning, so it cannot hold the account's orders back.
 
 Never cancel a TP/SL order to drop one leg: edit it to name only the leg that stays, and prove it from the
 pending list; see [`README.md`](README.md#cancelling-one-leg-of-a-tpsl-teal-1104).

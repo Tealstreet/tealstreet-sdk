@@ -382,6 +382,11 @@ pub struct AccountState {
     pub count: u32,
     pub position_ids: HashMap<String, String>,
     pub ws_position_ids: HashMap<String, String>,
+    /// The last positions read answered with every row readable, by its serial.
+    positions_answered: u64,
+    /// Position ids a listed TP/SL named that no position has yet, with the last positions read
+    /// asked before that. A later one decides (TEAL-1509).
+    unplaced_positions: HashMap<String, u64>,
     pub native: HashMap<String, NativeOrder>,
     lost_protection_ids: HashMap<String, String>,
     /// Raw ids known to be a position TP/SL: the REST pending list carries no `type` (AGT-71).
@@ -1345,6 +1350,12 @@ impl BitunixFutures {
                     read.reject_order(cx, item);
                     return;
                 }
+                if read.axis == Axis::Tpsl
+                    && !self.account.terminal.contains_key(o.order_id.as_ref())
+                    && self.closing_side(cx.store, &o).is_none()
+                {
+                    return self.hold_unplaced_tpsl(cx, read, &o, item);
+                }
                 read.order_accepted.insert(o.order_id.to_string());
                 if self.account.terminal.contains_key(o.order_id.as_ref()) {
                     return;
@@ -1621,6 +1632,9 @@ impl BitunixFutures {
             Axis::Positions => {
                 let serial = read.serial as u32;
                 let rejected = read.position_rejected.any();
+                if !rejected {
+                    self.account.positions_answered = read.serial;
+                }
                 if rejected {
                     let error = VenueError::new("Bitunix positions: a row could not be mapped");
                     self.account.fresh_positions.failed(cx, 0, serial, &error);
@@ -1694,6 +1708,8 @@ impl BitunixFutures {
                     });
                 }
                 self.account.position_ids = identities;
+                let placed: HashSet<_> = self.account.position_ids.values().collect();
+                (self.account.unplaced_positions).retain(|id, _| !placed.contains(id));
                 held.extend(read.positions);
                 cx.store.set_positions(held);
                 cx.store.reconcile_positions_except(
@@ -2134,6 +2150,70 @@ impl BitunixFutures {
         }
         self.read_untyped_fills(cx);
     }
+    /// The side that closes a TP/SL's position, or `None` while nothing tells it: the pending
+    /// list names no side, so a guess would list a short's stop as a long's (TEAL-1509).
+    fn closing_side(&self, store: &safe_cex_engine::Store, o: &OrderRow<'_>) -> Option<OrderSide> {
+        let position = o.position_id.as_ref();
+        let named = |ids: &HashMap<String, String>, side| {
+            !position.is_empty()
+                && ids
+                    .get(&position_key(&o.symbol, side))
+                    .is_some_and(|id| id == position)
+        };
+        // The list first, then what a push said of a position not listed yet.
+        [&self.account.position_ids, &self.account.ws_position_ids]
+            .into_iter()
+            .find_map(|ids| {
+                match (
+                    named(ids, PositionSide::Long),
+                    named(ids, PositionSide::Short),
+                ) {
+                    (true, false) => Some(OrderSide::Sell),
+                    (false, true) => Some(OrderSide::Buy),
+                    _ => None,
+                }
+            })
+            .or_else(|| (!o.side.is_empty()).then(|| order_side(&o.side)))
+            .or_else(|| {
+                self.account
+                    .native
+                    .iter()
+                    .filter(|(_, native)| native.raw_id == o.order_id.as_ref())
+                    .find_map(|(id, _)| store.order(id))
+                    .map(|row| row.side)
+            })
+    }
+    /// A listed TP/SL whose position is not known yet keeps the list unproven until a positions
+    /// read asked from now on answers. One that position list leaves out too closes nothing.
+    fn hold_unplaced_tpsl(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: &mut Read,
+        o: &OrderRow<'_>,
+        item: &str,
+    ) {
+        let asked = self.account.serials[1];
+        let before = *self
+            .account
+            .unplaced_positions
+            .entry(o.position_id.to_string())
+            .or_insert(asked);
+        if self.account.positions_answered > before {
+            return cx.notice(
+                Level::Warn,
+                code::SNAPSHOT_DISCARDED,
+                "Bitunix lists a TP/SL for a position it does not list; leaving it out",
+            );
+        }
+        read.order_rejected.skip_in(
+            cx,
+            order_identity(item),
+            &order_row_symbol(cx.store, item),
+            Level::Debug,
+            "Bitunix TP/SL waits for its position",
+        );
+        self.debounce(cx, Axis::Positions);
+    }
     pub(crate) fn map_orders(
         &self,
         cx: &Cx<'_, Pending>,
@@ -2158,25 +2238,10 @@ impl BitunixFutures {
             });
         let reduce = known.unwrap_or(false);
         let side = if tpsl {
-            cx.store
-                .positions()
-                .iter()
-                .find(|p| {
-                    self.account
-                        .position_ids
-                        .get(&position_key(&p.symbol, p.side))
-                        .is_some_and(|id| id == o.position_id.as_ref())
-                })
-                .map_or_else(
-                    || order_side(&o.side),
-                    |p| {
-                        if p.side == PositionSide::Long {
-                            OrderSide::Sell
-                        } else {
-                            OrderSide::Buy
-                        }
-                    },
-                )
+            let Some(side) = self.closing_side(cx.store, o) else {
+                return (Vec::new(), Vec::new());
+            };
+            side
         } else {
             order_side(&o.side)
         };

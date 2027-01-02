@@ -3205,10 +3205,11 @@ impl BitunixFutures {
             && let Some(symbol) = (self.trading.live.get_mut(&request.command))
                 .and_then(|live| live.job.unstopped.take())
         {
-            cx.notice(
+            cx.event(
                 safe_cex_engine::log::Level::Warn,
-                safe_cex_engine::log::code::SETTING_CAUTION,
+                safe_cex_engine::log::code::ORDER_WITHOUT_STOP,
                 format!("Your {symbol} order was placed again without a stop loss."),
+                vec![("symbol", symbol.into())],
             );
         }
         result
@@ -4258,6 +4259,10 @@ impl BitunixFutures {
                 // Stale snapshots cannot undo the just-proven baseline before the next edit.
                 self.account.generations[Axis::Tpsl.index()] += 1;
                 cx.store.invalidate_order_snapshots();
+                row.side = Str::Borrowed(match target.side {
+                    OrderSide::Buy => "BUY",
+                    OrderSide::Sell => "SELL",
+                });
                 let (rows, native) = self.map_orders(cx, &row, true, false);
                 let stale: Vec<_> = self
                     .account

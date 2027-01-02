@@ -174,13 +174,12 @@ enum Evaluation {
     },
     Place(VecDeque<placement::Placement>),
     Swarm {
-        orders: Vec<Value>,
+        batch: placement::Batch,
         symbol: String,
         side: String,
     },
     Batch {
-        orders: Vec<Value>,
-        cuts: Vec<String>,
+        batch: placement::Batch,
         success: String,
     },
     Sequence {
@@ -748,11 +747,11 @@ impl Exec {
                     }
                 }
                 Evaluation::Swarm {
-                    orders,
+                    batch,
                     symbol,
                     side,
                 } => {
-                    let count = orders.len();
+                    let count = batch.orders.len();
                     if count + self.pending.len().max(host.parallel_in_flight()) > MAX_PARALLEL {
                         if !parallel {
                             chain.finish_step(refusal(
@@ -769,6 +768,15 @@ impl Exec {
                         self.chains.insert(id, chain);
                         continue;
                     }
+                    log_cuts(host, &chain.req_id, batch.cuts);
+                    log_cuts(host, &chain.req_id, batch.left_out.iter().cloned());
+                    // An order not sent has its answer already, so the summary counts it.
+                    let mut results = vec![None; count];
+                    results.extend(
+                        batch.left_out.into_iter().map(|message| {
+                            Some(Err(json!({"message":message,"outcome":"notSent"})))
+                        }),
+                    );
                     let group = self.id();
                     let req_id = chain.req_id.clone();
                     self.swarms.insert(
@@ -780,11 +788,11 @@ impl Exec {
                             req_id: req_id.clone(),
                             symbol,
                             side,
-                            results: vec![None; count],
+                            results,
                         },
                     );
                     self.chains.insert(id, chain);
-                    for (index, order) in orders.into_iter().enumerate() {
+                    for (index, order) in batch.orders.into_iter().enumerate() {
                         let pending = Pending {
                             #[cfg(not(target_arch = "wasm32"))]
                             activity: (id, step),
@@ -810,12 +818,10 @@ impl Exec {
                         return;
                     }
                 }
-                Evaluation::Batch {
-                    orders,
-                    cuts,
-                    success,
-                } => {
-                    log_cuts(host, &chain.req_id, cuts);
+                Evaluation::Batch { batch, success } => {
+                    log_cuts(host, &chain.req_id, batch.cuts);
+                    log_cuts(host, &chain.req_id, batch.left_out);
+                    let orders = batch.orders;
                     let pending = Pending {
                         #[cfg(not(target_arch = "wasm32"))]
                         activity: (id, step),
@@ -1167,14 +1173,11 @@ fn evaluate(
             algo_commands::evaluate(symbol, &args, store, req_id, host)
         }
         "swarm" => match swarm::prepare(symbol, &args, store, host) {
-            Ok((orders, cuts, symbol, side)) => {
-                log_cuts(host, req_id, cuts);
-                Evaluation::Swarm {
-                    orders,
-                    symbol,
-                    side,
-                }
-            }
+            Ok((batch, symbol, side)) => Evaluation::Swarm {
+                batch,
+                symbol,
+                side,
+            },
             Err(error) => failed(error),
         },
         "scale" | "bump" => order_tools::evaluate(symbol, &args, store, text),
