@@ -26,6 +26,8 @@ struct Venue {
     answer: RefCell<Option<Answer>>,
     /// Runs after each command is recorded (a client attaching mid-round).
     after_send: RefCell<Option<Box<dyn Fn()>>>,
+    /// Answers wait for it.
+    settles: RefCell<Option<Rc<tokio::sync::Notify>>>,
     /// Never answers: a command whose answer is lost.
     silent: Cell<bool>,
     /// The venue's engine cannot fence its writes, so it refuses each of the resident's.
@@ -167,7 +169,13 @@ impl AccountPort for Venue {
         if self.silent.get() {
             return Box::pin(std::future::pending());
         }
-        Box::pin(async move { reply })
+        let settles = self.settles.borrow().clone();
+        Box::pin(async move {
+            if let Some(settles) = settles {
+                settles.notified().await;
+            }
+            reply
+        })
     }
     fn fences_commands(&self) -> bool {
         !self.unfenced.get()
@@ -247,6 +255,7 @@ fn venue() -> Rc<Venue> {
         next: Cell::new(0),
         answer: RefCell::default(),
         after_send: RefCell::default(),
+        settles: RefCell::default(),
         silent: Cell::new(false),
         unfenced: Cell::new(false),
         on_refresh: RefCell::default(),
@@ -6405,6 +6414,68 @@ async fn a_page_taking_over_during_a_move_finds_one_stop_and_leaves_one() {
         }
         assert_eq!(world.writes(), ["place", "amend"], "{left}");
     }
+}
+
+// TEAL-1617: a page that joins between the two orders of a move, while both stops rest, hears that the server still
+// writes, and of the new stop before it may write itself. So it never places a second one, and never finds none.
+#[tokio::test(start_paused = true)]
+async fn a_page_joining_mid_move_hears_of_the_new_stop_before_it_may_write() {
+    let _clock = ClockGuard::at(1_200_000.0);
+    let world = own_stop_to_move(Box::new(|_| Ok(r#"["auto-2"]"#.to_owned()))).await;
+    let settles = Rc::new(tokio::sync::Notify::new());
+    *world.venue.settles.borrow_mut() = Some(settles.clone());
+    world.venue.store.borrow_mut().venue = "kucoin".into();
+    world.frames.borrow_mut().clear();
+    let (venue, frames, held) = (
+        world.venue.clone(),
+        world.frames.clone(),
+        world.held.clone(),
+    );
+    let first = |found: &dyn Fn(&Value) -> bool| frames.borrow().iter().position(found);
+    let page_writes = |frame: &Value| frame["d"]["data"]["autoStopWriter"] == "client";
+    let names_new = |frame: &Value| {
+        frame["d"]["op"] == "auto-stop-owned" && frame.to_string().contains("auto-2")
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(2, true))))
+                .unwrap();
+            for _ in 0..1_000 {
+                if venue.sent.borrow().len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let price = match venue.sent.borrow().last() {
+                Some(Command::AmendOrder { price, .. }) => price.unwrap(),
+                other => panic!("{other:?}"),
+            };
+            // the new stop rests and the old one is not cancelled yet
+            venue
+                .store
+                .borrow_mut()
+                .orders
+                .push(full_stop_at("auto-2", price));
+            held.set(true);
+            tx.send(Input::Joined).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!frames.borrow().is_empty(), "the joiner is answered");
+            assert_eq!(first(&page_writes), None, "{:?}", frames.borrow());
+            venue.store.borrow_mut().orders.remove(0);
+            settles.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (named, writes) = (first(&names_new), first(&page_writes));
+            assert!(
+                named.is_some() && writes.is_some() && named < writes,
+                "{named:?} {writes:?} {:?}",
+                frames.borrow()
+            );
+            assert_eq!(venue.sent.borrow().len(), 2, "{:?}", venue.sent.borrow());
+            task.abort();
+        })
+        .await;
 }
 
 #[tokio::test]
