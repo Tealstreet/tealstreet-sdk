@@ -62,8 +62,8 @@ it('shows a resting stop that is too small as a user warning, text alone', () =>
 
 it.each([
   'order.without_stop',
-  'order.stop_without_position',
   'order.stop_cancelled_on_firing',
+  'order.stop_without_position',
   'order.entry_stop',
   'account.updates_missing',
 ])('shows %s as a user warning, text alone', (code) => {

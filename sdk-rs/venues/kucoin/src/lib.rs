@@ -1032,6 +1032,11 @@ impl Venue for Kucoin {
     }
 
     type Pending = Pending;
+    /// Every order write is a [`Pending::Trade`], or a protective edit its plan's context owns. The only
+    /// other request that is not a read asks for a stream token (TEAL-1617).
+    fn names_command_writes() -> bool {
+        true
+    }
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => Some(request.command),
@@ -1041,6 +1046,11 @@ impl Venue for Kucoin {
     #[cfg(not(target_arch = "wasm32"))]
     fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
         self.finish_metadata_refusals(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, pending: &Pending) -> bool {
+        matches!(pending, Pending::SideStop(_))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -5819,6 +5819,19 @@ pub trait Venue {
         false
     }
 
+    /// Whether every order write names its command, as a context's owner or through
+    /// [`Self::http_write_command`], on a venue that leaves [`Self::fences_command_writes`] false.
+    /// A host then asks a command's send authority itself, as the write leaves (TEAL-1617). Every other
+    /// request that is not a read must say `Some(false)` in `http_budget_write_owned`. Set it only after
+    /// a live check.
+    #[inline]
+    fn names_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// The fee this account's orders add to the market's maker and taker rates, as a fraction of
     /// notional: a builder fee. Fixed at construction.
     fn added_fee_rate(&self) -> f64 {
@@ -6326,6 +6339,11 @@ pub trait Venue {
     /// that command's send authority. `None` for reads and shared prerequisites.
     fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
+    }
+    /// A write the engine sends by itself, for no command: a host that guards a command lets it pass (TEAL-1617).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, _pending: &Self::Pending) -> bool {
+        false
     }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.

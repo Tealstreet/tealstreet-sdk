@@ -341,6 +341,46 @@ fn a_cancel_without_an_answer_names_both_stops() {
     }
 }
 
+/// Two devices made one stop smaller at the same moment: the one that came second takes its own back.
+#[test]
+fn of_two_smaller_stops_for_the_same_one_the_second_is_taken_back() {
+    let listed_stops = stops(&[ours(20)]);
+    let mut h = oversized(&listed_stops, &long(10));
+    fit(&mut h, "old");
+    let (request, body) = new_stop(&mut h, false);
+    accept(&mut h, &request, "new");
+    let cancel = h.http("/api/v1/orders/old");
+    h.respond(
+        &cancel,
+        200,
+        r#"{"code":"100004","msg":"The order cannot be canceled."}"#,
+    );
+    settle(&mut h, 30.0);
+    let proof = h.http("/api/v1/orders/old");
+    h.respond(&proof, 200, &settled("old", 20, 0));
+    settle(&mut h, 30.0);
+    // both were placed in the same millisecond, so the ID decides
+    let client = body["clientOid"].as_str().unwrap();
+    let rows = [
+        sized("another", "ts-fit-another", 10),
+        sized("new", client, 10),
+    ];
+    h.reply(FRESH, &stops(&rows));
+    settle(&mut h, 30.0);
+    let withdraw = h.http("/api/v1/orders/new");
+    assert_eq!(withdraw.method, Method::Delete);
+    assert_eq!(requested(&h, "/api/v1/orders/another"), 0);
+    h.respond(
+        &withdraw,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["new"]}}"#,
+    );
+    let error = failed(&h);
+    assert_ne!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("taken back"), "{}", error.message);
+    assert!(notices(&h).is_empty(), "{:?}", notices(&h));
+}
+
 #[test]
 fn a_caller_cannot_use_the_mark_of_our_own_stops() {
     for id in ["ts-", "ts-mine", "ts-fit-mine", "tsmine"] {

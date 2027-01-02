@@ -494,6 +494,16 @@ fn confirm_cancel(replacement: Replacement, symbol: &str) -> Step {
         call: Call::ConfirmCancel(Box::new(replacement)),
     }
 }
+/// The contract's open stops, read once an edit finds its old stop cancelled by somebody else.
+fn open_stops(replacement: Replacement, symbol: &str) -> Step {
+    Step {
+        path: format!(
+            "/api/v1/stopOrders?status=active&symbol={}&currentPage=1&pageSize=100",
+            encode(symbol)
+        ),
+        ..confirm_cancel(replacement, symbol)
+    }
+}
 /// KuCoin Futures' live limit-price band for one amend's limit replacement (TEAL-242).
 /// The contract row's `buyLimit`/`sellLimit` are the exact edges KuCoin enforces: live, a
 /// buy past `buyLimit` drew 300011 "Order price cannot be higher than 3.6." at `buyLimit` 3.6.

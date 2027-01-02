@@ -6,7 +6,7 @@ use safe_cex_engine::exchange_cancel::CancelReason;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Cx, Fill, Method, Store, TimerId, VenueError};
+use safe_cex_engine::{Cx, Fill, Method, Store, TimerId, VenueError, whole_stop};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -459,6 +459,68 @@ fn map_order(store: &Store, raw: &RawValue, now: f64, stops: bool) -> Result<Vec
     }
     Ok(orders)
 }
+/// What rests in KuCoin's list of open stops beside the stop an edit placed.
+pub(crate) enum Beside {
+    Nothing,
+    /// A stop placed just before it that covers all it would close.
+    Whole,
+    /// Another fresh one that is newer or may not cover everything, or the list shows too little.
+    Unsure,
+}
+/// Two edits of one stop place theirs within this time; an older stop is no part of that.
+const SAME_EDIT_MS: f64 = 10_000.0;
+
+/// What `own` has beside it; `old` is the one both edits replace. Of several only the later ones
+/// see `Whole`, so edits that read this at the same time can never all take theirs back.
+pub(crate) fn stop_beside(store: &Store, body: &str, own: &str, old: &str) -> Beside {
+    #[derive(Deserialize)]
+    struct Stops<'a> {
+        #[serde(borrow)]
+        items: Vec<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow)]
+        data: Stops<'a>,
+    }
+    let Ok(answer) = serde_json::from_str::<Answer>(body) else {
+        return Beside::Unsure;
+    };
+    let mut stops = Vec::new();
+    for row in answer.data.items {
+        let Ok(mut orders) = map_order(store, row, 0.0, true) else {
+            return Beside::Unsure;
+        };
+        stops.push(orders.swap_remove(0));
+    }
+    stops.retain(|stop| stop.status == OrderStatus::Open);
+    let Some(own) = stops.iter().find(|stop| stop.id == own) else {
+        return Beside::Unsure;
+    };
+    let mut beside = Beside::Nothing;
+    for stop in &stops {
+        if [own.id.as_str(), old].contains(&stop.id.as_str())
+            || stop.symbol != own.symbol
+            || (stop.side, stop.kind) != (own.side, own.kind)
+            || !stop.reduce_only && stop.close != Some(true)
+            || stop.last_update < own.last_update - SAME_EDIT_MS
+        {
+            continue;
+        }
+        let open = crate::trading::entry_stops::open_for(store, &own.symbol, own.side);
+        // A stop with a size does not grow with the position, as a whole-position one does.
+        let whole = stop.close == Some(true)
+            || own.close != Some(true)
+                && whole_stop::is_known(store)
+                && open > 0.0
+                && stop.amount >= open * (1.0 - 1e-9);
+        if whole && (stop.last_update, &stop.id) < (own.last_update, &own.id) {
+            return Beside::Whole;
+        }
+        beside = Beside::Unsure;
+    }
+    beside
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PositionRow<'a> {
@@ -764,7 +826,7 @@ impl Kucoin {
         let symbol = &order.symbol;
         let base = cx.store.market(symbol).map(|market| market.base.as_str());
         let left = match base {
-            Some(base) if safe_cex_engine::whole_stop::is_known(cx.store) => format!(
+            Some(base) if whole_stop::is_known(cx.store) => format!(
                 "Your position of {} {base} is still open without this {word}. Check your \
                  position and its stop.",
                 safe_cex_engine::num::format(safe_cex_engine::num::significant15(open))
