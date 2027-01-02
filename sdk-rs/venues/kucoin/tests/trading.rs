@@ -4668,7 +4668,6 @@ fn an_edit_that_lost_to_another_one_takes_its_own_new_stop_back() {
         (false, stop_row("other", 9, PLACED - 60)),
         (false, whole_stop_row("other", PLACED - 60)),
         (true, whole_stop_row("other", PLACED - 60)),
-        (true, stop_row("other", 6, PLACED - 60)),
         // placed in the same millisecond: the ID decides, the same way for both edits
         (false, stop_row("another", 6, PLACED)),
     ] {
@@ -4771,7 +4770,8 @@ fn a_new_stop_stays_beside_orders_that_no_edit_just_placed() {
 /// position and came first, both stay and the trader is told.
 #[test]
 fn both_new_stops_stay_when_the_other_one_may_not_be_enough() {
-    // (lots of the edit's own stop, the other edit's stop, lots open, whether the positions are known)
+    // (lots of the edit's own stop, 0 for a whole-position one; the other edit's stop; lots open;
+    // whether the positions are known)
     for (own, other, lots, known) in [
         // stops for a part: the other one may be a second part the trader wants as well
         (3, stop_row("other", 3, PLACED - 60), 6.0, true),
@@ -4779,16 +4779,22 @@ fn both_new_stops_stay_when_the_other_one_may_not_be_enough() {
         (6, stop_row("other", 5, PLACED - 60), 6.0, true),
         (6, stop_row("other", 6, PLACED - 60), 7.0, true),
         (6, stop_row("other", 6, PLACED - 60), 6.0, false),
+        // only ours would grow with the position
+        (0, stop_row("other", 6, PLACED - 60), 6.0, true),
         // the other edit takes its own back if it has to: ours came first
         (6, whole_stop_row("other", PLACED + 60), 6.0, true),
         (6, stop_row("other", 6, PLACED), 6.0, true),
     ] {
         let mut h = Harness::new();
-        old_ended_elsewhere(&mut h, false);
+        old_ended_elsewhere(&mut h, own == 0);
         lots_open(&mut h, lots, known);
+        let own = match own {
+            0 => whole_stop_row("new", PLACED),
+            own => stop_row("new", own, PLACED),
+        };
         for look in 0..11 {
             assert!(h.failures.is_empty(), "{look}: {:?}", h.failures);
-            open_stops_read(&mut h, &[stop_row("new", own, PLACED), other.clone()]);
+            open_stops_read(&mut h, &[own.clone(), other.clone()]);
             assert!(writes(&h).is_empty(), "{other}: {:?}", writes(&h));
             if look < 10 {
                 h.advance(100.0);

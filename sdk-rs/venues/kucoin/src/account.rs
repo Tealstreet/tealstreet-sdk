@@ -459,7 +459,7 @@ fn map_order(store: &Store, raw: &RawValue, now: f64, stops: bool) -> Result<Vec
 /// What rests in KuCoin's list of open stops beside the stop an edit placed.
 pub(crate) enum Beside {
     Nothing,
-    /// A stop placed just before it that covers the whole position.
+    /// A stop placed just before it that covers all it would close.
     Whole,
     /// Another fresh one that is newer or may not cover everything, or the list shows too little.
     Unsure,
@@ -505,8 +505,12 @@ pub(crate) fn stop_beside(store: &Store, body: &str, own: &str, old: &str) -> Be
             continue;
         }
         let open = closable(store, own);
+        // A stop with a size does not grow with the position, as a whole-position one does.
         let whole = stop.close == Some(true)
-            || whole_stop::is_known(store) && open > 0.0 && stop.amount >= open * (1.0 - 1e-9);
+            || own.close != Some(true)
+                && whole_stop::is_known(store)
+                && open > 0.0
+                && stop.amount >= open * (1.0 - 1e-9);
         if whole && (stop.last_update, &stop.id) < (own.last_update, &own.id) {
             return Beside::Whole;
         }
