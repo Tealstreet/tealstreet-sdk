@@ -372,6 +372,41 @@ fn failed_stop_book_preserves_its_orders_and_virtual_parent_closure_removes_legs
             .is_none()
     );
 }
+/// The server places a lost stop again only on lists asked for after the move that lost it (TEAL-1617): a list has a date
+/// once both books of one read landed whole, and it is the date of the request, not of the answer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_order_list_is_dated_once_both_books_of_one_read_landed() {
+    let mut h = Harness::new();
+    h.ready();
+    let started = h.engine.store().account_orders_listed_at();
+    assert!(started.is_some());
+    let held = format!(r#"{{"code":"200000","data":[{POSITION}]}}"#);
+    h.poll();
+    let asked = h.now;
+    h.now += 300.0;
+    h.reply("/positions", &held);
+    h.reply("/orders?", EMPTY);
+    assert_eq!(h.engine.store().account_orders_listed_at(), started);
+    h.reply("/stopOrders?", EMPTY);
+    assert_eq!(h.engine.store().account_orders_listed_at(), Some(asked));
+    // a row nobody can read, or one book failed: no new date
+    for row in [
+        Some(ORDER.replace("\"size\":10", "\"size\":\"lots\"")),
+        None,
+    ] {
+        h.poll();
+        h.reply("/positions", &held);
+        if let Some(row) = row {
+            h.reply("/orders?", &Harness::page(&row, 1));
+            h.reply("/stopOrders?", EMPTY);
+        } else {
+            h.reply("/orders?", EMPTY);
+            h.reply("/stopOrders?", r#"{"code":"429000","msg":"rate limit"}"#);
+        }
+        assert_eq!(h.engine.store().account_orders_listed_at(), Some(asked));
+    }
+}
 #[test]
 fn multi_page_normal_book_commits_only_after_complete_success() {
     let mut h = Harness::new();
