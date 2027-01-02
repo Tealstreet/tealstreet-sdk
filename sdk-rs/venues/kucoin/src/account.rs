@@ -467,7 +467,9 @@ fn map_order(store: &Store, raw: &RawValue, now: f64, stops: bool) -> Result<Vec
 #[serde(rename_all = "camelCase")]
 struct PositionRow<'a> {
     symbol: &'a str,
-    current_qty: Number,
+    // Strict: a blank or null size is not a closed position.
+    #[serde(deserialize_with = "safe_cex_engine::de::number")]
+    current_qty: f64,
     #[serde(default)]
     avg_entry_price: Option<Number>,
     #[serde(default)]
@@ -493,6 +495,11 @@ struct PositionRow<'a> {
     #[serde(default)]
     ts: Number,
 }
+#[derive(Deserialize)]
+struct PositionSize<'a> {
+    #[serde(borrow, rename = "currentQty")]
+    _raw: &'a RawValue,
+}
 fn margin(value: &str, cross: Option<bool>) -> MarginType {
     if matches!(value, "ISOLATED" | "FIXED") || cross == Some(false) {
         MarginType::Isolated
@@ -510,7 +517,7 @@ impl PositionRow<'_> {
     fn position(&self, store: &Store) -> Position {
         let symbol = symbol(store, self.symbol);
         let side = if self.position_side == "LONG"
-            || self.position_side != "SHORT" && self.current_qty.get() >= 0.0
+            || self.position_side != "SHORT" && self.current_qty >= 0.0
         {
             PositionSide::Long
         } else {
@@ -526,7 +533,7 @@ impl PositionRow<'_> {
                 && self.position_mode.is_none()
                 && self.hold_mode.is_empty()
                 && store.hedged();
-        let contracts = base_amount(self.current_qty.get().abs(), contract_size(store, &symbol));
+        let contracts = base_amount(self.current_qty.abs(), contract_size(store, &symbol));
         let stamp = timestamp(if self.current_timestamp.get() > 0.0 {
             self.current_timestamp.get()
         } else {
@@ -940,7 +947,7 @@ impl Kucoin {
             Read::Positions => match serde_json::from_str::<PositionRow>(item) {
                 Ok(row) => {
                     let unified = symbol(cx.store, row.symbol);
-                    if row.current_qty.get() == 0.0 || cx.store.market(&unified).is_some() {
+                    if row.current_qty == 0.0 || cx.store.market(&unified).is_some() {
                         request.positions.push(row.position(cx.store));
                     } else if self.malformed_markets.contains(&unified) {
                         request.invalid = true;
@@ -1716,9 +1723,7 @@ impl Kucoin {
         if topic.starts_with("/contract/position")
             && let Ok(row) = serde_json::from_str::<PositionRow>(data.get())
         {
-            if row.current_qty.get() != 0.0
-                && cx.store.market(&symbol(cx.store, row.symbol)).is_none()
-            {
+            if row.current_qty != 0.0 && cx.store.market(&symbol(cx.store, row.symbol)).is_none() {
                 self.account.positions_unread = true;
                 cx.notice(
                     Level::Warn,
@@ -1816,6 +1821,11 @@ impl Kucoin {
             }) {
                 cx.store.upsert_position(position);
             }
+        } else if topic.starts_with("/contract/position")
+            && serde_json::from_str::<PositionSize>(data.get()).is_ok()
+        {
+            // Its size cannot be read, so a list asked for before it may be out of date.
+            self.account.positions_unread = true;
         }
         if let Some(timer) = self.account.refresh.take() {
             cx.clear_timer(timer);

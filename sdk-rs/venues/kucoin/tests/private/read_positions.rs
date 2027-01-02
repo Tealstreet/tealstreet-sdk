@@ -136,10 +136,11 @@ fn a_lost_connection_fails_the_command() {
 
 #[test]
 fn a_row_that_cannot_be_read_is_never_flat() {
-    for row in [
-        r#"{"symbol":"XBTUSDTM","currentQty":{}}"#,
-        r#"{"currentQty":{}}"#,
-    ] {
+    let mut rows = vec![r#"{"currentQty":{}}"#.to_owned()];
+    for size in ["null", r#""""#, r#""lots""#, "{}"] {
+        rows.push(POSITION.replace("\"currentQty\":10", &format!("\"currentQty\":{size}")));
+    }
+    for row in &rows {
         let mut h = Harness::new();
         h.ready();
         read(&mut h, 46);
@@ -148,6 +149,29 @@ fn a_row_that_cannot_be_read_is_never_flat() {
         assert!(error.message.contains("could not be read"), "{error:?}");
         assert_eq!(error.outcome, Some(Outcome::NotSent));
         assert_eq!(h.engine.store().positions().len(), 1, "{row}");
+        assert!(!h.engine.store().positions_complete(), "{row}");
+    }
+}
+
+#[test]
+fn an_event_whose_size_cannot_be_read_closes_nothing() {
+    for size in ["null", r#""""#, r#""lots""#] {
+        let mut h = Harness::new();
+        h.ready();
+        let held = h.engine.store().positions()[0].contracts;
+        read(&mut h, 50);
+        let event = POSITION
+            .replace("\"currentQty\":10", &format!("\"currentQty\":{size}"))
+            .replace("1610000000000", "1610000000100");
+        h.ws("/contract/position:XBTUSDTM", &event);
+        assert_eq!(h.engine.store().positions()[0].contracts, held, "{size}");
+
+        // The list asked for before the event does not answer; the next one does.
+        h.reply(POSITIONS, FLAT);
+        assert!(done(&h, 50).is_none(), "{size}");
+        h.advance(500.0);
+        h.reply(POSITIONS, FLAT);
+        assert_eq!(answer(&h, 50), NONE_OPEN, "{size}");
     }
 }
 

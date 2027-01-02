@@ -150,6 +150,8 @@ KuCoin Futures answers `readPositions` from a `/api/v1/positions` read issued af
 - A read already out never answers; a new one follows it. Only one positions read is out at a time.
 - The command fails, `NotSent`, when the read fails (after its two retries), when a reply has no list, or when a row on a
   listed market cannot be read. It is refused before the account starts loading.
+- A `currentQty` that is null, empty or not a number makes its row unreadable. It never counts as 0. A position event
+  with such a size changes nothing and is followed by a new read, 500 ms later.
 - A refusal KuCoin sends with HTTP 200 and no list (such as `429000`) keeps its code and message, on this command and
   on every other account list read, instead of reading as a lost connection.
 - A list that an order or position event overtook, or that still shows a position the engine holds closed, answers
