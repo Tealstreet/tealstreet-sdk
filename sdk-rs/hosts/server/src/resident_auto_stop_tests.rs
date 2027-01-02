@@ -526,14 +526,6 @@ impl World {
         );
     }
 
-    /// The warnings its clients were sent.
-    fn warned(&self) -> Vec<String> {
-        (self.frames.borrow().iter())
-            .map(Value::to_string)
-            .filter(|frame| frame.contains("warning"))
-            .collect()
-    }
-
     fn writes(&self) -> Vec<&'static str> {
         self.venue
             .sent
@@ -2040,7 +2032,7 @@ async fn a_resting_stop_moves_only_on_a_current_price() {
             "it looks again"
         );
     }
-    let told = world.warned();
+    let told = world.venue.warned.borrow().clone();
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("can't move your stop"), "{told:?}");
     price.set(true);
