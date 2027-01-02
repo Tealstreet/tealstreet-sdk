@@ -164,7 +164,8 @@ fn an_order_without_a_client_id_is_looked_for_among_the_open_orders() {
 /// An edit that leaves the client ID out drops it (live 2027-01-02), so a cancel by it finds nothing.
 #[test]
 fn an_edit_without_the_client_id_is_not_called_cancelled() {
-    for listed in [true, false] {
+    // What is listed from the same block: that edit, nothing, or an algo's next order.
+    for (listed, cloid) in [(true, None), (false, None), (false, Some(OTHER))] {
         let mut e = resting(&[row(9, Some(CLOID))]);
         let sent = cancel(&mut e, &["9"]);
         reply_at(&mut e, &sent, 2001., GONE);
@@ -173,9 +174,12 @@ fn an_edit_without_the_client_id_is_not_called_cancelled() {
             "order":row(9, Some(CLOID)),"status":"canceled","statusTimestamp":1_500.0}});
         reply_at(&mut e, &read, 2002., &status.to_string());
         let actions = fire_timers(&mut e);
-        let mut new = row(12, None);
+        let mut new = row(12, cloid);
         new["timestamp"] = 1_500.0.into();
-        let open = if listed { vec![new] } else { vec![] };
+        let open = match listed || cloid.is_some() {
+            true => vec![new],
+            false => vec![],
+        };
         let actions = support::answer_open_orders(&mut e, &actions, &open);
         let ended = outcome(&actions, 7).expect("the cancel ends");
         assert_eq!(ended.is_err(), listed, "{ended:?}");
@@ -271,4 +275,61 @@ fn a_waiting_cancel_outlives_a_renewed_connection() {
         .collect();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["cancels"][0]["cloid"], OTHER);
+}
+
+/// Whatever read never gets its answer, a cancel ends once, and never as cancelled.
+#[test]
+fn every_plain_cancel_ends_though_a_read_is_never_answered() {
+    for cloid in [Some(CLOID), None] {
+        for silent in ["orderStatus", "frontendOpenOrders"] {
+            let mut e = resting(&[row(9, cloid)]);
+            let sent = cancel(&mut e, &["9"]);
+            reply_at(&mut e, &sent, 2001., GONE);
+            let mut actions = fire_timers(&mut e);
+            if silent == "frontendOpenOrders" {
+                let read = status_read(&actions).expect("its final status is read");
+                let status = serde_json::json!({"status":"order","order":{
+                    "order":row(9, cloid),"status":"canceled","statusTimestamp":1_500.0}});
+                reply_at(&mut e, &read, 2002., &status.to_string());
+                actions = fire_timers(&mut e);
+            }
+            let until = safe_cex_engine::test_support::dispatch_now(&e) + 8_000.;
+            let actions = support::advance_packet_timers(&mut e, actions, until);
+            let ends = actions.iter().filter(|a| {
+                matches!(
+                    a,
+                    Action::Notice(
+                        Notice::CommandDone { command: 7, .. }
+                            | Notice::CommandFailed { command: 7, .. }
+                    )
+                )
+            });
+            assert_eq!(ends.count(), 1, "{cloid:?} {silent}");
+            let error = outcome(&actions, 7).unwrap().unwrap_err();
+            assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert!(error.message.contains("may still be open"), "{error:?}");
+        }
+    }
+}
+
+/// One it never knew is not open either: an algo's lost stop is gone for it.
+#[test]
+fn an_order_hyperliquid_does_not_know_is_not_said_to_be_open() {
+    let mut e = resting(&[row(9, Some(CLOID))]);
+    let sent = cancel(&mut e, &["9"]);
+    reply_at(&mut e, &sent, 2001., GONE);
+    let mut actions = fire_timers(&mut e);
+    for _ in 0..100 {
+        if outcome(&actions, 7).is_some() {
+            break;
+        }
+        if let Some(read) = status_read(&actions) {
+            reply(&mut e, &read, 200, r#"{"status":"unknownOid"}"#);
+        }
+        let now = safe_cex_engine::test_support::dispatch_now(&e);
+        let prepared = e.drain_plain().collect();
+        actions = support::advance_packet_timers(&mut e, prepared, now + 300.);
+    }
+    let error = outcome(&actions, 7).expect("the cancel ends").unwrap_err();
+    assert!(safe_cex_engine::error::says_closed(error), "{error:?}");
 }

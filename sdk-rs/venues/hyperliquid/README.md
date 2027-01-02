@@ -184,10 +184,12 @@ device or server finds nothing and the old ID still reads cancelled. The client 
   the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
   ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
   "may still be open". It is never cancelled on that match: several orders can share the time;
+- an order whose status could not be read "may still be open". Only `unknownOid`, asked again until the bound because it can
+  lag an edit by half a second, keeps the "already closed" words: no such order ever rested;
 - an entry with a filled part is looked for the same way, but only after the stop for what filled has gone
   out. That read only adds the warning;
-- a whole-stop move whose old stop went by order ID and was not found says both may be open, without the
-  list. An old stop edited in that second by a client that drops the client ID is not noticed.
+- a whole-stop move looks for an old stop it could not find the same way, and says both may be open unless that
+  proves it gone. Whether it fired or was cancelled does not matter there.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only

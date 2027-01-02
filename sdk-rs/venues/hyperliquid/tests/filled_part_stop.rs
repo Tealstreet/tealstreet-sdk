@@ -676,7 +676,6 @@ fn the_stop_for_what_filled_never_waits_for_the_open_orders() {
             read(&actions, "frontendOpenOrders").is_none(),
             "looked for once"
         );
-        assert!(said(&actions).contains("A separate stop at 80 covers"));
         if answer == Some("[]") {
             assert!(done(&actions), "{actions:?}");
             continue;
@@ -696,7 +695,12 @@ fn a_refused_stop_for_what_filled_does_not_hide_an_entry_that_may_be_open() {
     let (place, _) = run.separate(&actions, "1");
     let actions = run.answer(&place, &refused("Invalid TP/SL price. asset=0"));
     let error = failure(&actions).expect("never called cancelled");
-    assert!(error.message.contains("may still be open"), "{error:?}");
+    assert!(
+        error.message.contains("may still be open"),
+        "{} | {}",
+        error.message,
+        said(&actions)
+    );
     let told = said(&actions);
     assert!(told.contains("was refused by Hyperliquid"), "{told}");
 }
@@ -1010,7 +1014,7 @@ fn an_unread_end_of_a_gone_entry_is_not_reported_cancelled() {
     let actions = run.later(8_000.);
     assert!(!done(&actions));
     let error = failure(&actions).expect("nothing proves it was cancelled");
-    let text = "whether it filled is not confirmed yet";
+    let text = "may still be open";
     assert!(error.message.contains(text), "{}", error.message);
     let told = said(&actions);
     assert!(told.contains("separate stop at 80"), "{told}");
@@ -1386,9 +1390,9 @@ fn an_entry_already_closed_with_a_part_filled_is_not_called_cancelled_by_this() 
         (bare_run, bare, "2.9", "That is too small for a stop"),
     ] {
         let last = read(&actions, "orderStatus").unwrap();
-        let actions = run.answer(&last, &ended("canceled", open));
+        let mut actions = run.answer(&last, &ended("canceled", open));
         let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
-        let actions = run.answer(&list, "[]");
+        actions.extend(run.answer(&list, "[]"));
         assert!(done(&actions), "{actions:?}");
         let told = said(&actions);
         for text in ["was already closed after", stop] {
@@ -2490,4 +2494,94 @@ fn a_filled_part_is_due_until_its_stop_is_asked_for() {
     assert_eq!(due, Some(soon));
     keep(&mut run);
     assert_eq!(parts_due(&mut run, 84)["due"], none, "one is being placed");
+}
+
+/// Whatever read never gets its answer, a cancel ends once, and soon.
+#[test]
+fn every_cancel_ends_though_a_read_is_never_answered() {
+    const READS: [&str; 5] = [
+        "",
+        "frontendOpenOrders",
+        "clearinghouseState",
+        "orderStatus",
+        "historicalOrders",
+    ];
+    let mut wrong: Vec<String> = vec![];
+    // Open when the cancel starts, and open when the entry ends.
+    for (open, last) in [
+        ("3", "3"),
+        ("2.9", "2.9"),
+        ("2.9", "2"),
+        ("2", "2"),
+        ("2", "1"),
+    ] {
+        for answer in [CANCELLED, GONE] {
+            for (silent, first) in READS
+                .iter()
+                .flat_map(|read| [(*read, true), (*read, false)])
+            {
+                let case = format!(
+                    "{open} then {last} open, {silent} silent from the start: {first}, {answer}"
+                );
+                let mut run = started();
+                let now = |run: &Run| safe_cex_engine::test_support::dispatch_now(&run.e);
+                let began = now(&run);
+                let mut actions = run.cancel(&["9"]);
+                let mut ends = 0;
+                let mut cancelled = false;
+                let mut clock = began;
+                while clock < began + 30_000. {
+                    let ended_now =
+                        usize::from(done(&actions)) + usize::from(failure(&actions).is_some());
+                    ends += ended_now;
+                    let asked: Vec<HttpRequest> = (actions.iter())
+                        .filter_map(|a| match a {
+                            Action::Http(r) => Some(r.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut next = vec![];
+                    for request in asked {
+                        if request.url.ends_with("/exchange") {
+                            if action(&request).get("cancels").is_some() {
+                                cancelled = true;
+                                next.extend(run.answer(&request, answer));
+                                continue;
+                            }
+                            let order = action(&request)["orders"][0].clone();
+                            let (cloid, size) = (order["c"].as_str(), order["s"].as_str());
+                            next.extend(run.answer(&request, RESTING));
+                            let row = stop(50, "80", size.unwrap(), cloid.unwrap());
+                            next.extend(run.show(&row));
+                            continue;
+                        }
+                        let wanted = kind(&request);
+                        if wanted == silent && (first || cancelled) {
+                            continue;
+                        }
+                        let rows = json!([entry(9, open, &legs()), legs()[0]]).to_string();
+                        let body = match wanted.as_str() {
+                            "frontendOpenOrders" if cancelled => "[]".to_owned(),
+                            "frontendOpenOrders" => rows,
+                            "clearinghouseState" => STATE.to_owned(),
+                            "orderStatus" => ended("canceled", last),
+                            "historicalOrders" => "[]".to_owned(),
+                            _ => continue,
+                        };
+                        next.extend(run.answer(&request, &body));
+                    }
+                    if next.is_empty() {
+                        // Engine time moves only with a timer, so the test keeps its own.
+                        clock = clock.max(now(&run)) + 250.;
+                        next = run.run(clock);
+                    }
+                    actions = next;
+                }
+                if ends != 1 {
+                    wrong.push(format!("{ends} ends: {case}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

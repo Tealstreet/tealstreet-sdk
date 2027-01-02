@@ -1,6 +1,7 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
 mod beside;
 mod cancel_check;
+pub(crate) use cancel_check::NEVER_KNOWN;
 mod cover;
 mod custody;
 mod modify;
@@ -91,6 +92,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     ]
     .iter()
     .any(|start| error.message.starts_with(start))
+        || error.message.contains(cancel_check::MAYBE_OPEN)
         || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
     {
         return error.message.clone();
@@ -2420,9 +2422,7 @@ impl Hyperliquid {
                         if plain {
                             missed.push((row, o.clone()));
                         } else if let Some(cover) = job.cover.as_mut() {
-                            cover.note_gone(job.cancel_by_cloid);
-                        } else if let Some(moving) = job.stop_move.as_mut() {
-                            moving.note_gone(job.cancel_by_cloid);
+                            cover.note_gone();
                         }
                     }
                     self.acknowledge_order_write(cx, &o.symbol);
@@ -3354,7 +3354,8 @@ fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
 }
 
 /// The client ID that names this order alone. With two open orders of one client ID Hyperliquid
-/// ends the newer, so those go by order ID.
+/// ends the newer, so those go by order ID. Algos supply their own IDs and HL returns only the ID,
+/// so one made here and one given to us are treated alike.
 fn cancel_cloid(cx: &Cx<'_, Pending>, order: &Order) -> Option<String> {
     // Only `names_unlisted_grid_order` gives a cancel an order whose ID is a client ID.
     if valid_cloid(&order.id) {

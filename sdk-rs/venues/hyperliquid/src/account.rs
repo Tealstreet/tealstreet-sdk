@@ -2299,16 +2299,20 @@ impl Hyperliquid {
                 #[derive(serde::Deserialize)]
                 struct Lookup<'a> {
                     #[serde(default, borrow)]
+                    status: std::borrow::Cow<'a, str>,
+                    #[serde(default, borrow)]
                     order: Option<crate::wire::OrderUpdate<'a>>,
                 }
-                let row = serde_json::from_str::<Lookup>(raw)
-                    .ok()
-                    .and_then(|lookup| lookup.order)
-                    .filter(|row| {
-                        row.order.oid.to_string() == id
-                            || row.order.cloid.as_deref() == Some(id.as_str())
-                    });
-                let read = row.as_ref().ok_or("the order read was unreadable");
+                let lookup = serde_json::from_str::<Lookup>(raw).ok();
+                let unknown = (lookup.as_ref()).is_some_and(|read| read.status == "unknownOid");
+                let row = lookup.and_then(|lookup| lookup.order).filter(|row| {
+                    row.order.oid.to_string() == id
+                        || row.order.cloid.as_deref() == Some(id.as_str())
+                });
+                let read = row.as_ref().ok_or(match unknown {
+                    true => crate::trading::NEVER_KNOWN,
+                    false => "the order read was unreadable",
+                });
                 self.cancel_check_read(cx, &id, check, read);
             }
             Request::CancelList { dex, check } => {
