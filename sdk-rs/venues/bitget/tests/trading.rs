@@ -2971,6 +2971,87 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
     }
 }
 
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_after;
+    for (mut h, needle) in [
+        (Harness::classic(), "/orders-pending"),
+        (uta(), "/unfilled-orders"),
+    ] {
+        let timers = lists_read(&mut h);
+        let run = cancel_all_after(&mut h.engine, h.now, timers, "BTCUSDT", |r| {
+            let sweep = r.url.ends_with("/cancel-symbol-order");
+            sweep.then(|| r#"{"code":"00000","data":{"list":[]}}"#.to_owned())
+        });
+        run.asks_the_exchange(needle);
+    }
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_after;
+    for mut h in [Harness::classic(), uta()] {
+        let timers = lists_read(&mut h);
+        let run = cancel_all_after(&mut h.engine, h.now, timers, "BTCUSDT", |r| {
+            if r.url.ends_with("/cancel-symbol-order") {
+                return Some(r#"{"code":"00000","data":{"list":[]}}"#.into());
+            }
+            no_orders(&r.url)
+        });
+        run.is_done_within(20.);
+    }
+}
+
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "9001000001";
+    let mut h = Harness::classic();
+    let timers = lists_read(&mut h);
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":90}"#;
+    cancel_all_after_placing(&mut h.engine, h.now, timers, order, ID, |r| {
+        if r.url.ends_with("/batch-place-order") {
+            let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let client = &sent["orderList"][0]["clientOid"];
+            let row = serde_json::json!({"successList":[{"orderId":ID,"clientOid":client}],"failureList":[]});
+            return Some(serde_json::json!({"code":"00000","data":row}).to_string());
+        }
+        if r.url.ends_with("/cancel-symbol-order") {
+            return Some(r#"{"code":"00000","data":{"list":[]}}"#.into());
+        }
+        no_orders(&r.url)
+    })
+    .cancels_by_id_first(ID);
+}
+
+/// Bitget's answer to a read of one of its order lists when none is open.
+fn no_orders(url: &str) -> Option<String> {
+    let data = if url.contains("track_plan") {
+        "[]"
+    } else if url.contains("-pending") {
+        r#"{"entrustedList":[],"endId":null}"#
+    } else if url.contains("unfilled-") {
+        r#"{"list":[],"cursor":null}"#
+    } else {
+        return None;
+    };
+    Some(format!(r#"{{"code":"00000","data":{data}}}"#))
+}
+
+/// The list reads under way are answered. Returns the timers the engine still waits for.
+fn lists_read(h: &mut Harness) -> Vec<(safe_cex_engine::TimerId, f64)> {
+    while let Some(at) = (h.requests.iter()).position(|r| no_orders(&r.url).is_some()) {
+        let read = h.requests.remove(at);
+        let body = no_orders(&read.url).unwrap();
+        h.reply(read.id, 200, &body);
+    }
+    h.timers.clone()
+}
+
 /// Recorded live 2027-01-01: a one-way full close that ends resting reduce-only orders is accepted without an order ID.
 #[test]
 fn a_unified_close_accepted_without_an_order_id_answers_with_our_client_id() {

@@ -593,12 +593,11 @@ pub fn translate(
             }
         }
         "cancelSymbolOrders" => {
-            let symbol = text(arg(args, 0), "symbol")?;
-            one(command(
-                "cancelSymbolOrders",
-                fields([("symbol", symbol.into())]),
-                true,
-            ))
+            let mut out = fields([("symbol", text(arg(args, 0), "symbol")?.into())]);
+            if arg(args, 1) == &Value::Bool(true) {
+                out.insert("known".into(), true.into());
+            }
+            one(command("cancelSymbolOrders", out, true))
         }
         "cancelAllOrders" => match capabilities.cancel_all {
             CancelAll::Native => one(command(

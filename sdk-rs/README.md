@@ -921,7 +921,7 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   their rows show the rest ended, else `unknown`, and says how many orders may still be open.
 - **An opening order placed or still being placed while it runs is cancelled too. A stop, take-profit
   or closing order placed or still being placed then stays**, whoever placed it, and the cancel-all
-  says so (`KEPT_AFTER_CANCEL_ALL`, no outcome: the others are cancelled). The symbol-wide request
+  says so, with their number if there are several (`kept_after_cancel_all`, no outcome: the others are cancelled). The symbol-wide request
   isn't sent once something new was placed, nor beside a stop or closing order that had no answer.
 - An order placed while a symbol-wide request is on its way may have missed it. An opening one is then
   cancelled by ID, and a stop or closing one that isn't known to have ended makes the cancel-all `unknown`.
@@ -944,6 +944,22 @@ holds whether or not the venue `splits_cancels`; where it doesn't, the free orde
   another client after the last request by ID was made. It counts as placed after the cancel-all.
 - TxFlow names a new order only from its own rows and takes an ended one out, so one it named that has no
   row has ended. That is why it does not declare `symbol_cancel_misses_unseen`.
+- **A cancel built from our own list looks at the exchange's list too** (TEAL-1215). A venue declares
+  `Venue::symbol_cancel_needs_list` when its cancel of a symbol names our own rows, or when the exchange's
+  request leaves stops. What is known is cancelled at once; then the engine has the list read
+  (`reconcile_uncertain`), cancels what that adds, stops included, and looks again. Only a list that adds
+  nothing ends it as done. A closing order that only a later list shows may be new, so it stays
+  (`KEPT_AFTER_CANCEL_ALL`). One in the first list stays as well if an order filled since the cancel began (its
+  row, its cancel's answer or the position says so): it may be that entry's stop. Without such a sign, a stop
+  placed between the press and the first list, usually 100 to 200 ms, is cancelled too. An accepted order without a row is cancelled by its ID before the first list, which
+  may not show it yet. A list that is not whole is read again after 500 ms. Without a whole list within 5 s, or when three lists in a row each showed another
+  order, it ends `unknown` (`unlisted_after_cancel_all`). After 1 s of looking the `orders.checking` notice says
+  so once. The end names the symbol and how many orders it did cancel.
+- **A list with a missing page or an unreadable row is not whole.** What the commit of the same answer
+  could not prove (`unproven`, refused symbols) counts for it as well, and a venue whose list may have been
+  cut short reports `orders_reconciled_cut`. A page engine has its source read and takes only a read
+  cover sent after the question; a source without covers leaves it `unknown` at once. HyroTrader has none, but
+  no page engine sends its orders (`FRAME_FED_VENUES`): its cancels run where the list is read.
 - A cancel that waits asks for its host's send authority again when its turn comes.
 - Two changes to one order still exclude each other.
 

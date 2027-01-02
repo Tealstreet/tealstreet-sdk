@@ -759,7 +759,8 @@ async fn action_fix_deferred_nuke_expires_without_any_physical_write() {
         for (clock,result,writes) in observed {
             if clock=="fresh" {
                 assert_eq!(result["d"]["outcome"],"applied","{result}");
-                assert_eq!(writes,vec!["cancel","create"]);
+                // The last one comes after the close, to look for orders nobody knew.
+                assert_eq!(writes,vec!["cancel","create","cancel"]);
             } else {
                 assert!(writes.is_empty(),"{clock}: expired deferred nuke dispatched {writes:?}; {result}");
                 assert_eq!(result["d"]["outcome"],"unknown","{result}");

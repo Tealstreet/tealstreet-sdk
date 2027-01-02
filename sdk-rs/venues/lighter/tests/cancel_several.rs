@@ -806,3 +806,38 @@ fn a_cancel_by_symbol_leaves_out_an_order_already_cancelled_whose_row_is_back() 
     .unwrap();
     assert_eq!(v.sent, [42, 43]);
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = ready();
+    cancel_all_with_an_empty_list(&mut e, NOW, "ETH", |_| None)
+        .asks_the_exchange("accountActiveOrders");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = ready();
+    cancel_all_with_an_empty_list(&mut e, NOW, "ETH", |r| {
+        r.url
+            .contains("accountActiveOrders")
+            .then(|| r#"{"code":200,"orders":[]}"#.to_owned())
+    })
+    .is_done_within(20.);
+}
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let (mut e, _) = ready();
+    cancel_all_beside_an_unlisted_order(&mut e, NOW, Vec::new(), "ETH", "9001000001", |r| {
+        r.url
+            .contains("accountActiveOrders")
+            .then(|| r#"{"code":200,"orders":[]}"#.to_owned())
+    })
+    .never_calls_done("9001000001");
+}

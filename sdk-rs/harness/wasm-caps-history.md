@@ -7,6 +7,30 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-02 — #5079 raises combined for the look at the exchange's own order list
+
+The same code as in the ApeX entry below, compiled for every venue: it adds about 104 KB here. Master `c4f79727` measures
+[25585029 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53248960977/job/164901797206), 55931 B under the cap. CI measured
+#5079 (`40fc059b`) at the size below, 48288 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. #5110,
+merged into this branch since, is not in that size; the reserve holds it.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25689248](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53257494657/job/164928924955) | 25640960 | 25821184 |
+
+## 2027-01-02 — #5079 raises ApeX for the look at the exchange's own order list
+
+A cancel of every order on a symbol now also reads the exchange's own order list, cancels what ours lacks and says so when that
+list can't be read whole. The code is in the engine, so every module has it. ApeX's own cancel of a symbol needs no such look, but
+#5089, which builds on this, uses it there for a cancel of the whole account. Master `c4f79727` measures
+[3193348 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53248960977/job/164901797710), 18940 B under the cap. CI measured
+#5079 (`5c30fa02`) at the size below, 1901 B over. Keeping the new helpers out of line saved only 206 B, so that was dropped. The
+cap is rule 17 on the measured size: plus the 131072 B reserve, rounded up to a KiB. Every other module fits its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | [3214189](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53245145936/job/164890708587) | 3212288 | 3345408 |
+
 ## 2027-01-01 — combined is raised once for the fixes of one evening
 
 Several engine fixes merge today, and each adds a little to this module. Master `c18bef1b` left about 10 KB under the cap, so #5079,

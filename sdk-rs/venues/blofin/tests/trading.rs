@@ -5937,3 +5937,49 @@ fn cancel_all_asks_for_a_stop_that_took_effect_before_its_answer() {
         );
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.seed();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "BTCUSDT", |_| None)
+        .asks_the_exchange("orders-pending");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut h = Harness::new();
+    h.seed();
+    cancel_all_with_an_empty_list(&mut h.e, h.now, "BTCUSDT", |r| {
+        r.url
+            .contains("-pending")
+            .then(|| r#"{"code":"0","msg":"","data":[]}"#.to_owned())
+    })
+    .is_done_within(20.);
+}
+
+/// An order the exchange just accepted and no list shows yet: it is cancelled by its ID before any
+/// list is read, and a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_after_placing;
+    const ID: &str = "9001000001";
+    let mut h = Harness::new();
+    h.seed();
+    let order = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":60000}"#;
+    cancel_all_after_placing(&mut h.e, h.now, Vec::new(), order, ID, |r| {
+        if r.url.ends_with("/trade/order") || r.url.ends_with("/trade/batch-orders") {
+            let sent: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            let sent = sent.get(0).unwrap_or(&sent);
+            let row = serde_json::json!({"orderId":ID,"clientOrderId":sent["clientOrderId"],"code":"0","msg":"success"});
+            return Some(serde_json::json!({"code":"0","msg":"","data":[row]}).to_string());
+        }
+        let reads = r.url.contains("-pending");
+        reads.then(|| r#"{"code":"0","msg":"","data":[]}"#.to_owned())
+    })
+    .cancels_by_id_first(ID);
+}

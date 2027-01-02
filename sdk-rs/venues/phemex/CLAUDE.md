@@ -175,6 +175,13 @@ but fills a failed currency it never read with zeros and still marks the balance
 No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
 has no entry.
 
+A cancel of a whole symbol names the orders we know by ID first, then sends Phemex's own cancel of the symbol's
+resting orders (`DELETE /g-orders/all?symbol=&untriggered=false`), so one our list lacks goes too (TEAL-1215). This
+replaces the earlier rule that it cancels our own rows only (#2852). Never send `untriggered=true` there: it also
+ends the stop of an entry that filled meanwhile. Stops our list lacks are cancelled by ID from the engine's first list
+read. Live on 2027-01-01, `false` ended the symbol's limit and left its stop, and `true` ended only stops, those of an
+open position included.
+
 A documented refusal of an order (`nothing_placed`, `src/trading.rs`) settles it at once. Every other code leaves it
 unknown, and an unknown order holds back new orders on that coin, closes too. 11084, a second whole-position stop, was
 missing there, so each refused one held back the trader's close for seconds. Never add a duplicate-id,

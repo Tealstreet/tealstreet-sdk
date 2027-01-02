@@ -201,7 +201,7 @@ describe('Rust cancel-all placement scopes', () => {
     expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
   });
 
-  it('unions stored and attempted scopes, deduplicates them, and awaits cancellations in order', async () => {
+  it('unions stored and attempted scopes, deduplicates them, and sends them at once', async () => {
     const { exchange, command, store } = setup('okx');
     applyReferenceFixture(
       store,
@@ -222,7 +222,8 @@ describe('Rust cancel-all placement scopes', () => {
         }),
     );
     const canceled = exchange.cancelAllOrders();
-    expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['ETHUSDT']);
+    // One read of the exchange's own list can then serve every coin (TEAL-1215).
+    expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['ETHUSDT', 'BTCUSDT', 'SOLUSDT']);
     finish();
     await canceled;
     expect(command.mock.calls.slice(1).map(([call]) => call.symbol)).toEqual(['ETHUSDT', 'BTCUSDT', 'SOLUSDT']);

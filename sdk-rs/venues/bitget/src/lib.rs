@@ -1012,6 +1012,10 @@ impl Venue for BitgetFutures {
     ) -> Result<(), safe_cex_engine::VenueError> {
         self.protective_release_veto(store, pending, release)
     }
+    /// Classic names the orders of our own list, and the unified request for a symbol leaves plans.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// It also cancels the accepted orders it has no row of.
     fn symbol_cancel_names_accepted(&self) -> bool {
         true

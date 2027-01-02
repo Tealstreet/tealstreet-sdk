@@ -3458,3 +3458,98 @@ fn a_leg_of_an_entry_already_gone_is_not_reported_removed() {
         );
     }
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = startup();
+    cancel_all_with_an_empty_list(&mut e, 1., "BTCUSDT", |r| {
+        let sweep = r.url.ends_with("/cancel_all_orders");
+        sweep.then(|| r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#.to_owned())
+    })
+    .asks_the_exchange("tpsl/get_pending_orders");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = startup();
+    cancel_all_with_an_empty_list(&mut e, 1., "BTCUSDT", |r| {
+        let body = if r.url.ends_with("/cancel_all_orders") {
+            r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#
+        } else if r.url.contains("/tpsl/get_pending_orders") {
+            r#"{"code":0,"data":[]}"#
+        } else if r.url.contains("/get_pending_orders") {
+            r#"{"code":0,"data":{"orderList":[],"total":"0"}}"#
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .is_done_within(20.);
+}
+
+/// Bitunix lists 10 orders unless asked for more: the eleventh is found and cancelled too (TEAL-1215).
+#[test]
+fn a_cancel_all_finds_more_than_ten_unknown_orders() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let (mut e, _) = startup();
+    let open = std::cell::Cell::new(true);
+    let run = cancel_all_with_an_empty_list(&mut e, 1., "BTCUSDT", |r| {
+        let rows = match (open.get(), r.url.contains("limit=100")) {
+            (false, _) => 0,
+            (true, true) => 11,
+            (true, false) => 10,
+        };
+        let listed: Vec<_> = (1..=rows)
+            .map(|n| {
+                serde_json::json!({"orderId":format!("unknown-{n:02}"),"symbol":"BTCUSDT","side":"BUY",
+                    "qty":"1","price":"90000","tradeQty":"0","orderType":"LIMIT","effect":"GTC",
+                    "reduceOnly":false,"mtime":1})
+            })
+            .collect();
+        let data = if r.url.ends_with("/cancel_all_orders") {
+            serde_json::json!({"successList":[],"failureList":[]})
+        } else if r.url.ends_with("/cancel_orders") {
+            open.set(false);
+            let body: serde_json::Value = serde_json::from_str(r.body.as_deref()?).ok()?;
+            serde_json::json!({"successList":body["orderList"],"failureList":[]})
+        } else if r.url.contains("/tpsl/get_pending_orders") {
+            serde_json::json!([])
+        } else if r.url.contains("/get_pending_orders") {
+            serde_json::json!({"orderList":listed,"total":"11"})
+        } else {
+            return None;
+        };
+        Some(serde_json::json!({"code":0,"data":data}).to_string())
+    });
+    run.is_done_within(40.);
+    let cancels = run
+        .asked
+        .iter()
+        .filter(|r| r.url.ends_with("/cancel_orders"));
+    let named: Vec<_> = cancels.filter_map(|r| r.body.as_deref()).collect();
+    assert!(named.concat().contains("unknown-11"), "{named:?}");
+}
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let (mut e, _) = startup();
+    cancel_all_beside_an_unlisted_order(&mut e, 1., Vec::new(), "BTCUSDT", "9001000001", |r| {
+        let body = if r.url.ends_with("/cancel_all_orders") {
+            r#"{"code":0,"data":{"successList":[],"failureList":[]}}"#
+        } else if r.url.contains("/tpsl/get_pending_orders") {
+            r#"{"code":0,"data":[]}"#
+        } else if r.url.contains("/get_pending_orders") {
+            r#"{"code":0,"data":{"orderList":[],"total":"0"}}"#
+        } else {
+            return None;
+        };
+        Some(body.to_owned())
+    })
+    .never_calls_done("9001000001");
+}

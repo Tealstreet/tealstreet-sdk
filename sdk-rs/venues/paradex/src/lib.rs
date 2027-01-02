@@ -95,6 +95,10 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    /// Its cancel of a market leaves untriggered stops, which are cancelled by the ID in our own list.
+    fn symbol_cancel_needs_list(&self) -> bool {
+        true
+    }
     /// Paradex has a cancel of a whole market, and a stop it no longer has counts as cancelled.
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         true

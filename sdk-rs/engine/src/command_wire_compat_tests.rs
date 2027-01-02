@@ -127,6 +127,8 @@ mod legacy {
         CancelSymbolOrders {
             command: u32,
             symbol: String,
+            #[serde(default)]
+            known: bool,
         },
         #[serde(rename_all = "camelCase")]
         SetLeverage {
@@ -593,9 +595,17 @@ mod legacy {
                     command,
                     query: Query::PublicTrades { symbol, limit },
                 },
-                CommandIn::CancelSymbolOrders { command, symbol } => {
-                    Self::CancelSymbolOrders { command, symbol }
-                }
+                CommandIn::CancelSymbolOrders {
+                    command,
+                    symbol,
+                    known,
+                } => match known {
+                    true => Self::Venue {
+                        command,
+                        action: crate::VenueAction::CancelKnownOrders { symbol },
+                    },
+                    false => Self::CancelSymbolOrders { command, symbol },
+                },
                 CommandIn::SetLeverage {
                     command,
                     symbol,

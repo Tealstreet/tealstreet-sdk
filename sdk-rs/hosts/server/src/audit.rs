@@ -368,7 +368,11 @@ pub fn typed(command: &Command) -> Option<Map<String, Value>> {
         } => {
             json!({"op": "amendOrderWithSymbol", "id": id, "symbol": symbol, "price": price, "amount": amount})
         }
-        Command::CancelSymbolOrders { symbol, .. } => {
+        Command::CancelSymbolOrders { symbol, .. }
+        | Command::Venue {
+            action: safe_cex_engine::VenueAction::CancelKnownOrders { symbol },
+            ..
+        } => {
             json!({"op": "cancelSymbolOrders", "symbol": symbol})
         }
         Command::SetLeverage {

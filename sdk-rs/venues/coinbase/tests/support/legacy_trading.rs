@@ -3669,3 +3669,45 @@ fn an_older_list_read_gives_way_to_a_hosts_ask_once() {
         "its own futures and spot pages, and no list after it"
     );
 }
+
+/// An order the exchange has and our list lacks (TEAL-1215).
+#[test]
+fn a_cancel_all_asks_the_exchange_what_is_open() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut s = Session::new("DEFAULT", true).ready();
+    cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |_| None)
+        .asks_the_exchange("orders/historical/batch");
+}
+
+/// What the extra look costs when the exchange's list shows nothing either (TEAL-1215).
+#[test]
+fn a_cancel_all_is_done_once_the_exchange_lists_nothing() {
+    use safe_cex_engine::test_support::cancel_all_with_an_empty_list;
+    let mut s = Session::new("DEFAULT", true).ready();
+    cancel_all_with_an_empty_list(&mut s.e, s.now, "BTC-USD", |r| {
+        r.url
+            .contains("orders/historical/batch")
+            .then(|| r#"{"orders":[],"has_next":false,"cursor":""}"#.to_owned())
+    })
+    .is_done_within(20.);
+}
+
+/// An order the exchange accepted and no list shows yet: a list without it doesn't make it done (TEAL-1215).
+#[test]
+fn a_cancel_all_never_calls_an_unlisted_order_done() {
+    use safe_cex_engine::test_support::cancel_all_beside_an_unlisted_order;
+    let mut s = Session::new("DEFAULT", true).ready();
+    cancel_all_beside_an_unlisted_order(
+        &mut s.e,
+        s.now,
+        Vec::new(),
+        "BTC-USD",
+        "9001000001",
+        |r| {
+            r.url
+                .contains("orders/historical/batch")
+                .then(|| r#"{"orders":[],"has_next":false,"cursor":""}"#.to_owned())
+        },
+    )
+    .cancels_by_id_first("9001000001");
+}

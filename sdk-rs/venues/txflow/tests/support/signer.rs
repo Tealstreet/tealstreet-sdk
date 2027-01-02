@@ -27,6 +27,13 @@ pub fn start_with<V: Venue>(e: &mut Engine<V>, now: f64, provider: Provider) {
 
 /// Most replay tapes test account/trading behavior after an already-approved agent.
 /// Authorization failures have separate tests that deliver actual missing-agent responses.
+/// The answer to the approval read `asked`: the fixture agent is approved.
+pub fn approval(asked: &serde_json::Value) -> String {
+    serde_json::json!({"success":true,"code":0,"data":{"user":asked["user"],"agents":[
+        {"agentAddress": "0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6", "agentName":"fixture"}]}})
+    .to_string()
+}
+
 pub fn prepared_actions<V: Venue>(e: &mut Engine<V>, now: f64) -> Vec<safe_cex_engine::Action> {
     use safe_cex_engine::{Action, Event, Response};
     let mut visible = vec![];
@@ -41,7 +48,7 @@ pub fn prepared_actions<V: Venue>(e: &mut Engine<V>, now: f64) -> Vec<safe_cex_e
                 let body: serde_json::Value =
                     serde_json::from_str(r.body.as_deref().unwrap_or("{}")).unwrap();
                 if body["type"] == "approvedAgents" {
-                    let response = serde_json::json!({"success":true,"code":0,"data":{"user":body["user"],"agents":[{"agentAddress": "0xe239cdc5fbe977a8a141b72194d3cf8c41bc5bc6", "agentName":"fixture"}]}}).to_string();
+                    let response = approval(&body);
                     e.handle(
                         now,
                         Event::HttpResponse {

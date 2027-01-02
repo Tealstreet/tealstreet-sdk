@@ -933,8 +933,10 @@ symbol cancel misses orders the store has not seen (`symbolCancelMissesUnseen`),
 venue with `nukeAccountCancel` also gets the account-wide `cancelAccountOrders`,
 which nothing but a nuke sends; any other such venue's nuke result carries a warning
 (`NukeResult.warning`, and the end of a failure message) to check open orders.
-`nuke` also attempts the venue's cancel-all operation after a close failure;
-the original close failure remains the result. Concurrent nukes are rejected.
+Before the closes those cancels take only the orders our list shows (`cancelSymbolOrders(symbol, true)`, op field
+`known`), so no close waits for the exchange's list. Once the positions are closed, or a close failed, the full
+cancel-all runs with that look; what an order filled until then is closed too, twice at most, and named in the
+warning (TEAL-1215). The original close failure remains the result. Concurrent nukes are rejected.
 Every nuke (`nuke`, `nukePositions`, `nukeOrders`) first stops the account's
 running TWAPs, then its chasers, waiting for each chase's cancel (the worker's
 in its Rust algos via `algoStopAll`; an in-process CLI's TS algos via

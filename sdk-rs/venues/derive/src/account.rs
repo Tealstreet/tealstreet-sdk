@@ -1075,6 +1075,9 @@ impl Derive {
             })
             .is_some_and(|refused| refused.is_empty());
         self.account.snapshot_due |= !clean;
+        if let Some(mark) = triggers.mark.filter(|_| clean) {
+            cx.orders_reconciled_since(None, mark.epoch);
+        }
         cx.store.set_orders_loaded();
     }
 

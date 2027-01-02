@@ -123,7 +123,7 @@ function fixture(name: ExchangeName = 'bybit', nativeLoaded = loaded, publicData
   let catalogDirty = true;
   let eventsPending = false;
   let readHook = (): void => {};
-  const commands: Array<{ op: string; command?: number; symbol?: string; orders?: PlaceOrderOpts[] }> = [];
+  const commands: Array<{ op: string; command?: number; symbol?: string; known?: boolean; orders?: PlaceOrderOpts[] }> = [];
   const idle = () => '[]';
   const fullFrame = () =>
     consumerFrame(
@@ -741,12 +741,39 @@ describe('Rust native current-account reads', () => {
     const r = fixture();
     await r.start();
     r.update({ positions: [position()] });
-    const cancel = vi.spyOn(r.exchange, 'cancelAllOrders');
+    const look = vi.spyOn(r.exchange, 'cancelAllOrders');
     const place = vi.spyOn(r.exchange, 'placeOrders');
     const nuking = r.exchange.nuke(3);
     await vi.advanceTimersByTimeAsync(600);
     await nuking;
-    expect(cancel.mock.invocationCallOrder[0]).toBeLessThan(place.mock.invocationCallOrder[0]);
+    // One cancel of known orders before the close; the one that reads the exchange's list comes after it.
+    const ops = r.commands.filter((c) => c.op === 'cancelSymbolOrders' || c.op === 'placeOrders');
+    expect(ops.map((c) => [c.op, c.known])).toEqual([
+      ['cancelSymbolOrders', true],
+      ['placeOrders', undefined],
+      ['cancelSymbolOrders', undefined],
+    ]);
+    expect(place.mock.invocationCallOrder[0]).toBeLessThan(look.mock.invocationCallOrder[0]);
+  });
+
+  it.each([1, 9])('closes what filled while the nuke ran, twice at most (flat after %i)', async (flatAfter) => {
+    const r = fixture('mexc');
+    await r.start();
+    r.update({ positions: [], orders: [order()] });
+    vi.spyOn(r.exchange, 'cancelAllOrders').mockImplementation(async () => r.update({ positions: [position()] }));
+    const place = vi.spyOn(r.exchange, 'placeOrders').mockImplementation(async () => {
+      if (place.mock.calls.length === flatAfter) r.update({ positions: [] });
+      return ['late-close'];
+    });
+    const nuking = r.exchange.nuke().then(
+      (result) => result.warning,
+      (error: Error) => error.message,
+    );
+    await vi.advanceTimersByTimeAsync(8_000);
+    const said = await nuking;
+    expect(said).toContain('An order filled while the nuke ran, so these positions were closed too: BTCUSDT.');
+    expect(place).toHaveBeenCalledTimes(Math.min(flatAfter, 2));
+    expect(said?.includes('Nuke did not leave the account flat: BTCUSDT')).toBe(flatAfter > 2);
   });
 
   const placeRead = (r: ReturnType<typeof fixture>) => r.commands.map((c) => c.op);
@@ -777,7 +804,8 @@ describe('Rust native current-account reads', () => {
     const nuking = r.exchange.nuke();
     await vi.advanceTimersByTimeAsync(600);
     expect(await nuking).toEqual({ stoppedChasers: [], stoppedTwaps: [] });
-    expect(r.commands.filter((c) => c.op === 'cancelSymbolOrders').map((c) => c.symbol)).toEqual(['ETHUSDT']);
+    const cancels = r.commands.filter((c) => c.op === 'cancelSymbolOrders');
+    expect(cancels.map((c) => c.symbol)).toEqual(['ETHUSDT', 'ETHUSDT']);
   });
 
   it.each(['nuke', 'nukeOrders'] as const)(
@@ -1057,7 +1085,8 @@ describe('Rust native current-account reads', () => {
       expect(place).toHaveBeenCalledTimes(4);
       expect(place.mock.calls.every(([[close]]) => close.reduceOnly === true)).toBe(true);
       expect(error).toHaveBeenCalledOnce();
-      expect(r.commands.filter((c) => c.op === 'cancelSymbolOrders')).toHaveLength(1);
+      // The known orders before the close, then the look at the exchange's list.
+      expect(r.commands.filter((c) => c.op === 'cancelSymbolOrders').map((c) => c.known)).toEqual([true, undefined]);
       expect(r.exchange.isNuking).toBe(false);
     },
   );
@@ -1120,7 +1149,7 @@ describe('Rust native current-account reads', () => {
     });
     const logged = vi.spyOn(r.exchange, 'log');
     await expect(r.exchange.nuke(3)).rejects.toThrow('ETHUSDT: left eth-stop');
-    expect(cancel.mock.calls.map(([symbol]) => symbol)).toEqual(['ETHUSDT', 'BTCUSDT']);
+    expect(cancel.mock.calls.map(([symbol]) => symbol)).toEqual(['ETHUSDT', 'BTCUSDT', 'ETHUSDT', 'BTCUSDT']);
     expect(logged.mock.calls.flat().join(' ')).toContain('ETHUSDT: eth-stop');
     expect(r.exchange.isNuking).toBe(false);
   });
