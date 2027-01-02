@@ -1504,7 +1504,13 @@ fn an_edit_waits_while_kucoin_denies_the_order_it_just_cancelled() {
             h.confirm_cancel("old", 10.0, 4.0);
             assert!(h.has("/api/v1/orders"), "the replacement goes out");
         } else {
-            assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+            let error = failure(&h);
+            assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(
+                error.message,
+                "Your BTCUSDT order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled. Check Open Orders and Positions before trying again."
+            );
+            assert!(writes(&h).is_empty(), "{:?}", writes(&h));
             assert!(!h.has("/orders/old"), "no further reads");
         }
     }

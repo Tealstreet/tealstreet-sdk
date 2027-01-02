@@ -1610,6 +1610,7 @@ impl Kucoin {
             // Right after a cancel KuCoin may deny the order for a moment, then show it cancelled.
             let denied =
                 serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|row| row.order_unknown());
+            let mut gone = None;
             if let Call::ConfirmCancel(mut replacement) = request.step.call {
                 let (tries, most) = if denied {
                     (&mut replacement.polls, 30)
@@ -1630,6 +1631,7 @@ impl Kucoin {
                     self.trading.timer = Some(cx.set_timer(100.0));
                     return;
                 }
+                gone = denied.then_some(replacement.options.symbol);
             }
             let mut error = if read {
                 write_failure(status, body, error)
@@ -1638,7 +1640,13 @@ impl Kucoin {
             } else {
                 dispatched_write_failure(status, body, error, FUTURES_RATE_CODES)
             };
-            if confirming {
+            if let Some(symbol) = gone {
+                // Cancelled and no longer known to KuCoin: only how much had filled is unknown.
+                error.outcome = Some(Outcome::Unknown);
+                error.message = format!(
+                    "Your {symbol} order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled. Check Open Orders and Positions before trying again."
+                );
+            } else if confirming {
                 // The cancel was accepted; only its outcome is unproven. Whether
                 // the order still stands is unknown, so nothing replaces it.
                 error.outcome = Some(Outcome::Unknown);

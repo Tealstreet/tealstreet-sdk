@@ -178,7 +178,9 @@ and its replacement was declined", never Unknown, and nothing is resent.
 **After the cancel, the order is read until KuCoin shows it cancelled.** For up to about 0.9 s KuCoin
 may answer `100001 error.getOrder.orderNotExist` for it, on and off (8 cancelled limits, 2027-01-02).
 That answer is read again like an order that still rests: 30 reads, 100 ms apart. Any other failed
-read is repeated twice. Without that proof no replacement is sent and the edit ends as unknown.
+read is repeated twice. Without that proof no replacement is sent and the edit ends as unknown. When
+KuCoin still denies the order at the end, the error says that the order was cancelled and its
+replacement was not placed. Neither the cancel nor the replacement is sent again.
 
 ## Hosted signing for Spot
 
