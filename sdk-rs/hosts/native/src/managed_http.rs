@@ -168,9 +168,25 @@ impl<V: Venue, T: Transport> Host<V, T> {
         packet.dispatch_with_fence(self.events.clone(), self.write_fence(request))
     }
 
+    /// The request budget refused `request` before any of it left.
+    pub(super) fn settle_budget_refused(&mut self, now: f64, request: RequestId) {
+        self.write_not_sent(request);
+        self.engine.legacy_http_budget_refused(
+            now,
+            request,
+            crate::transport::REQUEST_BUDGET_MESSAGE,
+        );
+    }
+
+    /// Every preparation fails before its send, so the write never left and begins no edit.
+    fn preparation_failed(&mut self, preparation: Preparation, reason: Error, error: VenueError) {
+        self.write_not_sent(preparation.attempt().request);
+        self.engine
+            .http_preparation_failed((self.clock)(), preparation, reason, error);
+    }
+
     fn refuse_expired_write(&mut self, preparation: Preparation, message: &'static str) {
-        self.engine.http_preparation_failed(
-            (self.clock)(),
+        self.preparation_failed(
             preparation,
             Error::Revoked,
             VenueError::new(message).outcome(safe_cex_engine::error::Outcome::NotSent),
@@ -218,10 +234,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
             .get(&socket)
             .and_then(|_| self.socket_writers.get(&socket).cloned());
         let Some(writer) = writer else {
-            self.engine.http_preparation_failed(
-                (self.clock)(),
+            self.preparation_failed(
                 preparation,
-                safe_cex_engine::request_context::Error::Revoked,
+                Error::Revoked,
                 VenueError::new("WebSocket write transport is unavailable"),
             );
             return;
@@ -251,8 +266,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             } else {
                 VenueError::new("WebSocket writer is not ready; no frame sent")
             };
-            self.engine
-                .http_preparation_failed((self.clock)(), preparation, Error::Revoked, error);
+            self.preparation_failed(preparation, Error::Revoked, error);
         } else if released && let Err(error) = result {
             let message = match error {
                 WebSocketWriteError::NotReady => {
@@ -412,8 +426,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         match result {
             Ok(packet) => {
                 let Some(id) = self.managed_http.next.checked_add(1) else {
-                    self.engine.http_preparation_failed(
-                        (self.clock)(),
+                    self.preparation_failed(
                         preparation,
                         Error::Capacity,
                         VenueError::new("HTTP preparation identities exhausted"),
@@ -458,8 +471,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             }
             HttpPrepareError::Transport(_) => (Error::State, safe_cex_engine::ErrorKind::Network),
         };
-        self.engine.http_preparation_failed(
-            (self.clock)(),
+        self.preparation_failed(
             preparation,
             reason,
             VenueError::new(error.message()).kind(kind),
@@ -542,7 +554,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
 
 #[cfg(test)]
 #[path = "managed_http_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "managed_http_not_sent_tests.rs"]

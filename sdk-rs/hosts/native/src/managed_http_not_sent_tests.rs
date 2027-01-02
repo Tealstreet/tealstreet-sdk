@@ -239,6 +239,51 @@ async fn a_write_refused_after_its_claim_is_not_sent_and_keeps_its_reason() {
     assert_eq!(received.load(Ordering::SeqCst), 1);
 }
 
+/// TEAL-1617: what was refused before its claim never left, so its edit has not begun with it.
+#[tokio::test]
+async fn a_managed_write_refused_before_its_claim_begins_no_edit() {
+    for holds in [true, false] {
+        let (url, received) = venue(Reply::Ok).await;
+        let mut host = Host::new(
+            safe_cex_engine::test_support::seeded_engine(single(&url)),
+            NetworkTransport::new(),
+        );
+        host.engine.start(now_ms());
+        let authority = safe_cex_engine::test_support::Revocable::default();
+        assert!(holds || authority.revoke());
+        let edit = Command::AmendOrder {
+            command: COMMAND,
+            id: "order".into(),
+            price: Some(1.),
+            amount: None,
+        };
+        host.command_guards
+            .insert(COMMAND, WriteGuard::new(authority.authority(), &edit));
+        let cancel = Command::CancelOrders {
+            command: COMMAND,
+            ids: vec!["order".into()],
+        };
+        host.engine.handle(now_ms(), Event::Command(cancel));
+        let mut settled = false;
+        let mut notice = |notice| {
+            settled |= matches!(
+                notice,
+                Notice::CommandDone { .. } | Notice::CommandFailed { .. }
+            );
+        };
+        host.execute(&mut notice);
+        let until = tokio::time::Instant::now() + Duration::from_millis(600);
+        while let Ok(Some(event)) = tokio::time::timeout_at(until, host.inbox.recv()).await {
+            host.dispatch(event);
+            host.execute(&mut notice);
+        }
+        assert!(settled);
+        assert_eq!(received.load(Ordering::SeqCst), usize::from(holds));
+        let begun = host.command_guards[&COMMAND].begun.load(Ordering::SeqCst);
+        assert_eq!(begun != NONE_BEGUN, holds);
+    }
+}
+
 #[tokio::test]
 async fn a_write_refused_by_expired_account_authority_after_its_claim_is_not_sent() {
     // Preparation, bind and readiness each check once; the next check is the send's own.

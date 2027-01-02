@@ -5395,6 +5395,59 @@ mod tests {
             .await;
     }
 
+    /// TEAL-1617: on a venue that only names its writes, the authority a command was queued with is asked before each
+    /// of them, but no longer once an edit began.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_authority_is_asked_before_each_write_of_a_venue_that_names_them() {
+        use crate::managed_http::tests::{LegacySends, TwoWriteVenue, two_cancels, two_step_edit};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                for (command, ends, sends) in [
+                    (two_cancels("one"), true, vec!["first"]),
+                    (two_cancels("one"), false, vec!["first", "second"]),
+                    (two_step_edit(), true, vec!["first", "second"]),
+                ] {
+                    let sent = LegacySends::default();
+                    let host = Host::new(
+                        safe_cex_engine::test_support::seeded_engine(TwoWriteVenue::default()),
+                        sent.clone(),
+                    );
+                    let events = host.event_sender();
+                    let (handle, _task) = spawn_account(host, ServerConfig::default()).unwrap();
+                    let _link = handle.join(5, false).await.unwrap();
+                    let authority = safe_cex_engine::test_support::Revocable::default();
+                    assert!(handle.command_with_authority(5, command, authority.authority()));
+                    let wait = std::time::Duration::from_secs(5);
+                    tokio::time::timeout(wait, async {
+                        while sent.paths().is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the first write leaves");
+                    assert!(!ends || authority.revoke());
+                    let request = sent.0.lock().unwrap()[0].0;
+                    let start = HostEvent::HttpStart {
+                        request,
+                        status: 200,
+                        headers: String::new(),
+                    };
+                    for event in [
+                        start,
+                        HostEvent::HttpChunk(request, b"{}".to_vec()),
+                        HostEvent::HttpEnd(request),
+                    ] {
+                        events.send(event).unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    assert_eq!(sent.paths(), sends, "ends: {ends}");
+                    handle.dispose();
+                }
+            })
+            .await;
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_snapshot_read_returns_one_whole_scxf_frame() {
         let local = tokio::task::LocalSet::new();

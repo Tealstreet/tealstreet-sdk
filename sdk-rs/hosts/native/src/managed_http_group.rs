@@ -111,8 +111,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 .try_reserve(permit.members().len())
                 .is_err()
         {
-            self.engine.http_preparation_failed(
-                (self.clock)(),
+            self.preparation_failed(
                 first_token,
                 Error::Capacity,
                 VenueError::new("HTTP group resources unavailable"),
@@ -167,6 +166,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
             .iter()
             .try_for_each(|member| self.check_write_fence(member.request))
         {
+            for member in &members {
+                self.write_not_sent(member.request);
+            }
             self.restore_group_resources(members, None);
             self.refuse_expired_write(first_token, message);
             return;
