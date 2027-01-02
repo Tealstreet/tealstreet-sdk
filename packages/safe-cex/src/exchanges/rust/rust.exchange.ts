@@ -119,6 +119,7 @@ import { algoActionLabel } from '../../utils/algoActionLabel';
 import { withBookSizes } from '../../utils/bookSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
+import { nativeToBase, nativeToQuote } from '../../utils/sizing';
 import { shownReason } from '../../utils/shownReason';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
@@ -488,10 +489,18 @@ const NUKE_HELD_READ_MS = 10_000;
 /** A `close-held` event: a close or a stop an unconfirmed order still holds back. */
 export type HeldClose = {
   orders: readonly PlaceOrderOpts[];
+  /** What each order would close, for the trader to see before deciding. */
+  sizes: readonly CloseSize[];
   reason: string;
-  /** Sends it with the size listed now. It can open the other side if the unconfirmed order closed the position. */
-  closeAnyway: () => Promise<string[]>;
+  /**
+   * Sends the sizes the trader was `shown`, at most once. Sends nothing when the position changed since: show what is
+   * `changed` and ask again. It can open the other side if the unconfirmed order closed the position.
+   */
+  closeAnyway: (shown: readonly CloseSize[]) => Promise<CloseAnyway>;
 };
+/** `size` in coins, or in quote on an inverse market; zero when nothing is listed to close. */
+export type CloseSize = { symbol: string; side: OrderSide; size: number; unit: string };
+export type CloseAnyway = { orderIds: string[] } | { changed: readonly CloseSize[] };
 /** How long a close held back by an unconfirmed order waits for the read it is sized from. */
 const HELD_CLOSE_READ_MS = 2_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
@@ -4575,23 +4584,54 @@ export class RustEngineExchange extends BaseExchange {
     return read;
   };
 
+  /** What each order would close now, as the position is listed: coins, or quote on an inverse market. */
+  private closeSizes = (orders: readonly PlaceOrderOpts[]): CloseSize[] =>
+    orders.map(({ symbol, side, amount }) => {
+      const market = this.store.marketsBySymbol[symbol];
+      const closes = side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+      const position = this.store.positions.find((row) => row.symbol === symbol && row.side === closes);
+      const open = (market && position && nativePositionSize(position, market)) || 0;
+      // Zero is a whole-position stop's own size.
+      const native = amount > 0 ? Math.min(amount, open) : open;
+      const size = market?.isInverse ? nativeToQuote(native, market) : market ? nativeToBase(native, market) : 0;
+      return { symbol, side, size, unit: (market?.isInverse ? market.quote : market?.base) ?? '' };
+    });
+
+  /** Closes being sent anyway, by coin and side: pressing again meanwhile, on any offer, sends nothing more. */
+  private closesSentAnyway = new Map<string, Promise<CloseAnyway>>();
+
   /**
    * Nobody knows what is open, or whether the unconfirmed order is a close itself, so only the trader can decide.
-   * `close-held` carries `closeAnyway`, which sends with the size listed then, once however often it is called.
+   * `close-held` carries `closeAnyway`, which sends the sizes the trader saw, or says what they are now.
    */
   private offerCloseAnyway = (orders: PlaceOrderOpts[], refusal: unknown, sendAgain: () => Promise<string[]>) => {
     if (!this.host) return;
     const symbols = [...new Set(orders.map(({ symbol }) => symbol))];
-    const sendAnyway = async () => {
+    const send = async (): Promise<CloseAnyway> => {
       if (!this.host?.closesAnyway?.(symbols)) throw refusal;
       try {
-        return await sendAgain();
+        return { orderIds: await sendAgain() };
       } finally {
         this.host?.closesAnyway?.();
       }
     };
-    let sent: Promise<string[]> | undefined;
-    const held: HeldClose = { orders, reason: errorMessage(refusal), closeAnyway: () => (sent ??= sendAnyway()) };
+    const keys = orders.map(({ symbol, side }) => `${symbol}:${side}`);
+    let sent: Promise<CloseAnyway> | undefined;
+    const closeAnyway = (shown: readonly CloseSize[]): Promise<CloseAnyway> => {
+      const running = sent ?? keys.map((key) => this.closesSentAnyway.get(key)).find(Boolean);
+      if (running) return running;
+      const sizes = this.closeSizes(orders);
+      const isSame = ({ size }: CloseSize, index: number) =>
+        Math.abs(size - (shown[index]?.size ?? NaN)) <= Math.abs(size) * 1e-9;
+      if (!sizes.every(isSame)) return Promise.resolve({ changed: sizes });
+      const sending: Promise<CloseAnyway> = send().finally(() => {
+        for (const key of keys) if (this.closesSentAnyway.get(key) === sending) this.closesSentAnyway.delete(key);
+      });
+      sent = sending;
+      for (const key of keys) this.closesSentAnyway.set(key, sending);
+      return sending;
+    };
+    const held: HeldClose = { orders, sizes: this.closeSizes(orders), reason: errorMessage(refusal), closeAnyway };
     this.emitter.emit('close-held', held);
   };
 

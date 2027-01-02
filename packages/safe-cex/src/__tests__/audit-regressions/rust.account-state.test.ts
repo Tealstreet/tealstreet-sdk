@@ -1028,15 +1028,40 @@ describe('Rust native current-account reads', () => {
       expect(r.placed).toHaveBeenCalledTimes(3);
     });
 
-    it('can be sent anyway when the read fails, and only once', async () => {
-      const r = await held();
+    const offered = async (r: Awaited<ReturnType<typeof held>>) => {
+      r.update({ positions: [position()] });
+      r.exchange.syncAccountState();
       r.read.mockRejectedValue(new Error('rate limited'));
       await expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
-      expect(r.offers).toMatchObject([{ orders: [close], reason: message }]);
-      const [{ closeAnyway }] = r.offers;
-      await expect(Promise.all([closeAnyway(), closeAnyway()])).resolves.toEqual([['order-1'], ['order-1']]);
-      expect(r.placed).toHaveBeenCalledTimes(2);
+      return r.offers.at(-1)!;
+    };
+    // 9 contracts of 0.1 coins; the position is 2 coins
+    const shown = { symbol: 'BTCUSDT', side: OrderSide.Sell, size: 0.9, unit: 'BTC' };
+
+    it('can be sent anyway when the read fails, once however often it is pressed', async () => {
+      const r = await held();
+      const offer = await offered(r);
+      expect(offer).toMatchObject({ orders: [close], reason: message, sizes: [{ ...shown, size: expect.closeTo(0.9) }] });
+      const again = await offered(r);
+      const presses = [offer, offer, again].map(({ closeAnyway, sizes }) => closeAnyway(sizes));
+      await expect(Promise.all(presses)).resolves.toEqual([1, 2, 3].map(() => ({ orderIds: ['order-1'] })));
+      await expect(offer.closeAnyway(offer.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.placed).toHaveBeenCalledTimes(3);
       expect(r.closesAnyway.mock.calls.map(([, symbols]) => symbols)).toEqual(['BTCUSDT', undefined]);
+    });
+
+    it('sends nothing when the position changed since it was shown', async () => {
+      const r = await held();
+      const offer = await offered(r);
+      r.update({ positions: [{ ...position(), contracts: 0.5, notional: 50 }] });
+      r.exchange.syncAccountState();
+      const changed = [{ ...shown, size: expect.closeTo(0.5) }];
+      const answer = await offer.closeAnyway(offer.sizes);
+      expect(answer).toEqual({ changed });
+      expect(r.placed).toHaveBeenCalledTimes(1);
+      if (!('changed' in answer)) throw new Error('unreachable');
+      await expect(offer.closeAnyway(answer.changed)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.placed).toHaveBeenCalledTimes(2);
     });
 
     it('offers it too when the engine holds the close back after the read', async () => {
