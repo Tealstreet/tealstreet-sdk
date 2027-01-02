@@ -91,7 +91,7 @@ fn rests(store: &Store, symbol: &str, side: OrderSide, kind: OrderType) -> bool 
             && (order.reduce_only || order.close == Some(true))
     })
 }
-fn fields(symbol: &str) -> Vec<(&'static str, serde_json::Value)> {
+fn fields(symbol: &str) -> Vec<(&'static str, safe_cex_engine::Value)> {
     vec![("symbol", symbol.into())]
 }
 
