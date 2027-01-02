@@ -7,8 +7,8 @@ the order was cancelled (TEAL-242). See `sdk-rs/venues/kucoin/README.md` "Future
 
 KuCoin accepts a reduce-only market order larger than the position, then cancels it unfilled with
 no reason; so do a reduce-only limit and a crossing post-only order. An order's first private event
-decides it, matched by client order ID (TEAL-1092, TEAL-1184), unless it is a cancel stamped more than
-a second after the order: that one had rested. See the README's "Orders KuCoin cancels instead of refusing".
+decides it, matched by client order ID (TEAL-1092, TEAL-1184), unless it is a cancel we sent
+ourselves or one stamped more than a second after the order: that one had rested. See the README's "Orders KuCoin cancels instead of refusing".
 
 A fired stop larger than what is left of the position is cancelled too, and the position stays open (TEAL-1543). A
 stop for the whole position therefore goes out as `closeOrder` without a size (`mark_whole`, shared rule in

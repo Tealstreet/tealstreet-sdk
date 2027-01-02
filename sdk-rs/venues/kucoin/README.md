@@ -106,8 +106,9 @@ A reduce-only limit larger than the position and a post-only order that would tr
 
 KuCoin stamps that cancel 3 to 14 ms after the order (`ts` against `orderTime`, four orders, measured live
 2027-01-02). An order that rested can also show its cancel first, when its `open` event was missed, for example
-because the private socket was not subscribed yet. So a cancel stamped more than a second after the order is not
-reported as a refusal; without both times the first event decides alone.
+because the private socket was not subscribed yet. So a cancel the engine itself sent by order ID, an edit's
+included, is never reported as a refusal. For any other one the time decides: stamped more than a second after the
+order, it is not reported either. Without both times the first event decides alone.
 
 So the engine remembers the client order ID of each placement until its first event. An unfilled
 cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. Later

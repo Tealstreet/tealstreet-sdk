@@ -115,6 +115,8 @@ pub(crate) struct Account {
     placed_orders: HashMap<String, Order>,
     /// Placements with no order event yet, newest last.
     undecided: VecDeque<Undecided>,
+    /// Orders this engine has sent a cancel for, by KuCoin's ID, until they end.
+    own_cancels: HashSet<String>,
     position_versions: HashMap<String, u64>,
     closures: HashMap<String, f64>,
     executions: HashSet<String>,
@@ -673,6 +675,9 @@ impl Kucoin {
             undecided.pop_front();
         }
     }
+    pub(crate) fn account_cancel_sent(&mut self, id: &str) {
+        self.account.own_cancels.insert(id.into());
+    }
     /// KuCoin answers a placement it goes on to refuse as placed, then cancels it unfilled with
     /// no reason. An order's first event decides it; a later cancel is not a refusal.
     fn account_order_decided(
@@ -699,11 +704,12 @@ impl Kucoin {
             self.notice_cancelled_on_firing(cx, &order.id);
             return;
         };
-        // KuCoin stamps a refusal milliseconds after the order. One cancelled later had rested, even
-        // if the event that opened it never came.
+        // Without our own cancel the time decides: KuCoin stamps a refusal milliseconds after the
+        // order, so one cancelled later had rested, even if the event that opened it never came.
         let ordered = timestamp(row.order_time.get());
-        let rested = ordered > 0.0 && timestamp(row.ts.get()) - ordered > REFUSED_WITHIN_MS;
-        if rested {
+        if self.account.own_cancels.contains(&order.id)
+            || (ordered > 0.0 && timestamp(row.ts.get()) - ordered > REFUSED_WITHIN_MS)
+        {
             cx.order_accepted(&order.id);
             return;
         }
@@ -799,6 +805,7 @@ impl Kucoin {
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;
+        self.account.own_cancels.remove(parent);
         for suffix in ["", "__stop_loss", "__take_profit"] {
             let id = format!("{parent}{suffix}");
             self.account

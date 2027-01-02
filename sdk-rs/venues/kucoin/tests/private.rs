@@ -2171,6 +2171,43 @@ fn a_first_event_that_cancels_an_order_after_it_rested_is_not_a_refusal() {
 }
 
 #[test]
+fn our_own_cancel_is_not_a_refusal_however_soon_it_comes() {
+    let limit = MARKET_CLOSE
+        .replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100")
+        .replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    // Cancelled 230 ms after it was placed: the time alone would call it refused.
+    let event = market_order_event("canceled", 0)
+        .replace("\"ts\":", "\"orderTime\":1609999999771000000,\"ts\":");
+    for (ours, notices) in [(true, 0), (false, 1)] {
+        let mut h = Harness::new();
+        h.ready();
+        h.event(Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![serde_json::from_str(&limit).unwrap()],
+        }));
+        let placement = h.http("/api/v1/orders");
+        h.respond(
+            &placement,
+            200,
+            r#"{"code":"200000","data":{"orderId":"own"}}"#,
+        );
+        if ours {
+            h.event(Event::Command(Command::CancelOrders {
+                command: 2,
+                ids: vec!["own".into()],
+            }));
+            h.pace();
+            assert_eq!(
+                h.http("/api/v1/orders/own").method,
+                safe_cex_engine::Method::Delete
+            );
+        }
+        h.ws("/contractMarket/tradeOrders", &event);
+        assert_eq!(order_rejections(&h.actions).len(), notices, "ours: {ours}");
+    }
+}
+
+#[test]
 fn a_replayed_cancel_of_a_repeated_client_order_id_is_reported_once() {
     let mut h = Harness::new();
     h.ready();

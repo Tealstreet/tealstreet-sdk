@@ -1279,6 +1279,9 @@ impl Kucoin {
             self.trading.timer = Some(cx.set_timer(20.0));
             return;
         }
+        if let Call::Cancel { id, .. } = &request.step.call {
+            self.account_cancel_sent(id);
+        }
         let method = request.step.method;
         let path = request.step.path.clone();
         let body = request.step.body.clone();
