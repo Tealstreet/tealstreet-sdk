@@ -1591,6 +1591,94 @@ fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
     }
 }
 
+/// TEAL-1504: a trigger Backpack refuses as it fires is told, whatever the reason.
+#[test]
+fn a_trigger_that_fails_as_it_fires_is_marked_as_refused() {
+    use safe_cex_engine::model::OrderSide;
+    use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal, Triggered};
+    // As the docs list the fields; values are made up. `rest`: `r` is sent only when it is true.
+    let frame = |event: &str, status: &str, price: &str, rest: &str, at: u64| {
+        format!(
+            r#"{{"e":"{event}","i":"456","c":77,"E":{at},"X":"{status}","s":"SOL_USDC_PERP","o":"Market","S":"Ask","P":"{price}","B":"LastPrice","Y":"3","z":"0","f":"GTC","V":"RejectTaker","O":"USER"{rest}}}"#
+        )
+    };
+    let closing = r#","r":true"#;
+    let (stop, target) = (Triggered::StopLoss, Triggered::TakeProfit);
+    for (price, rested, rest, reason, told, expected) in [
+        ("130", true, closing, "StopWithoutPosition", 1, Some(stop)),
+        ("130", true, closing, "InsufficientMargin", 1, Some(stop)),
+        ("130", true, closing, "", 1, Some(stop)),
+        ("150", true, closing, "", 1, Some(target)),
+        // Never seen while it rested, so nothing says which it was.
+        ("130", false, closing, "", 1, Some(Triggered::Pair)),
+        // An entry: told on the page, but no position was waiting for it.
+        ("130", true, "", "InsufficientFunds", 1, None),
+    ] {
+        let (mut e, socket) = ready();
+        e.handle(1000., Event::WsOpened { socket });
+        seed_requests(&mut e, 1000.);
+        if rested {
+            let row = frame("triggerPlaced", "TriggerPending", price, rest, 2_000_000);
+            ws(&mut e, socket, "account.orderUpdate", &row);
+        }
+        e.drain_actions().for_each(drop);
+        let why = format!(r#"{rest},"R":"{reason}""#);
+        for at in [3_000_000, 3_000_000, 4_000_000] {
+            let row = frame("triggerFailed", "TriggerFailed", price, &why, at);
+            ws(&mut e, socket, "account.orderUpdate", &row);
+        }
+        let notices: Vec<_> = e
+            .drain_actions()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::Event(event)) if event.code == "order.rejected" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), told, "{price} {reason}");
+        assert!(notices[0].fields.contains(&("fired", true.into())));
+        let marked = RefusedTrigger::read(&notices[0]);
+        assert_eq!(
+            marked.as_ref().map(|m| m.triggered),
+            expected,
+            "{price} {reason}"
+        );
+        if let Some(marked) = marked {
+            assert_eq!(marked.refusal, TriggerRefusal::Other);
+            assert_eq!(
+                (&*marked.symbol, marked.side),
+                ("SOL_USDC_PERP", OrderSide::Sell)
+            );
+            assert_eq!(marked.order_id, "456");
+        }
+    }
+}
+
+/// A stop that only ended, by a cancel or an expiry, never looks like a refused one.
+#[test]
+fn a_trigger_that_ends_any_other_way_is_not_marked_as_refused() {
+    use safe_cex_engine::refused_trigger::RefusedTrigger;
+    for (event, status, reason) in [
+        ("orderCancelled", "Cancelled", ""),
+        ("orderExpired", "Expired", "StopWithoutPosition"),
+        ("orderExpired", "Expired", "ReduceOnlyNotReduced"),
+        ("orderExpired", "TriggerFailed", ""),
+    ] {
+        let (mut e, socket) = ready();
+        e.handle(1000., Event::WsOpened { socket });
+        seed_requests(&mut e, 1000.);
+        let row = format!(
+            r#"{{"e":"{event}","i":"456","E":3000000,"X":"{status}","R":"{reason}","s":"SOL_USDC_PERP","o":"Market","S":"Ask","P":"130","Y":"3","z":"0","f":"GTC","r":true}}"#
+        );
+        ws(&mut e, socket, "account.orderUpdate", &row);
+        assert!(!e.drain_actions().any(|action| matches!(
+            action,
+            Action::Notice(Notice::Event(event)) if RefusedTrigger::read(&event).is_some()
+        )));
+    }
+}
+
 const TRIGGER: &str = r#"{"id":"124","symbol":"SOL_USDC_PERP","side":"Ask","orderType":"Market","triggerPrice":"130","triggerBy":"MarkPrice","triggerQuantity":"5","quantity":"5","executedQuantity":"0","reduceOnly":true,"status":"TriggerPending","createdAt":1000}"#;
 
 /// Asks for a causal read of SOL; only a read released after this can answer.

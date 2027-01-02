@@ -38,6 +38,24 @@ fn expiry_refusal(reason: &str) -> Option<safe_cex_engine::VenueError> {
     )
 }
 
+/// Backpack took this trigger order and refused it as it fired (TEAL-1504). Only the `triggerFailed`
+/// event proves that. The event comes from Backpack's docs; the same failure was recorded in the order
+/// history on 2027-01-01 (`TriggerFailed`, `StopWithoutPosition`). `reduce_only` is Backpack's own flag.
+/// https://docs.backpack.exchange/#tag/Streams/Order-update
+fn tell_trigger_failed<P>(cx: &mut Cx<'_, P>, order: Order, reduce_only: bool, reason: &str) {
+    use safe_cex_engine::refused_trigger::{TriggerRefusal, message};
+    let legs = [order];
+    let error = expiry_refusal(reason).unwrap_or_else(|| {
+        let error = safe_cex_engine::VenueError::new(message("Backpack", &legs, None, reduce_only));
+        if reason.is_empty() {
+            error.venue_message("TriggerFailed")
+        } else {
+            error.venue_message(reason).venue_code(reason)
+        }
+    });
+    cx.trigger_refused(&legs, None, reduce_only, TriggerRefusal::Other, &error);
+}
+
 const STALE_SNAPSHOT_LIMIT: u8 = 2;
 const SKIP_LOG_LIMIT: usize = 4_096;
 
@@ -1146,11 +1164,14 @@ impl Backpack {
                 self.account
                     .order_times
                     .insert(d.i.to_string(), d.event_time);
-                let refusal = (new_event
-                    && matches!(d.e.as_ref(), "orderExpired" | "triggerFailed")
-                    && matches!(d.status.as_ref(), "Expired" | "TriggerFailed"))
-                .then(|| expiry_refusal(&d.expiry_reason))
-                .flatten();
+                let trigger_failed = new_event && d.e == "triggerFailed";
+                let refusal = (new_event && d.e == "orderExpired" && d.status == "Expired")
+                    .then(|| expiry_refusal(&d.expiry_reason))
+                    .flatten();
+                // Read before this row replaces it.
+                let resting_kind = trigger_failed
+                    .then(|| self.resting_trigger_kind(cx, &d.i))
+                    .flatten();
                 let order_kind = kind(cx.store, &d.s, side, &d.o, trigger);
                 if matches!(order_kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && unpriced(cx.store, &d.s)
@@ -1206,6 +1227,13 @@ impl Backpack {
                 };
                 if let Some(error) = refusal {
                     cx.exchange_cancelled_row(Some(&order), &error);
+                }
+                if trigger_failed {
+                    let refused = Order {
+                        kind: resting_kind.unwrap_or(OrderType::Conditional),
+                        ..order.clone()
+                    };
+                    tell_trigger_failed(cx, refused, d.r, &d.expiry_reason);
                 }
                 cx.store.upsert_order(order);
             }
@@ -1344,6 +1372,17 @@ impl Backpack {
 impl crate::Backpack {
     /// A trigger read before any price defaults to StopLoss; relabel it from
     /// the seeded price once that exists.
+    /// Whether a resting trigger is a stop or a target. Backpack never says: `kind` tells it by which
+    /// side of the last price the trigger is on, which means nothing once the price is there. So only
+    /// what was stored while it rested counts, and `None` is "not known".
+    fn resting_trigger_kind(&self, cx: &Cx<'_, Pending>, id: &str) -> Option<OrderType> {
+        cx.store
+            .order(id)
+            .map(|order| order.kind)
+            .filter(|kind| matches!(kind, OrderType::StopLoss | OrderType::TakeProfit))
+            .filter(|_| !self.account.unpriced_triggers.contains(id))
+    }
+
     pub(crate) fn relabel_unpriced_triggers(&mut self, cx: &mut Cx<'_, Pending>) {
         for id in std::mem::take(&mut self.account.unpriced_triggers) {
             let Some(order) = cx.store.order(&id) else {

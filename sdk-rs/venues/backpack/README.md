@@ -110,6 +110,18 @@ resting. The new stop is not placed first: that Backpack accepts a second reduce
 beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
 error says the stop was removed and must be placed again.
 
+## A trigger that fails as it fires (TEAL-1504)
+
+Only the `triggerFailed` event marks a refused stop or take profit. An `orderExpired` never does, not even with
+`StopWithoutPosition`. Whether the order was to close a position is Backpack's own reduce-only flag (`r`).
+
+- **The event comes from Backpack's docs.** What was recorded (2027-01-01, a reduce-only stop without a position)
+  is the order history's `status: TriggerFailed`, `expiryReason: StopWithoutPosition`.
+- **The reason is always `other`.** Backpack's own word goes along as the venue message.
+- **Stop or target:** Backpack never says, and our own reading compares the trigger with the last price, which
+  means nothing once the price is there. So the kind is the one stored while the order rested. Without one the
+  notice names neither.
+
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
 A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling
