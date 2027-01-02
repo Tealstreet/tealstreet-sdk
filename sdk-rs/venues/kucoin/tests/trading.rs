@@ -838,6 +838,39 @@ impl safe_cex_engine::signing::Signer for RefuseAll {
     }
 }
 
+/// Signs everything except a cancel.
+struct RefuseCancels(safe_cex_engine::signing::Provider);
+impl safe_cex_engine::signing::Signer for RefuseCancels {
+    fn sign(
+        &self,
+        request: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        if request.context.method == "DELETE" {
+            return Box::pin(std::future::ready(Err(
+                safe_cex_engine::signing::SignError::Refused,
+            )));
+        }
+        self.0.sign(request)
+    }
+    fn sign_ready(
+        &self,
+        request: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        if request.context.method == "DELETE" {
+            return Some(Err(safe_cex_engine::signing::SignError::Refused));
+        }
+        self.0.sign_ready(request)
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+
 /// A read's 400005 resend refused by the signer marks no released write:
 /// the mode switch was never sent, so it stays NotSent and reports nothing.
 #[test]
@@ -4624,10 +4657,13 @@ fn an_old_stop_that_fired_before_its_cancel_is_told_with_the_new_one() {
 #[test]
 fn a_cancel_that_never_left_still_names_the_new_stop() {
     let mut h = Harness::new();
+    let provider = h.engine.signer().unwrap();
+    h.engine
+        .set_signer(Some(std::sync::Arc::new(RefuseCancels(provider))))
+        .unwrap();
     closing_resting(&mut h);
     amend_stop(&mut h, "old", 120.0);
     let request = new_first(&mut h);
-    refuse_writes(&mut h);
     h.response(
         &request,
         200,

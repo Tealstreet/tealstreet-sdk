@@ -2547,6 +2547,10 @@ fn wait_for_request(h: &mut Harness, path: &str) {
 
 /// Lets time pass until the account is read again, and answers with these positions last.
 fn read_account(h: &mut Harness, stops: &str, positions: &str) {
+    // without an answer to its pings the account's stream would be closed after 10 s
+    let socket = h.socket;
+    let text = r#"{"type":"pong"}"#;
+    h.event(Event::WsMessage { socket, text });
     wait_for_request(h, "/positions");
     if requested(h, "/account-overview") > 0 {
         h.reply("/account-overview",r#"{"code":"200000","data":{"availableBalance":"950","orderMargin":"50","accountEquity":"1010","unrealisedPNL":"10"}}"#);
@@ -2745,7 +2749,7 @@ const CANCELLED: &str = r#"{"code":"200000","data":{"cancelledOrderIds":["own-st
 fn a_cancel_that_kucoin_does_not_confirm_is_told_once_and_sent_again() {
     for status in [0, 400, 429, 500] {
         let (mut h, stops) = stop_for_a_position_that_went(NO_POSITION);
-        for _ in 0..2 {
+        for wait in [2_000.0, 4_000.0] {
             let cancel = h.http("own-stop");
             if status == 0 {
                 h.event(Event::HttpFailed {
@@ -2763,7 +2767,7 @@ fn a_cancel_that_kucoin_does_not_confirm_is_told_once_and_sent_again() {
             );
             assert!(h.engine.store().order("own-stop").is_some());
             let after = cancelled_after(&mut h, &stops, NO_POSITION).expect("sent again");
-            assert!(after >= 2_000.0, "{status}: again after {after} ms");
+            assert!(after >= wait, "{status}: again after {after} ms");
         }
         let cancel = h.http("own-stop");
         h.respond(&cancel, 200, CANCELLED);
@@ -2798,7 +2802,8 @@ fn a_whole_stop_stays_watched_while_its_position_is_listed() {
 /// Stops that KuCoin refused are never listed, so they cannot crowd out one that rests.
 #[test]
 fn refused_stops_do_not_crowd_out_a_resting_one() {
-    let (mut h, stops) = with_own_whole_stop(&positions(POSITION));
+    let held = positions(POSITION);
+    let (mut h, stops) = with_own_whole_stop(&held);
     for command in 2..72 {
         h.event(Event::Command(Command::PlaceOrders {
             command,
@@ -2810,7 +2815,7 @@ fn refused_stops_do_not_crowd_out_a_resting_one() {
         assert_eq!(body["closeOrder"], true, "{body}");
         assert!(!stops.contains(body["clientOid"].as_str().unwrap()));
         h.respond(&placement, 200, r#"{"code":"300012","msg":"refused"}"#);
-        h.pace();
+        read_account(&mut h, &stops, &held);
     }
     assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
 }
