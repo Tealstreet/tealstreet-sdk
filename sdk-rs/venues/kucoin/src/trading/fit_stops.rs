@@ -18,6 +18,8 @@ const LONGEST_MS: f64 = 30_000.0;
 const EDITED_MS: f64 = 10_000.0;
 const RETRY_MS: f64 = 5_000.0;
 const RETRY_DOUBLINGS: u32 = 6;
+/// KuCoin takes no request signed over 5 s ago, so a list this much later shows one that arrived.
+const LANDED_MS: f64 = 10_000.0;
 /// The order list is this much behind at most, and KuCoin's clock this much ahead.
 const LEG_BEFORE_MS: f64 = 1_000.0;
 const LEG_AFTER_MS: f64 = 5_000.0;
@@ -36,8 +38,8 @@ struct Watched {
     since: Option<f64>,
     tries: u32,
     retry_at: f64,
-    /// A smaller one went out and was not refused: no second one may follow.
-    sent: bool,
+    /// When a smaller one went out that was not refused. Until a later list, no second one follows.
+    sent: Option<f64>,
 }
 /// An entry of ours with a stop of its own that has filled. Times are KuCoin's.
 struct Filled {
@@ -146,9 +148,23 @@ impl State {
     }
 
     /// The smaller stop for `id` is on its way, or was not accepted after all.
-    pub(super) fn smaller_sent(&mut self, id: &str, sent: bool) {
+    pub(super) fn smaller_sent(&mut self, id: &str, sent: Option<f64>) {
         if let Some(row) = self.watched.iter_mut().find(|row| row.id == id) {
             row.sent = sent;
+        }
+    }
+}
+
+impl Trading {
+    /// A complete list of stops, asked for at `asked`, settles every smaller stop sent well before:
+    /// one that arrived rests in it and covers the position, any other never will.
+    pub(crate) fn stops_listed(&mut self, asked: f64) {
+        for row in &mut self.fit_stops.watched {
+            if self.protective.editing(&row.id) {
+                row.sent = row.sent.map(|at| at.max(asked));
+            } else if row.sent.is_some_and(|at| asked >= at + LANDED_MS) {
+                row.sent = None;
+            }
         }
     }
 }
@@ -188,7 +204,7 @@ impl Kucoin {
                     since: None,
                     tries: 0,
                     retry_at: 0.0,
-                    sent: false,
+                    sent: None,
                 });
                 watched.len() - 1
             });
@@ -201,7 +217,7 @@ impl Kucoin {
                 }
                 row.ours = client.starts_with(MARK) || row.entry.is_some();
             }
-            if !row.ours || row.sent {
+            if !row.ours || row.sent.is_some() {
                 continue;
             }
             let open = open_lots(store, &stop.symbol, stop.side);
@@ -245,7 +261,7 @@ impl Kucoin {
     /// The size in lots that `id` gets, as the account stands now.
     pub(super) fn fit_size(&self, store: &Store, now: f64, id: &str) -> Result<f64, String> {
         let mut watched = self.trading.fit_stops.watched.iter();
-        let row = watched.find(|row| row.id == id && row.ours && !row.sent);
+        let row = watched.find(|row| row.id == id && row.ours && row.sent.is_none());
         store
             .order(id)
             .filter(|stop| sized_stop(stop))

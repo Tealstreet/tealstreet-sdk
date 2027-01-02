@@ -913,7 +913,7 @@ impl Kucoin {
                     run.response_status = None;
                     if places && fits(run) {
                         let state = &mut self.trading.fit_stops;
-                        state.smaller_sent(&run.original.id, true);
+                        state.smaller_sent(&run.original.id, Some(cx.now));
                     }
                 }
             }
@@ -1074,7 +1074,7 @@ impl Kucoin {
         if error.outcome == Some(Outcome::NotSent) {
             if pending.at == At::Place && fits(&run) {
                 let state = &mut self.trading.fit_stops;
-                state.smaller_sent(&run.original.id, false);
+                state.smaller_sent(&run.original.id, None);
             }
             if run.placed.is_some() {
                 error.message = words(&run, pending.at);
@@ -1363,7 +1363,7 @@ impl Kucoin {
                 let mut error = error;
                 error.message = if fits(&run) {
                     let state = &mut self.trading.fit_stops;
-                    state.smaller_sent(&run.original.id, false);
+                    state.smaller_sent(&run.original.id, None);
                     format!(
                         "Your {} stop is larger than your position, so KuCoin would cancel it without closing anything. Making it smaller failed: {}. Check your position and its stop.",
                         order.symbol, error.message
@@ -1484,7 +1484,7 @@ impl Kucoin {
         if let Some(id) = run.placed.take() {
             if run.kept {
                 let state = &mut self.trading.fit_stops;
-                state.smaller_sent(&run.original.id, false);
+                state.smaller_sent(&run.original.id, None);
             }
             if filled > replacement.filled {
                 let error = fired_first(cx.store, &run, &id);

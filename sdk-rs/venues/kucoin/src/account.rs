@@ -32,6 +32,8 @@ pub struct Request {
     pub(crate) budget_write_owned: bool,
     read: Read,
     revision: u64,
+    /// When the first page was asked for.
+    asked: f64,
     positions: Vec<Position>,
     orders: Vec<Order>,
     native_ids: HashSet<String>,
@@ -53,6 +55,7 @@ impl Request {
             budget_write_owned: false,
             read,
             revision,
+            asked: f64::NEG_INFINITY,
             positions: vec![],
             orders: vec![],
             native_ids: HashSet::new(),
@@ -802,7 +805,10 @@ impl Kucoin {
         self.account.revision += 1;
         self.account.settings_revision = self.account.revision;
     }
-    fn account_issue(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
+    fn account_issue(&mut self, cx: &mut Cx<'_, Pending>, mut request: Request) {
+        if request.page == 1 {
+            request.asked = cx.now;
+        }
         let path = request.path(cx.store);
         match request.read {
             Read::Positions => {
@@ -1394,6 +1400,9 @@ impl Kucoin {
                     for order in orders {
                         cx.store.upsert_order(order);
                     }
+                }
+                if stop && request.skipped_orders.is_empty() {
+                    self.trading.stops_listed(request.asked);
                 }
             }
             Read::Balance => {

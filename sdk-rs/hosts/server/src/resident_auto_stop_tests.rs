@@ -37,6 +37,8 @@ struct Venue {
     fresh_positions: Cell<bool>,
     /// An attached stop starts only once its entry has filled whole (TEAL-1292).
     late_stops: Cell<bool>,
+    /// The venue cancels a stop larger than its position, which is then made smaller (TEAL-1543).
+    oversized_stops: Cell<bool>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     /// How the venue answers an orders read, and the tokens asked for (TEAL-1002).
     orders_read: Cell<ReadAnswer>,
@@ -187,6 +189,7 @@ impl AccountPort for Venue {
         safe_cex_engine::Capabilities {
             fresh_positions: self.fresh_positions.get(),
             attached_stop_starts_when_whole: self.late_stops.get(),
+            resizes_oversized_stops: self.oversized_stops.get(),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -248,6 +251,7 @@ fn venue() -> Rc<Venue> {
         reads: Cell::new(0),
         fresh_positions: Cell::new(false),
         late_stops: Cell::new(false),
+        oversized_stops: Cell::new(false),
         subscribers: RefCell::default(),
         orders_read: Cell::new(ReadAnswer::Covers),
         asked: RefCell::default(),
@@ -664,14 +668,16 @@ async fn says_which_stops_it_places_and_settles_before_its_first() {
 }
 
 // TEAL-1292, TEAL-1248: where a partly filled entry's own stop does not work, the resident gives that part
-// one with Auto SL on or off, and says so. While it cannot, a page that does is left to it.
+// one with Auto SL on or off, and says so. While it cannot, a page that does is left to it. The same holds
+// where a stop larger than its position is made smaller (TEAL-1543).
 #[tokio::test]
 async fn says_it_places_the_filled_parts_stops_with_auto_stop_on_and_off() {
-    for on in [true, false] {
+    for (on, late) in [(true, true), (false, true), (true, false), (false, false)] {
         let clock = ClockGuard::at(1_000_000.0);
         let outbox = crate::event_link::Outbox::new("box-1");
         let mut world = telling(world(), &outbox);
-        world.venue.late_stops.set(true);
+        world.venue.late_stops.set(late);
+        world.venue.oversized_stops.set(!late);
         world.resident.deliver(&delivery_known_as("asl:one", 1, on));
         world.round(true).await;
         let covers = match on {

@@ -388,22 +388,38 @@ fn a_refused_smaller_stop_keeps_the_old_one_and_is_tried_again_later() {
 }
 
 #[test]
-fn a_smaller_stop_without_an_answer_is_never_sent_twice() {
-    let listed_stops = stops(&[ours(20)]);
-    let mut h = oversized(&listed_stops, &long(10));
-    fit(&mut h, "old");
-    let (request, _) = new_stop(&mut h, false);
-    unanswered(&mut h, &request);
-    settle(&mut h, 30.0);
-    assert_eq!(failed(&h).outcome, Some(Outcome::Unknown));
-    for _ in 0..60 {
-        read_account(&mut h, &listed_stops, &long(10));
-        assert!(nothing(&mut h));
+fn a_later_list_of_stops_settles_a_smaller_stop_without_an_answer() {
+    for arrived in [true, false] {
+        let listed_stops = stops(&[ours(20)]);
+        let mut h = oversized(&listed_stops, &long(10));
+        fit(&mut h, "old");
+        let (request, body) = new_stop(&mut h, false);
+        unanswered(&mut h, &request);
+        settle(&mut h, 30.0);
+        assert_eq!(failed(&h).outcome, Some(Outcome::Unknown));
+        let end = h.now + 9_000.0;
+        while h.now < end {
+            pong(&mut h);
+            read_account(&mut h, &listed_stops, &long(10));
+            assert!(nothing(&mut h));
+        }
+        fit(&mut h, "old");
+        assert_eq!(failed(&h).outcome, Some(Outcome::NotSent));
+        let later = match arrived {
+            true => stops(&[
+                ours(20),
+                sized("new", body["clientOid"].as_str().unwrap(), 10),
+            ]),
+            false => listed_stops,
+        };
+        watch(&mut h, &later, &long(10), 5_000.0);
+        match arrived {
+            true => assert!(nothing(&mut h), "the one that rests covers the position"),
+            false => assert_eq!(due(&mut h)["due"], one("old", true)),
+        }
+        assert_eq!(placements(&h), 0);
+        assert_eq!(requested(&h, "/orders/old"), 0);
     }
-    fit(&mut h, "old");
-    assert_eq!(failed(&h).outcome, Some(Outcome::NotSent));
-    assert_eq!(placements(&h), 0);
-    assert_eq!(requested(&h, "/orders/old"), 0);
 }
 
 #[test]
