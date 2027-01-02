@@ -92,6 +92,19 @@ fn seeded() -> (TestEngine, SocketId) {
     assert!(e.store().order("P__position-1__sl").is_some());
     (e, socket)
 }
+/// The server places a lost stop again only on lists asked for after the move that lost it (TEAL-1617): the date is the
+/// request's, and a list with an unreadable row gets none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_order_list_is_dated_by_its_older_half_and_only_when_whole() {
+    let (mut e, socket) = seeded();
+    assert_eq!(e.store().account_orders_listed_at(), Some(2000.0));
+    let bad = protection("P", 999, true).replace("\"tpQty\":\"0.01\"", "\"tpQty\":{}");
+    refresh(&mut e, socket, 3000.0, &regular_seed(), &[bad]);
+    assert_eq!(e.store().account_orders_listed_at(), Some(2000.0));
+    refresh(&mut e, socket, 6000.0, &[], &[]);
+    assert_eq!(e.store().account_orders_listed_at(), Some(7000.0));
+}
 #[test]
 fn identified_regular_rejection_keeps_parent_and_brackets_while_healthy_peers_advance() {
     let (mut e, socket) = seeded();

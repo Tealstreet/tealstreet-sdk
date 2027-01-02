@@ -398,6 +398,9 @@ pub struct AccountState {
     sizes_checked: HashMap<String, f64>,
     /// When the last complete TP/SL list was applied.
     tpsl_listed: f64,
+    /// When the last whole list of each, orders and stops, was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    lists_asked: [Option<f64>; 2],
     /// When the fills read still out was sent; one lost without an answer stops counting.
     fills_read: Option<f64>,
     pub tifs: HashMap<String, TimeInForce>,
@@ -423,6 +426,15 @@ impl AccountState {
         self.legs_changed.retain(|_, at| now - *at < LEGS_KEPT_MS);
         self.legs_changed.insert(raw.to_owned(), now);
     }
+    /// The account's order list is as old as the older of its two halves.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn list_landed(&mut self, store: &mut safe_cex_engine::Store, slot: usize, asked: f64) {
+        self.lists_asked[slot] = Some(asked);
+        if let [Some(orders), Some(stops)] = self.lists_asked {
+            store.set_account_orders_listed_at(orders.min(stops));
+        }
+    }
+
     /// Whether a list asked for at `asked` shows the legs as they last changed.
     pub(crate) fn legs_settled(&self, raw: &str, asked: f64) -> bool {
         self.legs_changed
@@ -1580,6 +1592,8 @@ impl BitunixFutures {
                 }
                 let mut regular = self.account.initial_orders[0].take().unwrap();
                 let mut tpsl = self.account.initial_orders[1].take().unwrap();
+                #[cfg(not(target_arch = "wasm32"))]
+                let asked = [regular.issued, tpsl.issued];
                 let tokens = [
                     regular.order_token.take().unwrap(),
                     tpsl.order_token.take().unwrap(),
@@ -1590,6 +1604,10 @@ impl BitunixFutures {
                 }) {
                     self.debounce(cx, Axis::Orders);
                 } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    for (slot, asked) in asked.into_iter().enumerate() {
+                        self.account.list_landed(cx.store, slot, asked);
+                    }
                     self.prune_lost_protection_ids(cx.store);
                     self.read_untyped_fills(cx);
                 }
@@ -1741,6 +1759,8 @@ impl BitunixFutures {
             read.serial,
             read.epoch,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let whole = (!read.partial_orders()).then_some(read.issued);
         let part = match read.axis {
             _ if read.partial_orders() => "",
             Axis::Tpsl => "tpsl",
@@ -1753,6 +1773,10 @@ impl BitunixFutures {
         ) {
             self.debounce(cx, Axis::Orders);
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(asked) = whole {
+            self.account.list_landed(cx.store, slot, asked);
         }
         if std::mem::take(&mut self.account.legs_behind) {
             self.debounce(cx, Axis::Orders);

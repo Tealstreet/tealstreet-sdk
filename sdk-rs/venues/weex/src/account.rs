@@ -215,6 +215,9 @@ pub struct State {
     deferred: Vec<(TimerId, Request)>,
     order_parts: u8,
     orders_failed: bool,
+    /// When the running read of the account was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    asked: f64,
     pub configs: HashMap<String, Config>,
     mode_known: bool,
     settings_failures: u32,
@@ -420,6 +423,10 @@ impl WeexFutures {
         self.account.failed = false;
         self.account.order_parts = 0;
         self.account.orders_failed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.account.asked = cx.now;
+        }
         self.account.order_stage.clear();
         self.account.order_skipped = Skipped::default();
         self.account.position_stage = None;
@@ -798,6 +805,10 @@ impl WeexFutures {
                             .filter_map(|o| self.account.snapshot_order(o.clone())),
                     );
                     cx.store.set_orders(orders);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if skipped.is_empty() {
+                        cx.store.set_account_orders_listed_at(self.account.asked);
+                    }
                     self.account.unreconciled_fills = false;
                     // A fresh authoritative read also replaces optimistic
                     // ownership; an older failed write must not roll it back.
