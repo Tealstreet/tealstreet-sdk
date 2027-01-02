@@ -252,6 +252,9 @@ pub enum Action {
     /// TS readOrdersAgain, no write either. `Done` only once the store holds a read of the symbol's
     /// orders sent after this ask; `Failed` where the engine can prove none.
     ReadOrders { symbol: String },
+    /// TS readSidePosition, no write either. `Done` only where the exchange's own answer, asked for after
+    /// this, shows the side flat; `Failed` where it is open or nothing proves it.
+    ReadPosition { symbol: String, side: PositionSide },
 }
 
 /// How a write ended.
@@ -767,9 +770,6 @@ pub struct MaintainerState {
     seen_open: BTreeSet<String>,
     /// TS: leftoverSeen. A flat side's leftover stops, and since when.
     leftover_seen: BTreeMap<String, (Vec<String>, f64)>,
-    /// TS: besideOpen. The side's own stops this host saw beside its open position, where the exchange may leave
-    /// them resting once it closes: one would close the next position at the old price (TEAL-1571).
-    beside_open: BTreeMap<String, BTreeSet<String>>,
     /// TS: leftoverRetry. A refused cancel's delay, and when it is sent again.
     leftover_retry: BTreeMap<String, (f64, f64)>,
     awaiting_frame: BTreeMap<String, BTreeSet<String>>,
@@ -3770,7 +3770,7 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
 const GROWTH_TRIES: u32 = 2;
 
 /// TS: sharesSize. A new size for this stop would be the trader's take profit's too, so it keeps the one it
-/// has and is never cancelled (TEAL-1535, TEAL-1571).
+/// has and is never cancelled while the position is open (TEAL-1535, TEAL-1571).
 fn shares_size(view: &StoreView<'_>, stop: &Order) -> bool {
     pairs_share_one_size(view.exchange_name) && shares_size_with_target(stop, view.orders)
 }
@@ -4224,6 +4224,8 @@ enum Stage {
     AwaitUnneededRead(Option<After>),
     /// TS clearLeftoverStops: the cancel of a flat side's own stops.
     AwaitLeftovers(Vec<Rc<Order>>),
+    /// A flat side's stops, until the exchange says whether the side is flat.
+    AwaitFlatProof(Vec<Rc<Order>>),
     /// The cancel of old stops whose replacement filled first.
     AwaitOutlived(Vec<Rc<Order>>),
     AwaitExtras(Vec<Rc<Order>>),
@@ -4416,7 +4418,6 @@ impl SidePass {
             ctx.maintainer
                 .record_window_end(&k, WindowEnd::Inactive, now);
             ctx.maintainer.seen_open.remove(&k);
-            ctx.maintainer.beside_open.remove(&k);
             ctx.maintainer.forget_move_retry(&k);
             ctx.maintainer.failed_moves.remove(&k);
             ctx.maintainer.clear_first_stop(&m);
@@ -4591,13 +4592,6 @@ impl SidePass {
             return Some(step);
         }
         let leaves = may_leave_stops_after_close(view.exchange_name);
-        if leaves && plan.open == Some(true) {
-            let entry_stop =
-                |o: &Rc<Order>| (ctx.state).is_resting_entry_stop(o, view.orders, &account);
-            let own = plan.stops.iter().filter(|o| !entry_stop(o));
-            let beside = ctx.maintainer.beside_open.entry(k.clone()).or_default();
-            beside.extend(own.map(|o| o.id.clone()));
-        }
         if plan.open != Some(false) {
             ctx.maintainer.forget_leftovers(&k);
         } else if (leaves || places_before_cancel(view.exchange_name))
@@ -4781,8 +4775,9 @@ impl SidePass {
     }
 
     /// TS: clearLeftoverStops. Auto stop loss's own standalone stops on a flat side, where one could
-    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`] or left from the position that closed
-    /// (`beside_open`). `None` once none rests; else the pass says and does nothing more.
+    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`], and where the exchange may leave them
+    /// resting after a close, any once it proved the side flat: one would close the next position at the old price
+    /// (TEAL-1571). `None` once none rests; else the pass says and does nothing more.
     fn clear_leftovers(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
@@ -4791,6 +4786,7 @@ impl SidePass {
         let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
         let view = ctx.view;
         let may_open = cannot_amend_stops(view.exchange_name);
+        let may_stay = may_leave_stops_after_close(view.exchange_name);
         let maintainer = &mut *ctx.maintainer;
         let left: Vec<Rc<Order>> = plan
             .stops
@@ -4800,11 +4796,7 @@ impl SidePass {
                 !ctx.state
                     .is_resting_entry_stop(o, view.orders, &self.account)
                     && !maintainer.consolidate_cancelled.contains(&key)
-                    && (may_open
-                        || maintainer.owed_cancel(&key, &view)
-                        || !view.positions_stale
-                            && (maintainer.beside_open.get(&k))
-                                .is_some_and(|stops| stops.contains(&o.id)))
+                    && (may_open || maintainer.owed_cancel(&key, &view) || may_stay)
             })
             .cloned()
             .collect();
@@ -4857,10 +4849,53 @@ impl SidePass {
             }
             return Some(PassStep::Finished);
         }
+        if may_stay {
+            // the list may not show a position that just opened: only the exchange's own answer will do
+            self.stage = Stage::AwaitFlatProof(left);
+            return Some(PassStep::Send(Action::ReadPosition {
+                symbol: self.symbol.clone(),
+                side: self.side,
+            }));
+        }
+        Some(self.cancel_leftovers(ctx, left))
+    }
+
+    fn cancel_leftovers(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: Vec<Rc<Order>>,
+    ) -> PassStep {
         self.stage = Stage::AwaitLeftovers(left.clone());
         let action = Action::Cancel { orders: left };
         self.record_sent(ctx, &action);
-        Some(PassStep::Send(action))
+        PassStep::Send(action)
+    }
+
+    /// The answer to [`Self::clear_leftovers`]'s read: cancels what still rests where it proved the side flat.
+    fn flat_answered(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: Vec<Rc<Order>>,
+        proven: bool,
+    ) -> PassStep {
+        let (k, view) = (self.k.clone(), ctx.view);
+        if !proven {
+            ctx.maintainer.back_off_leftovers(&k, ctx.now);
+            return PassStep::Finished;
+        }
+        let rests = |o: &Rc<Order>| {
+            let listed = view.orders.iter().find(|row| row.id == o.id);
+            listed.is_some_and(|row| is_working(row))
+        };
+        let left: Vec<Rc<Order>> = left.into_iter().filter(rests).collect();
+        if left.is_empty()
+            || view.orders_stale
+            || side_open(&view, &self.symbol, self.side) != Some(false)
+        {
+            ctx.maintainer.pass_again(&k);
+            return PassStep::Finished;
+        }
+        self.cancel_leftovers(ctx, left)
     }
 
     /// The answer to [`Self::clear_leftovers`]'s cancel.
@@ -5258,7 +5293,9 @@ impl SidePass {
                 ),
                 None,
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => return,
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                return;
+            }
         };
         let (kind, details) = write;
         if let Some(side) = AutoStopWhere::of_key(&self.k, ctx.view.exchange_name) {
@@ -5739,6 +5776,10 @@ impl SidePass {
                 Ok(after)
             }
             Stage::AwaitLeftovers(left) => return self.leftovers_answered(ctx, &left, result),
+            Stage::AwaitFlatProof(left) => {
+                let proven = matches!(result, SendResult::Done { .. });
+                return self.flat_answered(ctx, left, proven);
+            }
             Stage::AwaitOutlived(left) => return self.outlived_answered(ctx, &left, result),
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {

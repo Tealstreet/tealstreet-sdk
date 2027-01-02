@@ -3205,7 +3205,9 @@ fn writes(world: &World) -> Vec<&'static str> {
             Action::PlaceStop { .. } => "place",
             Action::Cancel { .. } => "cancel",
             Action::Amend { .. } => "amend",
-            Action::Pause { .. } | Action::ReadOrders { .. } => "wait",
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                "wait"
+            }
         })
         .collect()
 }
@@ -4888,47 +4890,79 @@ fn blofin_keeps_a_shared_stop_beside_its_own_whole_one() {
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
 
-/// A pair, a stop of our own and the trader's, all seen beside a position that then closed.
-fn blofin_closed_world() -> World {
+/// A pair, a stop of our own and the trader's resting on a flat side: nothing says this host ever saw the
+/// position, as after a restart. `flat` is the exchange's own answer.
+fn blofin_closed_world(flat: bool) -> World {
     let mut orders = pair(0.001, 58_000.0);
     orders.push(sized("9", 0.002, 58_000.0));
-    let mut world = blofin_pair_world(0.003, orders);
-    world.pass();
+    let mut world = blofin_pair_world(0.0, orders);
     world.positions = Vec::new();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::ReadPosition { .. } if !flat => fail("open"),
+        _ => ok_venue(action, orders),
+    });
     world.pass();
     assert!(world.sent.is_empty(), "{:?}", world.sent);
     world
 }
 
+fn position_reads(world: &World) -> usize {
+    let read = |action: &&Action| matches!(action, Action::ReadPosition { .. });
+    world.sent.iter().filter(read).count()
+}
+
 #[test]
 fn blofin_cancels_its_own_stops_left_after_a_close() {
-    let mut world = blofin_closed_world();
+    let mut world = blofin_closed_world(true);
     settle(&mut world);
+    assert_eq!(position_reads(&world), 1);
     let mut cancelled = world.cancelled();
     cancelled.sort();
+    // the trader's take profit and whole stop stay: the venue takes off only the stop's half
     assert_eq!(cancelled, ["7__stop_loss", "9"]);
     settle(&mut world);
-    assert_eq!(world.cancelled().len(), 2);
+    assert_eq!((position_reads(&world), world.cancelled().len()), (1, 2));
     assert!(world.placed().is_empty() && world.amends().is_empty());
+}
+
+#[test]
+fn blofin_cancels_nothing_on_a_side_the_exchange_does_not_prove_flat() {
+    let mut world = blofin_closed_world(false);
+    settle(&mut world);
+    assert_eq!(position_reads(&world), 1);
+    // asked again later, and still nothing is cancelled
+    for _ in 0..3 {
+        world.advance(60_000.0);
+        world.pass();
+    }
+    assert!(position_reads(&world) > 1);
+    assert!(world.cancelled().is_empty() && world.placed().is_empty());
 }
 
 #[test]
 fn blofin_cancels_nothing_after_a_close_it_need_not() {
     // BloFin removed them itself
-    let mut world = blofin_closed_world();
+    let mut world = blofin_closed_world(true);
     world.set_orders(Vec::new());
     settle(&mut world);
     assert!(world.sent.is_empty(), "{:?}", world.sent);
     // open again at once
-    let mut world = blofin_closed_world();
+    let mut world = blofin_closed_world(true);
     world.positions = vec![long(0.003)];
     settle(&mut world);
     assert!(world.cancelled().is_empty());
-    // the stop of another entry, never seen beside the position that closed
-    let mut world = blofin_closed_world();
-    world.set_orders(vec![sized("11", 0.002, 58_000.0)]);
+    // the stop of an entry that still waits is that entry's
+    let entry = Order {
+        id: "7".into(),
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        reduce_only: false,
+        ..untagged(sized("7", 0.002, 59_000.0))
+    };
+    let mut world = world_on("blofin", 0.0, vec![entry, pair(0.002, 58_000.0).remove(0)]);
+    world.positions = Vec::new();
     settle_often(&mut world);
-    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
 }
 
 #[test]
@@ -5721,7 +5755,7 @@ fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
             Action::Amend { order, .. } => order.id == "own",
             Action::Cancel { orders } => orders.iter().all(|o| o.id == "own"),
             Action::PlaceStop { amount, .. } => *amount == 0.0,
-            Action::Pause { .. } | Action::ReadOrders { .. } => false,
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => false,
         }));
         assert_eq!(world.warnings(), vec![entry_stop_warning()]);
     }
