@@ -9,7 +9,7 @@ use serde_json::from_value;
 const MINUTE: Duration = Duration::from_secs(60);
 
 fn box_with_sleep(on: bool) -> Registry {
-    tests::registry_value().with_sleep(on)
+    super::super::tests::registry_value().with_sleep(on)
 }
 
 type Inbox = mpsc::UnboundedReceiver<AlgoInput>;
