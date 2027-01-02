@@ -1,4 +1,4 @@
-# Test branch only, never merged: a quick run of the server's Auto SL tests (TEAL-1617).
+# Test branch only, never merged: a quick run of the Auto SL tests (TEAL-1643).
 name: Try server tests
 on:
   push:
@@ -13,8 +13,9 @@ jobs:
       fail-fast: false
       matrix:
         run:
+          - 'test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-enforced-risk --lib'
           - 'test --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server --lib -- resident_auto_stop --test-threads=2'
-          - 'clippy --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server -p safe-cex-venue-kucoin -p safe-cex-venue-weex -p safe-cex-venue-bitunix -p safe-cex-venue-bybit -p safe-cex-enforced-risk --all-targets'
+          - 'clippy --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server -p safe-cex-enforced-risk --all-targets'
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.99.0 --profile minimal --component clippy && rustup default 1.99.0
