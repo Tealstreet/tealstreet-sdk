@@ -446,6 +446,7 @@ pub struct AccountHandle {
     added_fee_rate: f64,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
+    price_sockets: Arc<std::sync::Mutex<crate::price_sockets::PriceSockets>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
@@ -507,6 +508,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let added_fee_rate = host.engine.added_fee_rate();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
+    let price_sockets = host.socket_health.prices();
     let (commands, inbox) = mpsc::channel(256);
     let (stop, stopped) = watch::channel(false);
     let actor = Account::new(host, config.clone());
@@ -535,6 +537,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         added_fee_rate,
         events,
         sockets,
+        price_sockets,
         store_inputs,
         placements,
         managed_orders,
@@ -687,6 +690,14 @@ impl AccountHandle {
             .sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// What the connections that bring this account's prices say about the ones it holds.
+    pub fn price_state(&self) -> safe_cex_engine::price_state::PriceState {
+        self.price_sockets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .state()
     }
 
     /// `client` must be unique among this account's live clients.
@@ -1179,6 +1190,8 @@ struct Account<V: Venue, T: Transport> {
     store_frames: safe_cex_store_frames::Emitter,
     /// When `store_frames` last ran.
     sections_made: Option<tokio::time::Instant>,
+    /// `Store::quote_news` at the last flush.
+    quote_news: u64,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
@@ -1211,6 +1224,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             store_inputs: Arc::default(),
             store_frames: Default::default(),
             sections_made: None,
+            quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
         }
@@ -2008,6 +2022,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.startup_failure = None;
         }
+        self.host.end_silent_prices();
         let frame = self.host.turn(|host| {
             let now = (host.clock)();
             host.engine
@@ -2027,8 +2042,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 self.store_frames.miss(&frame);
                 frame
             };
+            let news = self.host.engine.store().quote_news();
+            let news = std::mem::replace(&mut self.quote_news, news) != news;
             if frame.len() > 16 {
                 self.broadcast(Outgoing::Frame(Arc::from(frame)));
+            } else if news {
+                // Nothing for a page, but an algo may wait for this price or price an order by it.
+                let listeners = self.peers.keys().copied();
+                let own: Vec<_> = listeners
+                    .filter(|client| self.hearing_of(*client) == Hearing::Never)
+                    .collect();
+                for client in own {
+                    self.send(client, Outgoing::Frame(Arc::from(frame.as_slice())));
+                }
             }
         }
     }
