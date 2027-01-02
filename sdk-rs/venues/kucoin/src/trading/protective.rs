@@ -748,7 +748,13 @@ impl Kucoin {
         at: At,
         step: Step,
     ) {
+        // The engine counts this command as a cancel, so its new stop has to be declared.
+        let covers = self.trading.protective.runs.get(&command);
+        let covers = covers.filter(|run| at == At::Place && fits(run));
         let context = match at {
+            _ if let Some(run) = covers => {
+                cx.plan_cancel_cover_leg_context(&plan, &slot, [&run.original])
+            }
             At::Cancel => cx.plan_protection_cancel_leg_context(&plan, &slot),
             At::Proof => cx.plan_leg_context(&plan, &slot),
             _ => cx.plan_leg_context_with_intent(&plan, &slot, Intent::Place),
