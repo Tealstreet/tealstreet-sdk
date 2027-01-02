@@ -76,6 +76,9 @@ impl AccountPort for OwnOrdersPort {
         let (answer, audit) = self.hand_off(command, None);
         audited(answer, audit)
     }
+    fn fences_commands(&self) -> bool {
+        self.0.fences_commands()
+    }
     fn command_with_authority(
         &self,
         command: Command,
