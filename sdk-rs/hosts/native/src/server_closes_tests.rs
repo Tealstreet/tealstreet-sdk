@@ -179,8 +179,8 @@ impl Rig {
     }
 }
 
-#[test]
-fn a_held_close_goes_out_once_what_is_open_was_read() {
+#[tokio::test]
+async fn a_held_close_goes_out_once_what_is_open_was_read() {
     let mut rig = rig(&[Some(OPEN)]);
     rig.send(2, "market", "sell", true, None);
     assert_eq!(rig.sent(), [5.], "no more than is open");
@@ -194,8 +194,8 @@ fn a_held_close_goes_out_once_what_is_open_was_read() {
     assert!(rig.actor.pending.is_empty());
 }
 
-#[test]
-fn a_close_that_cannot_go_out_says_why_once() {
+#[tokio::test]
+async fn a_close_that_cannot_go_out_says_why_once() {
     for (answer, reads) in [(None, 1), (Some("[]"), 1), (Some(FLAT), 1)] {
         let mut rig = rig(&[answer]);
         rig.send(2, "market", "sell", true, None);
@@ -211,8 +211,8 @@ fn a_close_that_cannot_go_out_says_why_once() {
     }
 }
 
-#[test]
-fn a_first_stop_goes_out_after_two_reads_failed() {
+#[tokio::test]
+async fn a_first_stop_goes_out_after_two_reads_failed() {
     let mut rig = rig(&[None, None]);
     rig.send(2, "stop_market", "sell", true, None);
     assert_eq!(*rig.script.reads.borrow(), 2);
@@ -224,15 +224,15 @@ fn a_first_stop_goes_out_after_two_reads_failed() {
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "notSent");
 }
 
-#[test]
-fn a_second_read_that_lands_sizes_the_stop() {
+#[tokio::test]
+async fn a_second_read_that_lands_sizes_the_stop() {
     let mut rig = rig(&[None, Some(OPEN)]);
     rig.send(2, "stop_market", "sell", true, None);
     assert_eq!((rig.sent(), *rig.script.reads.borrow()), (vec![5.], 2));
 }
 
-#[test]
-fn an_order_that_can_open_reads_nothing() {
+#[tokio::test]
+async fn an_order_that_can_open_reads_nothing() {
     let mut rig = rig(&[Some(OPEN)]);
     rig.send(2, "market", "sell", false, None);
     assert_eq!(*rig.script.reads.borrow(), 0);
@@ -241,8 +241,8 @@ fn an_order_that_can_open_reads_nothing() {
 }
 
 /// The account may change while a close waits: it goes the whole way again.
-#[test]
-fn a_held_close_whose_client_left_is_not_sent() {
+#[tokio::test]
+async fn a_held_close_whose_client_left_is_not_sent() {
     let mut rig = rig(&[Some(OPEN)]);
     rig.script.answers.borrow_mut().clear();
     let order = serde_json::json!({
