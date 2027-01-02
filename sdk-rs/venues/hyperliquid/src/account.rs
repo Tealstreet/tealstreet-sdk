@@ -371,6 +371,21 @@ impl Account {
     pub(crate) fn forget_minted_stop(&mut self, entry: &str) {
         self.minted_stops.retain(|(kept, _)| kept != entry);
     }
+    /// A waiting TP or SL rests under a new order ID at a new trigger, with the same entry.
+    pub(crate) fn leg_moved(&mut self, from: &str, to: &str, price: f64) {
+        let Some(entry) = self.entry_of_leg.remove(from) else {
+            return;
+        };
+        let own = entry
+            .parse()
+            .ok()
+            .and_then(|oid: u64| self.attached.get_mut(&oid));
+        if let Some(leg) = own.and_then(|legs| legs.iter_mut().find(|leg| leg.id == from)) {
+            leg.id = to.to_owned();
+            leg.price = price;
+        }
+        self.entry_of_leg.insert(to.to_owned(), entry);
+    }
     pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
         self.minted_stops.push_back((entry.into(), stop.into()));
         if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
@@ -2179,12 +2194,16 @@ impl Hyperliquid {
                 let rows = serde_json::from_str::<Vec<Row>>(raw);
                 match (rows, id.parse::<u64>()) {
                     (Ok(rows), Ok(oid)) => {
-                        let linked = rows
+                        let entry = rows
                             .iter()
-                            .flat_map(|row| row.children.iter().flatten())
-                            .any(|child| child.oid == oid);
+                            .find(|row| row.children.iter().flatten().any(|child| child.oid == oid))
+                            .map(|row| row.oid);
                         if self.amend_entry_link_unread(cx, &id) {
-                            self.set_amend_entry_link(linked);
+                            if let Some(Some(entry)) = entry {
+                                let entry = entry.to_string();
+                                self.account.entry_of_leg.insert(id.clone(), entry);
+                            }
+                            self.set_amend_entry_link(entry.is_some());
                         }
                         let listed = rows
                             .iter()

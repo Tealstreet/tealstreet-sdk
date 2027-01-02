@@ -185,7 +185,10 @@ impl Hyperliquid {
         let Some(Step::Modify { opts, .. }) = job.steps.front() else {
             return false;
         };
-        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
+        if job.linked_leg
+            || job.amend_quote_read
+            || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE)
+        {
             return false;
         }
         let symbol = opts.symbol.clone();
@@ -303,8 +306,12 @@ impl Hyperliquid {
         } else {
             self.acknowledge_order_write(cx, &source.symbol);
         }
+        let leg = self.moving_leg();
         let mut order = record.order.clone();
         order.id = id.clone();
+        if leg {
+            order.parent_id = self.account.entry_of_leg.get(&source.id).cloned();
+        }
         if let Some(cloid) = &order.client_order_id {
             self.account.records.insert(
                 cloid.clone(),
@@ -321,7 +328,9 @@ impl Hyperliquid {
                     .intended_tif
                     .retain(|id, _| cx.store.order(id).is_some());
             }
-            self.trading.intended_tif.insert(id.clone(), intent);
+            if !leg {
+                self.trading.intended_tif.insert(id.clone(), intent);
+            }
             order.status = OrderStatus::Open;
             // A stream row can precede the ACK; it keeps its own fills and status.
             if cx.store.order(&id).is_some() {
@@ -329,6 +338,7 @@ impl Hyperliquid {
                     live.price = order.price;
                     live.client_order_id = order.client_order_id.clone();
                     live.time_in_force = order.time_in_force;
+                    live.parent_id = order.parent_id.clone().or(live.parent_id.take());
                 });
             } else if !self.account.suppressed.contains_key(&id) {
                 cx.store.upsert_order(order);
@@ -339,7 +349,9 @@ impl Hyperliquid {
             }
             self.schedule_orders(cx);
         }
-        if self
+        if leg {
+            self.account.leg_moved(&source.id, &id, record.order.price);
+        } else if self
             .trading
             .active
             .as_ref()
@@ -350,7 +362,9 @@ impl Hyperliquid {
         if let Some(job) = self.trading.active.as_mut() {
             if job.linked_entry {
                 self.account.native_linked_orders.insert(id.clone());
-                self.account.native_linked_parents.insert(id.clone());
+                if !leg {
+                    self.account.native_linked_parents.insert(id.clone());
+                }
             }
             job.ids.push(id);
             job.effective = true;

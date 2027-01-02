@@ -221,6 +221,8 @@ struct Job {
     /// The sizing read admitted a price-only native modify of an unfilled linked
     /// entry, whose TP/SL children HL carries to the new oid.
     linked_entry: bool,
+    /// With `linked_entry`: the source is the waiting TP or SL itself, moved in place.
+    linked_leg: bool,
     /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
     /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
     entry_link: Option<bool>,
@@ -867,7 +869,8 @@ impl Hyperliquid {
                 let linked = self.account.native_linked_orders.contains(&id);
                 let linked_refusal =
                     |text: &str| safe_cex_engine::protective_amend::refused(Some(text.to_owned()));
-                if linked && !self.account.native_linked_parents.contains(&id) {
+                let leg = linked && !self.account.native_linked_parents.contains(&id);
+                if leg && !self.moves_waiting_leg(cx, &old, amount) {
                     cx.refuse_command(
                         Operation::Mutation,
                         linked_refusal(protective::LINKED_LEG).amend_target(target),
@@ -948,7 +951,7 @@ impl Hyperliquid {
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
                 // Cancel-then-replace would drop the entry's attached children.
-                if linked && !native {
+                if linked && !leg && !native {
                     cx.refuse_command(
                         Operation::Mutation,
                         linked_refusal(protective::LINKED_ENTRY).amend_target(target),
@@ -1076,6 +1079,7 @@ impl Hyperliquid {
                 stop_note: None,
                 protection: None,
                 linked_entry: false,
+                linked_leg: false,
                 entry_link: None,
                 stop_move: None,
                 cover,
@@ -1818,6 +1822,35 @@ impl Hyperliquid {
                 ))
             }
             Step::Restore => self.prepare_protective_restore(cx),
+            Step::Modify { source, opts } if self.moving_leg() => {
+                let (mut wires, grouping) = self.wires(cx, &opts)?;
+                if grouping != "na" || wires.len() != 1 {
+                    return Err("Hyperliquid amendment is not a plain TP/SL".into());
+                }
+                if opts.client_order_id.is_none() {
+                    wires[0].c.clear();
+                }
+                let oid = (source.id.parse()).map_err(|_| "Invalid Hyperliquid order ID")?;
+                let mut record = placement_records(cx, &opts.symbol, &wires)
+                    .pop()
+                    .ok_or("Hyperliquid amendment has no order")?;
+                record.with_legs = false;
+                let order = wires.pop().ok_or("Hyperliquid amendment has no order")?;
+                let previous = (source.client_order_id.as_ref())
+                    .and_then(|c| self.account.records.get(c))
+                    .cloned()
+                    .map(Box::new);
+                Ok((
+                    Action::BatchModify {
+                        modifies: vec![ModifyWire { oid, order }],
+                    },
+                    Effect::Modify {
+                        previous,
+                        source,
+                        record: Box::new(record),
+                    },
+                ))
+            }
             Step::Modify { source, opts } => {
                 self.amend_quote_check(cx, &opts).map_err(|detail| {
                     if self
@@ -2800,9 +2833,10 @@ impl Hyperliquid {
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
-    /// The frame-fed entry-link proof `id`'s amend still needs: a sized TP/SL, unread.
+    /// The entry-link proof `id`'s amend still needs: a sized TP/SL, unread. Frames never carry it;
+    /// elsewhere only an entry that waits in the same coin could hold it.
     pub(crate) fn amend_entry_link_unread(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
-        cx.frame_fed()
+        (cx.frame_fed() || self.may_wait(cx, id))
             && self
                 .trading
                 .active
@@ -2811,6 +2845,19 @@ impl Hyperliquid {
             && cx.store.order(id).is_some_and(|order| {
                 matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && order.amount > 0.
+            })
+    }
+    fn may_wait(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        let known = self.account.entry_of_leg.contains_key(id);
+        !known
+            && cx.store.order(id).is_some_and(|leg| {
+                cx.store.orders().iter().any(|order| {
+                    order.symbol == leg.symbol
+                        && order.side != leg.side
+                        && order.kind == OrderType::Limit
+                        && !order.reduce_only
+                        && order.status == OrderStatus::Open
+                })
             })
     }
     pub(crate) fn set_amend_entry_link(&mut self, linked: bool) {

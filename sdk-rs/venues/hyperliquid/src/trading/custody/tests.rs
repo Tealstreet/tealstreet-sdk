@@ -59,6 +59,7 @@ impl Venue for RetirementProbe {
             stop_note: None,
             protection: None,
             linked_entry: false,
+            linked_leg: false,
             entry_link: None,
             stop_move: None,
             cover: None,
