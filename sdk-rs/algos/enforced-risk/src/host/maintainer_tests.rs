@@ -7417,3 +7417,70 @@ fn a_stop_added_again_is_kept_while_the_old_one_leaves() {
     }
     assert!(world.sent.is_empty(), "the new one stays: {:?}", world.sent);
 }
+
+/// OKX lists a filled entry's stop as `<algo id>_sl`; the entry's send answered `800` and `900`. Beside it
+/// rests the side's one whole stop, `100`.
+fn okx_leg_at(price: f64, answer: OrdersRead) -> World {
+    let leg = untagged(sized("900_sl", 0.005, price));
+    let mut world = world_on("okx", 0.007, vec![sized("100", 0.0, 58_000.0), leg]);
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.orders_read = Box::new(move |_| answer);
+    let answered = ["800".to_owned(), "900".to_owned()];
+    (world.state).remember_own_auto_stop_entries(&answered, ACCOUNT, world.now);
+    world
+}
+
+fn settle_for_a_minute(world: &mut World) {
+    for _ in 0..60 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+}
+
+#[test]
+fn an_own_sized_stop_nearer_only_from_rounding_goes_after_a_read() {
+    for price in [58_000.2, 58_029.0, 57_900.0] {
+        let mut world = okx_leg_at(price, OrdersRead::Pending);
+        settle(&mut world);
+        assert!(world.cancelled().is_empty(), "{price}");
+        assert_eq!(reads(&world).len(), 1, "{price}");
+        world.orders_read = Box::new(|_| OrdersRead::Covers);
+        world.advance(FIRST_STOP_LOOK_MS);
+        world.pass();
+        assert_eq!(world.cancelled(), vec!["900_sl".to_owned()], "{price}");
+    }
+}
+
+/// It is moved to the price first, as any own stop, and the list here never shows that move.
+#[test]
+fn an_own_stop_nearer_by_more_than_rounding_is_not_cancelled_where_it_rests() {
+    let mut world = okx_leg_at(58_040.0, OrdersRead::Covers);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+    let moved = world.amends();
+    assert!(
+        moved
+            .iter()
+            .any(|(id, price, _)| id == "900_sl" && *price == Some(58_000.0))
+    );
+}
+
+#[test]
+fn a_nearer_own_stop_stays_where_no_read_can_be_proven() {
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Unprovable);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Covers);
+    world.maintainer = MaintainerState::default();
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty(), "the host asks for no reads");
+}
+
+#[test]
+fn the_traders_stop_at_that_price_stays() {
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Covers);
+    let theirs = untagged(sized("901_sl", 0.005, 58_000.2));
+    world.set_orders(vec![sized("100", 0.0, 58_000.0), theirs]);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+}

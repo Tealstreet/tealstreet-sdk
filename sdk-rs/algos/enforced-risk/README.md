@@ -316,6 +316,12 @@ current order list shows the side as covered without it, at the auto price or ne
 hears the new one fill first says so (`note_replacement_filled`): the old one is cancelled before anything else on the side, open or
 flat, with no settle wait. Untested on a live account.
 
+**An own sized stop that is nearer only from rounding goes as well** (`consolidation_extras`): at most three price steps or 0.05% of
+the price, whichever is larger, beside a stop that covers the position within the max loss. A stop that close is never moved, so nothing
+else would clear it. It needs an orders read that can be proven: `surplus_read` also answers `Proven` where none can, so this rule asks
+for `reads_first` and an answer other than `Unprovable` itself. OKX lists an entry's stop as an order of its own, `<algo id>_sl`, with no
+link to the entry; the entry's send answers with that ID, and the record of it makes the stop ours (`is_answered_leg`), never its price.
+
 **A surplus stop is cancelled, or a part sized down, only after an orders read asked for right then** (`surplus_read`, TEAL-1525):
 a connection that died unseen leaves the list as it was for 20 to 45 s, and the stop kept may be gone. The pass judges again on
 what the read shows. One that fails or never lands cancels nothing and is asked for again after 10 s, doubling each time. The

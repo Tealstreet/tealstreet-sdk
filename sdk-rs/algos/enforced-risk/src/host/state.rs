@@ -2194,7 +2194,17 @@ impl AutoStopState {
         {
             return true;
         }
-        self.is_own_leg_after_fill(order, account, now)
+        self.is_answered_leg(order, account) || self.is_own_leg_after_fill(order, account, now)
+    }
+
+    /// TS: isAnsweredLeg. OKX lists an entry's stop as an order of its own, `<algo id>_sl`, with no parent; the entry's
+    /// send answered with that algo id beside the entry's, so the record names the stop itself.
+    fn is_answered_leg(&self, order: &Order, account: &str) -> bool {
+        (order.id.strip_suffix("_sl")).is_some_and(|algo_id| {
+            !algo_id.is_empty()
+                && !algo_id.contains('_')
+                && recorded_at(&self.owned, OwnedMap::Entries, account, algo_id).is_some()
+        })
     }
 
     /// TS: setAutoStopOwnedReader. `has_reader` is whether the host registered one.
@@ -2388,7 +2398,8 @@ impl AutoStopState {
 
     /// TS: isRestingEntryStop. A resting entry's own stop, `parent_id` or not (TEAL-1076): KuCoin's
     /// `<entry>__stop_loss` carries the entry's client id, Hyperliquid's sized stop the entry's tag.
-    /// Hyperliquid names no entry, so any own sized stop counts while an own entry rests there.
+    /// Hyperliquid names no entry, so any own sized stop counts while an own entry rests there, and so does
+    /// OKX's stop of an entry ([`Self::is_answered_leg`]).
     pub fn is_resting_entry_stop(
         &self,
         order: &Order,
@@ -2414,10 +2425,9 @@ impl AutoStopState {
         {
             return true;
         }
-        order
-            .client_order_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with(AUTO_STOP_CLOID_PREFIX))
+        let tagged = order.client_order_id.as_deref();
+        (tagged.is_some_and(|id| id.starts_with(AUTO_STOP_CLOID_PREFIX))
+            || self.is_answered_leg(order, account))
             && orders
                 .iter()
                 .any(|o| opens(o) && self.is_own_entry(o, account))

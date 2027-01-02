@@ -59,6 +59,9 @@ pub const WHOLE_PENDING_MS: f64 = safe_cex_engine::stop_move::SHOWN_WAIT_MS;
 pub const MOVING_STOP_WAIT_MS: f64 = 5_000.0;
 /// TS: FIRST_STOP_MAX_BACKOFF_MS.
 pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
+/// TS: ROUNDING_TICKS and ROUNDING_SHARE. How much nearer an own stop may be and still go, whichever is larger.
+const ROUNDING_TICKS: f64 = 3.0;
+const ROUNDING_SHARE: f64 = 0.0005;
 /// TS: CONSOLIDATE_RETRY_MS.
 pub const CONSOLIDATE_RETRY_MS: f64 = 10_000.0;
 /// How often a side whose stop waits for a current price is looked at again.
@@ -3324,7 +3327,8 @@ impl MaintainerState {
 
     /// TS: consolidationExtras. Once the side's one stop covers the position, every other own
     /// standalone loss stop at its price or farther. A nearer one stays, except beside a kept Full
-    /// stop at the auto price (`price`) or nearer on a `full_slot` venue (TEAL-692).
+    /// stop at the auto price (`price`) or nearer on a `full_slot` venue (TEAL-692). Elsewhere a sized one goes too when
+    /// it is nearer only from rounding, and only where a read can prove that the kept stop rests.
     #[allow(clippy::too_many_arguments)] // the TS signature
     fn consolidation_extras(
         &self,
@@ -3358,6 +3362,18 @@ impl MaintainerState {
             PositionSide::Short => at <= price + half,
         };
         let nearer_goes = full_slot && is_full_stop(kept) && within_max_loss;
+        // no order read can be proven on this host or symbol: `surplus_read` would let the cancel go without one
+        let proves_read =
+            self.reads_first && (view.orders_read)(self.last_read) != OrdersRead::Unprovable;
+        let rounding =
+            math_max(ROUNDING_TICKS * tick_of(&plan.market), ROUNDING_SHARE * at) * (1.0 + 1e-9);
+        let nearer_from_rounding = |o: &Order, trigger: f64| {
+            proves_read
+                && !full_slot
+                && within_max_loss
+                && !is_full_stop(o)
+                && (trigger - at).abs() <= rounding
+        };
         plan.stops
             .iter()
             .filter(|o| {
@@ -3366,7 +3382,9 @@ impl MaintainerState {
                     && !state.is_resting_entry_stop(o, view.orders, account)
                     && is_working(o)
                     && stop_trigger_of(o).is_some_and(|trigger| {
-                        !nearer(trigger) || nearer_goes && !self.found_at_takeover(&o.id)
+                        !nearer(trigger)
+                            || (nearer_goes || nearer_from_rounding(o, trigger))
+                                && !self.found_at_takeover(&o.id)
                     })
                     && !self.consolidate_cancelled.contains(&side_entry(k, &o.id))
             })

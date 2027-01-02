@@ -1554,3 +1554,33 @@ fn a_residents_verdict_on_a_pending_side_outlives_redeliveries() {
         assert_eq!(mark(&state), None);
     }
 }
+
+// TS: "knows that stop by the id its send answered, and no other" (enforcedRiskAutoStop.restingEntryStop.test.ts)
+#[test]
+fn owns_okxs_stop_of_an_entry_by_the_id_its_send_answered() {
+    let mut state = state();
+    state.remember_own_auto_stop_entries(&["800".into(), "900".into()], ACCOUNT, T0);
+    let leg = |id: &str| untagged(stop(id, 58_000.0));
+    assert!(state.owns_auto_stop(&leg("900_sl"), &[], ACCOUNT, T0));
+    assert!(!state.owns_auto_stop(&leg("901_sl"), &[], ACCOUNT, T0));
+    assert!(!state.owns_auto_stop(&leg("900_sl"), &[], "another", T0));
+    state.disown_auto_stops(&["900_sl".to_string()], ACCOUNT, T0 + 1.0);
+    assert!(!state.owns_auto_stop(&leg("900_sl"), &[], ACCOUNT, T0));
+}
+
+// TS: "keeps it while the entry still rests, and removes it once that one is gone"
+#[test]
+fn okxs_stop_of_an_entry_is_that_entrys_while_an_own_entry_rests() {
+    let mut state = state();
+    state.remember_own_auto_stop_entries(&["800".into(), "900".into()], ACCOUNT, T0);
+    let leg = Order {
+        amount: 0.05,
+        remaining: 0.05,
+        ..untagged(stop("900_sl", 58_000.0))
+    };
+    let resting = rcs(vec![entry("800", None), leg.clone()]);
+    assert!(state.is_resting_entry_stop(&leg, &resting, ACCOUNT));
+    assert!(!state.is_resting_entry_stop(&leg, &resting[1..], ACCOUNT));
+    let traders = rcs(vec![entry("801", None), leg.clone()]);
+    assert!(!state.is_resting_entry_stop(&leg, &traders, ACCOUNT));
+}
