@@ -825,9 +825,10 @@ impl Kucoin {
         target.filled = 0.0;
         let old = std::mem::replace(&mut target.id, run.placed.take()?);
         run.placed = Some(old);
+        let leaving = target.id.clone();
         let _ = cx.present_plan_failure(plan, words(run, At::Cancel));
         let symbol = api_symbol(cx.store, &run.original.symbol);
-        Some(cancel(&target.id, &symbol))
+        Some(cancel(&leaving, &symbol))
     }
     fn protective_issue(
         &mut self,
