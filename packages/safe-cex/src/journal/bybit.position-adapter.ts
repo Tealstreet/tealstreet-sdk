@@ -174,9 +174,27 @@ export type BybitLifecycleAdapterDeps = Omit<BybitPositionAdapterDeps, 'resolveC
     /** Symbols whose missing order may still be found; their unjoined closes wait for a retry. */
     readonly unsettledLegs?: ReadonlySet<string>;
     readonly isInverse?: (symbol: string) => boolean;
+    /** Native PnL, fees and funding; no `rows` when the position is valued from its own fills. */
+    readonly resolveLifecycleContext?: (
+      lifecycle: BybitLifecycle,
+      rows?: readonly BybitClosedRow[],
+    ) => BybitLifecycleContext | undefined;
+    /** When a symbol's profit was settled to cash, which a closed-PnL row leaves out. */
+    readonly settledProfitTimes?: (symbol: string) => readonly number[];
     /** Told when an order's separate rows close more than the order's own size. */
     readonly onOverfullOrder?: () => void;
   };
+
+export type BybitLifecycleContext = {
+  readonly openedAt: number;
+  readonly realizedPnl: number;
+  readonly fees: number;
+  readonly funding: number;
+  readonly fundingAttributed: boolean;
+  /** The fills' opening price, where the rows carry a settlement's price instead. */
+  readonly avgEntryPrice?: number;
+  readonly realizedPnlIncomplete?: true;
+};
 
 const rowSize = (row: BybitClosedRow) => new BigNumber(String(row.closedSize)).abs();
 
@@ -306,8 +324,15 @@ export const aggregateBybitClosedLifecycles = (
     });
     if (!agrees) continue;
     const shared = lifecycle.closingOrderIds.some((id) => closersOf(id).length > 1);
-    const record = shared || missing ? recordFromFills(lifecycle, run, deps) : foldRun(run, deps, leg);
+    const fromFills = shared || missing;
+    const record = fromFills ? recordFromFills(lifecycle, run, deps) : foldRun(run, deps, leg);
     if (!record) continue;
+    const context = deps.resolveLifecycleContext?.(lifecycle, fromFills ? undefined : run);
+    if (deps.resolveLifecycleContext && !context) {
+      // Its closes still get their own rows below; a late ledger row is worth one more read.
+      if (settling(interval.closedAt) && inWindow(interval.closedAt)) unresolved = true;
+      continue;
+    }
     const size = run.reduce((sum, row) => sum + Math.abs(num(row.closedSize)), 0);
     candidates.set(lifecycle, {
       ...record,
@@ -319,12 +344,14 @@ export const aggregateBybitClosedLifecycles = (
         lifecycle.openingId,
         lifecycle.closingId,
       ]),
+      ...context,
       openedAt: interval.openedAt,
       closingOrderIds: lifecycle.closingOrderIds,
       avgEntryPrice:
-        shared || missing
+        context?.avgEntryPrice ??
+        (fromFills
           ? record.avgEntryPrice
-          : run.reduce((sum, row) => sum + Math.abs(num(row.closedSize)) * num(row.avgEntryPrice), 0) / size,
+          : run.reduce((sum, row) => sum + Math.abs(num(row.closedSize)) * num(row.avgEntryPrice), 0) / size),
       // Why the position stopped existing is what its last close says, not its first.
       closeReason: run.length > 0 ? closeReasonOf(run[run.length - 1]) : undefined,
     });
@@ -341,6 +368,28 @@ export const aggregateBybitClosedLifecycles = (
   const records = [...published].flatMap((lifecycle) => candidates.get(lifecycle) ?? []);
   const represented = new Set([...published].flatMap((lifecycle) => lifecycle.closingOrderIds));
 
+  /** Whether profit was settled while the position of this lone close may have been open. */
+  const missesSettledProfit = (id: string, symbol: string, at: number) => {
+    const own = closersOf(id);
+    const known = own.length > 0 && own.every(({ interval }) => interval.complete);
+    const openedAt = known ? Math.min(...own.map(({ interval }) => interval.openedAt)) : -Infinity;
+    return (deps.settledProfitTimes?.(symbol) ?? []).some(
+      (settledAt) =>
+        settledAt >= openedAt &&
+        settledAt <= at &&
+        // A proven one-way position open at that moment leaves no room for another.
+        !deps.lifecycles.some(
+          ({ interval, closingOrderIds }) =>
+            interval.symbol === symbol &&
+            interval.positionSide === 'both' &&
+            interval.complete &&
+            !closingOrderIds.includes(id) &&
+            interval.openedAt < settledAt &&
+            settledAt < (interval.closedAt ?? Infinity),
+        ),
+    );
+  };
+
   for (const [id, row] of [...byOrder].flatMap(([order, closes]) => closes.map((close) => [order, close] as const))) {
     const at = bybitRowTime(row);
     if ((at > 0 && !inWindow(at)) || represented.has(id) || rowSize(row).isZero()) continue;
@@ -354,6 +403,7 @@ export const aggregateBybitClosedLifecycles = (
         ...record,
         key: closingOrderKey(deps.account, row),
         closingOrderIds: row.orderId ? [String(row.orderId)] : [],
+        ...(missesSettledProfit(id, String(row.symbol), at) ? { realizedPnlIncomplete: true as const } : {}),
       });
     else unresolved = true;
   }

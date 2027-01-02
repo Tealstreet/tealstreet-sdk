@@ -103,6 +103,7 @@ import {
   BYBIT_SETTLE_MS,
   proveBybitLifecycles,
 } from '../../journal/bybit.evidence';
+import { bybitFinancialContext, bybitSettledProfitTimes } from '../../journal/bybit.funding';
 import { aggregateBybitClosedLifecycles, aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
 import { buildVenuePositionRecords } from '../../journal/venueRecords';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
@@ -5752,6 +5753,8 @@ export class RustEngineExchange extends BaseExchange {
       to,
       now,
       resolveSettleCurrency,
+      resolveLifecycleContext: bybitFinancialContext(evidence.income, resolveSettleCurrency, reconstruction.lifecycles),
+      settledProfitTimes: bybitSettledProfitTimes(evidence.income),
       resolveLeg: (orderId: string) => evidence.legs.get(orderId),
       unsettledLegs: evidence.unsettledLegs,
       isInverse: (symbol: string) => this.store.marketsBySymbol[symbol]?.isInverse === true,

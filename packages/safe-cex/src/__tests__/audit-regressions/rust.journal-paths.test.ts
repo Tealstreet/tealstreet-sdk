@@ -140,12 +140,370 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       executionQuantity: String(item.qty),
       symbol: 'BTCUSDT',
       timestamp: item.timestamp * 1000,
+      tradeCashFlow: String(cashFlows[index]),
       income: cashFlows[index],
       incomeType: cashFlows[index] === 0 ? 'OTHER' : 'REALIZED_PNL',
       category: cashFlows[index] === 0 ? 'other' : 'realized_pnl',
       asset: 'USDT',
       tranId: `${item.id}:source`,
     }));
+
+  it.each([5, -5, 0])('TEAL-7 Y2 removes signed funding %s from native net PnL', async (funding) => {
+    const fills = [
+      { ...fill('fund-open', 1000, 'buy', 'open'), commission: 0.4, commissionAsset: 'USDT' },
+      { ...fill('fund-close', 4000, 'sell', 'close'), commission: 0.6, commissionAsset: 'USDT' },
+    ];
+    const rows = [{ ...close('close', 4000), closedPnl: String(10 - 1 + funding), openFee: '0.4', closeFee: '0.6' }];
+    const [opened, closed] = positionEvidence(fills, [1, 0], [0, 10]);
+    const income = [
+      { ...opened, income: -0.4, incomeType: 'COMMISSION', category: 'commission', tradeCashFlow: '0' },
+      { ...closed, tradeCashFlow: '10' },
+      {
+        ...closed,
+        income: -0.6,
+        incomeType: 'COMMISSION',
+        category: 'commission',
+        tranId: 'fund-close:fee',
+        tradeCashFlow: '10',
+      },
+      ...(funding === 0
+        ? []
+        : [
+            {
+              symbol: 'BTCUSDT',
+              asset: 'USDT',
+              category: 'funding',
+              incomeType: 'FUNDING_FEE',
+              income: funding,
+              timestamp: 2000,
+              tranId: 'native-funding',
+            },
+          ]),
+    ];
+    const { exchange, command } = make('bybit', {
+      fetchClosedPositions: rows,
+      fetchOrderHistory: [
+        { id: 'open', positionSide: 'both' },
+        { id: 'close', positionSide: 'both' },
+      ],
+      fetchFills: fills,
+      fetchIncome: income,
+    });
+    const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ realizedPnl: 10, fees: 1, funding, fundingAttributed: true, openedAt: 1000 });
+    expect(command.mock.calls.every(([input]) => String(input.op).startsWith('fetch'))).toBe(true);
+  });
+
+  it.each([
+    'missing cash flow',
+    'conflicting cash flow',
+    'missing fee',
+    'empty fee',
+    'wrong currency',
+    'identity mismatch',
+  ])('TEAL-7 Y2 shows the close alone on %s instead of inventing financial context', async (problem) => {
+    const fills = [fill('open', 1000, 'buy'), fill('close', 4000, 'sell')];
+    const nativeClose: Record<string, unknown> = {
+      ...close('close', 4000),
+      closedPnl: '14',
+      openFee: '0.4',
+      closeFee: '0.6',
+    };
+    const income = positionEvidence(fills, [1, 0], [0, 10]);
+    if (problem === 'missing cash flow') income[1].tradeCashFlow = '';
+    if (problem === 'conflicting cash flow')
+      income.push({ ...income[1], tradeCashFlow: '11', tranId: 'conflicting-source' });
+    if (problem === 'missing fee') delete nativeClose.openFee;
+    if (problem === 'empty fee') nativeClose.openFee = '';
+    if (problem === 'wrong currency') income[1].asset = 'BTC';
+    if (problem === 'identity mismatch') nativeClose.closedPnl = '999';
+    const funding = {
+      symbol: 'BTCUSDT',
+      asset: 'USDT',
+      category: 'funding',
+      incomeType: 'FUNDING_FEE',
+      income: 5,
+      timestamp: 2000,
+      tranId: 'funding',
+    };
+    const { exchange } = make('bybit', {
+      fetchClosedPositions: [nativeClose],
+      fetchOrderHistory: [
+        { id: 'open', positionSide: 'both' },
+        { id: 'close', positionSide: 'both' },
+      ],
+      fetchFills: fills,
+      fetchIncome: [...income, funding],
+    });
+    const window = { account: 'acct', from: 1000, to: 5000 };
+    const records = await exchange.fetchHistoricalPositions(window);
+    expect(records).toMatchObject([{ closingOrderIds: ['close'], openedAt: undefined, fundingAttributed: false }]);
+    expect(historyCompletenessOf(records)).toBeUndefined();
+    (exchange as unknown as { utcNow: () => number }).utcNow = () => 5000;
+    expect(await exchange.fetchHistoricalPositions(window)).toHaveProperty('incompleteReason', 'unresolvedLifecycle');
+  });
+
+  describe('TEAL-7 Y2 USDC position held through 8-hour settlements', () => {
+    // Opened at 100, settled at 108 (+8, funding -0.5), closed at 110. The close books only +2, and
+    // Bybit's closed-PnL row starts again at the settlement: entry 108, and none of the +8.
+    const paid = (trade: ReturnType<typeof fill>, commission: number) => ({
+      ...trade,
+      commission,
+      commissionAsset: 'USDT',
+    });
+    const opened = paid(fill('open', 1000, 'buy'), 0.4);
+    const closed = paid(fill('close', 4000, 'sell'), 0.6);
+    const restarted = (id: string, at: number, closedPnl: string) => ({
+      ...close(id, at, 108),
+      avgExitPrice: '110',
+      closedPnl,
+      openFee: '0',
+      closeFee: '0.6',
+    });
+    const settlement = (at: number, profit: number, funding = 0, category = 'realized_pnl') => {
+      const row = { symbol: 'BTCUSDT', asset: 'USDT', timestamp: at };
+      return [
+        { ...row, category, income: profit, tranId: `BTCUSDT-SETTLEMENT-${at}:flow` },
+        ...(funding
+          ? [{ ...row, category: 'funding', income: funding, tranId: `BTCUSDT-SETTLEMENT-${at}:funding` }]
+          : []),
+      ];
+    };
+    const read = (
+      over: {
+        rows?: Record<string, unknown>[];
+        fills?: ReturnType<typeof fill>[];
+        income?: Record<string, unknown>[];
+        leg?: PositionSide | 'both';
+      } = {},
+    ) => {
+      const fills = over.fills ?? [opened, closed];
+      const { exchange } = make('bybit', {
+        fetchClosedPositions: over.rows ?? [restarted('close', 4000, '1.4')],
+        fetchOrderHistory: fills.map(({ orderId }) => ({ id: orderId, positionSide: over.leg ?? 'both' })),
+        fetchFills: fills,
+        fetchIncome: over.income ?? [
+          ...positionEvidence([opened, closed], [1, 0], [0, 2]),
+          ...settlement(2000, 8, -0.5),
+        ],
+      });
+      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 9000 });
+    };
+    const whole = {
+      openedAt: 1000,
+      avgEntryPrice: 100,
+      avgExitPrice: 110,
+      realizedPnl: 10,
+      fees: 1,
+      funding: -0.5,
+      fundingAttributed: true,
+    };
+
+    it.each([
+      ['without the earlier funding', '1.4'],
+      ['with the earlier funding', '0.9'],
+    ])('adds the settled profit to a row that restarted, %s', async (_, closedPnl) => {
+      const records = await read({ rows: [restarted('close', 4000, closedPnl)] });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject(whole);
+      expect(records[0]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('does so when an engine from before the income mapper fix files the profit as funding', async () => {
+      const income = [...positionEvidence([opened, closed], [1, 0], [0, 2]), ...settlement(2000, 8, -0.5, 'funding')];
+      expect((await read({ income }))[0]).toMatchObject(whole);
+    });
+
+    it('adds every settlement once across a partial close', async () => {
+      const partial = { ...paid(fill('part', 2500, 'sell'), 0.3), qty: 0.5 };
+      const last = { ...closed, qty: 0.5 };
+      const fills = [opened, partial, last];
+      const records = await read({
+        fills,
+        rows: [
+          { ...restarted('part', 2500, '0.7'), closedSize: '0.5', closeFee: '0.3' },
+          { ...restarted('close', 4000, '-0.6'), closedSize: '0.5' },
+        ],
+        // +8 on the whole size, +1 closing half, then +1 on the half still open and nothing after it.
+        income: [...positionEvidence(fills, [1, 0.5, 0], [0, 1, 0]), ...settlement(2000, 8), ...settlement(3000, 1)],
+      });
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ realizedPnl: 10, closeCount: 2, avgEntryPrice: 100 });
+      expect(records[0]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('keeps a settlement out of the position opened after it', async () => {
+      const again = [fill('open-2', 5000, 'buy', 'open-2', 108), fill('close-2', 6000, 'sell')];
+      const fills = [opened, closed, ...again];
+      const records = await read({
+        fills,
+        rows: [restarted('close', 4000, '1.4'), { ...restarted('close-2', 6000, '2'), closeFee: '0' }],
+        income: [...positionEvidence(fills, [1, 0, 1, 0], [0, 2, 0, 2]), ...settlement(2000, 8, -0.5)],
+      });
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject(whole);
+      expect(records[1]).toMatchObject({ openedAt: 5000, realizedPnl: 2, avgEntryPrice: 108, funding: 0 });
+      expect(records[1]).not.toHaveProperty('realizedPnlIncomplete');
+    });
+
+    it('leaves the profit out and says so when two positions meet at the settlement', async () => {
+      const flip = { ...fill('flip', 2000, 'sell', 'flip', 108), qty: 2 };
+      const cover = fill('cover', 4000, 'buy', 'cover', 105);
+      const fills = [fill('open', 1000, 'buy'), flip, cover];
+      const records = await read({
+        fills,
+        rows: [
+          { ...restarted('flip', 2000, '1'), avgExitPrice: '108', closeFee: '0' },
+          { ...restarted('cover', 4000, '3'), side: 'Buy', avgExitPrice: '105', closeFee: '0' },
+        ],
+        income: [...positionEvidence(fills, [1, -1, 0], [0, 1, 3]), ...settlement(2000, 7)],
+      });
+      expect(
+        records.map(({ side, realizedPnl, realizedPnlIncomplete }) => [side, realizedPnl, realizedPnlIncomplete]),
+      ).toEqual([
+        ['long', 1, true],
+        ['short', 3, true],
+      ]);
+    });
+
+    it('leaves the profit out of a hedge leg, whose share is unknown, and says so', async () => {
+      expect(await read({ leg: PositionSide.Long })).toMatchObject([
+        {
+          openedAt: 1000,
+          avgEntryPrice: 100,
+          realizedPnl: 2,
+          funding: 0,
+          fundingAttributed: false,
+          realizedPnlIncomplete: true,
+        },
+      ]);
+    });
+
+    it("marks a close shown alone after a settlement, at Bybit's own price", async () => {
+      const records = await read({ rows: [restarted('close', 4000, '99')] });
+      expect(records).toMatchObject([{ openedAt: undefined, avgEntryPrice: 108, realizedPnlIncomplete: true }]);
+      const unopened = await read({
+        fills: [closed],
+        income: [...positionEvidence([closed], [0], [2]), ...settlement(2000, 8)],
+      });
+      expect(unopened).toMatchObject([{ openedAt: undefined, avgEntryPrice: 108, realizedPnlIncomplete: true }]);
+    });
+
+    it('does not mark a close shown alone when nothing was settled before it', async () => {
+      const [record] = await read({
+        fills: [closed],
+        income: [...positionEvidence([closed], [0], [2]), ...settlement(4500, 8)],
+      });
+      expect(record).toMatchObject({ openedAt: undefined });
+      expect(record).not.toHaveProperty('realizedPnlIncomplete');
+    });
+  });
+
+  it('TEAL-7 Y2 reconciles funding over both closed-PnL rows of one order', async () => {
+    const fills = [
+      fill('open', 1000, 'buy'),
+      { ...fill('tp-1', 2000, 'sell', 'tp'), qty: 0.5 },
+      { ...fill('tp-2', 4000, 'sell', 'tp'), qty: 0.5 },
+    ];
+    const half = { qty: '1', closedSize: '0.5', openFee: '0.2', closeFee: '0.3' };
+    const { exchange } = make('bybit', {
+      fetchClosedPositions: [
+        { ...close('tp', 4000), ...half, closedPnl: '9.5' },
+        { ...close('tp', 2000), ...half, closedPnl: '4.5' },
+      ],
+      fetchOrderHistory: ['open', 'tp'].map((id) => ({ id, positionSide: 'both' })),
+      fetchFills: fills,
+      fetchIncome: [
+        ...positionEvidence(fills, [1, 0.5, 0], [0, 5, 5]),
+        {
+          symbol: 'BTCUSDT',
+          asset: 'USDT',
+          category: 'funding',
+          incomeType: 'FUNDING_FEE',
+          income: 5,
+          timestamp: 3000,
+          tranId: 'funding',
+        },
+      ],
+    });
+    const records = await exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    expect(records).toMatchObject([
+      { closedSize: 1, realizedPnl: 10, fees: 1, funding: 5, closeCount: 2, closingOrderIds: ['tp'], openedAt: 1000 },
+    ]);
+  });
+
+  describe('TEAL-7 Y2 hedge legs held through symbol funding', () => {
+    const openLong = fill('open-long', 1000, 'buy');
+    const openShort = fill('open-short', 1500, 'sell', 'open-short', 120);
+    const closeLong = fill('close-long', 4000, 'sell');
+    const closeShort = fill('close-short', 4500, 'buy', 'close-short', 115);
+    const longIncome = positionEvidence([openLong, closeLong], [1, 0], [0, 10]);
+    const shortIncome = positionEvidence([openShort, closeShort], [-1, 0], [0, 5]);
+    const read = async (fundingAt: number, longNet: string, income: Record<string, unknown>[] = longIncome) => {
+      const { exchange } = make('bybit', {
+        fetchClosedPositions: [
+          { ...close('close-long', 4000), closedPnl: longNet, openFee: '0.4', closeFee: '0.6' },
+          {
+            ...close('close-short', 4500, 120),
+            side: 'Buy',
+            avgExitPrice: '115',
+            closedPnl: '3.5',
+            openFee: '0.4',
+            closeFee: '0.6',
+          },
+        ],
+        fetchOrderHistory: [
+          { id: 'open-long', positionSide: PositionSide.Long },
+          { id: 'close-long', positionSide: PositionSide.Long },
+          { id: 'open-short', positionSide: PositionSide.Short },
+          { id: 'close-short', positionSide: PositionSide.Short },
+        ],
+        fetchFills: [openLong, openShort, closeLong, closeShort],
+        fetchIncome: [
+          ...income,
+          ...shortIncome,
+          {
+            symbol: 'BTCUSDT',
+            asset: 'USDT',
+            category: 'funding',
+            incomeType: 'FUNDING_FEE',
+            income: -2.5,
+            timestamp: fundingAt,
+            tranId: 'hedge-funding',
+          },
+        ],
+      });
+      return exchange.fetchHistoricalPositions({ account: 'acct', from: 1000, to: 5000 });
+    };
+
+    it('publishes both legs with funding left out of profit and marked unattributed', async () => {
+      const records = await read(2000, '7');
+      expect(records).toHaveLength(2);
+      expect(records[0]).toMatchObject({ positionSide: 'long', realizedPnl: 10, fees: 1 });
+      expect(records[1]).toMatchObject({ positionSide: 'short', realizedPnl: 5, fees: 1 });
+      for (const record of records) expect(record).toMatchObject({ funding: 0, fundingAttributed: false });
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+
+    it('marks only the leg that was open when funding was charged', async () => {
+      const records = await read(4200, '9');
+      expect(records.map((record) => record.fundingAttributed)).toEqual([true, false]);
+    });
+
+    it('still reconciles a leg that no funding touched', async () => {
+      const records = await read(4200, '7');
+      expect(records.map((record) => record.openedAt)).toEqual([undefined, 1500]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+
+    it('shows only the close of a funded leg without native cash flow', async () => {
+      const [opened, closed] = longIncome;
+      const records = await read(2000, '7', [opened, { ...closed, tradeCashFlow: '' }]);
+      expect(records.map((record) => record.openedAt)).toEqual([undefined, 1500]);
+      expect(historyCompletenessOf(records)).toBeUndefined();
+    });
+  });
 
   it('TEAL-7 Y1 keeps two real reopenings at the same entry price separate', async () => {
     const rows = [close('c1', 1200), close('c2', 1400)];
@@ -327,6 +685,8 @@ describe('Rust journal paths follow the TS venue declarations', () => {
                 ...close(order, at),
                 closedSize: String(qty),
                 closedPnl: String(10 * qty),
+                openFee: '0',
+                closeFee: '0',
               }));
           case 'fetchOrderHistory':
             return all
@@ -342,6 +702,8 @@ describe('Rust journal paths follow the TS venue declarations', () => {
               symbol: 'BTCUSDT',
               positionAfter: String(t.after),
               executionQuantity: String(t.qty),
+              tradeCashFlow: String(t.side === 'sell' ? 10 * t.qty : 0),
+              asset: 'USDT',
               timestamp: t.at,
               income: 0,
               category: 'other',
@@ -448,8 +810,20 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       );
       const records = await exchange.fetchHistoricalPositions(window);
       expect(records).toMatchObject([
-        { closedSize: 1, closedAt: from - HOUR, closingOrderIds: ['resting'] },
-        { closedSize: 1, closedAt: from + 2000, closingOrderIds: ['resting'] },
+        {
+          closedSize: 1,
+          closedAt: from - HOUR,
+          closingOrderIds: ['resting'],
+          realizedPnl: 10,
+          fundingAttributed: true,
+        },
+        {
+          closedSize: 1,
+          closedAt: from + 2000,
+          closingOrderIds: ['resting'],
+          realizedPnl: 10,
+          fundingAttributed: true,
+        },
       ]);
     });
   });
@@ -464,6 +838,8 @@ describe('Rust journal paths follow the TS venue declarations', () => {
         avgEntryPrice: '100',
         avgExitPrice: '110',
         closedPnl: '10',
+        openFee: '0',
+        closeFee: '0',
         createdTime: '1000',
         updatedTime: '1001',
       },
@@ -475,6 +851,8 @@ describe('Rust journal paths follow the TS venue declarations', () => {
         avgEntryPrice: '120',
         avgExitPrice: '115',
         closedPnl: '5',
+        openFee: '0',
+        closeFee: '0',
         createdTime: '2000',
         updatedTime: '2001',
       },
