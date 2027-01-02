@@ -5304,6 +5304,80 @@ fn woo_shrinks_the_farthest_part_before_a_nearer_one() {
     }
 }
 
+#[test]
+fn a_part_whose_row_is_not_resting_is_no_cover() {
+    let mut world = woo_parts(0.004, &[("101", 0.002), ("103", 0.002)]);
+    world.orders.push(Rc::new(Order {
+        status: OrderStatus::Updating,
+        ..sized("102", 0.002, 58_000.0)
+    }));
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+}
+
+/// A surplus part on a host that reads orders, its reads standing as `answer` says.
+fn surplus_with_reads(answer: OrdersRead) -> World {
+    let mut world = woo_parts(0.004, &[("101", 0.002), ("102", 0.002), ("103", 0.002)]);
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.orders_read = Box::new(move |_| answer);
+    world
+}
+
+// TEAL-1525: a connection that died unseen leaves the list as it was
+#[test]
+fn a_surplus_stop_goes_only_once_a_read_asked_for_then_covers() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+    assert_eq!(reads(&world).len(), 1);
+    assert!(world.maintainer.awaits_orders_read());
+    world.orders_read = Box::new(|_| OrdersRead::Covers);
+    world.advance(FIRST_STOP_LOOK_MS);
+    world.pass();
+    assert_eq!(world.cancelled(), vec!["103".to_owned()]);
+    assert_eq!(reads(&world).len(), 1);
+    assert!(!world.maintainer.awaits_orders_read());
+}
+
+#[test]
+fn a_surplus_stop_stays_when_the_read_shows_the_other_one_gone() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    settle(&mut world);
+    world.orders_read = Box::new(|_| OrdersRead::Covers);
+    world.orders.retain(|o| o.id != "102");
+    settle(&mut world);
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+}
+
+#[test]
+fn a_surplus_stop_waits_longer_each_time_its_read_never_lands() {
+    let mut world = surplus_with_reads(OrdersRead::Pending);
+    let mut asked_at = Vec::new();
+    for _ in 0..120 {
+        let before = reads(&world).len();
+        world.pass();
+        if reads(&world).len() > before {
+            asked_at.push(world.now);
+        }
+        world.advance(500.0);
+    }
+    assert!(world.cancelled().is_empty());
+    let waits = asked_at.windows(2).map(|at| at[1] - at[0]);
+    let waits: Vec<f64> = waits.filter(|wait| *wait > 5_000.0).collect();
+    assert!(waits.len() >= 2, "{waits:?}");
+    assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "{waits:?}");
+}
+
+// the engine says so itself: today's checks decide there
+#[test]
+fn a_surplus_stop_goes_without_a_read_where_none_can_be_proven() {
+    let mut world = surplus_with_reads(OrdersRead::Unprovable);
+    settle(&mut world);
+    assert_eq!(world.cancelled(), vec!["103".to_owned()]);
+    assert!(reads(&world).is_empty());
+}
+
 // TS: "backs off a refused growth part instead of sending it every pass"
 #[test]
 fn woo_backs_off_a_refused_growth_part() {
@@ -7529,4 +7603,106 @@ fn a_stop_added_again_is_kept_while_the_old_one_leaves() {
         world.advance(1_000.0);
     }
     assert!(world.sent.is_empty(), "the new one stays: {:?}", world.sent);
+}
+
+/// OKX lists a filled entry's stop as `<algo id>_sl`; the entry's send answered `800` and `900`. Beside it
+/// rests the side's one whole stop, `100`.
+fn okx_leg_at(price: f64, answer: OrdersRead) -> World {
+    let leg = untagged(sized("900_sl", 0.005, price));
+    let mut world = world_on("okx", 0.007, vec![sized("100", 0.0, 58_000.0), leg]);
+    world.maintainer = MaintainerState::default().reading_before_first_stop();
+    world.orders_read = Box::new(move |_| answer);
+    let answered = ["800".to_owned(), "900".to_owned()];
+    (world.state).remember_own_auto_stop_entries(&answered, ACCOUNT, world.now);
+    world
+}
+
+fn settle_for_a_minute(world: &mut World) {
+    for _ in 0..60 {
+        world.pass();
+        world.advance(1_000.0);
+    }
+}
+
+#[test]
+fn an_own_sized_stop_nearer_only_from_rounding_goes_after_a_read() {
+    for price in [58_000.2, 58_029.0, 57_900.0] {
+        let mut world = okx_leg_at(price, OrdersRead::Pending);
+        settle(&mut world);
+        assert!(world.cancelled().is_empty(), "{price}");
+        assert_eq!(reads(&world).len(), 1, "{price}");
+        world.orders_read = Box::new(|_| OrdersRead::Covers);
+        world.advance(FIRST_STOP_LOOK_MS);
+        world.pass();
+        assert_eq!(world.cancelled(), vec!["900_sl".to_owned()], "{price}");
+    }
+}
+
+/// It is moved to the price first, as any own stop, and the list here never shows that move.
+#[test]
+fn an_own_stop_nearer_by_more_than_rounding_is_not_cancelled_where_it_rests() {
+    let mut world = okx_leg_at(58_040.0, OrdersRead::Covers);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+    let moved = world.amends();
+    assert!(
+        moved
+            .iter()
+            .any(|(id, price, _)| id == "900_sl" && *price == Some(58_000.0))
+    );
+}
+
+#[test]
+fn a_nearer_own_stop_stays_where_no_read_can_be_proven() {
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Unprovable);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Covers);
+    world.maintainer = MaintainerState::default();
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty(), "the host asks for no reads");
+}
+
+#[test]
+fn the_traders_stop_at_that_price_stays() {
+    let mut world = okx_leg_at(58_000.2, OrdersRead::Covers);
+    let theirs = untagged(sized("901_sl", 0.005, 58_000.2));
+    world.set_orders(vec![sized("100", 0.0, 58_000.0), theirs]);
+    settle_for_a_minute(&mut world);
+    assert!(world.cancelled().is_empty());
+}
+
+/// Such a stop covers its own entry alone. Kept as the side's one stop it would leave a part added without a
+/// stop uncovered, and no extra one would ever go.
+#[test]
+fn okx_places_the_whole_stop_beside_the_entries_own_and_then_clears_them() {
+    let first = || untagged(sized("900_sl", 0.005, 58_000.0));
+    let nearer = untagged(sized("902_sl", 0.002, 58_000.2));
+    for (legs, gone) in [
+        (vec![first()], vec!["900_sl"]),
+        (vec![first(), nearer], vec!["900_sl", "902_sl"]),
+    ] {
+        let mut world = okx_leg_at(58_000.0, OrdersRead::Covers);
+        let answered = ["801".to_owned(), "902".to_owned()];
+        (world.state).remember_own_auto_stop_entries(&answered, ACCOUNT, world.now);
+        world.set_orders(legs);
+        world.venue = listing_venue();
+        settle_for_a_minute(&mut world);
+        let Some(Action::PlaceStop { price, amount, .. }) = world.sent.first() else {
+            panic!("the whole stop is sent first: {:?}", world.sent);
+        };
+        assert_eq!((*price, *amount), (58_000.0, 0.0));
+        assert_eq!(world.sent.len(), 2, "{:?}", world.sent);
+        assert_eq!(world.cancelled(), gone);
+    }
+}
+
+#[test]
+fn okx_keeps_the_entries_own_stop_while_the_whole_one_is_refused() {
+    let mut world = okx_leg_at(58_000.0, OrdersRead::Covers);
+    world.set_orders(vec![untagged(sized("900_sl", 0.005, 58_000.0))]);
+    world.venue = Box::new(|_, _| fail("refused"));
+    settle_for_a_minute(&mut world);
+    assert!(!world.sent.is_empty());
+    assert!(world.cancelled().is_empty());
 }

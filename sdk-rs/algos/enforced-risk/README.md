@@ -316,6 +316,20 @@ current order list shows the side as covered without it, at the auto price or ne
 hears the new one fill first says so (`note_replacement_filled`): the old one is cancelled before anything else on the side, open or
 flat, with no settle wait. Untested on a live account.
 
+**An own sized stop that is nearer only from rounding goes as well** (`consolidation_extras`): at most three price steps or 0.05% of
+the price, whichever is larger, beside a stop that covers the position within the max loss. A stop that close is never moved, so nothing
+else would clear it. It needs an orders read that can be proven: `surplus_read` also answers `Proven` where none can, so this rule asks
+for `reads_first` and an answer other than `Unprovable` itself. OKX lists an entry's stop as an order of its own, `<algo id>_sl`, with no
+link to the entry; the entry's send answers with that ID, and the record of it makes the stop ours (`is_answered_leg`), never its price.
+It covers that entry alone, so it never stands as the side's stop: the whole stop is placed beside it, then clears it (`replaces_sized_stop`).
+
+**A surplus stop is cancelled, or a part sized down, only after an orders read asked for right then** (`surplus_read`, TEAL-1525):
+a connection that died unseen leaves the list as it was for 20 to 45 s, and the stop kept may be gone. The pass judges again on
+what the read shows. One that fails or never lands cancels nothing and is asked for again after 10 s, doubling each time. The
+engine says whether it can prove a read (`OrdersRead::Unprovable`), never a list of names here. Where it cannot, the pass's own
+checks decide: a current list, the same picture for 3 s, and open stops covering the whole size without the one that goes.
+Only a host that reads orders (`reading_before_first_stop`) asks; for the others it is as if none could be proven.
+
 **KuCoin's engine moves a stop that can only close by placing the new one first, then cancelling the old one** (TEAL-1543). Where
 that cancel was not confirmed both may rest. The host then calls `note_old_stop_unconfirmed`: the old one is `unneeded`, so it is
 never moved (that would place a third) and is cancelled if a current list still shows it 10 s later beside the new one. Where the
