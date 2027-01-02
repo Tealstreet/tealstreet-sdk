@@ -2597,7 +2597,9 @@ fn cancel_all_after_create_result(value: impl FnOnce(&HttpRequest) -> Value) -> 
 
 #[test]
 fn a_duplicate_id_or_routing_code_is_never_called_refused() {
-    for code in [11085, 11107] {
+    for code in [
+        10001, 11016, 11025, 11033, 11069, 11085, 11107, 19999,
+    ] {
         let mut e = rejection_engine(vec![]);
         let a = command(
             &mut e,
@@ -2617,6 +2619,40 @@ fn a_duplicate_id_or_routing_code_is_never_called_refused() {
             Some(Some(safe_cex_engine::Outcome::Unknown)),
             "{code}"
         );
+    }
+}
+
+// TEAL-1605, live 2027-01-02: a refused second stop (11084) was read as unknown, and the trader's
+// close on that coin was held back with it.
+#[test]
+fn a_clear_refusal_never_holds_back_the_next_order() {
+    for code in [
+        11001, 11013, 11023, 11039, 11040, 11045, 11051, 11057, 11059, 11074, 11079, 11083, 11084,
+        11095, 11105, 11115,
+    ] {
+        let mut e = rejection_engine(vec![]);
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![opts("refused-caller")],
+            },
+        );
+        let create = writes(&a)[0].clone();
+        let a = respond(&mut e, &create, json!({"code":code,"msg":"x","data":null}));
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{code}"
+        );
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 72,
+                orders: vec![opts("next-caller")],
+            },
+        );
+        assert_eq!(writes(&a).len(), 1, "{code}: {a:?}");
     }
 }
 
