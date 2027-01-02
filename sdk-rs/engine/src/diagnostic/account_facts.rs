@@ -61,18 +61,29 @@ fn key_shaped(text: &str) -> bool {
         && text.bytes().any(|b| b.is_ascii_uppercase())
 }
 
-fn address(text: &str) -> bool {
-    let v4: Vec<_> = text.split('.').collect();
-    if v4.len() == 4 {
-        return v4.iter().all(|part| {
+fn v4(text: &str) -> bool {
+    let parts: Vec<_> = text.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
             digits(part) && part.len() <= 3 && part.parse::<u16>().is_ok_and(|n| n < 256)
-        });
+        })
+}
+
+fn address(text: &str) -> bool {
+    if v4(text) {
+        return true;
     }
-    let v6: Vec<_> = text.split(':').collect();
-    (v6.len() == 8 || text.contains("::") && (3..=8).contains(&v6.len()))
-        && v6
-            .iter()
-            .all(|part| part.len() <= 4 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    // `fe80::1%eth0` names its interface and `::ffff:192.0.2.1` ends in the older form.
+    let text = match text.rsplit_once('%') {
+        Some((text, zone)) if zone.bytes().all(|b| b.is_ascii_alphanumeric()) => text,
+        _ => text,
+    };
+    let (head, last) = text.rsplit_once(':').unwrap_or(("", text));
+    let hex = |part: &str| part.len() <= 4 && part.bytes().all(|b| b.is_ascii_hexdigit());
+    let count = text.split(':').count() + usize::from(v4(last));
+    (count == 8 || text.contains("::") && (3..=8).contains(&count))
+        && head.split(':').all(hex)
+        && (hex(last) || v4(last))
 }
 
 /// `a=1&uid=2&recvWindow=3`, with or without the address before it.
@@ -128,7 +139,12 @@ pub(super) fn redact(text: &str) -> String {
             (earlier, before, order) = (String::new(), String::new(), false);
             continue;
         }
-        let core = word.trim_matches(edge);
+        // An address's own leading `::` is no punctuation.
+        let core = if word.starts_with("::") {
+            word.trim_end_matches(edge)
+        } else {
+            word.trim_matches(edge)
+        };
         let (name, value) = match core.split_once([':', '=']) {
             Some((name, value)) if !address(core) => (plain(name), value.trim_matches(edge)),
             _ => (String::new(), core),

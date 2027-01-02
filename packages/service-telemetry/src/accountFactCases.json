@@ -14,6 +14,7 @@
   ["account has 12345 USDT, order needs 20000 USDT", "account has 12345 USDT, order needs 20000 USDT"],
   ["Invalid API-key, IP, or permissions for action, request ip: 203.0.113.7", "Invalid API-key, IP, or permissions for action, request ip: [REDACTED]"],
   ["IP 2001:db8::7 is not on the list", "IP [REDACTED] is not on the list"],
+  ["IP ::ffff:192.0.2.1, then IP fe80::a%eth0", "IP [REDACTED], then IP [REDACTED]"],
   ["the IP check failed at 12:30:05, limit 1.5", "the IP check failed at 12:30:05, limit 1.5"],
   ["bad query symbol=BTCUSDT&uid=123&subUid=4&account=main&orderId=99&recvWindow=5000", "bad query symbol=BTCUSDT&uid=[REDACTED]&subUid=[REDACTED]&account=[REDACTED]&orderId=[REDACTED]&recvWindow=[REDACTED]"],
   ["orderId=99 was not cancelled", "orderId=99 was not cancelled"],

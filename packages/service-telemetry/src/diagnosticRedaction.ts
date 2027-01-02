@@ -166,18 +166,26 @@ const requestNames = new Set([
   'account', 'accountid', 'subaccountid', 'orderid', 'clientorderid', 'recvwindow', 'timestamp', 'nonce',
 ]);
 const plainWord = (word: string): string => word.replace(/[^a-z\d]/gi, '').toLowerCase();
-const trimEdges = (word: string): string => word.replace(/^["'`()[\]{}<>,;:.!?#]+|["'`()[\]{}<>,;:.!?#]+$/g, '');
+// `lead` is an address's own `::`, which is no punctuation.
+const trimEdges = (word: string, lead = ''): string =>
+  lead + word.replace(/^["'`()[\]{}<>,;:.!?#]+|["'`()[\]{}<>,;:.!?#]+$/g, '');
 const isUuid = (word: string): boolean => /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(word);
 // 16 or more letters and digits in mixed case, as exchanges issue keys. A hex id has one case.
 const isKeyShaped = (word: string): boolean =>
   /^[A-Za-z\d]{16,}$/.test(word) && /\d/.test(word) && /[a-z]/.test(word) && /[A-Z]/.test(word);
+const isV4 = (word: string): boolean => {
+  const parts = word.split('.');
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) < 256);
+};
 const isAddress = (word: string): boolean => {
-  const v4 = word.split('.');
-  if (v4.length === 4) return v4.every((part) => /^\d{1,3}$/.test(part) && Number(part) < 256);
-  const v6 = word.split(':');
+  if (isV4(word)) return true;
+  // `fe80::1%eth0` names its interface and `::ffff:192.0.2.1` ends in the older form.
+  const parts = word.replace(/%[a-z\d]+$/i, '').split(':');
+  const last = parts.at(-1) ?? '';
+  const count = isV4(last) ? parts.length + 1 : parts.length;
   return (
-    (v6.length === 8 || (word.includes('::') && v6.length >= 3 && v6.length <= 8)) &&
-    v6.every((part) => /^[\da-f]{0,4}$/i.test(part))
+    (count === 8 || (word.includes('::') && count >= 3 && count <= 8)) &&
+    parts.every((part, index) => /^[\da-f]{0,4}$/i.test(part) || (index === parts.length - 1 && isV4(part)))
   );
 };
 // Whether this word, alone or after the one before it, names an order: "order", "order id".
@@ -213,7 +221,7 @@ const redactAccountFacts = (text: string): string => {
       [earlier, before, order] = ['', '', false];
       return request;
     }
-    const core = trimEdges(word);
+    const core = trimEdges(word, /^::/.test(word) ? '::' : '');
     const at = isAddress(core) ? -1 : core.search(/[:=]/);
     const name = at < 0 ? '' : plainWord(core.slice(0, at));
     const value = at < 0 ? core : trimEdges(core.slice(at + 1));
