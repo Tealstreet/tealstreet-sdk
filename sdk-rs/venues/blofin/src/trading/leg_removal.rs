@@ -374,7 +374,9 @@ impl Blofin {
                 false => Next::Again,
             };
         };
-        let mut open = read.iter().flat_map(|row| self.map_orders(cx, row));
+        // The other margin mode's position has stops of its own.
+        let ours = (read.iter()).filter(|row| cover::same_mode(&row.margin_mode, &leg.margin_mode));
+        let mut open = ours.flat_map(|row| self.map_orders(cx, row));
         let stop = open.any(|order| {
             order.kind == OrderType::StopLoss
                 && order.side == leg.kept.side

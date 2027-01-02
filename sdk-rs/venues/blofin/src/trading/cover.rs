@@ -66,8 +66,21 @@ struct Stop {
 }
 
 /// BloFin holds cross and isolated apart (TEAL-1603). A row that names no mode could be either's.
-fn same_mode(one: &str, other: &str) -> bool {
+pub(super) fn same_mode(one: &str, other: &str) -> bool {
     one.is_empty() || other.is_empty() || one == other
+}
+/// Whether a resting stop or take profit belongs to the position in `mode`. One that names no mode
+/// does only while that is the one position.
+pub(super) fn protects(
+    store: &safe_cex_engine::Store,
+    stop: &Order,
+    source: Option<&account::Source>,
+    mode: &str,
+) -> bool {
+    match source.map(|source| source.margin_mode.as_str()) {
+        None | Some("") => !has_second(store, &stop.symbol),
+        Some(of) => same_mode(of, mode),
+    }
 }
 fn has_second(store: &safe_cex_engine::Store, symbol: &str) -> bool {
     store.second_positions().iter().any(|p| p.symbol == symbol)
@@ -979,10 +992,7 @@ impl Blofin {
             order.side,
             (order.filled, order.amount),
             mode_of(&row.margin_mode),
-            |stop| match sources.get(&stop.id).map(|of| of.margin_mode.as_str()) {
-                None | Some("") => !has_second(cx.store, &stop.symbol),
-                Some(mode) => same_mode(mode, &row.margin_mode),
-            },
+            |stop| protects(cx.store, stop, sources.get(&stop.id), &row.margin_mode),
         ) {
             cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }

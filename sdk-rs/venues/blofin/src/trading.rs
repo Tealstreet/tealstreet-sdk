@@ -3404,6 +3404,13 @@ impl Blofin {
                                 && o.amount <= 0.0
                                 && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
                                 && o.kind != order.kind
+                                // The other margin mode's position keeps its own.
+                                && cover::protects(
+                                    cx.store,
+                                    o,
+                                    self.account.sources.get(&o.id),
+                                    &p.margin_mode,
+                                )
                         }) {
                             // TEAL-550: the merged row has one ID, so a caller's ID would either tag the
                             // other leg or vanish with the cancelled row. Ours are broker-prefixed mints.

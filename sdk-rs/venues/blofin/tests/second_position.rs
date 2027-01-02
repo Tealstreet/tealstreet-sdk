@@ -275,3 +275,25 @@ fn a_read_that_cannot_read_the_only_position_keeps_it_and_invents_no_second_one(
     push(&mut h, &[row]);
     assert_eq!(shown(&h), (MarginType::Isolated, vec![]));
 }
+
+#[test]
+fn a_whole_take_profit_joins_only_the_stop_of_its_own_position() {
+    for (stop_on, joins) in [("cross", true), ("isolated", false)] {
+        let rows = [opened(cross(), 1), opened(isolated(), 2)];
+        let mut h = started(&rows, &[stop("91", stop_on, "-1")]);
+        h.requests.clear();
+        let order = json!({"symbol":"BTCUSDT","type":"take_profit_market","side":"sell",
+            "amount":0,"price":65000});
+        let first = sent(&mut h, order);
+        if joins {
+            // The stop goes first, and comes back in one order with the take profit.
+            assert_eq!(first["tpslId"], "91");
+            continue;
+        }
+        assert_eq!(first["marginMode"], "cross");
+        assert_eq!(first["tpTriggerPrice"], "65000");
+        assert!(first.get("slTriggerPrice").is_none());
+        let urls: Vec<_> = h.requests.iter().map(|(_, url)| url).collect();
+        assert!(urls.iter().all(|url| !url.contains("cancel")), "{urls:?}");
+    }
+}

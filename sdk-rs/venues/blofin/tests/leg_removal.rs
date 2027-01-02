@@ -758,10 +758,13 @@ fn a_leg_that_cannot_be_placed_again_is_told() {
 #[test]
 fn an_unclear_end_places_only_a_missing_stop() {
     let other = listed("", "54000").replace("500\"", "501\"");
+    let isolated = other.replace("\"cross\"", "\"isolated\"");
     for (leg, stops, size, sent) in [
         (TP, Some(NO_ROWS), "4", true),
         (TP, Some(NO_ROWS), "0", false),
         (TP, Some(other.as_str()), "4", false),
+        // The isolated position's stop protects nothing here (TEAL-1603).
+        (TP, Some(isolated.as_str()), "4", true),
         (SL, None, "4", false),
     ] {
         let mut h = dropped(leg);
@@ -774,7 +777,7 @@ fn an_unclear_end_places_only_a_missing_stop() {
         if let Some(stops) = stops {
             h.reply("orders-tpsl-pending?instId=BTC-USDT&limit", stops);
         }
-        if stops == Some(NO_ROWS) {
+        if sent || stops == Some(NO_ROWS) {
             h.reply("account/positions", &position(size));
             if sent {
                 assert_eq!(placed(&mut h)["slTriggerPrice"], "55000");

@@ -399,7 +399,8 @@ symbol's setting. Both positions have our one ID: the store lists one, the other
 `createTime`), so it stays while both are open and a restart lists the same one. Without the times the listed one stays,
 else cross. When the listed one closes, the other is listed under the same ID, so whatever is kept by position ID then
 speaks of another position: compare `marginType`. Stops are matched by BloFin's own `marginMode`: the other position's
-stop never counts as cover for a filled part. Not tried live: one-way mode, and Multi-Position accounts.
+stop never counts as cover for a filled part, never
+joins a new whole-position take profit (or the other way round), and never stands in for a stop put back. Not tried live: one-way mode, and Multi-Position accounts.
 
 Hosts read it from VENUE_STATE, as the ID of the last fill (`second-positions:` and JSON rows): version 2 readers refuse
 added bytes, and never look up a fill no order has. `[]` says there is none, so it is written only while the list is
