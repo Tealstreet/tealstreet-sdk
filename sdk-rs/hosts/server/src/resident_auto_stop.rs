@@ -153,6 +153,12 @@ fn unlisted_key(key: &str) -> String {
     format!("unlisted\u{0}{key}")
 }
 
+/// How far apart the two order lists are that settle a move of unknown outcome, and how often one is asked for.
+const FAILED_MOVE_READS_MS: f64 = 2_000.0;
+/// For this long after the move; then the pause doubles up to `FAILED_MOVE_SLOWEST_MS`.
+const FAILED_MOVE_FAST_MS: f64 = 30_000.0;
+const FAILED_MOVE_SLOWEST_MS: f64 = 60_000.0;
+
 /// The `rechecks` key of the look for a replaced stop that still rests on side `key` (TEAL-1122).
 fn both_rest_key(key: &str) -> String {
     format!("both-rest\u{0}{key}")
@@ -1118,6 +1124,19 @@ pub struct Unresolved {
     price: Option<f64>,
     /// Its `risk.autoStop.failed` went out: one a stop, at 15 s or as its hold ends (TEAL-1087).
     told: bool,
+    /// A move whose outcome is unknown (TEAL-1617).
+    failed_move: Option<FailedMove>,
+}
+
+/// What the lists asked for since a move of unknown outcome ended have shown.
+struct FailedMove {
+    ended: f64,
+    /// When the first list that showed no stop on the side was asked for.
+    none_at: Option<f64>,
+    /// When the next lists are asked for, and how long after that the ones after them: a list that stays out of date
+    /// is asked for less often.
+    ask_at: f64,
+    delay: f64,
 }
 
 /// An accepted replacement whose old stop still rests: together they may close more than the position holds,
@@ -1215,12 +1234,55 @@ impl Unresolved {
             restored: None,
             price: None,
             told: false,
+            failed_move: None,
             since: executor::now_ms(),
             token: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
         }
+    }
+
+    /// The current lists show its position open and no stop on that side, under any id.
+    fn shows_none(&self, store: &AlgoStore) -> bool {
+        use engine::OrderStatus::{Canceled, Closed};
+        let guards = guarded(self.side);
+        OrderCoverage::Current.covers_symbol(store, &self.symbol)
+            && open_on(store, &self.symbol, guards, OrderCoverage::Current) == Some(true)
+            && !store.orders.iter().any(|order| {
+                order.side == self.side
+                    && !matches!(order.status, Closed | Canceled)
+                    && is_loss_stop_for(&order_of(order), &self.symbol, guards)
+            })
+    }
+
+    /// Whether a failed move left the position without a stop: two lists in a row show none, the first asked for after
+    /// the move ended and the second `FAILED_MOVE_READS_MS` later, each with positions as new. Lists can lag, and one
+    /// that is out of date or incomplete counts for nothing.
+    fn move_left_none(&mut self, store: &AlgoStore) -> bool {
+        let none = self.shows_none(store);
+        let current = OrderCoverage::Current.covers_symbol(store, &self.symbol);
+        let Some(failed) = &mut self.failed_move else {
+            return false;
+        };
+        if !none {
+            if current {
+                failed.none_at = None;
+            }
+            return false;
+        }
+        let from = match failed.none_at {
+            Some(first) => first + FAILED_MOVE_READS_MS,
+            None => failed.ended,
+        };
+        let new = |asked: &f64| *asked >= from;
+        let Some(asked) = store.account_orders_read_at.filter(new) else {
+            return false;
+        };
+        if !store.positions_requested_at.as_ref().is_some_and(new) {
+            return false;
+        }
+        failed.none_at.replace(asked).is_some()
     }
 
     /// A hold the ownership record kept across a box restart or move.
@@ -1547,6 +1609,16 @@ fn proven_flat(
     side: PositionSide,
     coverage: OrderCoverage,
 ) -> bool {
+    open_on(store, symbol, side, coverage) == Some(false)
+}
+
+/// Whether the side is open, by the rows; `None` while they prove neither.
+fn open_on(
+    store: &AlgoStore,
+    symbol: &str,
+    side: PositionSide,
+    coverage: OrderCoverage,
+) -> Option<bool> {
     let loaded = store.loaded.unwrap_or_default();
     let positions: Vec<HostPosition> = store
         .positions
@@ -1580,7 +1652,7 @@ fn proven_flat(
         count_may_be_low: false,
         price_is_old: false,
     };
-    side_open(&view, symbol, side) == Some(false)
+    side_open(&view, symbol, side)
 }
 
 /// The side a stop of `side` guards.
@@ -1688,8 +1760,9 @@ fn settle_shown(
             .reconciled(store, coverage)
         {
             None => {
-                let gone =
-                    placement.restored_gone(store, now, coverage) || placement.lost_gone(store);
+                let gone = placement.restored_gone(store, now, coverage)
+                    || placement.lost_gone(store)
+                    || placement.move_left_none(store);
                 if gone {
                     settled.missed.extend(placement.missed());
                 }
@@ -2759,6 +2832,7 @@ impl Resident {
             self.tell_missed(&policy.state, settled.missed);
             self.tell_unseen(&policy.state);
             self.tell_both_rest(&policy.state);
+            self.follow_failed_moves(&policy.state);
             self.policy = Some(policy);
         }
         let yielded = self.yielding;
@@ -4224,7 +4298,8 @@ impl Resident {
                 let awaits_list = {
                     let store = self.port.store();
                     let held = self.held();
-                    held.get(&key).is_some_and(|held| held.unproven(&store))
+                    held.get(&key)
+                        .is_some_and(|held| held.unproven(&store) || held.failed_move.is_some())
                 };
                 if awaits_list {
                     return SendResult::AccountChanged;
@@ -4439,7 +4514,10 @@ impl Resident {
                     );
                 }
                 // its provisional holds stay
-                None => report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED),
+                None => {
+                    report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+                    self.note_failed_move(&ours);
+                }
             }
             self.ask_orders(ours.keys());
             self.after_write(state);
@@ -4598,6 +4676,7 @@ impl Resident {
         } else if uncertain {
             // an amend or cancel that may be in effect keeps its holds until the store shows it
             report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+            self.note_failed_move(&ours);
         } else if let Some((key, symbol, side, target)) = amended
             && let ids = replaced
                 .into_iter()
@@ -4737,6 +4816,79 @@ impl Resident {
             }
         }
         self.tell_missed(state, missed);
+    }
+
+    /// The moves among the holds `ours` ended with nobody knowing whether they took effect.
+    fn note_failed_move(&mut self, ours: &BTreeMap<String, u64>) {
+        let now = executor::now_ms();
+        for hold in self.held().values_mut() {
+            if matches!(hold.write, Pending::Amend { .. })
+                && ours.values().any(|own| *own == hold.token)
+            {
+                hold.failed_move = Some(FailedMove {
+                    ended: now,
+                    none_at: None,
+                    ask_at: now,
+                    delay: FAILED_MOVE_READS_MS,
+                });
+            }
+        }
+        self.rechecks
+            .insert(REPLAN_RECHECK.to_owned(), executor::now_ms());
+    }
+
+    /// Asks for the lists that settle a failed move, never more often than every `FAILED_MOVE_READS_MS`, and tells the trader once
+    /// as soon as they show that the position has no stop (TEAL-1617).
+    fn follow_failed_moves(&mut self, state: &AutoStopState) {
+        if self.writer != Writer::Resident {
+            return;
+        }
+        let now = executor::now_ms();
+        let (mut asks, mut without) = (false, Vec::new());
+        {
+            let store = self.port.store();
+            let mut held = self
+                .unresolved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (key, hold) in held.iter_mut() {
+                let none = !hold.told && hold.shows_none(&store);
+                let Some(failed) = &mut hold.failed_move else {
+                    continue;
+                };
+                if now >= failed.ask_at {
+                    failed.ask_at = now + failed.delay;
+                    if now - failed.ended >= FAILED_MOVE_FAST_MS {
+                        failed.delay = (failed.delay * 2.0).min(FAILED_MOVE_SLOWEST_MS);
+                    }
+                    asks = true;
+                }
+                self.rechecks.insert(unlisted_key(key), failed.ask_at);
+                if none {
+                    hold.told = true;
+                    let price = match hold.write {
+                        Pending::Amend { price, .. } => price.unwrap_or(f64::NAN),
+                        _ => f64::NAN,
+                    };
+                    without.push((hold.symbol.clone(), hold.side, price));
+                }
+            }
+        }
+        if asks {
+            // the whole account's: only that list is dated (`account_orders_read_at`)
+            drop(self.port.command(Command::Venue {
+                command: self.port.next_command_id(),
+                action: VenueAction::RefreshOrders { symbols: None },
+            }));
+            if self.port.capabilities().fresh_positions {
+                let read = self.read_positions();
+                self.side_reads
+                    .push(Box::pin(async move { (Vec::new(), now, read.await) }));
+            }
+        }
+        for (symbol, side, price) in without {
+            self.auto_stop_failed(state, &symbol, side, price, UNCONFIRMED);
+        }
     }
 
     /// Tells the sides where a replaced stop still rests beside its accepted replacement after 15 s: if both fire,
