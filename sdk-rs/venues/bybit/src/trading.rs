@@ -9,7 +9,6 @@ pub(crate) mod codes;
 mod lot_tests;
 pub(crate) mod ordinary;
 mod pair;
-mod partial;
 
 use crate::sign::Body;
 use crate::wire::*;
@@ -59,29 +58,13 @@ enum Call {
     KeepPaired {
         order: Box<Order>,
     },
-    PartialStop {
-        /// The stop its cancel removed, named if this write then fails.
-        stop: (
-            String,
-            safe_cex_engine::model::OrderSide,
-            safe_cex_engine::model::OrderType,
-        ),
-        /// That stop's id and own trading-stop body: sent once if this write is refused.
-        restore: (String, String),
-    },
-    /// Puts back the stop a refused replacement left the position without.
-    RestorePartialStop {
-        stop: (
-            String,
-            safe_cex_engine::model::OrderSide,
-            safe_cex_engine::model::OrderType,
-        ),
-        refusal: String,
+    /// Sets the stop or take profit an order becomes when it crosses the price. The old one is
+    /// cancelled only once this is accepted.
+    AddBeforeCancel {
+        symbol: String,
+        was: OrderType,
     },
     Amend,
-    NativePartialStop {
-        guard: Box<PartialStopGuard>,
-    },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
     ClearAttachedLeg {
         symbol: String,
@@ -91,12 +74,6 @@ enum Call {
     Cancel {
         ids: Vec<String>,
     },
-    CancelPartialStop {
-        id: String,
-        batch: bool,
-        guard: Box<PartialStopGuard>,
-    },
-    PartialProof(partial::Axis),
     CancelAll {
         ids: Vec<String>,
     },
@@ -112,178 +89,48 @@ enum Call {
     },
 }
 
-#[derive(Clone)]
-struct PartialStopGuard {
-    original: Order,
-    category: String,
-    position_idx: i64,
-    symbol: String,
-    side: OrderSide,
+/// Whether a stop or take profit of `kind` at `price` would trigger at once, by its own
+/// reference. Bybit refuses it too; this says so with the price it is compared with.
+fn refuse_if_fires(
+    store: &safe_cex_engine::Store,
+    now: f64,
+    order: &Order,
     kind: OrderType,
     price: f64,
     reference: StopTriggerType,
-}
-
-impl PartialStopGuard {
-    fn validate_original(
-        &self,
-        store: &safe_cex_engine::Store,
-        now: f64,
-    ) -> Result<(), VenueError> {
-        let reference = self.original.trigger_type.ok_or_else(|| {
-            safe_cex_engine::protective_amend::refused(Some(
-                "The original trigger source isn’t available; your protection is unchanged".into(),
-            ))
-        })?;
-        let mut original = self.clone();
-        original.kind = original.original.kind;
-        original.price = original.original.price;
-        original.reference = reference;
-        original.validate(store, now)
-    }
-
-    fn validate_order(
-        &self,
-        store: &safe_cex_engine::Store,
-        canceled: bool,
-    ) -> Result<(), VenueError> {
-        self.validate_order_row(store.order(&self.original.id), store, canceled)
-    }
-
-    /// `current` is the old stop's latest known row, which may be one the proof retired.
-    fn validate_order_row(
-        &self,
-        current: Option<&Order>,
-        store: &safe_cex_engine::Store,
-        canceled: bool,
-    ) -> Result<(), VenueError> {
-        let unchanged = match current {
-            Some(current) if canceled => !shows_change_after_cancel(current, &self.original),
-            Some(current) => {
-                let mut current = current.clone();
-                current.last_update = self.original.last_update;
-                current == self.original
-            }
-            None => canceled,
-        };
-        if !unchanged || self.original.filled != 0.0 || !self.position_open(store) {
-            return Err(safe_cex_engine::protective_amend::refused(Some(format!(
-                "The original {} protection or position changed, so the edit wasn't sent. Refresh and check your open orders before editing it.",
-                self.symbol
-            ))));
-        }
-        Ok(())
-    }
-
-    /// Whether the store still holds the position this stop protects.
-    fn position_open(&self, store: &safe_cex_engine::Store) -> bool {
-        let protected_side = if self.side == OrderSide::Sell {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        store.positions().iter().any(|position| {
-            position.symbol == self.symbol
-                && position.side == protected_side
-                && position.contracts.is_finite()
-                && position.contracts > 0.0
-        })
-    }
-
-    fn validate(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), VenueError> {
-        let label = match self.reference {
-            StopTriggerType::MarkPrice => "mark",
-            StopTriggerType::LastPrice => "last",
-            StopTriggerType::IndexPrice => "index",
-        };
-        let current = store
-            .reference_seen_at(&self.symbol, self.reference)
-            .filter(|seen| *seen <= now)
-            .and_then(|_| {
-                safe_cex_engine::protective_amend::fresh_reference(
-                    store,
-                    &self.symbol,
-                    self.reference,
-                    now,
-                )
-            });
-        let Some(current) = current else {
-            return Err(safe_cex_engine::protective_amend::refused(Some(format!(
-                "A fresh {label} price is required before replacing this protection; your {} order is unchanged",
-                self.symbol
-            ))));
-        };
-        self.refuse_if_fires(current, label)
-    }
-
-    /// Once the old stop's cancel has landed, a reference gone stale during the proof must
-    /// not leave the position with no stop (TEALSTREET-NEXT-EGG). Bybit judges the trigger
-    /// itself, so only the last streamed price, when it would fire this stop at once, refuses.
-    /// The caller asks only while the price streams: one read over REST never vetoes.
-    fn validate_after_cancel(&self, store: &safe_cex_engine::Store) -> Result<(), VenueError> {
-        let label = match self.reference {
-            StopTriggerType::MarkPrice => "mark",
-            StopTriggerType::LastPrice => "last",
-            StopTriggerType::IndexPrice => "index",
-        };
-        let last_known = store
-            .ticker(&self.symbol)
-            .map(|ticker| match self.reference {
-                StopTriggerType::MarkPrice => ticker.mark,
-                StopTriggerType::LastPrice => ticker.last,
-                StopTriggerType::IndexPrice => ticker.index,
-            });
-        match last_known.filter(|price| price.is_finite() && *price > 0.0) {
-            Some(current) => self.refuse_if_fires(current, label),
-            None => Ok(()),
-        }
-    }
-
-    fn refuse_if_fires(&self, current: f64, label: &str) -> Result<(), VenueError> {
-        let fires = match (self.side, self.kind) {
-            (OrderSide::Sell, OrderType::StopLoss) | (OrderSide::Buy, OrderType::TakeProfit) => {
-                self.price >= current
-            }
-            _ => self.price <= current,
-        };
-        if fires {
-            let name = if self.kind == OrderType::TakeProfit {
-                "take profit"
-            } else {
-                "stop"
-            };
-            return Err(safe_cex_engine::protective_amend::refused(Some(format!(
-                "A {name} at {} would trigger at once against the {label} price {current}; your {} order is unchanged",
-                number(self.price),
-                self.symbol
-            ))));
-        }
-        Ok(())
-    }
-}
-
-/// Once our cancel has landed, only positive evidence that the old stop changed vetoes
-/// its replacement and put-back. Our own cancel's frame may carry bookkeeping fields
-/// differently or zeroed (M54, TEALSTREET-NEXT-ETD); a fill or another price or size may not.
-fn shows_change_after_cancel(current: &Order, original: &Order) -> bool {
-    let differs = |now: f64, then: f64| now.is_finite() && now > 0.0 && now != then;
-    let limit = |order: &Order| {
-        order
-            .extra
-            .as_ref()
-            .and_then(|extra| extra.conditional_order_price)
+) -> Result<(), VenueError> {
+    let label = match reference {
+        StopTriggerType::MarkPrice => "mark",
+        StopTriggerType::LastPrice => "last",
+        StopTriggerType::IndexPrice => "index",
     };
-    current.status == OrderStatus::Closed
-        || current.filled != original.filled
-        || current.symbol != original.symbol
-        || current.side != original.side
-        || current.kind != original.kind
-        || differs(current.amount, original.amount)
-        || differs(current.price, original.price)
-        || current
-            .trigger_type
-            .is_some_and(|reference| Some(reference) != original.trigger_type)
-        || limit(current).is_some_and(|price| Some(price) != limit(original))
+    let current = store
+        .reference_seen_at(&order.symbol, reference)
+        .filter(|seen| *seen <= now)
+        .and_then(|_| {
+            safe_cex_engine::protective_amend::fresh_reference(store, &order.symbol, reference, now)
+        });
+    let Some(current) = current else {
+        return Err(safe_cex_engine::protective_amend::refused(Some(format!(
+            "A fresh {label} price is required before replacing this protection; your {} order is unchanged",
+            order.symbol
+        ))));
+    };
+    let fires = match (order.side, kind) {
+        (OrderSide::Sell, OrderType::StopLoss) | (OrderSide::Buy, OrderType::TakeProfit) => {
+            price >= current
+        }
+        _ => price <= current,
+    };
+    if fires {
+        return Err(safe_cex_engine::protective_amend::refused(Some(format!(
+            "A {} at {} would trigger at once against the {label} price {current}; your {} order is unchanged",
+            pair::name(kind),
+            number(price),
+            order.symbol
+        ))));
+    }
+    Ok(())
 }
 
 struct Planned {
@@ -316,7 +163,6 @@ pub struct TradingState {
     pub(crate) hyro: crate::hyro::State,
     /// Prices read for an order whose ticker was not live (`ordinary/price.rs`).
     price_reads: Vec<ordinary::price::PriceRead>,
-    gone_before_cancel: std::collections::HashSet<String>,
     /// Halves of a pair added again, whose old orders Bybit now ends (`pair.rs`).
     kept_pairs: std::collections::HashSet<String>,
 }
@@ -421,7 +267,13 @@ fn take_profit_reference(trigger: Option<StopTriggerType>) -> &'static str {
 /// Bybit's message, with the Trading Terms refusal made actionable. A reduce-only
 /// refusal reads as the engine's one text on every venue; Bybit's words stay the
 /// venue message.
+/// Partial stops and take profits of one position together (live 2027-01-02).
+const TOO_MANY_STOPS_CODE: i64 = 110061;
+
 fn describe((code, message): (i64, String)) -> String {
+    if code == TOO_MANY_STOPS_CODE {
+        return "Bybit allows at most 20 stops and take profits on one position. Cancel one you don’t need and try again.".into();
+    }
     if code == REDUCE_ONLY_REFUSED_CODE {
         return safe_cex_engine::error::REDUCE_ONLY_REFUSED.into();
     }
@@ -1418,6 +1270,9 @@ impl BybitLinear {
         (body, reference)
     }
 
+    /// The order is never cancelled to change it: Bybit moves and resizes it in place, under
+    /// its own ID (TEAL-1562, live 2027-01-02 on linear, inverse and the Hyro simulator). Only
+    /// one dragged across the price has to become another order, and that one is set first.
     fn plan_partial_stop_amend(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1425,214 +1280,180 @@ impl BybitLinear {
         price: Option<f64>,
         amount: Option<f64>,
     ) -> Result<Job, VenueError> {
-        if order.status != OrderStatus::Open {
-            return Err(safe_cex_engine::protective_amend::refused(Some(
-                "Only an open Partial position stop can be amended".into(),
+        let refused = |text: String| safe_cex_engine::protective_amend::refused(Some(text));
+        let (symbol, this) = (&order.symbol, pair::name(order.kind));
+        if order.status != OrderStatus::Open || order.filled != 0.0 {
+            return Err(refused(format!(
+                "Your {symbol} {this} is no longer open and unfilled, so the edit wasn't sent. Check your open orders."
             )));
         }
+        let protects = if order.side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let without_position = || {
+            let open = cx.store.positions().iter().any(|position| {
+                position.symbol == *symbol && position.side == protects && position.contracts > 0.0
+            });
+            (!open).then(|| {
+                refused(format!(
+                    "Your {symbol} {this} protects no open position, so the edit wasn't sent. It is unchanged."
+                ))
+            })
+        };
         // A size sent along unchanged is no size change.
         let amount = amount.filter(|size| price.is_none() || *size != order.amount);
-        let resizes = amount.is_some_and(|size| size > 0.0);
-        // Size 0 turns it into a whole-position stop, which no edit in place can do.
-        let in_place = resizes || amount.is_none() && price.is_some();
-        let size_only = price.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || amount.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
             return Err("Amended stop price must be positive and quantity nonnegative".into());
         }
+        if amount == Some(0.0) {
+            return Err(refused(format!(
+                "Your {symbol} {this} is unchanged. An edit to size 0 can't turn it into one for the whole position. Set a {this} for the whole position instead."
+            )));
+        }
+        let market = cx
+            .store
+            .market(symbol)
+            .ok_or_else(|| format!("Market {symbol} not found"))?;
+        let size = match amount {
+            None => None,
+            Some(requested) => {
+                let size = num::adjust(requested, market.precision.amount);
+                if !size.is_finite() || size <= 0.0 {
+                    return Err(format!(
+                        "Stop size {} is below the {symbol} size step of {}",
+                        number(requested),
+                        number(market.precision.amount)
+                    )
+                    .into());
+                }
+                Some(size)
+            }
+        };
+        let paired = !self.paired_with(cx, order).is_empty();
+        if paired && size.is_some() {
+            return Err(refused(self.paired_edit_refusal(order)));
+        }
+        let limit = order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price);
+        let body = || {
+            Body::new()
+                .str("category", self.category_for(symbol).as_str())
+                .str("symbol", symbol)
+                .str("orderId", &order.id)
+        };
+        let Some(price) = price else {
+            if let Some(error) = without_position() {
+                return Err(error);
+            }
+            let body = body()
+                .str("triggerPrice", &number(order.price))
+                .opt_str("qty", size.map(number).as_deref());
+            return Ok(single("/v5/order/amend", body.finish(), Call::Amend));
+        };
         let mark = cx
             .store
-            .reference_seen_at(&order.symbol, StopTriggerType::MarkPrice)
+            .reference_seen_at(symbol, StopTriggerType::MarkPrice)
             .filter(|seen| *seen <= cx.now)
             .and_then(|_| {
                 safe_cex_engine::protective_amend::fresh_reference(
                     cx.store,
-                    &order.symbol,
+                    symbol,
                     StopTriggerType::MarkPrice,
                     cx.now,
                 )
-            });
-        if let Some(mark) =
-            mark.filter(|_| self.variant != crate::Variant::Inverse || price.is_some())
-        {
-            // Projection and the replacement price deliberately use the raw drag value.
-            let price = price.unwrap_or(order.price);
-            if !price.is_finite() || price <= 0.0 {
-                return Err("A Partial position stop needs a positive replacement price".into());
-            }
-            let kind = match order.side {
-                OrderSide::Sell if price > mark => OrderType::TakeProfit,
-                OrderSide::Buy if price <= mark => OrderType::TakeProfit,
-                _ => OrderType::StopLoss,
-            };
-            let market = cx
-                .store
-                .market(&order.symbol)
-                .ok_or_else(|| format!("Market {} not found", order.symbol))?;
-            let requested = amount.unwrap_or(order.amount);
-            let amount = num::adjust(requested, market.precision.amount);
-            if requested != 0.0 && amount == 0.0 {
-                return Err(format!(
-                    "Stop size {} is below the {} size step of {}",
-                    number(requested),
-                    order.symbol,
-                    number(market.precision.amount)
+            })
+            .ok_or_else(|| {
+                refused(format!(
+                    "A fresh mark price is required before replacing this protection; your {symbol} order is unchanged"
+                ))
+            })?;
+        if let Some(error) = without_position() {
+            return Err(error);
+        }
+        let kind = match order.side {
+            OrderSide::Sell if price > mark => OrderType::TakeProfit,
+            OrderSide::Buy if price <= mark => OrderType::TakeProfit,
+            _ => OrderType::StopLoss,
+        };
+        let trigger = num::adjust(price, market.precision.price);
+        if !trigger.is_finite() || trigger <= 0.0 {
+            return Err("Amended stop price must be positive after tick rounding".into());
+        }
+        if kind == order.kind {
+            let reference = order.trigger_type.ok_or_else(|| {
+                refused(
+                    "The original trigger source isn’t available; your protection is unchanged"
+                        .into(),
                 )
-                .into());
-            }
-            if !amount.is_finite() || amount < 0.0 {
-                return Err(
-                    "A Partial position stop needs a nonnegative replacement quantity".into(),
-                );
-            }
-            let trigger = (kind == order.kind).then_some(order.trigger_type).flatten();
-            let limit = order
-                .extra
-                .as_ref()
-                .and_then(|extra| extra.conditional_order_price);
-            // A Limit stop's own price means nothing as the other kind: keep it as it is.
-            if limit.is_some() && kind != order.kind {
-                return Err(format!(
-                    "A limit {} cannot be dragged across the price into the other kind; your {} order is unchanged",
-                    if order.kind == OrderType::TakeProfit {
-                        "take profit"
-                    } else {
-                        "stop"
-                    },
-                    order.symbol
-                ).into());
-            }
-            let (body, reference) =
-                self.trading_stop_body(cx, order, kind, price, trigger, amount, None);
-            let by = match reference {
-                "LastPrice" => StopTriggerType::LastPrice,
-                "IndexPrice" => StopTriggerType::IndexPrice,
-                _ => StopTriggerType::MarkPrice,
-            };
-            let guard = PartialStopGuard {
-                original: order.clone(),
-                category: self.category_for(&order.symbol).as_str().into(),
-                position_idx: self.stop_position_idx(cx, &order.symbol, order.side),
-                symbol: order.symbol.clone(),
-                side: order.side,
-                kind,
-                price,
-                reference: by,
-            };
-            guard
-                .validate_order(cx.store, false)
-                .and_then(|()| guard.validate_original(cx.store, cx.now))
-                .and_then(|()| guard.validate(cx.store, cx.now))?;
-            // The stop as it stands, to put back exactly if its replacement is refused.
-            let (restore, _) = self.trading_stop_body(
-                cx,
-                order,
-                order.kind,
-                order.price,
-                order.trigger_type,
-                order.amount,
-                limit,
-            );
-            let paired = !self.paired_with(cx, order).is_empty();
-            let mut job = self.plan_cancel(std::slice::from_ref(order));
-            for planned in job.steps.iter_mut().flat_map(|step| &mut step.requests) {
-                planned.call = Call::CancelPartialStop {
-                    id: order.id.clone(),
-                    batch: self.paths.batch_orders,
-                    guard: Box::new(guard.clone()),
-                };
-            }
-            for axis in [
-                partial::Axis::Target,
-                partial::Axis::Live,
-                partial::Axis::History,
-            ] {
-                job.steps.push_back(Step {
-                    delay_ms: 0.0,
-                    requests: vec![partial::proof(
-                        self.category_for(&order.symbol).as_str(),
-                        order,
-                        axis,
-                    )],
-                });
-            }
-            job.steps.push_back(Step {
-                delay_ms: 0.0,
-                requests: vec![Planned {
-                    receipts: Vec::new(),
-                    path: "/v5/position/trading-stop",
-                    body,
-                    call: Call::PartialStop {
-                        stop: (order.symbol.clone(), order.side, order.kind),
-                        restore: (order.id.clone(), restore),
-                    },
-                }],
-            });
-            // TEAL-312 proved linear Market stops retain protection on native refusal.
-            // A trigger-only Limit edit could leave its execution price beyond the trigger.
-            // A size changes in place too, alone or with the price: the order keeps its ID and
-            // is never gone (TEAL-1562, live 2027-01-02).
-            if in_place
-                && !self.variant.is_hyro()
-                && self.category_for(&order.symbol) == Category::Linear
-                && (limit.is_none() || size_only)
-                && kind == order.kind
-            {
-                let native_price = num::adjust(price, market.precision.price);
-                if !native_price.is_finite() || native_price <= 0.0 {
-                    return Err("Amended stop price must be positive after tick rounding".into());
-                }
-                let mut native_guard = guard.clone();
-                native_guard.price = native_price;
-                native_guard.validate(cx.store, cx.now)?;
-                let native = Body::new()
-                    .str("category", self.category_for(&order.symbol).as_str())
-                    .str("symbol", &order.symbol)
-                    .str("orderId", &order.id)
-                    .str("triggerPrice", &number(native_price))
-                    .opt_str("qty", resizes.then(|| number(amount)).as_deref())
-                    .finish();
-                if paired && resizes {
-                    return Err(safe_cex_engine::protective_amend::refused(Some(
-                        self.paired_edit_refusal(order),
-                    )));
-                }
-                // No cancel follows a refused size: the order stays as it is.
-                if paired || resizes {
-                    return Ok(single("/v5/order/amend", native, Call::Amend));
-                }
-                job.steps.push_front(Step {
-                    delay_ms: 0.0,
-                    requests: vec![Planned {
-                        receipts: Vec::new(),
-                        path: "/v5/order/amend",
-                        body: native,
-                        call: Call::NativePartialStop {
-                            guard: Box::new(native_guard),
+            })?;
+            refuse_if_fires(cx.store, cx.now, order, kind, trigger, reference)?;
+            let limit = match limit {
+                None => None,
+                Some(limit) => Some(
+                    moved_limit(order, limit, trigger, market.precision.price).ok_or_else(
+                        || {
+                            refused(format!(
+                                "Your {symbol} {this} is unchanged. Moved by the same distance, its limit price would be zero or less."
+                            ))
                         },
-                    }],
-                });
-            }
-            if paired {
-                return Err(safe_cex_engine::protective_amend::refused(Some(
-                    self.paired_edit_refusal(order),
-                )));
-            }
-            return Ok(job);
+                    )?,
+                ),
+            };
+            let body = body()
+                .str("triggerPrice", &number(trigger))
+                .opt_str("price", limit.map(number).as_deref())
+                .opt_str("qty", size.map(number).as_deref());
+            return Ok(single("/v5/order/amend", body.finish(), Call::Amend));
         }
-        // Inverse trading-stop has no size field; an amount-only body would carry nothing (10001).
-        if self.variant == crate::Variant::Inverse && price.is_none() {
-            return Err("Bybit inverse stop and take-profit sizes cannot be edited".into());
+        // A Limit stop's own price means nothing as the other kind: keep it as it is.
+        if limit.is_some() {
+            return Err(format!(
+                "A limit {this} cannot be dragged across the price into the other kind; your {symbol} order is unchanged"
+            )
+            .into());
         }
-        // Partial trading-stop only adds protection; it cannot edit the existing leg.
-        Err(safe_cex_engine::protective_amend::refused(Some(format!(
-            "A fresh mark price is required before replacing this protection; your {} order is unchanged",
-            order.symbol
-        ))))
+        // Cancelling one of a pair ends the other, which is not what was dragged.
+        if paired {
+            return Err(refused(self.paired_edit_refusal(order)));
+        }
+        let (body, reference) = self.trading_stop_body(
+            cx,
+            order,
+            kind,
+            price,
+            None,
+            size.unwrap_or(order.amount),
+            None,
+        );
+        let reference = match reference {
+            "LastPrice" => StopTriggerType::LastPrice,
+            "IndexPrice" => StopTriggerType::IndexPrice,
+            _ => StopTriggerType::MarkPrice,
+        };
+        refuse_if_fires(cx.store, cx.now, order, kind, price, reference)?;
+        let mut job = self.plan_cancel(std::slice::from_ref(order));
+        job.steps.push_front(Step {
+            delay_ms: 0.0,
+            requests: vec![Planned {
+                receipts: Vec::new(),
+                path: "/v5/position/trading-stop",
+                body,
+                call: Call::AddBeforeCancel {
+                    symbol: symbol.clone(),
+                    was: order.kind,
+                },
+            }],
+        });
+        Ok(job)
     }
 
-    /// Native trigger edits precede the guarded Partial stop replacement fallback.
+    /// Plans an edit by what the order is: an attached leg, a position stop, or an order of its own.
     fn plan_amend(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1774,6 +1595,25 @@ impl BybitLinear {
                 .opt_str(price_field, price.map(number).as_deref()),
         )
     }
+}
+
+/// The limit price of a stop whose trigger moves to `trigger`: the same distance from it. Off
+/// the tick it rounds to the side that fills more easily, never nearer the trigger than before.
+fn moved_limit(order: &Order, limit: f64, trigger: f64, tick: f64) -> Option<f64> {
+    let moved = limit + (trigger - order.price);
+    let nearest = num::adjust(moved, tick);
+    let worse = match order.side {
+        OrderSide::Sell => nearest - moved,
+        OrderSide::Buy => moved - nearest,
+    };
+    let limit = if worse <= tick * 1e-6 {
+        nearest
+    } else if order.side == OrderSide::Sell {
+        num::adjust(nearest - tick, tick)
+    } else {
+        num::adjust(nearest + tick, tick)
+    };
+    (limit.is_finite() && limit > 0.0).then_some(limit)
 }
 
 fn trading_stop_step(body: String) -> Step {
