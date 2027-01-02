@@ -642,11 +642,14 @@ fn a_stop_amend_after_a_partial_switch_uses_the_symbols_own_mode() {
     assert!(body.contains(r#""positionIdx":0"#), "{body}");
 }
 
-/// TEAL-1409: with another BTCUSDT order unconfirmed, a whole-position stop still moves. A
-/// Partial one may fall back to cancel-then-place, so it stays, and says a new one can be added.
+/// TEAL-1409: with another BTCUSDT order unconfirmed, a stop still moves, whole-position
+/// or Partial: neither edit cancels it first (TEAL-1562).
 #[test]
-fn a_held_symbol_moves_only_the_stop_bybit_edits_in_place() {
-    for (amount, moves) in [(0.0, true), (0.01, false)] {
+fn a_held_symbol_still_moves_a_stop() {
+    for (amount, path) in [
+        (0.0, "/v5/position/trading-stop"),
+        (0.01, "/v5/order/amend"),
+    ] {
         let mut h = frame_fed();
         load(&mut h);
         h.engine
@@ -655,7 +658,16 @@ fn a_held_symbol_moves_only_the_stop_bybit_edits_in_place() {
         let mut orders = h.engine.store().orders().to_vec();
         orders[0].amount = amount;
         orders[0].remaining = amount;
+        orders[0].trigger_type = Some(safe_cex_engine::model::StopTriggerType::MarkPrice);
         h.engine.store_mut().set_orders(orders);
+        let store = h.engine.store_mut();
+        store.set_tickers(vec![safe_cex_engine::model::Ticker {
+            symbol: "BTCUSDT".into(),
+            mark: 100.0,
+            last: 100.0,
+            ..Default::default()
+        }]);
+        store.observe_ticker_fields("BTCUSDT", (1 << 2) | (1 << 3));
         let now = h.now;
         h.engine
             .hold_orders(now, "BTCUSDT", now, now + 600_000.0, "sl-1");
@@ -666,14 +678,8 @@ fn a_held_symbol_moves_only_the_stop_bybit_edits_in_place() {
             price: Some(95.0),
             amount: None,
         });
-        if moves {
-            h.await_request("/v5/position/trading-stop");
-            assert!(h.has_request("/v5/position/trading-stop"));
-        } else {
-            assert!(h.requests.is_empty(), "{:?}", h.paths());
-            let refusal = h.result(2).cloned().unwrap().unwrap_err();
-            assert!(refusal.contains("You can add a new stop"), "{refusal}");
-        }
+        h.await_request(path);
+        assert!(h.has_request(path), "{:?}", h.result(2));
     }
 }
 

@@ -8782,7 +8782,7 @@ mod tests {
     }
 
     /// AGT-34: a Bybit partial-stop edit that left both orders open is a presented
-    /// CommandFailed (native `done` + `error`), so its "both are open" text is in
+    /// CommandFailed (native `done` + `error`), so its "may still be open" text is in
     /// the action result a DELEGATED client shows, not only in a side `commandError`.
     #[test]
     fn a_partial_stop_edit_warning_reaches_the_action_result() {
@@ -8803,7 +8803,7 @@ mod tests {
                 legs: Default::default(),
             },
         );
-        let message = "Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop. Both are open now. Cancel the one you don’t want.";
+        let message = "Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop, which may still be open. Check your open orders and cancel the one you don’t want.";
         let notice =
             json!({"type":"done","command":4,"error":message,"detail":{"kind":"rejected"}});
         notice_to_msg(&out, "acct", &notice, &pending);

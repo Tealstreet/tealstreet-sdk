@@ -133,7 +133,10 @@ fn an_unanswered_new_order_cancels_nothing_and_names_both() {
                 error.contains("stop was not cancelled"),
                 "{profile:?}/{lost}: {error}"
             );
-            assert!(error.contains("for a new take profit"), "{error}");
+            assert!(
+                error.contains("new take profit, which may still be open"),
+                "{error}"
+            );
         }
     }
 }
@@ -168,7 +171,48 @@ fn a_cancel_that_fails_leaves_both_and_says_so() {
                 "{profile:?}/{answer}: {error}"
             );
             assert!(error.contains("old stop"), "{profile:?}/{answer}: {error}");
+            assert!(error.contains("may still be open"), "{answer}: {error}");
             assert_eq!(h.unknown.contains(&91), answer == "lost", "{profile:?}");
+        }
+    }
+}
+
+/// The old stop can fire between the two writes: the position has changed, so the trader is told.
+#[test]
+fn an_old_stop_that_fired_before_its_cancel_is_told() {
+    for profile in PROFILES {
+        for listed in [true, false] {
+            let mut h = stop_dragged_up(profile);
+            h.respond(ADD, 200, OK);
+            let cancel = h.take(profile.cancel_path());
+            if !listed {
+                h.engine.store_mut().set_orders(Vec::new());
+            }
+            h.reply(
+                cancel.id,
+                200,
+                if profile.variant.is_hyro() {
+                    r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel","result":{}}"#
+                } else {
+                    r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"orderId":"partial"}]},"retExtInfo":{"list":[{"code":110001,"msg":"order not exists or too late to cancel"}]}}"#
+                },
+            );
+            h.advance(2_000.);
+            let case = format!("{profile:?}/{listed}");
+            assert!(
+                matches!(h.result(91), Some(Ok(_))),
+                "{case}: {:?}",
+                h.result(91)
+            );
+            let [(91, told)] = h.command_errors.as_slice() else {
+                panic!("{case}: {:?}", h.command_errors);
+            };
+            assert!(told.contains("old BTCUSD"), "{case}: {told}");
+            assert!(told.contains("stop already triggered"), "{case}: {told}");
+            assert!(
+                told.contains("new take profit may still be open"),
+                "{case}: {told}"
+            );
         }
     }
 }

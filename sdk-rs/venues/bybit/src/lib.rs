@@ -3720,14 +3720,15 @@ impl Venue for BybitLinear {
                 == Some(safe_cex_engine::model::AttachedStopScope::Position)
     }
 
-    /// A Partial position stop falls back to cancel-then-place when its in-place edit is refused.
+    /// Across the price the new order goes first, and the old one is cancelled only once Bybit
+    /// accepted it; every other edit is one request in place (TEAL-1562).
     fn moves_stop_in_place(
         &self,
         _store: &safe_cex_engine::store::Store,
-        order: &safe_cex_engine::model::Order,
+        _order: &safe_cex_engine::model::Order,
         _amount: Option<f64>,
     ) -> bool {
-        !self.partial_stop(order)
+        true
     }
 
     fn judges_protective_amend(
@@ -3741,8 +3742,8 @@ impl Venue for BybitLinear {
     fn symbol_cancel_passes_cancelled(&self) -> bool {
         !self.variant.is_hyro()
     }
-    // A Partial stop edit cancels, then replaces or puts back: no other edit or cancel
-    // of that stop, and no cancel-all (its row may already be gone), may overlap it.
+    // A Partial stop dragged across the price is added as the other kind, then cancelled:
+    // no other edit or cancel of that stop, and no cancel-all, may overlap the two writes.
     fn guards_order_mutation(
         &self,
         store: &safe_cex_engine::store::Store,

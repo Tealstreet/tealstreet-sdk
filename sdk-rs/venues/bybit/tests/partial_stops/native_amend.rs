@@ -216,6 +216,17 @@ fn a_size_change_goes_in_place_and_never_cancels() {
                 h.reply(request.id, 200, reply);
                 h.advance(250.);
                 assert_eq!(h.result(91).unwrap().is_ok(), accepted, "{case}");
+                if let Some(Err(error)) = h.result(91) {
+                    let this = if kind == "StopLoss" {
+                        "stop"
+                    } else {
+                        "take profit"
+                    };
+                    assert!(
+                        error.contains(&format!("{this} is unchanged")),
+                        "{case}: {error}"
+                    );
+                }
                 assert!(!h.has_request(profile.cancel_path()), "{case}");
                 assert!(!h.has_request("/v5/position/trading-stop"), "{case}");
             }
