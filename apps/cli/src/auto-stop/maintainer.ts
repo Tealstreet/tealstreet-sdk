@@ -552,7 +552,7 @@ const describe = (action: AutoStopWrite): string => {
   }
 };
 
-type PositionsRead = Awaited<ReturnType<NonNullable<AutoStopExchange['readPositions']>>>;
+type PositionsRead = Awaited<ReturnType<NonNullable<ExchangeLike['readPositions']>>>;
 /** One side of a fresh positions read; undefined where no answer came in time, or a malformed one: it says nothing. */
 const sidePositionIn = (
   read: PositionsRead | undefined,
