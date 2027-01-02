@@ -305,7 +305,7 @@ it('reads a venue as keeping oversized stops until a record says otherwise (TEAL
   expect(resizesOversizedStops(undefined)).toBe(false);
   expect(resizesOversizedStops({ orderReadCovers: true })).toBe(false);
   for (const resizes of [false, true]) {
-    const { exchange } = make('kucoin', { resizesOversizedStops: resizes });
+    const { exchange } = make('phemex', { resizesOversizedStops: resizes });
     expect(resizesOversizedStops(exchange.capabilities)).toBe(resizes);
   }
 });
