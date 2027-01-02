@@ -312,7 +312,7 @@ impl Kucoin {
                     }
                 } else if !*late {
                     // The entry ended unfilled while this leg was on its way.
-                    self.entry_leg_cancel(cx, symbol, *kind, id);
+                    self.entry_leg_cancel(cx, symbol, *kind, id, false);
                 }
             }
             Part::Entry => {
@@ -340,6 +340,7 @@ impl Kucoin {
     ) -> Step {
         Step {
             receipt: None,
+            side_stop: None,
             method: Method::Get,
             path: order_path(id, &api_symbol(cx.store, symbol)),
             body: None,
@@ -526,7 +527,7 @@ impl Kucoin {
         };
         for (kind, id) in &entry.legs {
             if !self.account.terminal.contains(id) {
-                self.entry_leg_cancel(cx, &entry.symbol, *kind, id);
+                self.entry_leg_cancel(cx, &entry.symbol, *kind, id, false);
             }
         }
     }

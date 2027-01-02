@@ -191,6 +191,7 @@ impl StopGuard {
 #[derive(Clone)]
 struct Step {
     receipt: Option<OrderIdentityReceipt>,
+    side_stop: Option<side_stop::SideStop>,
     method: Method,
     path: String,
     body: Option<String>,
@@ -430,6 +431,7 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
 fn post(path: &str, body: String, call: Call) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Post,
         path: path.into(),
         body: Some(body),
@@ -453,6 +455,7 @@ fn created_order<'a>(data: Option<&'a serde_json::value::RawValue>) -> Result<&'
 fn cancel(id: &str, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Delete,
         path: if symbol.is_empty() {
             format!("/api/v1/orders/{}", encode(id))
@@ -472,6 +475,7 @@ fn order_path(id: &str, symbol: &str) -> String {
 fn confirm_cancel(replacement: Replacement, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
         path: order_path(&replacement.id, symbol),
         body: None,
@@ -562,6 +566,7 @@ impl Band {
 fn band_read(band: Band) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
         path: band.path(),
         body: None,
@@ -713,9 +718,9 @@ impl Kucoin {
                 post_only: payload.post_only == Some(true),
             });
         }
-        if close {
-            self.side_stop_sent(cx.store, order, &payload.client_oid);
-        }
+        let side_stop = close
+            .then(|| Self::side_stop(cx.store, order, &payload.client_oid))
+            .flatten();
         let mut step = post(
             if has_attached {
                 "/api/v1/st-orders"
@@ -726,6 +731,7 @@ impl Kucoin {
             Call::Place,
         );
         step.receipt = Some(receipt);
+        step.side_stop = side_stop;
         Ok(step)
     }
 
@@ -1028,6 +1034,7 @@ impl Kucoin {
             Command::CancelSymbolOrders { symbol, .. } => {
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v3/orders".into()
@@ -1043,6 +1050,7 @@ impl Kucoin {
                 // The order endpoint leaves untriggered stops, which can still fire.
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v1/stopOrders".into()
@@ -1116,6 +1124,7 @@ impl Kucoin {
             }
             Command::SetPositionMode { hedged, .. } => steps.push_back(Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Get,
                 path: "/api/v1/positions".into(),
                 body: None,
@@ -1401,6 +1410,7 @@ impl Kucoin {
         if let Some(receipt) = &request.step.receipt {
             cx.command_progress(request.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(request.step.side_stop.as_ref());
         let command = request.command;
         if matches!(request.step.call, Call::CheckMode { .. }) {
             self.signed_streamed(
@@ -1500,6 +1510,7 @@ impl Kucoin {
         {
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(id)),
                 body: None,
