@@ -134,10 +134,12 @@ describe('Rust Order output through the packed frame and FrameStore consumer', (
     });
     expect(terminal.status).toBe(OrderStatus.Canceled);
     expect(terminal.extra?.stopScope).toBe('standalone');
+    // TEAL-1640: inverse rows with an exact count are published in coins, 7 contracts of 0.1 at a price of 95
+    const exactLeft = _ === 2 || _ === 6 ? 0.00736842 : 0.7;
     expect(rows.map((order) => [order.amount, order.filled, order.remaining])).toEqual([
       [10, 0.3, 0.7],
-      [10, 0.3, 0.7],
-      [10, 0.3, 0.7],
+      [10, 0.3, exactLeft],
+      [10, 0.3, exactLeft],
     ]);
     store.apply(
       nativeFixture(

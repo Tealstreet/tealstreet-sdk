@@ -3510,6 +3510,18 @@ impl Store {
         ))
     }
 
+    /// Orders as published, for host projections that read rows directly.
+    pub fn public_orders(&self) -> Vec<Order> {
+        let published = |order: &Order| {
+            let market = self.market(&order.symbol);
+            let mut order = order.clone();
+            order.remaining =
+                crate::order_output::remaining_in_coins(&order, market, self.quantity_units);
+            order
+        };
+        self.orders.iter().map(published).collect()
+    }
+
     /// Positions as published, for host projections that read rows directly.
     pub fn public_positions(&self) -> Vec<Position> {
         (0..self.positions.len())

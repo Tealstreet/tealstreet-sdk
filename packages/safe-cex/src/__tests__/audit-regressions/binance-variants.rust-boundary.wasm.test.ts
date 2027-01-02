@@ -272,7 +272,8 @@ it('preserves COIN-M USD contract placement units and coin wallet valuation thro
     expect(t.store.orders[0]).toMatchObject({
       amount: 7,
       filled: 2,
-      remaining: 5,
+      // TEAL-1640: in coins, the 500 dollars left at the order's price of 9,000
+      remaining: 0.05555556,
       extra: { remainingNative: 5, remainingNotional: 500 },
     });
     expect(
