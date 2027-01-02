@@ -314,7 +314,7 @@ it('says the server runs Auto SL only where a record says so (TEAL-1617)', () =>
   expect(serverRunsAutoStop(undefined)).toBe(false);
   expect(serverRunsAutoStop({ orderReadCovers: true })).toBe(false);
   for (const fences of [false, true]) {
-    const { exchange } = make('kucoin', { fencesCommandWrites: fences });
+    const { exchange } = make('mexc', { fencesCommandWrites: fences });
     expect(serverRunsAutoStop(exchange.capabilities)).toBe(fences);
   }
 });
