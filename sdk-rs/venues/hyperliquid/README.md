@@ -384,7 +384,8 @@ with two exceptions.
 along; once the entry fills, the moved leg works; a refused price ("Order has invalid price.") leaves it as it
 was. Only a new trigger price, with the client ID kept, and only on its own side of the entry's price, since past it
 the position would close as it opens. The stream does not say which entry a leg belongs to, so a sized TP/SL in
-a coin where an entry waits first reads the open orders, once: `entry_of_leg` then keeps the link. Without that read
+a coin where an entry waits also reads the open orders, once, beside its own status (`LegReads`: status first, both
+critical, and nothing is sent before both are in); `entry_of_leg` then keeps the link. Without that read
 a waiting leg beside an open position would be replaced by a stop of that position. A resized leg, a limit leg, and
 one whose entry has filled in part still refuse with `LINKED_LEG`.
 After an entry or its leg was moved, `orderStatus` of the entry lists no children, or the leg from before, while

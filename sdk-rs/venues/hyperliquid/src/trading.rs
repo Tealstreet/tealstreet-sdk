@@ -176,6 +176,13 @@ impl AmendRead {
     }
 }
 
+/// The reads an amend of a TP/SL that may wait for an entry needs before anything is sent.
+#[derive(Default)]
+struct LegReads {
+    status_out: bool,
+    list_out: bool,
+    status: Option<String>,
+}
 struct Job {
     custody: Option<custody::Custody>,
     command: CommandId,
@@ -228,6 +235,7 @@ struct Job {
     /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
     /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
     entry_link: Option<bool>,
+    leg_reads: Option<LegReads>,
     /// A whole stop that moves by placing the new one first.
     stop_move: Option<stop_move::StopMove>,
     /// A cancel that first gives the filled part of an entry a stop of its own (TEAL-1267).
@@ -1083,6 +1091,7 @@ impl Hyperliquid {
                 linked_entry: false,
                 linked_leg: false,
                 entry_link: None,
+                leg_reads: None,
                 stop_move: None,
                 cover,
                 fills,
@@ -2842,7 +2851,9 @@ impl Hyperliquid {
     /// The entry-link proof `id`'s amend still needs: a sized TP/SL, unread. Frames never carry it;
     /// elsewhere only an entry that waits in the same coin could hold it.
     pub(crate) fn amend_entry_link_unread(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
-        (cx.frame_fed() || self.may_wait(cx, id))
+        // Once its reads are out they are waited for, whatever the entry does meanwhile.
+        let asked = (self.trading.active.as_ref()).is_some_and(|job| job.leg_reads.is_some());
+        (cx.frame_fed() || asked || self.may_wait(cx, id))
             && self
                 .trading
                 .active
@@ -2852,6 +2863,45 @@ impl Hyperliquid {
                 matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && order.amount > 0.
             })
+    }
+    /// Which of the two reads of a TP/SL that may wait for an entry must go out now: its own status and
+    /// the open orders. Together, so a stop's move waits no longer than for one; a retry sends only
+    /// the one that failed.
+    pub(crate) fn ask_leg_reads(&mut self) -> (bool, bool) {
+        let Some(job) = self.trading.active.as_mut() else {
+            return (false, false);
+        };
+        let reads = job.leg_reads.get_or_insert_default();
+        let status = reads.status.is_none() && !std::mem::replace(&mut reads.status_out, true);
+        let list = !std::mem::replace(&mut reads.list_out, true);
+        (status, list)
+    }
+    /// Keeps the status until the open orders say whether the TP/SL waits: on the status alone a waiting
+    /// stop would be cancelled and a working one placed. `false` when nothing is waited for.
+    pub(crate) fn hold_leg_status(&mut self, raw: &str) -> bool {
+        let Some(job) = self.trading.active.as_mut() else {
+            return false;
+        };
+        let (Some(reads), None) = (job.leg_reads.as_mut(), job.entry_link) else {
+            return false;
+        };
+        reads.status_out = false;
+        reads.status = Some(raw.to_owned());
+        true
+    }
+    /// The open orders are in: the status held for them, or `Some(None)` while it is still to come.
+    pub(crate) fn take_leg_status(&mut self) -> Option<Option<String>> {
+        let reads = self.trading.active.as_mut()?.leg_reads.as_mut()?;
+        Some(reads.status.take())
+    }
+    pub(crate) fn leg_read_failed(&mut self, list: bool) {
+        let job = self.trading.active.as_mut();
+        if let Some(reads) = job.and_then(|job| job.leg_reads.as_mut()) {
+            match list {
+                true => reads.list_out = false,
+                false => reads.status_out = false,
+            }
+        }
     }
     fn may_wait(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
         let known = self.account.entry_of_leg.contains_key(id);

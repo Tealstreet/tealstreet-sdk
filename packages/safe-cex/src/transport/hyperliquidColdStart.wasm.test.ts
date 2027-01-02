@@ -437,6 +437,11 @@ it.each<[number, number, boolean, boolean]>([
       expect(nextRead?.type).toBe('orderStatus');
       expect(nextRead?.readClass).toBe('critical');
       expect(nextRead!.at - amendAt!).toBeLessThan(1500);
+      // The buy limit in the same coin could own this stop, so the open orders are read beside it.
+      const list = sends[amendIndex + 1];
+      expect([list?.type, list?.readClass, list?.at]).toEqual(['frontendOpenOrders', 'critical', nextRead!.at]);
+      const write = sends.slice(amendIndex).find((row) => row.type === 'cancel');
+      expect(write!.at - amendAt!).toBeLessThan(1500);
       expect(amendError).toBeUndefined();
       expect(amendResult).toBeDefined();
     }

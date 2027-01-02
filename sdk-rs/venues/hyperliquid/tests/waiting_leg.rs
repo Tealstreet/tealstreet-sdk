@@ -63,7 +63,7 @@ fn failure(actions: &[Action]) -> Option<VenueError> {
 fn done(actions: &[Action]) -> bool {
     (actions.iter()).any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
 }
-/// Answers the open orders and then the leg's own status.
+/// Answers the leg's own status and the open orders, which are asked together.
 fn answer_reads(
     e: &mut Engine<Hyperliquid>,
     actions: &[Action],
@@ -73,11 +73,12 @@ fn answer_reads(
     let mut parent = entry.clone();
     parent["children"] = json!([leg]);
     let list = read(actions, "frontendOpenOrders").expect("whether it belongs to an entry is read");
-    reply(e, &list, 200, &json!([parent, leg]).to_string());
-    let actions = prepared_now(e);
-    let status = read(&actions, "orderStatus").expect("its own state is read");
+    let status = read(actions, "orderStatus").expect("its own state is read");
     let body = json!({"status":"order","order":{"order":leg,"status":"open"}});
     reply(e, &status, 200, &body.to_string());
+    let early = prepared_now(e);
+    assert!(write(&early).is_none(), "its entry is not known yet");
+    reply(e, &list, 200, &json!([parent, leg]).to_string());
     prepared_now(e)
 }
 fn resting(oid: u64) -> String {
@@ -400,6 +401,89 @@ fn an_order_whose_status_names_no_stop_keeps_the_one_the_list_shows() {
             "{}",
             error.message
         );
+    }
+}
+
+/// A stop's move waits for its two reads at once, its own status first. Whichever comes first, or has to be
+/// asked again, the move goes out once, in place, and never on the status alone.
+#[test]
+fn a_waiting_stop_is_read_with_its_list_in_any_order_and_after_a_busy_answer() {
+    answer_listing_by_hand();
+    let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+    let mut parent = entry.clone();
+    parent["children"] = json!([leg]);
+    let list = json!([parent, leg]).to_string();
+    let status = json!({"status":"order","order":{"order":leg,"status":"open"}}).to_string();
+    let (own, all) = ("orderStatus", "frontendOpenOrders");
+    for (order, busy) in [
+        ([own, all], vec![]),
+        ([all, own], vec![]),
+        ([own, all], vec![all]),
+        ([own, all], vec![own]),
+        ([all, own], vec![own]),
+        ([all, own], vec![all]),
+        ([own, all], vec![own, all]),
+        ([all, own], vec![own, all]),
+    ] {
+        let what = format!("{order:?}, busy {busy:?}");
+        let (mut e, _) = waiting(&entry, &leg);
+        let mut actions = amend(&mut e, 75., None);
+        let kinds: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some((kind(r), e.http_read_class(r.id))),
+                _ => None,
+            })
+            .collect();
+        let critical = safe_cex_engine::HttpReadClass::Critical;
+        assert_eq!(kinds, [(own.into(), critical), (all.into(), critical)]);
+        let mut asked = std::collections::BTreeMap::new();
+        let mut writes = 0;
+        for _ in 0..4 {
+            for a in &actions {
+                if let Action::Http(r) = a
+                    && [own, all].contains(&kind(r).as_str())
+                {
+                    *asked.entry(kind(r)).or_insert(0) += 1;
+                }
+            }
+            let mut next = Vec::new();
+            for wanted in order {
+                let Some(request) = read(&actions, wanted) else {
+                    continue;
+                };
+                if busy.contains(&wanted) && asked[wanted] == 1 {
+                    reply(&mut e, &request, 429, "");
+                } else {
+                    let body = if wanted == own { &status } else { &list };
+                    reply(&mut e, &request, 200, body);
+                }
+                next.extend(prepared_now(&mut e));
+            }
+            let until = safe_cex_engine::test_support::dispatch_now(&e) + 1_000.;
+            actions = advance_packet_timers(&mut e, next, until);
+            if let Some(sent) = write(&actions) {
+                writes += 1;
+                assert!(
+                    sent.body.as_deref().unwrap().contains("batchModify"),
+                    "{what}"
+                );
+                break;
+            }
+            assert!(
+                failure(&actions).is_none(),
+                "{what}: {:?}",
+                failure(&actions)
+            );
+        }
+        assert_eq!(writes, 1, "{what}");
+        for wanted in [own, all] {
+            let times = 1 + usize::from(busy.contains(&wanted));
+            assert_eq!(
+                asked[wanted], times,
+                "{what}: {wanted} is asked no more than needed"
+            );
+        }
     }
 }
 
