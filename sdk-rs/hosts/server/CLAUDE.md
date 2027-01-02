@@ -1167,17 +1167,17 @@ decides. A symbol has no current price when:
 Never judge by age alone: on a connection that stays up, a quiet coin does not have an old price, and a
 heartbeat is enough to show that it is up. What each exchange sends when nothing trades, at most every:
 
-| Exchange | Heartbeat |
-| --- | --- |
-| AsterDEX, Backpack, Binance (where it is probed), BingX, Bitget, BloFin, GRVT, Phemex | 5 s |
-| WOO | 6 s |
-| MEXC | 8 s |
-| ApeX, Bybit, Lighter, OKX | 10 s |
-| Bitunix, Hyperliquid, Kraken Spot | 15 s |
-| KuCoin | 18 s |
-| Coinbase, Kraken futures (a heartbeat channel) | 1 s |
-| Derive, Crypto.com | 30 s |
-| Bitrue, Paradex, Binance's unprobed sockets | interval not verified; one socket carries many coins, and no recording pauses over 1 s. Bitrue and Binance end one that is silent for 20 s |
+| Exchange                                                                              | Heartbeat                                                                                                                                  |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| AsterDEX, Backpack, Binance (where it is probed), BingX, Bitget, BloFin, GRVT, Phemex | 5 s                                                                                                                                        |
+| WOO                                                                                   | 6 s                                                                                                                                        |
+| MEXC                                                                                  | 8 s                                                                                                                                        |
+| ApeX, Bybit, Lighter, OKX                                                             | 10 s                                                                                                                                       |
+| Bitunix, Hyperliquid, Kraken Spot                                                     | 15 s                                                                                                                                       |
+| KuCoin                                                                                | 18 s                                                                                                                                       |
+| Coinbase, Kraken futures (a heartbeat channel)                                        | 1 s                                                                                                                                        |
+| Derive, Crypto.com                                                                    | 30 s                                                                                                                                       |
+| Bitrue, Paradex, Binance's unprobed sockets                                           | interval not verified; one socket carries many coins, and no recording pauses over 1 s. Bitrue and Binance end one that is silent for 20 s |
 
 An exchange slower than 45 s would pause its quiet coins: raise `SILENT_MS` with it. An adapter with a
 shorter silence limit ends the connection itself, and the rule above applies.
