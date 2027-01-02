@@ -174,3 +174,8 @@ Deliberate difference from the TypeScript reference (`fetchPositionsAndBalance`)
 but fills a failed currency it never read with zeros and still marks the balance loaded. Rust does not.
 No replay tape reproduces it, so `harness/accepted-differences.json`, which pins observed tape values,
 has no entry.
+
+A documented refusal of an order (`nothing_placed`, `src/trading.rs`) settles it at once. Every other code leaves it
+unknown, and an unknown order holds back new orders on that coin, closes too. 11084, a second whole-position stop, was
+missing there, so each refused one held back the trader's close for seconds. Never add a duplicate-id,
+routing or internal code: that order may exist.
