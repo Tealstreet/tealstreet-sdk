@@ -1986,8 +1986,8 @@ phone and the CLI: pass ONE account's whole list and narrow it with `among`, or 
 `kept` unless their entry goes in the same call. Ids, a whole symbol and a whole account are not filtered. A button shows
 `cancelled.length`; `keptAttached` says how many stayed, so a caller that cancelled nothing can say why.
 
-`takeAttached` is for a list or command of stops alone, where the attached ones are what was asked for. Never the default.
-A Bitget row of a waiting entry stays even then: cancelling it cancels the entry (`cancel_calls` sends the entry's id).
+A list or command of stops alone takes `kept` too: the attached ones are what was asked for. That holds on Bitget as well,
+where the engine removes an attached leg without its entry or refuses and says why (`preset_leg_clears`).
 
 ### The policy is `order/prepareOrder.ts`, NOT the adapter closure
 

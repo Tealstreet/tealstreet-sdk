@@ -679,24 +679,6 @@ describe('CancelCommand', () => {
       await command.execute(createMockContext(['cancel', word, 'stops'], exchange));
       expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([attached, own]);
     });
-
-    it('says on Bitget which stops stayed while the others went', async () => {
-      const exchange = Object.assign(createMockExchange([entry, attached, own]), { name: 'bitget' });
-      const ctx = createMockContext(['cancel', word, 'stops'], exchange);
-      await command.execute(ctx);
-      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([own]);
-      expect(ctx.adapter.printInfo).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('1 not cancelled'));
-      expect(ctx.adapter.printSuccess).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('Cancelling 1 '));
-    });
-
-    it('sends nothing and says so on Bitget, where that would cancel the entry', async () => {
-      const exchange = Object.assign(createMockExchange([entry, attached]), { name: 'bitget' });
-      const ctx = createMockContext(['cancel', word, 'stops'], exchange);
-      await command.execute(ctx);
-      expect(exchange.cancelOrders).not.toHaveBeenCalled();
-      expect(ctx.adapter.printInfo).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('Nothing was cancelled'));
-      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
-    });
   });
 
   // ─── New ichibot-style filters ─────────────────────────────────────

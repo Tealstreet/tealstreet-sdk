@@ -2,7 +2,6 @@ import { parseSubstitutedNumber } from '../../order/orderNumber';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
-import { ordersCancelledBySide } from '@tealstreet/script-api-core/src/order/attachedLegs';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
 import { marketRefusal } from '../../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../../types';
@@ -273,28 +272,10 @@ export class CancelCommand extends TradingBaseCommand {
       case 'sell': {
         if (sub === 'stops') {
           const wantSide = head === 'buy' ? OrderSide.Buy : OrderSide.Sell;
-          // Stops are what was asked for, so the attached ones go too
-          const { cancelled: sideStops, kept } = ordersCancelledBySide(
-            orders,
-            { symbol: targetSymbol, side: wantSide },
-            { among: isStop, takeAttached: { exchange: exchange.name } },
+          const sideStops = orders.filter(
+            (o) => o.symbol === targetSymbol && o.side === wantSide && isStop(o),
           );
-          if (sideStops.length === 0 && kept.length > 0) {
-            this.printInfo(
-              ctx,
-              `Nothing was cancelled: the only ${targetSymbol} ${head} stops are part of orders that are still waiting, and cancelling them would cancel those orders`,
-            );
-            return this.success();
-          }
           await cancel(sideStops);
-          if (kept.length > 0) {
-            this.printSuccess(ctx, `Cancelling ${sideStops.length} ${targetSymbol} ${head} stop(s)`);
-            this.printInfo(
-              ctx,
-              `${kept.length} not cancelled: part of orders that are still waiting, and cancelling them would cancel those orders`,
-            );
-            return this.success();
-          }
           this.printSuccess(ctx, `Cancelling all ${targetSymbol} ${head} stops`);
           return this.success();
         }
