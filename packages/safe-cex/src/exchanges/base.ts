@@ -344,7 +344,8 @@ export const closingOrdersOnlyClose = (capabilities: Partial<EngineCapabilities>
 
 /**
  * The same of a plain stop-loss or take-profit alone (TEAL-1409). True wherever `closingOrdersOnlyClose`
- * is; market and limit closes need that one. Unknown and older engines read false.
+ * is; market and limit closes need that one. Beside an unconfirmed order the engine still wants a position
+ * read tried first, to cut the stop to what is open. Unknown and older engines read false.
  */
 export const closingStopsOnlyClose = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
   capabilities?.closingStopsOnlyClose === true || closingOrdersOnlyClose(capabilities);

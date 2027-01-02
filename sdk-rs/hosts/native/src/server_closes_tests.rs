@@ -18,6 +18,8 @@ struct Script {
     sent: Rc<RefCell<Vec<PlaceOrderOpts>>>,
     answers: Rc<RefCell<VecDeque<Option<&'static str>>>>,
     reads: Rc<RefCell<u32>>,
+    /// `Capabilities::closing_stops_only_close`.
+    stops_only_close: Rc<RefCell<bool>>,
     /// A right to trade that ends while the next read runs.
     ends_with_read: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
 }
@@ -33,6 +35,7 @@ impl Venue for Script {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             fresh_positions: true,
+            closing_stops_only_close: *self.stops_only_close.borrow(),
             ..Capabilities::BASE
         }
     }
@@ -163,7 +166,7 @@ impl Rig {
             "reduceOnly": reduce_only
         }));
         let mut order: PlaceOrderOpts = order.unwrap();
-        if kind == "stop_market" {
+        if matches!(kind, "stop_market" | "take_profit_market") {
             order.trigger_price = order.price;
         }
         let orders = vec![order];
@@ -276,6 +279,29 @@ async fn a_first_stop_goes_out_after_two_reads_failed() {
     rig.send(3, "market", "sell", true, None);
     assert_eq!(rig.sent(), [8.]);
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "notSent");
+}
+
+/// Where a stop or take profit can only close, a read that fails, or an entry that may still add
+/// to the position, sends it as it was asked for; it never leaves the position without one.
+#[tokio::test]
+async fn a_stop_that_only_closes_goes_out_whatever_the_read_says() {
+    for (kind, answers, reads) in [
+        ("stop_market", vec![None, None], 2),
+        ("stop_market", vec![Some(OPEN)], 1),
+        ("take_profit_market", vec![None], 1),
+        ("take_profit_market", vec![Some(OPEN)], 1),
+    ] {
+        let mut rig = rig(&answers);
+        *rig.script.stops_only_close.borrow_mut() = true;
+        rig.send(2, kind, "sell", true, None);
+        let case = format!("{kind} {answers:?}");
+        assert_eq!(*rig.script.reads.borrow(), reads, "{case}");
+        assert_eq!(rig.sent(), [8.], "{case}");
+        assert_eq!(rig.answers().len(), 1, "{case}");
+        // A close never goes out on that.
+        rig.send(3, "market", "sell", true, None);
+        assert_eq!(rig.sent(), [8.], "{case}");
+    }
 }
 
 #[tokio::test]

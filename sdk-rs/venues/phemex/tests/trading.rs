@@ -2433,7 +2433,11 @@ fn cancel_all_waits_for_creating_order_and_cancels_native_ack_even_when_init() {
 }
 
 fn rejection_engine(rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
-    let (mut e, socket) = authenticated("OneWay");
+    rejection_engine_mode("OneWay", rows)
+}
+
+fn rejection_engine_mode(mode: &str, rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
+    let (mut e, socket) = authenticated(mode);
     let text = json!({"type":"snapshot","orders_p":rows}).to_string();
     e.handle(
         1000.,
@@ -3827,16 +3831,21 @@ fn transport_uncertain_placement_reads_open_orders_after_its_signed_expiry() {
 }
 
 /// TEAL-1409: every Phemex stop and take profit carries `closeOnTrigger`, so a reduce-only
-/// one goes out beside an unconfirmed order. Any other order on the coin stays held.
+/// one goes out beside an unconfirmed order once what is open was asked for. Any other order on
+/// the coin stays held.
 #[test]
 fn a_closing_stop_goes_out_beside_an_unconfirmed_order() {
-    for (kind, reduce_only, sent) in [
-        (OrderType::StopLoss, true, true),
-        (OrderType::TakeProfit, true, true),
-        (OrderType::StopLoss, false, false),
-        (OrderType::Limit, true, false),
+    for (mode, kind, reduce_only, sent) in [
+        ("OneWay", OrderType::StopLoss, true, true),
+        ("OneWay", OrderType::TakeProfit, true, true),
+        ("OneWay", OrderType::StopLoss, false, false),
+        ("OneWay", OrderType::Limit, true, false),
+        ("Hedged", OrderType::StopLoss, true, true),
+        ("Hedged", OrderType::TakeProfit, true, true),
+        ("Hedged", OrderType::Limit, true, false),
     ] {
-        let mut e = rejection_engine(vec![]);
+        let case = format!("{mode} {kind:?} {reduce_only}");
+        let mut e = rejection_engine_mode(mode, vec![]);
         let create = place_at(&mut e, 1000., 121, "unknown-caller");
         at(
             &mut e,
@@ -3850,22 +3859,25 @@ fn a_closing_stop_goes_out_beside_an_unconfirmed_order() {
         close.kind = kind;
         close.side = OrderSide::Sell;
         close.reduce_only = Some(reduce_only);
-        let a = at(
-            &mut e,
-            1600.,
+        let place = |command| {
             Event::Command(Command::PlaceOrders {
-                command: 122,
-                orders: vec![close],
-            }),
-        );
+                command,
+                orders: vec![close.clone()],
+            })
+        };
+        let first = at(&mut e, 1600., place(122));
+        assert!(writes(&first).is_empty(), "{case}: before the read");
+        e.positions_read(1600., "");
+        let a = at(&mut e, 1600., place(123));
         let sends = writes(&a);
-        assert_eq!(sends.len(), usize::from(sent), "{kind:?} {reduce_only}");
+        assert_eq!(sends.len(), usize::from(sent), "{case}");
         if sent {
             assert_eq!(p(&sends[0], "closeOnTrigger").as_deref(), Some("true"));
-            assert!(p(&sends[0], "posSide").is_some());
+            let side = if mode == "Hedged" { "Long" } else { "Merged" };
+            assert_eq!(p(&sends[0], "posSide").as_deref(), Some(side), "{case}");
         } else {
             let held = &failure(&a).message;
-            assert!(held.contains("confirmed"), "{kind:?}: {held}");
+            assert!(held.contains("confirmed"), "{case}: {held}");
         }
     }
 }

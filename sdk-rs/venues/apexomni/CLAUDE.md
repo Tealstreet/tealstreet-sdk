@@ -22,4 +22,5 @@ ApeX answers `PENDING`; the next status decides the order. A cancel is announced
 `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
 
 ApeX declares `closing_stops_only_close` (TEAL-1409): it cancels a reduce-only stop that fires with nothing left to
-close. Market and limit closes are not declared.
+close. Market and limit closes are not declared. Beside an unconfirmed order the engine first reads the position and cuts
+the stop to it.

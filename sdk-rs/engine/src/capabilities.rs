@@ -420,6 +420,13 @@ impl Capabilities {
         self.plain_stops_only_close() && known_derivative(store, symbol)
     }
 
+    /// A stop that goes out only because the venue's stops never open is first sized from a position
+    /// read: some venues refuse one larger than its position, and the trader would have none.
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn reads_before_stops(&self) -> bool {
+        self.fresh_positions && !self.enforces_reduce_only && !self.closing_orders_only_close
+    }
+
     fn plain_stops_only_close(&self) -> bool {
         self.enforces_reduce_only || self.closing_orders_only_close || self.closing_stops_only_close
     }

@@ -49,7 +49,8 @@ impl HeldCloses {
         again: &mut Vec<Command>,
     ) -> Option<Answer> {
         if let Some((_, asked_at)) = self.read.take_if(|(id, _)| *id == command) {
-            self.answer = result.ok().map(|body| (asked_at, body));
+            // The engine is told of a failed read too: a stop that can only close then goes out.
+            self.answer = Some((asked_at, result.unwrap_or_default()));
             again.append(&mut self.waiting);
             return None;
         }
@@ -137,7 +138,10 @@ mod tests {
         closes.reading(2, 100.);
         let failed = Err(VenueError::new("busy"));
         assert!(closes.ended(2, failed, &mut again).is_none());
-        assert_eq!((ids(&again), closes.take_answer()), (vec![1], None));
+        assert_eq!(
+            (ids(&again), closes.take_answer()),
+            (vec![1], Some((100., String::new())))
+        );
     }
 
     #[test]

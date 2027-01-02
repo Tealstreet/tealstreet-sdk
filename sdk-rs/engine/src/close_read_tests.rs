@@ -822,7 +822,7 @@ fn a_read_asked_for_before_a_write_ended_is_old_on_a_clock_that_stands_still() {
         if !asked_first {
             reads.asking(1_000., locks.writes);
         }
-        reads.answered(Some(read(1_000., &[("XRP", "long", 5.)], &[])));
+        reads.answered(1_000., Some(read(1_000., &[("XRP", "long", 5.)], &[])));
         let mut command = place(9, vec![close("XRP", 5.)]);
         beside(&store(), &locks, &mut command, &mut reads, 1_000.)
     };

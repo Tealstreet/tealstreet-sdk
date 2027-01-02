@@ -97,7 +97,10 @@ and an entry with legs stay held there. Each `true` cites the exchange's documen
 position mode beside it. Binance USD-M and COIN-M and AsterDEX V1 were not checked, so they keep the hold.
 
 `closingStopsOnlyClose` says it of a plain stop-loss or take-profit only: Phemex, whose stops all carry
-`closeOnTrigger`, and ApeX. Their market and limit closes follow the next section.
+`closeOnTrigger`, and ApeX. Their market and limit closes follow the next section. So does the stop itself, for its
+size only: the read comes first and cuts it, because some exchanges refuse a stop larger than its position (Phemex in
+hedge mode, live check 2027-01-02) and the trader would have none. Where the read fails or cannot tell, the stop goes
+out as the trader asked.
 
 A stop or take profit that stays held says so by name, "Your stop wasn’t placed, because an earlier BTCUSDT
 order is still being confirmed. Check your open orders, then try again." On Spot it adds that the earlier order
@@ -118,6 +121,9 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   position grows. It is refused like an opening. One for no more than is open, or for the whole position, goes out.
   A stop order that is not reduce-only is such an entry.
   Flat says nothing while an unconfirmed entry may still fill: the order is refused like an opening then, a stop too.
+  Where `closingStopsOnlyClose` is true a stop goes out as asked in both cases, once the host has tried the read.
+- A tried read lets such a stop out for 2.5 s from when it was asked for, or 5 s where nothing usable came back. A host
+  reports a failed or late read too (`positionsRead` with nothing in it), or the stop would stay refused.
 - The engine numbers reads and writes, so a page clock that stands still cannot make an old read look new.
 - **On a server** the account reads and sends again by itself. A held order goes out even if its client has left; its right to trade
   is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does.

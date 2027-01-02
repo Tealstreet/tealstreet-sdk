@@ -77,6 +77,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
     fn read_for_closes(&mut self) {
         let now = (self.host.clock)();
         let Some(id) = self.next_command.checked_add(1) else {
+            self.host.engine.positions_read(now, "");
             return self.closes_unread();
         };
         self.next_command = id;
@@ -88,6 +89,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let asked = (self.host).turn(|host| host.engine.handle_command(now, read, Some(READ_MS)));
         if !matches!(asked, Some(Ok(()))) {
             self.closes.read = None;
+            self.host.engine.positions_read(now, "");
             self.closes_unread();
         }
     }
@@ -97,7 +99,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let Some((_, asked_at)) = self.closes.read.take_if(|(id, _)| *id == command) else {
             return false;
         };
-        if answer.is_some_and(|body| self.host.engine.positions_read(asked_at, body)) {
+        // The engine is told of a failed read too: a stop that can only close then goes out.
+        if (self.host.engine).positions_read(asked_at, answer.unwrap_or_default()) {
             let waiting = std::mem::take(&mut self.closes.waiting);
             self.send_closes(waiting);
         } else {

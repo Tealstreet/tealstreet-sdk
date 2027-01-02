@@ -126,7 +126,8 @@ account can use; trailing stops, `conditional` orders and attached legs still ne
 (bit 8; #5181 and #5186 take 6 and 7): a plain stop-loss or take-profit only, where a market or limit close is not proven;
 `closingStopsOnlyClose()` reads true for any of the three. The uncertain-placement fence admits a
 reduce-only order only on `Capabilities::reduce_only_enforced`, these three flags on a known non-spot market,
-so the fence and what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the
+so the fence and what hosts read cannot disagree (TEAL-488). A stop admitted on bit 8 alone waits for one
+position read first, which cuts it to what is open; it goes out as asked when that read fails or cannot tell. Venues have no separate fence hook; widen the
 fence only by proving a capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional

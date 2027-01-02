@@ -157,6 +157,8 @@ impl PositionsRead {
 #[derive(Default)]
 pub(crate) struct Reads {
     pub last: Option<PositionsRead>,
+    /// Until when a stop that can only close goes out as it was asked for: a read was tried for it.
+    tried_until: Option<f64>,
     meant: Vec<Meant>,
     /// When each read was asked for, and how many writes had ended by then.
     asked: Vec<(f64, u64)>,
@@ -226,12 +228,24 @@ impl Reads {
     }
 
     /// The answer to the read a host asked for at `asked_at` or just after.
-    pub(crate) fn answered(&mut self, read: Option<PositionsRead>) {
+    pub(crate) fn answered(&mut self, asked_at: f64, read: Option<PositionsRead>) {
+        let waits = if read.is_some() { RESENT_MS } else { WAIT_MS };
+        self.tried_until = Some(asked_at + waits);
         self.last = read.map(|mut read| {
             let asked = self.asked.iter().find(|(at, _)| *at >= read.asked_at);
             read.writes = asked.map(|(_, writes)| *writes);
             read
         });
+    }
+
+    /// Whether a read was tried for the stops going out now.
+    pub(crate) fn tried(&self, now: f64) -> bool {
+        self.tried_until.is_some_and(|until| now <= until)
+    }
+
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+        self.tried_until = None;
     }
 
     /// The last read, while it speaks for what is open.

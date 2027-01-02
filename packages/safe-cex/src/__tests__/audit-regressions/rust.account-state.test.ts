@@ -977,7 +977,7 @@ describe('Rust native current-account reads', () => {
       const r = fixture(name);
       await r.start();
       const plain = r.native.command;
-      const given = vi.fn((_askedAt: number, _body: string) => true);
+      const given = vi.fn((_askedAt: number, body: string) => body !== 'null');
       let anyway: number | undefined;
       const closesAnyway = vi.fn((command: number) => void (anyway = command));
       Object.assign(r.native, { positionsRead: given, closesAnyway });
@@ -1023,8 +1023,18 @@ describe('Rust native current-account reads', () => {
       const late = expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
       await vi.advanceTimersByTimeAsync(2_000);
       await late;
-      expect(r.given).not.toHaveBeenCalled();
+      expect(r.given.mock.calls.map(([, body]) => body)).toEqual(['null', 'null', 'null']);
       expect(r.placed).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([OrderType.StopLoss, OrderType.TakeProfit])('sends a %s once more when the read fails too', async (type) => {
+      const r = await held();
+      r.read.mockRejectedValueOnce(new Error('rate limited'));
+      const stop = { ...close, type, price: 90 };
+      await expect(r.exchange.placeOrders([stop])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      expect(r.placed).toHaveBeenCalledTimes(2);
+      expect(r.offers).toHaveLength(1);
+      await expect(r.exchange.placeOrders([stop])).resolves.toEqual(['order-1']);
     });
 
     const offered = async (r: Awaited<ReturnType<typeof held>>) => {

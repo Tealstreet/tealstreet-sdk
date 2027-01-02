@@ -4581,7 +4581,9 @@ export class RustEngineExchange extends BaseExchange {
           throw error;
         }
         if (!onlyCloses || !capabilities.freshPositions) throw error;
-        if (!(await this.readForHeldClose())) {
+        // The engine lets a stop that can only close out after a read that failed as well.
+        const areStops = orders.every(({ type }) => type === OrderType.StopLoss || type === OrderType.TakeProfit);
+        if (!(await this.readForHeldClose()) && !areStops) {
           this.offerCloseAnyway(orders, error, sendAnyway);
           throw error;
         }
@@ -4612,12 +4614,14 @@ export class RustEngineExchange extends BaseExchange {
     const read = Promise.race([this.readPositions(), late])
       .then(
         (answer) => {
-          const isUsable = isFreshPositionsRead(answer) && (this.host?.positionsRead?.(askedAt, answer) ?? false);
+          const usable = isFreshPositionsRead(answer) ? answer : null;
+          const isUsable = this.host?.positionsRead?.(askedAt, usable) ?? false;
           if (isUsable) this.lastCloseRead = step;
           return isUsable;
         },
         (error: unknown) => {
           this.log(`${this.name} could not read positions for a close: ${errorMessage(error)}`, LogSeverity.Warning);
+          this.host?.positionsRead?.(askedAt, null);
           return false;
         },
       )
