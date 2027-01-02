@@ -544,8 +544,9 @@ lists, since a filled stop leaves no side for a pass to see flat. The web mainta
 with distance refusals, so the two hosts are held together.
 
 A whole stop the order list shows and then loses within `WHOLE_PENDING_MS` of its placing is not placed again before
-that time is over, where no read can prove it gone (KuCoin, TEAL-1543; `lost_stop_left`, only with `arriving_by_id`). One
-listed as ended, cancelled here or of a closed position is replaced at once. The web app's own maintainer has no such wait.
+that time is over, where no read can prove it gone (KuCoin, TEAL-1543; `lost_stop_left`). With `arriving_by_id` the host's
+own answer about the read decides; without it only KuCoin waits, as in the web app's own maintainer. One listed as ended,
+cancelled here or of a closed position is replaced at once.
 
 ### A resting entry's max loss
 

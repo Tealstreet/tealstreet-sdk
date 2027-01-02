@@ -5991,11 +5991,15 @@ fn surplus_whole_stops_on_kucoin_are_reduced_to_one() {
 
 /// A KuCoin long maintained by a server, whose whole stop `stop` was just placed and is listed.
 fn just_placed_on_a_server() -> World {
+    just_placed(MaintainerState::arriving_by_id(), OrdersRead::Unprovable)
+}
+
+fn just_placed(maintainer: MaintainerState, read: OrdersRead) -> World {
     let mut world = World::new();
     world.exchange = "kucoin".into();
-    world.maintainer = MaintainerState::arriving_by_id();
+    world.maintainer = maintainer;
     world.state.mark_auto_stop_ownership_fresh();
-    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    world.orders_read = Box::new(move |_| read);
     world.set_orders(Vec::new());
     round_and_pass(&mut world);
     assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
@@ -6009,17 +6013,20 @@ fn just_placed_on_a_server() -> World {
 // TEAL-1543: no second stop because the list loses the one just placed, and a side still bare afterwards gets one
 #[test]
 fn a_whole_stop_the_list_loses_right_after_placing_is_not_placed_twice() {
-    let mut world = just_placed_on_a_server();
-    world.set_orders(Vec::new());
-    for _ in 0..8 {
+    // the web page asks for no such read, so what it says of one holds nothing up (TEAL-1537)
+    let on_a_page = just_placed(MaintainerState::default(), OrdersRead::Pending);
+    for mut world in [just_placed_on_a_server(), on_a_page] {
+        world.set_orders(Vec::new());
+        for _ in 0..8 {
+            world.advance(1_000.0);
+            round_and_pass(&mut world);
+            assert_eq!(world.placed().len(), 1, "{}", world.now - T0);
+        }
+        assert!(world.recheck().is_some_and(|left| left <= 1_000.0));
         world.advance(1_000.0);
         round_and_pass(&mut world);
-        assert_eq!(world.placed().len(), 1, "{}", world.now - T0);
+        assert_eq!(world.placed().len(), 2);
     }
-    assert!(world.recheck().is_some_and(|left| left <= 1_000.0));
-    world.advance(1_000.0);
-    round_and_pass(&mut world);
-    assert_eq!(world.placed().len(), 2);
 }
 
 #[test]
