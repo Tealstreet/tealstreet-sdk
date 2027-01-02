@@ -108,7 +108,8 @@ fn a_close_goes_out_with_no_more_than_the_read_left_open() {
 fn an_order_that_rests_is_not_cut_while_the_position_may_still_grow() {
     let five = read(900., &[("XRP", "long", 5.)], &[]);
     let limit = |amount| order("XRP", "limit", "sell", amount, true);
-    for entry in ["limit", "market", "conditional"] {
+    // a stop-type order that may open is an entry too
+    for entry in ["limit", "market", "conditional", "stop_market"] {
         let locks = unconfirmed(100., vec![order("XRP", entry, "buy", 3., false)]);
         for (rests, amount) in [(stop("XRP", 8.), 8.), (limit(8.), 8.)] {
             assert_eq!(
@@ -442,4 +443,143 @@ fn an_order_that_can_open_and_a_spot_sell_stay_fenced() {
         ask(&locks, vec![close("TEN", 9.)], &five),
         (Beside::Fenced, vec![9.])
     );
+}
+
+fn listed_as(mode: Option<MarginType>) -> Store {
+    let mut store = store();
+    if let Some(mode) = mode {
+        store.set_positions(vec![crate::model::Position {
+            id: "p".into(),
+            symbol: "XRP".into(),
+            side: PositionSide::Long,
+            entry_price: 1.,
+            notional: 5.,
+            leverage: 1.,
+            margin_type: Some(mode),
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: 5.,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        }]);
+    }
+    store
+}
+
+fn found(asked_at: f64, mode: &str) -> Option<PositionsRead> {
+    let row = r#"{"symbol":"XRP","side":"long","contracts":5,"marginType":"MODE"}"#;
+    let body = format!(r#"{{"skipped":[],"open":[{}]}}"#, row.replace("MODE", mode));
+    PositionsRead::parse(asked_at, &body)
+}
+
+/// One close went out on a read, and a second is pressed while that read is still fresh but older
+/// than the write: it is meant for what is listed at its press too.
+#[test]
+fn a_close_pressed_on_a_used_read_keeps_the_position_it_was_meant_for() {
+    let cross = listed_as(Some(MarginType::Cross));
+    for (mode, said) in [("isolated", Beside::Fenced), ("cross", Beside::Closes)] {
+        let mut locks = opening("XRP");
+        let mut reads = Reads::default();
+        let mut first = place(8, vec![stop("XRP", 5.)]);
+        let press = |command: &mut Command, locks: &OrderLocks, reads: &mut Reads, now| {
+            beside(&cross, locks, command, reads, now)
+        };
+        assert_eq!(
+            press(&mut first, &locks, &mut reads, 1_000.),
+            Beside::Fenced
+        );
+        reads.last = found(1_000., "cross");
+        assert_eq!(
+            press(&mut first, &locks, &mut reads, 1_100.),
+            Beside::Closes
+        );
+        // the first one's write ended after the read was asked for
+        locks.clock = 1_200.;
+        (locks.admit_unscoped(
+            &first,
+            &cross,
+            Admission {
+                only_closes: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        locks.settle_mark(8, false);
+
+        let mut second = place(9, vec![stop("XRP", 5.)]);
+        assert_eq!(
+            press(&mut second, &locks, &mut reads, 1_300.),
+            Beside::Fenced
+        );
+        reads.last = found(1_400., mode);
+        assert_eq!(
+            press(&mut second, &locks, &mut reads, 1_500.),
+            said,
+            "{mode}"
+        );
+    }
+}
+
+/// A read was there already when the close was pressed, so it was never held.
+#[test]
+fn a_first_press_is_compared_with_what_is_listed_too() {
+    let locks = opening("XRP");
+    for (mode, said) in [("isolated", Beside::Fenced), ("cross", Beside::Closes)] {
+        let mut reads = Reads {
+            last: found(900., mode),
+            ..Default::default()
+        };
+        let mut command = place(9, vec![close("XRP", 5.)]);
+        let cross = listed_as(Some(MarginType::Cross));
+        assert_eq!(
+            beside(&cross, &locks, &mut command, &mut reads, 1_000.),
+            said,
+            "{mode}"
+        );
+    }
+}
+
+/// Where cross and isolated can be open at once, a close pressed while no position was listed
+/// could mean either.
+#[test]
+fn a_close_pressed_before_its_position_was_listed_is_refused_where_two_can_be_open() {
+    let locks = opening("XRP");
+    let limit = || order("XRP", "limit", "sell", 5., true);
+    for (both, sent, said) in [
+        (true, close("XRP", 5.), Beside::NotListed),
+        (true, limit(), Beside::NotListed),
+        (true, stop("XRP", 5.), Beside::Closes),
+        (false, close("XRP", 5.), Beside::Closes),
+        (false, limit(), Beside::Closes),
+    ] {
+        let (unlisted, cross) = (listed_as(None), listed_as(Some(MarginType::Cross)));
+        let mut reads = Reads {
+            both_modes: both,
+            ..Default::default()
+        };
+        let press = |store: &Store, reads: &mut Reads, now| {
+            beside(store, &locks, &mut place(9, vec![sent.clone()]), reads, now)
+        };
+        assert_eq!(press(&unlisted, &mut reads, 1_000.), Beside::Fenced);
+        reads.last = found(1_100., "cross");
+        // listed by the time the host sends it again: it was still pressed before that
+        assert_eq!(press(&cross, &mut reads, 1_200.), said);
+        // pressed again, it is meant for the one listed now
+        if said == Beside::NotListed {
+            assert_eq!(press(&cross, &mut reads, 1_300.), Beside::Closes);
+        }
+        // a read that was there at the press: refused, and so is the one resend
+        let mut reads = Reads {
+            last: found(1_100., "cross"),
+            both_modes: both,
+            ..Default::default()
+        };
+        assert_eq!(press(&unlisted, &mut reads, 1_200.), said);
+        if said == Beside::NotListed {
+            assert_eq!(press(&cross, &mut reads, 1_300.), said);
+            assert_eq!(press(&cross, &mut reads, 1_400.), Beside::Closes);
+        }
+    }
 }

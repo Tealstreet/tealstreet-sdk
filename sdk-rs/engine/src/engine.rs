@@ -6242,6 +6242,11 @@ pub trait Venue {
     fn fence_uncertain_placements(&self) -> bool {
         false
     }
+    /// One coin and side can hold a cross and an isolated position at once here. Only read where
+    /// placements are fenced.
+    fn holds_both_margin_modes(&self) -> bool {
+        false
+    }
 
     /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
     fn display_name(&self) -> Option<&str> {
@@ -9327,12 +9332,14 @@ impl<V: Venue> Engine<V> {
                 } else {
                     let core = &mut cx.io.core;
                     let reads = &mut core.close_reads;
+                    reads.both_modes = self.venue.holds_both_margin_modes();
                     close_read::beside(cx.store, &core.order_locks, &mut command, reads, now)
                 };
                 #[cfg(feature = "order-locks")]
                 if let Some(refused) = match beside {
                     Beside::Fenced | Beside::Closes => None,
                     Beside::EarlierClose => Some(fence_refusal(close_read::EARLIER_CLOSE, None)),
+                    Beside::NotListed => Some(fence_refusal(close_read::NOT_LISTED, None)),
                     Beside::NothingOpen => Some(
                         VenueError::new(close_read::NOTHING_OPEN).outcome(crate::Outcome::NotSent),
                     ),

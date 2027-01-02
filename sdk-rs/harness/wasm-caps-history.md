@@ -10,7 +10,7 @@ measurement tables, so new rows here are only needed for a hand-approved ceiling
 ## 2027-01-02 — #5165 raises combined once for closes beside an unconfirmed order
 
 #5165, #5175 and #5177 merge as one set, and each adds to this module: a close or a stop held back by an order without an answer
-goes out after a fresh position read, on a server and in the algos too, and says what it did (TEAL-1605). CI measured #5177
+goes out after a fresh position read, on a server and in the algos too, and says what it did. CI measured #5177
 (`5c3f4c67`), which contains all three, at the size below, 3979 B over. The cap is rule 17 on that: plus the 131072 B reserve,
 rounded up to a KiB. Raised here, in the first of them, so that none is over on its own.
 

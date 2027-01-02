@@ -604,6 +604,10 @@ impl Venue for Cryptocom {
         true
     }
     // reconcile_uncertain starts a fresh Orders+AdvancedOrders read at once.
+    /// Crypto.com: "You can use Cross and Isolated at the same time for one instrument".
+    fn holds_both_margin_modes(&self) -> bool {
+        true
+    }
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
