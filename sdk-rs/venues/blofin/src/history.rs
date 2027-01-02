@@ -295,13 +295,14 @@ fn nonzero(value: f64) -> Option<f64> {
     (value != 0.0).then_some(value)
 }
 fn public_trade(row: &Row<'_>, market: &Market, id: String, time: f64) -> Trade {
-    let qty = account::clean(row.size.0 * market.contract_size.unwrap_or(1.0));
+    let qty = units::coins(market, row.size.0, row.price.0);
     Trade {
         id,
         symbol: market.symbol.clone(),
         price: row.price.0,
         qty,
-        quote_qty: qty * row.price.0,
+        quote_qty: units::dollars_per_contract(market)
+            .map_or(qty * row.price.0, |dollars| row.size.0 * dollars),
         timestamp: time,
         side: side(&row.side),
     }

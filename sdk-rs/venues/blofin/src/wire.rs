@@ -1,5 +1,7 @@
 //! Borrowed BloFin payloads; unknown fields never enter the store.
 use crate::trading::{http_failure_text, venue_reason};
+use crate::units;
+use safe_cex_engine::model::Market;
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 pub type Str<'a> = Cow<'a, str>;
@@ -60,15 +62,24 @@ pub struct Tick<'a> {
     #[serde(default)]
     pub vol_currency24h: Number,
     #[serde(default)]
+    pub vol24h: Number,
+    #[serde(default)]
     pub funding_rate: Number,
     #[serde(default)]
     pub funding_time: Number,
 }
 impl Tick<'_> {
-    /// BloFin sends no quote volume: its `vol24h` counts contracts. Only linear markets are
-    /// listed, so the coin volume at the last price is the quote value.
-    pub fn quote_volume(&self) -> f64 {
-        self.vol_currency24h.0 * self.last.0
+    /// The 24h volume in coins and in quote currency. BloFin sends no quote volume: a linear
+    /// market's is its coins at the last price. On a coin-margined one both of BloFin's fields
+    /// count contracts of a fixed dollar value, so the coins are the ones worked out.
+    pub fn volumes(&self, market: &Market) -> (f64, f64) {
+        match units::dollars_per_contract(market) {
+            Some(dollars) => (
+                units::coins(market, self.vol24h.0, self.last.0),
+                self.vol24h.0 * dollars,
+            ),
+            None => (self.vol_currency24h.0, self.vol_currency24h.0 * self.last.0),
+        }
     }
 }
 #[derive(Deserialize, Default)]
@@ -224,9 +235,9 @@ impl CandleWire {
             Self::Object(c) => c.confirm.0 == 1.0,
         }
     }
-    pub fn candle(&self) -> Option<safe_cex_engine::model::Candle> {
+    pub fn candle(&self, dollars: Option<f64>) -> Option<safe_cex_engine::model::Candle> {
         match self {
-            Self::Row(row) => super::candle(row),
+            Self::Row(row) => super::candle(row, dollars),
             Self::Object(c) if c.ts.0 > 0.0 => Some(safe_cex_engine::model::Candle {
                 timestamp: if c.ts.0 > 1e12 {
                     c.ts.0 / 1000.0
@@ -237,7 +248,7 @@ impl CandleWire {
                 high: c.high.0,
                 low: c.low.0,
                 close: c.close.0,
-                volume: c.volume.0,
+                volume: c.volume.0 * dollars.unwrap_or(1.0),
             }),
             _ => None,
         }

@@ -1,4 +1,4 @@
-//! BloFin linear perpetuals on the sans-I/O engine.
+//! BloFin perpetuals on the sans-I/O engine.
 use safe_cex_engine::ControlFrame;
 mod account;
 mod candles;
@@ -9,6 +9,7 @@ mod gone_order;
 mod history;
 mod socket_codec;
 mod trading;
+mod units;
 mod unknown_telemetry;
 mod wire;
 use safe_cex_engine::Level;
@@ -35,6 +36,9 @@ pub struct Options {
     /// not 1-32 ASCII alphanumerics sends the default. Never the client order ID prefix.
     pub broker_id: Option<String>,
     pub public_data_only: bool,
+    /// Lists the coin-margined (inverse) markets. Off, and not settable from account options, until
+    /// balances, positions, orders and stops handle them.
+    pub coin_margined: bool,
     /// Opaque refs from trusted setup; the provider holds the key material.
     pub identities: safe_cex_engine::signing::Identities,
 }
@@ -61,6 +65,7 @@ pub enum Pending {
     Candles {
         rows: Vec<Candle>,
         failed: bool,
+        dollars: Option<f64>,
     },
 }
 #[derive(Default)]
@@ -118,7 +123,9 @@ fn interval(value: Interval) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn candle(row: &[Number]) -> Option<Candle> {
+/// `dollars` is what one contract of a coin-margined market is worth. There BloFin's quote volume
+/// counts coins, so the dollar volume every market shows comes from the contracts.
+fn candle(row: &[Number], dollars: Option<f64>) -> Option<Candle> {
     if row.len() < 6 {
         return None;
     }
@@ -128,7 +135,10 @@ fn candle(row: &[Number]) -> Option<Candle> {
         high: row[2].0,
         low: row[3].0,
         close: row[4].0,
-        volume: row.get(7).unwrap_or(&row[5]).0,
+        volume: match dollars {
+            Some(dollars) => row[5].0 * dollars,
+            None => row.get(7).unwrap_or(&row[5]).0,
+        },
     })
 }
 fn round_usd(v: f64) -> f64 {
@@ -320,6 +330,7 @@ impl Blofin {
             Pending::Candles {
                 mut rows,
                 failed: false,
+                ..
             } => {
                 safe_cex_engine::model::sort_candles_by_time(&mut rows);
                 let _ = cx.done_context(&context, serde_json::to_string(&rows).unwrap());
@@ -342,6 +353,7 @@ impl Blofin {
             return;
         };
         let symbol = m.symbol.clone();
+        let (volume, quote_volume) = row.volumes(m);
         if cx.store.loaded().tickers && cx.store.ticker(&symbol).is_none() {
             // A malformed initial row must be able to recover on its next
             // valid event; update_ticker alone cannot add a missing symbol.
@@ -365,8 +377,8 @@ impl Blofin {
                 t.index = t.last;
                 t.open_interest = 0.0;
                 t.percentage = round_usd((t.last - row.open24h.0) / row.open24h.0 * 100.0);
-                t.volume = row.vol_currency24h.0;
-                t.quote_volume = row.quote_volume();
+                t.volume = volume;
+                t.quote_volume = quote_volume;
             }
         });
         if !funding {
@@ -444,6 +456,10 @@ impl Blofin {
     }
 }
 impl Blofin {
+    fn lists(&self, contract_type: &str) -> bool {
+        contract_type.eq_ignore_ascii_case("linear")
+            || (self.options.coin_margined && contract_type.eq_ignore_ascii_case("inverse"))
+    }
     /// A delivered error (a stream-shape or malformed body) carries a response,
     /// so a managed read validates its custody first, as `on_response` does: a
     /// stale or superseded leg only closes its Context and changes nothing.
@@ -831,11 +847,11 @@ impl Venue for Blofin {
             channel if channel.starts_with("candle") => {
                 if let Ok(rows) = serde_json::from_str::<Data<OneOrMany<CandleWire>>>(text)
                     && let Some(row) = rows.data.first()
-                    && let Some(c) = row.candle()
                     && let Some(i) = Interval::ALL
                         .into_iter()
                         .find(|i| socket_codec::candle_channel(*i).as_deref() == Some(channel))
                     && let Some(market) = cx.store.market_by_id(&m.arg.inst_id)
+                    && let Some(c) = row.candle(units::dollars_per_contract(market))
                 {
                     let symbol = market.symbol.clone();
                     self.candles.native(cx, &symbol, i, c, row.closed());
@@ -865,7 +881,7 @@ impl Venue for Blofin {
                 match serde_json::from_str::<Instrument<'_>>(item) {
                     Ok(m)
                         if m.inst_type.eq_ignore_ascii_case("SWAP")
-                            && m.contract_type.eq_ignore_ascii_case("linear") =>
+                            && self.lists(&m.contract_type) =>
                     {
                         if m.inst_id.is_empty()
                             || m.base_currency.is_empty()
@@ -887,6 +903,10 @@ impl Venue for Blofin {
                             }
                             return;
                         }
+                        let is_inverse = m
+                            .contract_type
+                            .eq_ignore_ascii_case("inverse")
+                            .then_some(true);
                         rows.push(Market {
                             id: m.inst_id.to_string(),
                             symbol: m.inst_id.trim_end_matches("-SWAP").replace('-', ""),
@@ -915,7 +935,7 @@ impl Venue for Blofin {
                             },
                             contract_size: Some(m.contract_value.0),
                             is_expiring: None,
-                            is_inverse: None,
+                            is_inverse,
                             is_spot: None,
                             is_perpetual: None,
                             is_read_only: None,
@@ -934,10 +954,7 @@ impl Venue for Blofin {
                                 .inst_type
                                 .as_deref()
                                 .is_none_or(|t| t.eq_ignore_ascii_case("SWAP"))
-                            && key
-                                .contract_type
-                                .as_deref()
-                                .is_none_or(|t| t.eq_ignore_ascii_case("linear"))
+                            && key.contract_type.as_deref().is_none_or(|t| self.lists(t))
                         {
                             malformed.insert(key.inst_id.into_owned());
                         }
@@ -947,6 +964,7 @@ impl Venue for Blofin {
             Pending::Tickers { rows, failed } => match serde_json::from_str::<Tick<'_>>(item) {
                 Ok(t) => {
                     if let Some(m) = cx.store.market_by_id(&t.inst_id) {
+                        let (volume, quote_volume) = t.volumes(m);
                         rows.push(Ticker {
                             id: m.id.clone(),
                             symbol: m.symbol.clone(),
@@ -960,8 +978,8 @@ impl Venue for Blofin {
                             } else {
                                 0.0
                             },
-                            volume: t.vol_currency24h.0,
-                            quote_volume: t.quote_volume(),
+                            volume,
+                            quote_volume,
                             ..Ticker::default()
                         });
                     } else {
@@ -979,10 +997,14 @@ impl Venue for Blofin {
                     );
                 }
             },
-            Pending::Candles { rows, failed, .. } => {
+            Pending::Candles {
+                rows,
+                failed,
+                dollars,
+            } => {
                 match serde_json::from_str::<Vec<Number>>(item)
                     .ok()
-                    .and_then(|r| candle(&r))
+                    .and_then(|r| candle(&r, *dollars))
                 {
                     Some(c) => rows.push(c),
                     None => *failed = true,
@@ -1257,6 +1279,7 @@ impl Venue for Blofin {
                         num::format(start),
                         num::format(end)
                     );
+                    let dollars = units::dollars_per_contract(m);
                     self.managed_read(
                         cx,
                         &path,
@@ -1264,6 +1287,7 @@ impl Venue for Blofin {
                         Pending::Candles {
                             rows: vec![],
                             failed: false,
+                            dollars,
                         },
                     );
                 } else {
