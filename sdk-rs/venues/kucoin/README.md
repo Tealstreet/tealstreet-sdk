@@ -129,6 +129,9 @@ it closes what is open when it fires. Measured live 2027-01-01, in one-way and i
 | `closeOrder`, the position closed by hand | KuCoin cancels the order itself |
 | Sized, larger than the position           | cancelled whole, position stays |
 
+A `closeOrder` stop that fires while its position is gone never opens anything. In hedge mode and on a flat coin KuCoin
+cancels it. In one-way mode it closes an opposite position if one is open.
+
 KuCoin accepts a `closeOrder` stop while no position is open yet. When one of two fires, it cancels the other.
 
 - A reduce-only stop or take profit at least as large as the position is sent as `closeOrder`. The rule is shared with
@@ -160,6 +163,19 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
 - Two `closeOrder` stops, two sized ones, and one of each were measured to rest beside each other. A leg of an entry, one
   of a pair, and an edit whose new order would not be reduce-only (also a whole-position stop given a size) are still
   cancelled before they are replaced.
+- A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
+- KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
+  that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop when a complete list, asked at least 2 s
+  after the stop was first listed or last had its position, shows that position gone. It reports `STOP_WITHOUT_POSITION`.
+  A cancel KuCoin does not confirm is told once and sent again by a later such list, after 2 s at first and then twice
+  as long each time, up to 64 s: it names one order ID, so it can be repeated. Only stops this engine sent are cancelled: one from KuCoin's site, or from before a reload, stays. So does
+  one placed before any position, until a position was seen. An account with a position on an unlisted market has no
+  complete list, so nothing is cancelled. Until the cancel, a stop left resting can still fire against a position opened
+  the other way.
+- Measured in one-way mode: a `closeOrder` sell stop placed with no position stays when a long or a short is opened, and
+  KuCoin cancels it within 0.2 s of that position being closed, for the short too.
+- `GET /api/v1/stopOrders` lists a resting `closeOrder` stop with `status: "done"` and size 0. Only `cancelExist` and
+  `stopTriggered` say it has ended.
 - KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
   `tradeOrders`, without a reason. While the position is shown open that is reported as `STOP_CANCELLED_ON_FIRING`,
   with the size still open when the list is complete and up to date. A stop cancelled before it fires is called

@@ -98,6 +98,11 @@ pub(crate) struct State {
     runs: HashMap<CommandId, Run>,
     references: HashMap<String, [Option<(f64, f64)>; 3]>,
 }
+impl State {
+    pub(super) fn busy(&self) -> bool {
+        !self.runs.is_empty()
+    }
+}
 struct Run {
     preflight: Preflight,
     plan: Option<Plan>,
@@ -836,6 +841,7 @@ impl Kucoin {
         if let Some(receipt) = &pending.step.receipt {
             cx.command_progress(pending.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(pending.step.side_stop.as_ref());
         let command = pending.command;
         match cx.request_signed_managed(
             pending.context.clone(),
@@ -1355,6 +1361,7 @@ impl Kucoin {
             let id = run.replacement.as_ref().unwrap().id.clone();
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(&id)),
                 body: None,

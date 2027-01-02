@@ -1,5 +1,6 @@
 //! Preflighted write plans; a lost response never resends a mutation.
 pub(crate) mod protective;
+pub(crate) mod side_stop;
 use crate::wire::{
     Envelope, FUTURES_RATE_CODES, Number, UNCONFIRMED_WRITE, dispatched_write_failure, not_sent,
     write_failure,
@@ -147,6 +148,7 @@ impl StopGuard {
 #[derive(Clone)]
 struct Step {
     receipt: Option<OrderIdentityReceipt>,
+    side_stop: Option<side_stop::SideStop>,
     method: Method,
     path: String,
     body: Option<String>,
@@ -201,6 +203,7 @@ pub struct Trading {
     #[cfg(not(target_arch = "wasm32"))]
     metadata_refusals: bool,
     pub(crate) protective: protective::State,
+    side_stops: side_stop::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
     active: bool,
@@ -368,6 +371,10 @@ fn mark_whole(store: &safe_cex_engine::Store, orders: &mut [PlaceOrderOpts]) {
         // A stop is sent reduce-only unless it was told otherwise.
         order.reduce_only.get_or_insert(true);
     }
+    // A position that may be gone makes no stop a whole one: without a size it could close another.
+    if store.loaded().positions_stale {
+        return;
+    }
     whole_stop::mark_whole(store, orders, &|_| false);
 }
 fn trigger(value: Option<StopTriggerType>) -> &'static str {
@@ -380,6 +387,7 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
 fn post(path: &str, body: String, call: Call) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Post,
         path: path.into(),
         body: Some(body),
@@ -389,6 +397,7 @@ fn post(path: &str, body: String, call: Call) -> Step {
 fn cancel(id: &str, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Delete,
         path: if symbol.is_empty() {
             format!("/api/v1/orders/{}", encode(id))
@@ -405,6 +414,7 @@ fn cancel(id: &str, symbol: &str) -> Step {
 fn confirm_cancel(replacement: Replacement, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
         path: format!(
             "/api/v1/orders/{}?symbol={}",
@@ -509,6 +519,7 @@ impl Band {
 fn band_read(band: Band) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
         path: band.path(),
         body: None,
@@ -660,6 +671,9 @@ impl Kucoin {
                 post_only: payload.post_only == Some(true),
             });
         }
+        let side_stop = close
+            .then(|| Self::side_stop(cx.store, order, &payload.client_oid))
+            .flatten();
         let mut step = post(
             if has_attached {
                 "/api/v1/st-orders"
@@ -670,6 +684,7 @@ impl Kucoin {
             Call::Place,
         );
         step.receipt = Some(receipt);
+        step.side_stop = side_stop;
         Ok(step)
     }
 
@@ -955,6 +970,7 @@ impl Kucoin {
             Command::CancelSymbolOrders { symbol, .. } => {
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v3/orders".into()
@@ -970,6 +986,7 @@ impl Kucoin {
                 // The order endpoint leaves untriggered stops, which can still fire.
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v1/stopOrders".into()
@@ -1043,6 +1060,7 @@ impl Kucoin {
             }
             Command::SetPositionMode { hedged, .. } => steps.push_back(Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Get,
                 path: "/api/v1/positions".into(),
                 body: None,
@@ -1295,6 +1313,7 @@ impl Kucoin {
         if let Some(receipt) = &request.step.receipt {
             cx.command_progress(request.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(request.step.side_stop.as_ref());
         let command = request.command;
         if matches!(request.step.call, Call::CheckMode { .. }) {
             self.signed_streamed(
@@ -1394,6 +1413,7 @@ impl Kucoin {
         {
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(id)),
                 body: None,

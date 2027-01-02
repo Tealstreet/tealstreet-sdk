@@ -230,6 +230,7 @@ const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
   'order.stop_too_small',
   'order.without_stop',
   'order.stop_cancelled_on_firing',
+  'order.stop_without_position',
   'account.updates_missing',
 ]);
 

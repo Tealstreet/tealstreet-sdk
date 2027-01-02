@@ -107,6 +107,7 @@ pub enum Pending {
     Trade(trading::Request),
     Protective(trading::protective::Request),
     Band(trading::protective::BandRead),
+    SideStop(trading::side_stop::Request),
     History(history::Request),
     Funding(funding::Request),
     Markets {
@@ -1043,10 +1044,15 @@ impl Venue for Kucoin {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, pending: &Pending) -> bool {
+        matches!(pending, Pending::SideStop(_))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Read(request) => self.http_budget_write_owned(&request.pending),
-            Pending::Trade(_) => Some(true),
+            Pending::Trade(_) | Pending::SideStop(_) => Some(true),
             Pending::Account(request) => Some(request.budget_write_owned),
             _ => Some(false),
         }
@@ -1392,6 +1398,7 @@ impl Venue for Kucoin {
             | Pending::Band(_) => unreachable!(),
             Pending::Account(request) => self.account_response(cx, request, status, body),
             Pending::Trade(request) => self.trading_response(cx, request, status, body),
+            Pending::SideStop(request) => self.side_stop_response(cx, request, status, body),
             Pending::History(request) => self.history_response(cx, request, status, body),
             Pending::Funding(request) => self.funding_response(cx, request, status, body),
             Pending::Depth { symbol, generation } => {
@@ -1625,6 +1632,7 @@ impl Venue for Kucoin {
             Pending::Band(read) => {
                 self.protective_band_failed(cx, read, safe_cex_engine::VenueError::new(error))
             }
+            Pending::SideStop(request) => self.side_stop_response(cx, request, 0, error),
             Pending::History(request) => self.history_response(cx, request, 0, error),
             Pending::Funding(request) => self.funding_response(cx, request, 0, error),
             Pending::Depth { symbol, generation } => {

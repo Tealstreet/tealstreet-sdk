@@ -12,7 +12,7 @@ cancels instead of refusing".
 
 A fired stop larger than what is left of the position is cancelled too, and the position stays open (TEAL-1543). A
 stop for the whole position therefore goes out as `closeOrder` without a size (`mark_whole`, shared rule in
-`engine/src/whole_stop.rs`).
+`engine/src/whole_stop.rs`). In one-way mode `src/trading/side_stop.rs` cancels our own one whose position is gone.
 An edit of a stop that can only close places the new one first and cancels the old one afterwards (`Run::first` in
 `src/trading/protective.rs`).
 See the README's "Stops and take profits for the whole position".
