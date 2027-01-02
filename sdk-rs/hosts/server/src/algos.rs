@@ -70,6 +70,8 @@ pub enum AlgoInput {
     ReplayFills { from_ms: u64, to_ms: u64 },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
+    /// That policy may have changed and has been unreadable for a minute, or was read again.
+    RiskPolicyUnread(bool),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
     AutoStopHolders,
     /// A registration left (TEAL-838): the resident re-reads its writer at once.
@@ -3542,6 +3544,9 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
+                }
+                Some(AlgoInput::RiskPolicyUnread(unread)) => {
+                    tell_resident(crate::resident_auto_stop::Input::PolicyUnread(unread));
                 }
                 Some(AlgoInput::WholeOrders(input)) => tell_resident(input),
                 Some(AlgoInput::AutoStopHolders) => {

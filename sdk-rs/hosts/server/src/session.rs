@@ -2023,6 +2023,7 @@ impl Session {
                     delivery: out.delivery(),
                 });
             }
+            self.read_risk_policy(&account, &init.account_name);
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,
@@ -2170,6 +2171,7 @@ impl Session {
                         delivery: out.delivery(),
                     });
                 }
+                self.read_risk_policy(&account, &name);
                 self.joined.insert(
                     name.clone(),
                     Joined {
@@ -2525,6 +2527,14 @@ impl Session {
         }
     }
 
+    /// An account that starts, and each client that joins one, has the stored policy read.
+    fn read_risk_policy(&self, account: &Account, label: &str) {
+        if account.delegated().is_some() {
+            let reads = &self.registry.policy_reads;
+            reads.joined(&self.registry, account, label);
+        }
+    }
+
     fn deliver_risk_policy(&self, policy: envelope::RiskPolicy) {
         let name = &policy.account_name;
         let Some(joined) = self.joined.get(name) else {
@@ -2554,6 +2564,8 @@ impl Session {
         {
             return;
         }
+        let reads = &self.registry.policy_reads;
+        reads.reported(&self.registry, &joined.account, &policy);
         joined
             .account
             .deliver_risk_policy(policy.delivery(&joined.account.name));

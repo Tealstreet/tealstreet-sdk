@@ -198,6 +198,9 @@ pub struct Delivery {
     /// `mode_only` because the client could not send its records: the ones held may be out of date.
     #[serde(skip)]
     pub unsendable: bool,
+    /// The records say nothing: the trader's settings do not know the account by this name. Only the mode counts.
+    #[serde(skip)]
+    pub keeps_records: bool,
     /// The key the account's pages know it by between devices (`envelope::RiskPolicy::lease`).
     #[serde(skip)]
     pub lease: Option<String>,
@@ -237,6 +240,8 @@ struct AskedRead {
 /// What the algo host tells the maintainer.
 pub enum Input {
     Deliver(Box<Delivery>),
+    /// The policy may have changed and cannot be read (`risk_policy_read`), or could again.
+    PolicyUnread(bool),
     /// A socket joined: holders changed.
     Joined,
     /// A holder left (released, or parked on a socket close): the next round re-reads the
@@ -1004,6 +1009,8 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The stored policy may differ from `policy` and cannot be read.
+    policy_unread: bool,
     /// When each symbol's old price was last read again for a first stop.
     price_reads: BTreeMap<String, f64>,
     /// Since when, and until when last seen, each side's stop waits for a current price to move.
@@ -1578,7 +1585,7 @@ fn proven_flat(
         live_book: None,
         remaining_native: &remaining_native,
         count_may_be_low: false,
-        price_is_old: false,
+        stops_stay: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1648,6 +1655,8 @@ impl OrderCoverage {
 
 /// Throttles the journal's wait lines: a flapping list logs one wait a minute.
 const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
+/// Told once when the policy may have changed and has not been readable for a minute.
+const POLICY_UNREAD: &str = "Your auto stop loss settings could not be read for a minute. Your stops stay at their prices, their sizes still follow your positions, and a position without a stop gets one by your last known settings. Check your settings.";
 /// A wait this long tells the trader Auto SL is paused; a reconnect's short gap tells nothing.
 const ORDER_WAIT_NOTICE_MS: f64 = 60_000.0;
 
@@ -1829,6 +1838,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            policy_unread: false,
             price_reads: BTreeMap::new(),
             price_waits: BTreeMap::new(),
             balances: BalanceReads {
@@ -1951,6 +1961,18 @@ impl Resident {
             }
             return;
         }
+        if delivery.keeps_records {
+            // Before a first whole policy there is nothing to keep, and one is on its way from the client.
+            let Some(policy) =
+                (self.policy.as_mut()).filter(|policy| policy.revision < delivery.revision)
+            else {
+                return;
+            };
+            policy.revision = delivery.revision;
+            policy.state.mode = with_enforced_risk_defaults(&delivery.mode);
+            self.follow_policy();
+            return;
+        }
         self.mode_only = self
             .mode_only
             .filter(|revision| *revision > delivery.revision);
@@ -1974,6 +1996,10 @@ impl Resident {
                 self.policy = Some(policy);
             }
         }
+        self.follow_policy();
+    }
+
+    fn follow_policy(&mut self) {
         // a turn-off and the turn-on after it can be taken together, with no round between them
         if let Some(policy) = &self.policy {
             self.maintainer
@@ -2488,6 +2514,15 @@ impl Resident {
             Input::Deliver(delivery) => {
                 self.queued.push(*delivery);
                 true
+            }
+            Input::PolicyUnread(unread) => {
+                let news = std::mem::replace(&mut self.policy_unread, unread) != unread;
+                let on = (self.policy.as_ref())
+                    .is_some_and(|policy| policy.state.auto_stop_setting_on(&self.account));
+                if news && unread && on && self.writer_now() == Writer::Resident {
+                    self.port.emit("warning", json!(POLICY_UNREAD).to_string());
+                }
+                news
             }
             // the joiner has not heard the writer either: it is answered now, even mid-send, since
             // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
@@ -3079,7 +3114,7 @@ impl Resident {
             live_book: None,
             remaining_native: &remaining,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
@@ -3327,7 +3362,7 @@ impl Resident {
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
             count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
-            price_is_old: self.port.store().price_is_old(symbol),
+            stops_stay: self.policy_unread || self.port.store().price_is_old(symbol),
         };
         let mut ctx = PassContext {
             pricing: &CorePricing,
@@ -3413,6 +3448,8 @@ impl Resident {
                     side_name(side)
                 ));
             }
+            // the trader was told of an unread policy, and there is a price
+            Event::MoveWaitsForPrice { .. } if self.policy_unread => {}
             Event::MoveWaitsForPrice { symbol, side } => {
                 let side = format!("{symbol} {}", side_name(side));
                 self.tell_price_wait(side, now);
@@ -4040,7 +4077,7 @@ impl Resident {
 
     /// Whether a side without a stop first asks for its price (TEAL-1577). It gets its stop on the best older one
     /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first. A stop that rests
-    /// waits in the planner (`StoreView::price_is_old`). A part for a position that grew asks too, and like every write
+    /// waits in the planner (`StoreView::stops_stay`). A part for a position that grew asks too, and like every write
     /// the host turns away before sending, is planned again with nothing on its way.
     async fn asks_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
         let Action::PlaceStop {
