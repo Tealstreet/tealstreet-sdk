@@ -145,7 +145,8 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   order and says that the old one may still be open. Two `closeOrder` stops, and a `closeOrder` stop beside a sized one,
   were measured to rest beside each other, and so were two sized ones. A leg of an entry, one of a pair, and a stop that is
   not reduce-only are still cancelled before they are replaced.
-- A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
+- A stop placed while the position list is marked outdated keeps its size (`mark_whole`). One sent with size 0 has no
+  size to keep and still goes out as `closeOrder`: refusing it could leave an open position without a stop.
 - KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
   that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop once, when a complete list asked at least
   2 s after the stop was first listed shows its position gone, and reports `STOP_WITHOUT_POSITION`. It does so only for stops this

@@ -2772,6 +2772,22 @@ fn a_whole_stop_placed_without_a_position_waits_for_one() {
     assert!(cancelled_after(&mut h, &stops, &short_position()).is_some());
 }
 
+/// Auto stop loss sends size 0 on purpose, and refusing it could leave the position without a stop.
+#[test]
+fn a_stop_without_a_size_closes_the_position_on_an_outdated_list_and_goes_with_it() {
+    let mut h = Harness::new();
+    h.ready();
+    let socket = h.socket;
+    h.event(Event::WsClosed { socket, code: 1006 });
+    assert!(h.engine.store().loaded().positions_stale);
+    let typed = WHOLE_LONG_STOP.replace(r#""amount":10"#, r#""amount":0"#);
+    let body = place_stop(&mut h, 1, &typed);
+    assert_eq!(body["closeOrder"], true, "{body}");
+    let stops = both_stops(body["clientOid"].as_str().unwrap());
+    assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
+    assert!(!h.engine.store().loaded().positions_stale);
+}
+
 /// TEAL-1543: a list that may miss a close does not prove what a stop without a size would close.
 #[test]
 fn a_stop_placed_from_an_outdated_list_keeps_its_size() {
