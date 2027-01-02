@@ -213,9 +213,13 @@ pub struct Kline<'a> {
     pub c: Str<'a>,
     #[serde(borrow)]
     pub v: Str<'a>,
+    #[serde(borrow, default)]
+    pub q: Str<'a>,
 }
 
-/// REST kline row: `[openTime, open, high, low, close, volume, ...]`.
+/// REST kline row: `[openTime, open, high, low, close, volume, closeTime, otherVolume, ...]`.
+/// On coin-margined futures `volume` counts contracts and `otherVolume` is in coins; elsewhere
+/// they are coins and quote. The stream's `v` and `q` are the same pair.
 #[derive(Deserialize)]
 pub struct KlineRow<'a>(
     pub f64,
@@ -225,7 +229,7 @@ pub struct KlineRow<'a>(
     #[serde(borrow)] pub Str<'a>,
     #[serde(borrow)] pub Str<'a>,
     serde::de::IgnoredAny,
-    serde::de::IgnoredAny,
+    #[serde(borrow)] pub Str<'a>,
     serde::de::IgnoredAny,
     serde::de::IgnoredAny,
     serde::de::IgnoredAny,

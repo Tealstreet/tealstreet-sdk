@@ -365,6 +365,14 @@ impl BinanceFutures {
         }
     }
 
+    /// Coin-margined klines count contracts first and give the coins second; the others start with coins.
+    fn coin_volume<'a>(&self, volume: &'a str, other_volume: &'a str) -> &'a str {
+        if self.is_inverse() {
+            other_volume
+        } else {
+            volume
+        }
+    }
     fn is_spot(&self) -> bool {
         self.options.variant == Variant::Spot
     }
@@ -1127,7 +1135,7 @@ impl BinanceFutures {
                         cx.candle(
                             &k.s,
                             interval,
-                            kline_candle(k.t, &k.o, &k.h, &k.l, &k.c, &k.v),
+                            kline_candle(k.t, &k.o, &k.h, &k.l, &k.c, self.coin_volume(&k.v, &k.q)),
                         );
                     }
                 }
@@ -2190,7 +2198,8 @@ impl Venue for BinanceFutures {
             }
             Pending::Klines { candles, .. } => {
                 if let Ok(row) = serde_json::from_str::<KlineRow>(item) {
-                    candles.push(kline_candle(row.0, &row.1, &row.2, &row.3, &row.4, &row.5));
+                    let volume = self.coin_volume(&row.5, &row.7);
+                    candles.push(kline_candle(row.0, &row.1, &row.2, &row.3, &row.4, volume));
                 }
             }
             Pending::Account(request) => self.on_account_item(cx, request, item),
