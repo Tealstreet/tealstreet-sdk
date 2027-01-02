@@ -82,6 +82,7 @@ nobody: read it when sizing. Only ask it on a Bitget stream, since each venue
 encodes its own bytes.
 `secondPositions` is the same kind of read on an OKX stream (TEAL-1317): open positions the list leaves out
 because the listed one has their ID. Match them by `id`: in one-way mode they can be on the other side. Show them beside that row; never call it protected.
+An older server writes nothing, which looks like none, and a list that is incomplete or out of date may miss one: where a second position matters, ask `secondPositionsKnown` too.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,
 displayedPositions, displayedMargin and balance.info. Absence preserves state;

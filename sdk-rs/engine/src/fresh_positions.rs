@@ -2,7 +2,7 @@
 //! numbers its reads; a waiter holds, per read key (a product), the first read
 //! number that may answer it, so an in-flight read can never settle it.
 use crate::engine::Cx;
-use crate::model::PositionSide;
+use crate::model::{MarginType, PositionSide};
 use crate::request_context::{CommandEntryError, Context, Operation, Owner};
 use crate::{ErrorKind, Outcome, VenueError};
 use serde::Serialize;
@@ -29,6 +29,9 @@ struct OpenRow<'a> {
     /// On an inverse market, whose orders are sized by it: what the position is worth.
     #[serde(skip_serializing_if = "Option::is_none")]
     notional: Option<f64>,
+    /// Tells two positions on one side apart (OKX); absent where the venue's row names none.
+    #[serde(rename = "marginType", skip_serializing_if = "Option::is_none")]
+    margin_type: Option<MarginType>,
 }
 
 #[derive(Default)]
@@ -133,6 +136,7 @@ impl FreshPositions {
                     notional: (cx.store.market(&position.symbol))
                         .is_some_and(|market| market.is_inverse == Some(true))
                         .then_some(position.notional),
+                    margin_type: position.margin_type,
                 })
                 .collect();
             let body = serde_json::to_string(&FreshAnswer {

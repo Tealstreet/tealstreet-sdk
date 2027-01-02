@@ -912,6 +912,10 @@ export class RustEngineExchange extends BaseExchange {
   get secondPositions(): readonly SecondPosition[] {
     return this.name.startsWith('okx') ? this.store.secondPositions : [];
   }
+  /** False on OKX while the engine can't say whether there is a second position: then there may be one. */
+  get secondPositionsKnown(): boolean {
+    return !this.name.startsWith('okx') || this.store.secondPositionsKnown;
+  }
 
   private nativeStartupTags: Record<string, string> = {};
   private nativeStartupSampleAt?: number;
