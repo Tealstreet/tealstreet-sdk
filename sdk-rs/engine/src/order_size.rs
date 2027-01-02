@@ -350,6 +350,11 @@ impl Rules<'_> {
         }
         let minimum = (self.minimum)(market, row.kind);
         let exact = crate::order_minimum::per_contract(market, entered);
+        let ignores_size = self.sizes.ignores_size(row.kind, row.close);
+        // Rounding to an unknown step returns the size unrounded, and no minimum is judged either.
+        if !ignores_size && !(minimum.step.is_finite() && minimum.step > 0.0) {
+            return Err(format!("The order step of {symbol} is not known."));
+        }
         let down = crate::num::floor_to_step(exact, minimum.step);
         let nearest = crate::num::adjust(exact, minimum.step);
         let spot = market.is_spot == Some(true);
@@ -357,9 +362,7 @@ impl Rules<'_> {
         // Spot has no position a close could leave open, and may never ask for more than entered.
         let to_nearest = closes && !spot;
         let amount = match row.closing {
-            _ if self.sizes.ignores_size(row.kind, row.close) => {
-                return Ok((exact, None));
-            }
+            _ if ignores_size => return Ok((exact, None)),
             // It may be a stop, which must not shrink, or an opening order, which must not grow.
             None if !spot && nearest != down => {
                 return Err(format!(
@@ -388,7 +391,9 @@ impl Rules<'_> {
             };
         }
         if !(amount.is_finite() && amount > 0.0) {
-            return Err(format!("The order step of {symbol} is not known."));
+            return Err(format!(
+                "Order size {entered} for {symbol} is not a valid size."
+            ));
         }
         Ok((amount, tell(Some(entered), worth(market, amount))))
     }

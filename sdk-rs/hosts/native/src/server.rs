@@ -2506,26 +2506,6 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         self.next_command = internal;
         *id = internal;
-        // Everything below reads plain orders only, with the size that is really sent (TEAL-1400).
-        if matches!(
-            command,
-            Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
-        ) {
-            let settled = (self.host).turn(|host| host.engine.settle_sized(&mut command));
-            if let Some(Err(error)) = settled {
-                let text = encode_notice(ServerNotice::Done {
-                    command: original,
-                    result: None,
-                    error: Some(error.legacy_text().into()),
-                    detail: Some(&error),
-                });
-                self.send(client, Outgoing::Text(self.bounded_done(original, text)));
-                return;
-            }
-            if let Some(on_plain) = on_plain {
-                on_plain(&command);
-            }
-        }
         if let Some(authority) = authority {
             let now = (self.host.clock)();
             if !self
@@ -2544,6 +2524,34 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 });
                 self.send(client, Outgoing::Text(self.bounded_done(original, text)));
                 return;
+            }
+        }
+        // Everything below reads plain orders only, with the size that is really sent (TEAL-1400).
+        if matches!(
+            command,
+            Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
+        ) {
+            let settled = (self.host).turn(|host| host.engine.settle_sized(&mut command));
+            // No answer: the engine stopped on it.
+            let settled = settled.unwrap_or_else(|| {
+                Err(
+                    VenueError::new("The account stopped before this order was sent")
+                        .outcome(safe_cex_engine::Outcome::NotSent),
+                )
+            });
+            if let Err(error) = settled {
+                self.host.engine.clear_command_authority(internal);
+                let text = encode_notice(ServerNotice::Done {
+                    command: original,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+                return;
+            }
+            if let Some(on_plain) = on_plain {
+                on_plain(&command);
             }
         }
         if let Some(fence) = fence {
@@ -4856,6 +4864,39 @@ mod tests {
         assert_eq!(told["fields"]["command"].as_f64(), Some(40.0));
         assert_eq!(told["fields"]["entered"].as_f64(), Some(250.0));
         assert_eq!(told["fields"]["sent"].as_f64(), Some(200.0));
+    }
+
+    /// TEAL-1400: an inverse contract is worth a fixed number of dollars.
+    #[test]
+    fn a_dollar_size_on_an_inverse_market_is_recorded_and_sent_as_contracts() {
+        let mut actor = contract_account();
+        actor
+            .host
+            .engine
+            .store_mut()
+            .update_markets(|market| market.is_inverse = Some(true));
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        let (shown, notices) = send_sized(
+            &mut actor,
+            &mut outgoing,
+            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{"unit":"quote","value":550}}]}"#,
+        );
+        let Some(Command::PlaceOrders { orders, .. }) = &shown else {
+            panic!("the records are shown a plain order: {shown:?}");
+        };
+        assert_eq!(orders[0].amount, 5.0);
+        let venue = actor.host.engine.venue().0.borrow();
+        let [Command::PlaceOrders { orders: sent, .. }] = venue.as_slice() else {
+            panic!("{venue:?}");
+        };
+        assert_eq!(sent, orders);
+        let told = notices
+            .iter()
+            .find(|notice| notice["code"] == "order.size_sent")
+            .unwrap_or_else(|| panic!("{notices:?}"));
+        assert_eq!(told["fields"]["unit"], "quote");
+        assert_eq!(told["fields"]["entered"].as_f64(), Some(550.0));
+        assert_eq!(told["fields"]["sent"].as_f64(), Some(500.0));
     }
 
     /// TEAL-1400

@@ -29,8 +29,18 @@ pub struct Update {
     )]
     pub amount: Option<f64>,
     /// The new total in coins or dollars, instead of `amount` (TEAL-1400).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "update_size"
+    )]
     pub size: Option<Value>,
+}
+// Keeps an explicit null, which is then refused as not a size.
+fn update_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 // Missing fields are optional; an explicitly present null is not a number.
 fn update_number<'de, D: serde::Deserializer<'de>>(
@@ -697,6 +707,7 @@ mod tests {
         for refused in [
             json!({"amount":1,"size":{"unit":"base","value":1}}),
             json!({"size":{"unit":"base","value":0}}),
+            json!({"price":5,"size":null}),
             json!({"size":{"unit":"contracts","value":1}}),
         ] {
             assert!(change(refused.clone()).call().is_err(), "{refused}");

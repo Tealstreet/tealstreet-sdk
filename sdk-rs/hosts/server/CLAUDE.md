@@ -544,8 +544,9 @@ stopped account. Owner and account-incarnation checks still isolate late cleanup
 ## Orders sized in coins or dollars (TEAL-1400)
 
 A page may send an order or a size change with a `size` instead of an `amount` (`sdk-rs/README.md`, "Orders sized in
-coins or dollars"). `sizedOrdersV1` in the capabilities says so; a page sends the exchange's own `amount` to a server
-that does not name it. A reduce-only `close` action takes an `amount` only.
+coins or dollars"). `sizedOrdersV1` in the capabilities says so for the venue asked about, never for Bitrue and never
+without a venue. A page sends the exchange's own `amount` where it is false or missing. A reduce-only `close` action
+takes an `amount` only.
 
 **The size becomes the exchange's amount once, on the account's thread** (`Engine::settle_sized`, called by
 `command_settled` in `hosts/native`), before anything there reads the order. What this crate notes about an order from

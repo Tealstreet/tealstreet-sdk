@@ -986,7 +986,7 @@ A new venue must state its step in the order's own unit in `order_minimum` and s
 
 `amount` is the venue's own unit, contracts on many markets, and never means anything else. An order may leave it out
 and carry `size` instead; `engine/src/order_size.rs` turns that into the venue's units once, before anything else in the
-engine reads the command. **Nothing sends it yet.**
+engine reads the command. **No page or script sends one yet.**
 
 - `size: {"unit": "base", "value": 0.05}`: coins, on a linear market.
 - `size: {"unit": "quote", "value": 500}`: dollars, on an inverse market. A contract there is a fixed number of dollars,
