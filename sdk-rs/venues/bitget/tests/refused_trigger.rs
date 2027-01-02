@@ -136,13 +136,20 @@ fn a_classic_plan_that_fails_as_it_fires_is_marked_as_refused() {
         ("profit_plan", "buy", "close", Some(TARGET)),
         ("normal_plan", "buy", "close", Some(PAIR)),
         ("normal_plan", "buy", "open", None),
+        // With a stop and target of its own, it is still the entry that failed.
+        ("normal_plan+legs", "buy", "open", None),
     ] {
         let mut h = Harness::classic();
-        let row = json!({
+        let mut row = json!({
             "orderId":"901","clientOid":"mine","instId":"BTCUSDT","symbol":"BTCUSDT","size":"1",
             "triggerPrice":"90","triggerType":"mark_price","orderType":"market","side":side,
-            "posSide":"long","tradeSide":trade,"posMode":"hedge_mode","planType":plan,
+            "posSide":"long","tradeSide":trade,"posMode":"hedge_mode",
+            "planType":plan.trim_end_matches("+legs"),
         });
+        if plan.ends_with("+legs") {
+            row["stopLossTriggerPrice"] = "80".into();
+            row["stopSurplusTriggerPrice"] = "120".into();
+        }
         assert!(told(&mut h, &arg, &row, &["live"]).is_empty());
         let what = format!("{plan} {trade}");
         check(

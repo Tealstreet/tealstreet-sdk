@@ -22,22 +22,26 @@ impl BitgetFutures {
         }
     }
 
-    /// A unified `trigger` order is no order this crate lists: its row names neither a stop nor a
-    /// target. It may still have been the only thing closing a position.
+    /// A plain trigger order (unified `trigger`, Classic `normal_plan`) is no order this crate lists:
+    /// its row names neither a stop nor a target. It may still have been the only thing closing a
+    /// position.
     pub(crate) fn unlisted_trigger(
         &self,
         cx: &Cx<'_, Pending>,
         raw: &mut OrderRow<'_>,
     ) -> Option<Order> {
-        if raw.strategy_type != "trigger" {
+        if raw.strategy_type != "trigger" && raw.plan_type != "normal_plan" {
             return None;
         }
+        // Read as the market order it would have become.
+        let plan = std::mem::take(&mut raw.plan_type);
         raw.order_type = "market".into();
-        let order = self.map_order(cx, raw).ok()?.into_iter().next()?;
+        let mapped = self.map_order(cx, raw);
+        raw.plan_type = plan;
         Some(Order {
             kind: OrderType::Conditional,
             price: raw.trigger_price.0.unwrap_or(0.0),
-            ..order
+            ..mapped.ok()?.into_iter().next()?
         })
     }
 
@@ -73,12 +77,12 @@ impl BitgetFutures {
             true
         };
         let mut legs = orders.to_vec();
-        if !raw.plan_type.is_empty() {
-            // The legs of a Classic trigger entry come after the order itself.
+        if raw.plan_type == "normal_plan" {
+            // What failed is the order itself, not the stop and target it would have brought.
             legs.truncate(1);
         }
         for leg in &mut legs {
-            if matches!(leg.kind, OrderType::Limit | OrderType::Market) {
+            if raw.plan_type == "normal_plan" {
                 leg.kind = OrderType::Conditional;
             }
             // The mapper reads every such row as closing.

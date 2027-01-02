@@ -61,4 +61,5 @@ A trigger refused as it fires (TEAL-1504, `src/refused_trigger.rs`) is `failed` 
 recorded failing, and the Classic state is from Bitget's docs only. `fail_trigger` stays a plain cancel until one is seen.
 Bitget gives no reason, so it is always `other`, and a stop and target in one order name neither. Whether an order closes
 comes from the order side and position side (Classic: `tradeSide`), because `reduceOnly` read `NO` on a closing hedge order.
+Plain trigger orders (unified `trigger`, Classic `normal_plan`) are not in our order list, and are told all the same.
 A one-way unified `trigger` order without a reduce-only flag counts as an entry: nothing in its row says otherwise.
