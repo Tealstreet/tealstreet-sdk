@@ -1,7 +1,7 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
 use super::custody::{
-    MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message, without_asset,
+    LEG_MODIFY, MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message, without_asset,
 };
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
@@ -430,7 +430,8 @@ impl Hyperliquid {
             // `finish_trade` notes the lost order and keeps the outcome Unknown, as cancel-replace does.
             job.effective = true;
             // The crossed text already says the order is gone and not replaced.
-            job.replacing_order = (!crossed).then(|| source.symbol.clone());
+            // A lost TP or SL is told as that (`replacing_stop`), never as an order.
+            job.replacing_order = (!crossed && !job.linked_leg).then(|| source.symbol.clone());
         }
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
@@ -468,7 +469,12 @@ impl Hyperliquid {
             code: NativeCode::None,
             message: table_message(text),
         };
-        let fact = match cx.classify_write(&request.context, &MODIFY, Some(&native), text) {
+        let table = if self.moving_leg() {
+            &LEG_MODIFY
+        } else {
+            &MODIFY
+        };
+        let fact = match cx.classify_write(&request.context, table, Some(&native), text) {
             Ok(fact) => fact,
             Err(_) => {
                 self.schedule_orders(cx);
@@ -484,7 +490,7 @@ impl Hyperliquid {
         let fact = match refused {
             true => cx.classify_write(
                 &request.context,
-                &MODIFY,
+                table,
                 Some(&native),
                 unchanged(&source.symbol, text),
             ),

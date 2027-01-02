@@ -1057,12 +1057,21 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
         rows: &[
             refusal(TICK_SIZE, ErrorKind::Rejected),
             refusal(NOT_MODIFIABLE, ErrorKind::Rejected),
-            // Live 2027-01-02: the order rests as it was (TEAL-1600).
-            refusal("Order has invalid price.", ErrorKind::Rejected),
         ],
         success: &[],
         unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),
         status: &[],
+    };
+/// The same for a waiting TP or SL. Live 2027-01-02 a refused price left it as it was (TEAL-1600).
+/// Only for a refusal before HL's cancel, and not shown for a limit.
+pub(super) const LEG_MODIFY: safe_cex_engine::classify::CodeTable =
+    safe_cex_engine::classify::CodeTable {
+        rows: &[
+            refusal(TICK_SIZE, ErrorKind::Rejected),
+            refusal(NOT_MODIFIABLE, ErrorKind::Rejected),
+            refusal("Order has invalid price.", ErrorKind::Rejected),
+        ],
+        ..MODIFY
     };
 // Official Error responses / PerpMargin is a definite per-row rejection.
 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses

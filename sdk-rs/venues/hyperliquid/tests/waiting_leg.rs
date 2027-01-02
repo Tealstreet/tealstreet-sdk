@@ -402,3 +402,75 @@ fn an_order_whose_status_names_no_stop_keeps_the_one_the_list_shows() {
         );
     }
 }
+
+/// Only the list told that it waits. A first move that is refused before anything is sent must not make the
+/// second one forget that: it would cancel the waiting stop and place one that works at once.
+#[test]
+fn a_refused_first_move_does_not_make_the_second_one_replace_the_waiting_stop() {
+    answer_listing_by_hand();
+    for positioned in [true, false] {
+        let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+        let (mut e, _) = waiting(&entry, &leg);
+        if !positioned {
+            e.store_mut().set_positions(vec![]);
+        }
+        let actions = amend(&mut e, 91., None);
+        let actions = answer_reads(&mut e, &actions, &entry, &leg);
+        assert!(write(&actions).is_none());
+        assert!(failure(&actions).is_some(), "past its order's price");
+
+        let (id, price) = ("10".into(), Some(75.));
+        e.handle(
+            8_000.,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id,
+                price,
+                amount: None,
+            }),
+        );
+        let mut actions = prepared_now(&mut e);
+        if read(&actions, "frontendOpenOrders").is_some() {
+            actions = answer_reads(&mut e, &actions, &entry, &leg);
+        } else {
+            let status = read(&actions, "orderStatus").expect("its own state is read");
+            let body = json!({"status":"order","order":{"order":leg,"status":"open"}});
+            reply(&mut e, &status, 200, &body.to_string());
+            actions = prepared_now(&mut e);
+        }
+        let sent = write(&actions).unwrap_or_else(|| panic!("{:?}", failure(&actions)));
+        assert!(
+            sent.body.as_deref().unwrap().contains("batchModify"),
+            "{positioned}"
+        );
+        reply(&mut e, &sent, 200, &resting(12));
+        let until = safe_cex_engine::test_support::dispatch_now(&e) + 3_000.;
+        let prepared = prepared_now(&mut e);
+        let actions = advance_packet_timers(&mut e, prepared, until);
+        assert!(done(&actions), "{:?}", failure(&actions));
+        assert!(write(&actions).is_none(), "one change and nothing else");
+    }
+}
+
+/// Should Hyperliquid ever end the old one and refuse the new, the trader learns that the stop is gone.
+#[test]
+fn a_waiting_stop_lost_in_a_move_is_told_as_a_stop() {
+    for refusal in ["Order has invalid price.", "Order has zero size."] {
+        let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+        let (mut e, _) = waiting(&entry, &leg);
+        let actions = amend(&mut e, 75., None);
+        let actions = answer_reads(&mut e, &actions, &entry, &leg);
+        let text = format!("Error placing new order during modify: {refusal}");
+        let body =
+            json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"error":text}]}}});
+        reply(&mut e, &write(&actions).unwrap(), 200, &body.to_string());
+        let error = failure(&prepared_now(&mut e)).expect("told");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{}", error.message);
+        assert!(error.message.contains("stop"), "{}", error.message);
+        assert!(
+            !error.message.contains("Your BTC-PERP order was cancelled"),
+            "{}",
+            error.message
+        );
+    }
+}

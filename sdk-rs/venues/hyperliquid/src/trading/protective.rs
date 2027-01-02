@@ -52,7 +52,12 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
-        if self.account.native_linked_orders.contains(id) || self.amend_entry_link() == Some(true) {
+        // `may_wait` skips the list read for a leg it knows, so what it knows must count here too:
+        // otherwise a second move would cancel a waiting leg and place a working stop.
+        if self.account.native_linked_orders.contains(id)
+            || self.account.entry_of_leg.contains_key(id)
+            || self.amend_entry_link() == Some(true)
+        {
             if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
                 let old = old.clone();
                 return self.admit_waiting_leg(cx, old, row);
