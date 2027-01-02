@@ -1169,6 +1169,8 @@ struct Settled {
     group_filled: bool,
     /// The placements whose hold ended with none of their stops seen, and nobody told.
     missed: Vec<Missed>,
+    /// The sides a failed move left without a stop, by the side of that stop.
+    without: Vec<(String, engine::OrderSide)>,
 }
 
 /// The write a hold waits on.
@@ -1760,9 +1762,13 @@ fn settle_shown(
             .reconciled(store, coverage)
         {
             None => {
-                let gone = placement.restored_gone(store, now, coverage)
-                    || placement.lost_gone(store)
-                    || placement.move_left_none(store);
+                let none = placement.move_left_none(store);
+                if none {
+                    (settled.without).push((placement.symbol.clone(), placement.side));
+                }
+                let gone = none
+                    || placement.restored_gone(store, now, coverage)
+                    || placement.lost_gone(store);
                 if gone {
                     settled.missed.extend(placement.missed());
                 }
@@ -3744,7 +3750,7 @@ impl Resident {
                 return None;
             }
         }
-        Some(settle_shown(
+        let settled = settle_shown(
             &self.unresolved,
             &self.port.store(),
             &self.account,
@@ -3752,7 +3758,13 @@ impl Resident {
             now,
             self.coverage,
             &mut self.failed,
-        ))
+        );
+        for (symbol, side) in &settled.without {
+            let side = side_name(guarded(*side));
+            let k = format!("{}\0{}\0{symbol}\0{side}", self.owner, self.account);
+            self.maintainer.note_none_rests(&k);
+        }
+        Some(settled)
     }
 
     /// Starts a wait for a current order list, logging it at most once a minute: a wait begun

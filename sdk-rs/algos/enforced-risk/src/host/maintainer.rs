@@ -2658,6 +2658,15 @@ impl MaintainerState {
         }
     }
 
+    /// The host proved that no stop of side `k` rests, so its next one waits for none sent before (TEAL-1617).
+    pub fn note_none_rests(&mut self, k: &str) {
+        self.whole_pending_until.remove(k);
+        self.unseen_stops.remove(k);
+        self.moving_stops.remove(k);
+        self.stop_awaiting_frame.remove(k);
+        self.awaiting_frame.remove(k);
+    }
+
     /// TS: endClosedWaits (TEAL-1011). What a side waits for goes with the position it was sent for: once that is proven
     /// closed, the next one's first stop waits neither for a stop never listed nor for BloFin's refusal, as its slot
     /// went with the position.
