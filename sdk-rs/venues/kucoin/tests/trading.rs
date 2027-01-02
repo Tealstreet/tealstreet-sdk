@@ -4593,7 +4593,7 @@ fn a_cancel_refused_because_the_old_stop_has_ended_is_a_finished_edit() {
         h.pace();
         for look in 0..4 {
             assert!(h.failures.is_empty(), "{:?}", h.failures);
-            open_stops_read(&mut h, &[stop_row("new", 6)]);
+            open_stops_read(&mut h, &[stop_row("new", 6, PLACED)]);
             if look < 3 {
                 h.advance(100.0);
             }
@@ -4604,18 +4604,20 @@ fn a_cancel_refused_because_the_old_stop_has_ended_is_a_finished_edit() {
     }
 }
 
-/// A row of KuCoin's open stops: a stop loss of the short position.
-fn stop_row(id: &str, lots: u32) -> String {
+/// A row of KuCoin's open stops: a stop loss of the short position, placed at `at` ms.
+fn stop_row(id: &str, lots: u32, at: u64) -> String {
     format!(
-        r#"{{"id":"{id}","symbol":"XBTUSDTM","side":"buy","type":"market","stop":"up","stopPrice":"120","size":{lots},"filledSize":0,"reduceOnly":true,"closeOrder":false,"status":"open","isActive":true}}"#
+        r#"{{"id":"{id}","symbol":"XBTUSDTM","side":"buy","type":"market","stop":"up","stopPrice":"120","size":{lots},"filledSize":0,"reduceOnly":true,"closeOrder":false,"status":"open","isActive":true,"createdAt":{at}}}"#
     )
 }
 /// The same as a whole-position stop, which KuCoin lists without a size and as done.
-fn whole_stop_row(id: &str) -> String {
+fn whole_stop_row(id: &str, at: u64) -> String {
     format!(
-        r#"{{"id":"{id}","symbol":"XBTUSDTM","side":"buy","type":"market","stop":"up","stopPrice":"120","size":0,"filledSize":0,"reduceOnly":true,"closeOrder":true,"stopTriggered":false,"cancelExist":false,"status":"done","isActive":false}}"#
+        r#"{{"id":"{id}","symbol":"XBTUSDTM","side":"buy","type":"market","stop":"up","stopPrice":"120","size":0,"filledSize":0,"reduceOnly":true,"closeOrder":true,"stopTriggered":false,"cancelExist":false,"status":"done","isActive":false,"createdAt":{at}}}"#
     )
 }
+/// When KuCoin placed the edit's own new stop.
+const PLACED: u64 = 1_700_000_020_000;
 fn open_stops_read(h: &mut Harness, rows: &[String]) {
     let read = h.take("/api/v1/stopOrders?status=active&symbol=XBTUSDTM");
     assert_eq!(read.method, Method::Get);
@@ -4625,6 +4627,14 @@ fn open_stops_read(h: &mut Harness, rows: &[String]) {
         200,
         &format!(r#"{{"code":"200000","data":{{"items":[{rows}]}}}}"#),
     );
+}
+/// The short position has `lots` open, and the list of positions is whole if `known`.
+fn lots_open(h: &mut Harness, lots: f64, known: bool) {
+    let mut position = short_position();
+    position.contracts = lots * 0.001;
+    let store = h.engine.store_mut();
+    store.set_positions(vec![position]);
+    store.reconcile_positions(known);
 }
 /// The old stop's cancel is refused because something else cancelled it; the open stops are next.
 fn old_ended_elsewhere(h: &mut Harness, whole: bool) {
@@ -4638,6 +4648,7 @@ fn old_ended_elsewhere(h: &mut Harness, whole: bool) {
     h.pace();
     old_reads(h, OLD_CANCELLED);
     h.pace();
+    lots_open(h, 6.0, true);
 }
 fn then_withdraw(h: &mut Harness) -> HttpRequest {
     h.pace();
@@ -4647,23 +4658,26 @@ fn then_withdraw(h: &mut Harness) -> HttpRequest {
     withdraw
 }
 
-/// Two edits of one stop at the same moment: the one whose cancel comes second takes its own
-/// new stop back, so that exactly one stays.
+/// Two edits of one stop at the same moment: the one whose stop came later takes it back when
+/// the other covers the whole position, so that exactly one stays.
 #[test]
 fn an_edit_that_lost_to_another_one_takes_its_own_new_stop_back() {
     // (whether the edit is of a whole-position stop, the other edit's stop)
     for (whole, other) in [
-        (false, stop_row("other", 6)),
-        (false, stop_row("other", 9)),
-        (false, whole_stop_row("other")),
-        (true, whole_stop_row("other")),
+        (false, stop_row("other", 6, PLACED - 60)),
+        (false, stop_row("other", 9, PLACED - 60)),
+        (false, whole_stop_row("other", PLACED - 60)),
+        (true, whole_stop_row("other", PLACED - 60)),
+        (true, stop_row("other", 6, PLACED - 60)),
+        // placed in the same millisecond: the ID decides, the same way for both edits
+        (false, stop_row("another", 6, PLACED)),
     ] {
         let mut h = Harness::new();
         old_ended_elsewhere(&mut h, whole);
         let own = if whole {
-            whole_stop_row("new")
+            whole_stop_row("new", PLACED)
         } else {
-            stop_row("new", 6)
+            stop_row("new", 6, PLACED)
         };
         // the other one shows a moment later
         open_stops_read(&mut h, std::slice::from_ref(&own));
@@ -4698,7 +4712,13 @@ fn a_new_stop_that_could_not_be_taken_back_is_told() {
     ] {
         let mut h = Harness::new();
         old_ended_elsewhere(&mut h, false);
-        open_stops_read(&mut h, &[stop_row("new", 6), stop_row("other", 6)]);
+        open_stops_read(
+            &mut h,
+            &[
+                stop_row("new", 6, PLACED),
+                stop_row("other", 6, PLACED - 60),
+            ],
+        );
         let withdraw = then_withdraw(&mut h);
         match answer {
             Some(answer) => h.response(&withdraw, 200, answer),
@@ -4719,39 +4739,25 @@ fn a_new_stop_that_could_not_be_taken_back_is_told() {
     }
 }
 
-/// Only a stop that covers at least as much as ours may replace it.
+/// Orders that are no part of this leave the edit as it is: done.
 #[test]
-fn a_new_stop_stays_beside_orders_that_do_not_cover_as_much() {
-    let own = stop_row("new", 6);
-    for (whole, other) in [
-        (false, stop_row("other", 5)),
+fn a_new_stop_stays_beside_orders_that_no_edit_just_placed() {
+    let fresh = stop_row("other", 6, PLACED - 60);
+    for other in [
         // the old one, still listed for a moment
-        (false, stop_row("old", 6)),
+        stop_row("old", 6, PLACED - 60),
+        // a farther stop the trader has had for longer
+        whole_stop_row("other", PLACED - 10_001),
         // one that could open a position
-        (
-            false,
-            stop_row("other", 6).replace(r#""reduceOnly":true"#, r#""reduceOnly":false"#),
-        ),
+        fresh.replace(r#""reduceOnly":true"#, r#""reduceOnly":false"#),
         // a take profit, and a stop loss of the other side
-        (false, stop_row("other", 6).replace(r#""up""#, r#""down""#)),
-        (
-            false,
-            stop_row("other", 6)
-                .replace(r#""up""#, r#""down""#)
-                .replace("buy", "sell"),
-        ),
-        // a sized one beside a whole-position one
-        (true, stop_row("other", 6)),
+        fresh.replace(r#""up""#, r#""down""#),
+        fresh.replace(r#""up""#, r#""down""#).replace("buy", "sell"),
     ] {
         let mut h = Harness::new();
-        old_ended_elsewhere(&mut h, whole);
-        let own = if whole {
-            whole_stop_row("new")
-        } else {
-            own.clone()
-        };
+        old_ended_elsewhere(&mut h, false);
         for look in 0..4 {
-            open_stops_read(&mut h, &[own.clone(), other.clone()]);
+            open_stops_read(&mut h, &[stop_row("new", 6, PLACED), other.clone()]);
             assert!(writes(&h).is_empty(), "{other}: {:?}", writes(&h));
             if look < 3 {
                 h.advance(100.0);
@@ -4760,6 +4766,57 @@ fn a_new_stop_stays_beside_orders_that_do_not_cover_as_much() {
         assert_eq!(h.done(1), Ok(r#"["new"]"#.into()), "{other}");
         assert!(h.failures.is_empty(), "{:?}", h.failures);
     }
+}
+
+/// Losing the only stop is worse than having two: unless the other one surely covers the whole
+/// position and came first, both stay and the trader is told.
+#[test]
+fn both_new_stops_stay_when_the_other_one_may_not_be_enough() {
+    // (the other edit's stop, lots open, whether the positions are known)
+    for (other, lots, known) in [
+        (stop_row("other", 5, PLACED - 60), 6.0, true),
+        (stop_row("other", 6, PLACED - 60), 7.0, true),
+        (stop_row("other", 6, PLACED - 60), 6.0, false),
+        // the other edit takes its own back if it has to: ours came first
+        (whole_stop_row("other", PLACED + 60), 6.0, true),
+        (stop_row("other", 6, PLACED), 6.0, true),
+    ] {
+        let mut h = Harness::new();
+        old_ended_elsewhere(&mut h, false);
+        lots_open(&mut h, lots, known);
+        for look in 0..11 {
+            assert!(h.failures.is_empty(), "{look}: {:?}", h.failures);
+            open_stops_read(&mut h, &[stop_row("new", 6, PLACED), other.clone()]);
+            assert!(writes(&h).is_empty(), "{other}: {:?}", writes(&h));
+            if look < 10 {
+                h.advance(100.0);
+            }
+        }
+        let error = failure(&h);
+        assert!(
+            error.message.contains("two new ones may still be open"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
+    }
+}
+
+/// Somebody cancelled the old stop while two edits moved it: the later one goes, ours stays.
+#[test]
+fn the_earlier_of_two_new_stops_stays_when_the_later_one_is_taken_back() {
+    let mut h = Harness::new();
+    old_ended_elsewhere(&mut h, true);
+    let own = whole_stop_row("new", PLACED);
+    open_stops_read(&mut h, &[own.clone(), whole_stop_row("other", PLACED + 60)]);
+    for _ in 0..3 {
+        h.advance(100.0);
+        open_stops_read(&mut h, std::slice::from_ref(&own));
+    }
+    assert_eq!(h.done(1), Ok(r#"["new"]"#.into()));
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert!(writes(&h).is_empty(), "{:?}", writes(&h));
 }
 
 #[test]
@@ -4771,7 +4828,7 @@ fn open_stops_that_cannot_be_read_leave_the_new_stop_and_say_so() {
             assert!(h.failures.is_empty(), "{look}: {:?}", h.failures);
             if listed {
                 // readable, but without our own stop: too old to judge by
-                open_stops_read(&mut h, &[stop_row("other", 6)]);
+                open_stops_read(&mut h, &[stop_row("other", 6, PLACED - 60)]);
             } else {
                 let read = h.take("/api/v1/stopOrders?status=active");
                 h.response(&read, 500, "");
@@ -4807,13 +4864,20 @@ fn a_refused_cancel_of_a_denied_stop_still_looks_for_another_one() {
         }
         old_is_denied(&mut h, 200);
         h.pace();
+        lots_open(&mut h, 6.0, true);
         if other {
-            open_stops_read(&mut h, &[stop_row("new", 6), stop_row("other", 6)]);
+            open_stops_read(
+                &mut h,
+                &[
+                    stop_row("new", 6, PLACED),
+                    stop_row("other", 6, PLACED - 60),
+                ],
+            );
             then_withdraw(&mut h);
             continue;
         }
         for look in 0..4 {
-            open_stops_read(&mut h, &[stop_row("new", 6)]);
+            open_stops_read(&mut h, &[stop_row("new", 6, PLACED)]);
             if look < 3 {
                 h.advance(100.0);
             }

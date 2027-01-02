@@ -1,6 +1,7 @@
 //! Guarded cancel/read/create edits; each physical leg belongs to one serial Plan.
 //! A standalone closing stop is created first and then cancelled, so it never leaves a gap.
 use super::*;
+use crate::account::{Beside, stop_beside};
 use safe_cex_engine::classify::{
     CodeTable, Fact, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -1035,7 +1036,8 @@ impl Kucoin {
         }
     }
     /// The old stop was cancelled, but not by this edit. If another edit moved it at the same
-    /// time, its new stop rests beside ours: ours goes, so that exactly one stays (TEAL-1543).
+    /// time, its new stop rests beside ours. The later one goes, and only if the other covers the
+    /// whole position: losing the only stop is worse than having two (TEAL-1543).
     fn protective_others(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1045,21 +1047,27 @@ impl Kucoin {
     ) {
         let symbol = api_symbol(cx.store, &run.original.symbol);
         let new = run.placed.clone().unwrap_or_default();
-        let covered = body
-            .and_then(|body| crate::account::stop_beside(cx.store, body, &new, &run.original.id));
+        let beside = body.map_or(Beside::Unsure, |body| {
+            stop_beside(cx.store, body, &new, &run.original.id)
+        });
         let replacement = run.replacement.as_mut().unwrap();
-        if covered == Some(true) {
+        let looks = if matches!(beside, Beside::Nothing) {
+            3
+        } else {
+            10
+        };
+        if matches!(beside, Beside::Whole) {
             self.protective_next(cx, pending, run, At::Withdraw, cancel(&new, &symbol), 20);
-        } else if replacement.polls < 3 || covered.is_none() && replacement.polls < 10 {
+        } else if replacement.polls < looks {
             replacement.polls += 1;
             let step = open_stops(replacement.clone(), &symbol);
             self.protective_next(cx, pending, run, At::Others, step, 100);
         } else if !run.cancelled {
             self.protective_both_rest(cx, pending, &run, At::Cancel);
-        } else if covered.is_none() {
-            self.protective_both_rest(cx, pending, &run, At::Others);
-        } else {
+        } else if matches!(beside, Beside::Nothing) {
             self.protective_replaced(cx, pending, new);
+        } else {
+            self.protective_both_rest(cx, pending, &run, At::Others);
         }
     }
     fn protective_proof_error(
@@ -1182,7 +1190,7 @@ impl Kucoin {
             return;
         }
         if pending.at == At::Others {
-            self.protective_others(cx, &pending, run, Some(body).filter(|_| success));
+            self.protective_others(cx, &pending, run, success.then_some(body));
             return;
         }
         let placed = if matches!(pending.at, At::Place | At::Restore) && success {

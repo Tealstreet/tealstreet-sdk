@@ -143,10 +143,14 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   their sizes. If the old one fired before its cancel, the edit fails with a message that names the new one, which still
   rests.
 - Two edits of one stop at the same moment, from two pages or a page and a server, both place a new one. The edit whose
-  cancel KuCoin refuses because the old one is already cancelled reads the open stops (up to four looks, 100 ms apart).
-  If another stop of the same side and kind that covers at least as much rests there, it cancels its own new one by ID
-  and says that the stop was changed elsewhere. The new one stays when nothing else covers as much, and when the list
-  cannot be read. If somebody cancels the old one by hand just then, both edits can take theirs back; both say so.
+  cancel KuCoin refuses because the old one is already cancelled reads the open stops (at least four looks, 100 ms
+  apart). If another stop of the same side and kind was placed less than 10 s before its own and covers the whole
+  position, it cancels its own new one by ID and says that the stop was changed elsewhere. The first of several never
+  goes, so they cannot all be taken back. If the other one came later, may not cover everything, or the list or the
+  positions cannot be read, both stay and the trader is told after eleven looks. An older stop plays no part.
+- Measured 2027-01-02, two reduce-only stops with a size on one position, in both modes: when the first closes the
+  position, KuCoin cancels the second and nothing opens. Two that each cover only a part both fill when both are
+  reached, so they close the sum of their sizes; if the second is larger than the rest, it is cancelled whole.
 - Right after a cancel KuCoin may answer `orderNotExist` for the cancelled order, seen for up to about 0.9 s. That
   answer is read again like an order that still rests (30 reads, 100 ms apart); only other failed reads give up after
   three. If KuCoin accepted the cancel by naming the old order and then denies it on every read, a place-first edit has
