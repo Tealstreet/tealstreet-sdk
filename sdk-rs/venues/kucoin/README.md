@@ -143,13 +143,28 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   the stop was, and so does putting the old stop back.
 - An edit of a stop or take profit that can only close places the new one first and then cancels the old one by its ID,
   so the position is never without one. If KuCoin refuses the new one, the old one stays. If the new one is not
-  confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, the error names the new
-  order and says that the old one may still be open; two sized ones can then close up to the sum of their sizes. If the
-  old one fired before its cancel, the edit fails with a message that names the new one, which still rests. Right after a cancel KuCoin may answer `orderNotExist` for the
-  cancelled order for up to about 0.7 s, so that answer is read again like an order that still rests (30 reads, 100 ms
-  apart), and only other failed reads give up after three. Two `closeOrder` stops, two sized ones, and one of each were
-  measured to rest beside each other. A leg of an entry, one of a pair, and an edit whose new order would not be
-  reduce-only (also a whole-position stop given a size) are still cancelled before they are replaced.
+  confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, or could not be sent, the
+  error names the new order and says that the old one may still be open; two sized ones can then close up to the sum of
+  their sizes. If the old one fired before its cancel, the edit fails with a message that names the new one, which still
+  rests.
+- Two edits of one stop at the same moment, from two pages or a page and a server, both place a new one. The edit whose
+  cancel KuCoin refuses because the old one is already cancelled reads the open stops (at least four looks, 100 ms
+  apart). If another stop of the same side and kind was placed less than 10 s before its own and covers the whole
+  position, it cancels its own new one by ID and says that the stop was changed elsewhere. The first of several never
+  goes, so they cannot all be taken back. Beside a whole-position stop only another whole-position one covers
+  everything, because a stop with a size does not grow with the position. If the other one came later, may not cover
+  everything, or the list or the positions cannot be read, both stay and the trader is told after eleven looks. An older
+  stop plays no part.
+- Measured 2027-01-02, two reduce-only stops with a size on one position, in both modes: when the first closes the
+  position, KuCoin cancels the second and nothing opens. Two that each cover only a part both fill when both are
+  reached, so they close the sum of their sizes; if the second is larger than the rest, it is cancelled whole.
+- Right after a cancel KuCoin may answer `orderNotExist` for the cancelled order, seen for up to about 0.9 s. That
+  answer is read again like an order that still rests (30 reads, 100 ms apart); only other failed reads give up after
+  three. If KuCoin accepted the cancel by naming the old order and then denies it on every read, a place-first edit has
+  worked.
+- Two `closeOrder` stops, two sized ones, and one of each were measured to rest beside each other. A leg of an entry, one
+  of a pair, and an edit whose new order would not be reduce-only (also a whole-position stop given a size) are still
+  cancelled before they are replaced.
 - A stop placed while the position list is marked outdated keeps its size (`mark_whole`). One sent with size 0 has no
   size to keep and still goes out as `closeOrder`: refusing it could leave an open position without a stop.
 - KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after

@@ -158,13 +158,19 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   `"0"` parts them; an amended size changes both. Bybit's rows never name the pair: both have the same `createdTime`,
   symbol, side and size. So a cancel first adds the half that stays again through Set Trading Stop, as an order of its
   own with a new ID, and is sent only after Bybit accepts that (`src/trading/pair.rs`). Refused or unanswered, nothing is
-  cancelled. An unknown creation time counts as a pair. A size change of a paired half is refused, and a price change uses
-  Amend Order alone. The cancel answer names every order Bybit ended: a half missing from our list of kept ones is told.
-- Protective-edit proof pages can contain ordinary orders without a trigger
-  source. The edited/cancelled stop still requires its exact known `triggerBy`;
-  missing/changed target evidence fails the proof. A live or executed old stop
-  ends the edit without a replacement, and other failures get one final orderId
-  read before the replacement (exactly one stop; see `write-plan.md`).
+  cancelled. An unknown creation time counts as a pair. A size change of a paired half is refused, because it changes
+  both. The cancel answer names every order Bybit ended: a half missing from our list of kept ones is told.
+- **An edit never cancels a stop or take profit first (TEAL-1562).** Amend Order changes the price, the size, or both of a
+  Partial one in place, under its own ID (live 2027-01-02: linear, inverse, and HyroTrader's demo simulator; its
+  production host was not reachable with our keys). Bybit cuts a size above the position to the position. Refused or
+  unanswered, nothing else is sent. Cancelling first had left a position without a stop for 0.67 s.
+  - One with a limit price stays a limit order: the limit moves by the same distance, and off the tick it rounds away
+    from the trigger, to the side that fills more easily.
+  - Size `0` is refused before sending: it cannot turn into one for the whole position by an edit.
+  - Dragged across the price it has to become the other kind, which Amend Order refuses (`10001`). The new one is set first
+    through Set Trading Stop, and only once Bybit accepts it is the old one cancelled. If that cancel fails, both stay and
+    the trader is told. One bound to another order, or with a limit price, is refused instead.
+  - A position holds at most 20 Partial stops and take profits together (`110061`); its whole-position stop is not counted.
 - Private reconnects require the existing correlated auth/subscription handshake
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
@@ -315,15 +321,10 @@ asks for it again. A classic account's contract wallet holds no Spot coins, so i
 
 ## Amend acknowledgements (TEAL-226)
 
-Before a Partial TP/SL edit, the guard still requires the captured order (apart
-from its update time), zero execution, and a positive position on the protected
-side. Frame-fed readiness checks these again after each HTTP read; its native
-order proof also checks quantity, trigger, source, position index and Partial
-kind. Changed or triggered originals end the command without a mutation or an
-automatic retry and ask for a refresh. They carry `PROTECTIVE_AMEND_REFUSED`
-with `invalidInput` / `notSent` for warning presentation (TEALSTREET-NEXT-EQT,
-TEALSTREET-NEXT-EYP). Missing proof stays a network failure; these guards do not
-infer that a missing position actually closed during a reconnect.
+A Partial TP/SL edit needs its order open and unfilled and a position on the side it protects; a
+new price also needs a fresh mark price and must not trigger at once. Otherwise it ends before
+anything is sent, with `PROTECTIVE_AMEND_REFUSED` and `invalidInput` / `notSent` for warning
+presentation (TEALSTREET-NEXT-EQT, TEALSTREET-NEXT-EYP).
 
 A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
 every variant it answers the command and moves no row. Amending an order's
@@ -614,7 +615,8 @@ for the filled size, and a part-filled limit entry has one for the filled part. 
 `stopLoss` stays empty. HyroTrader's rows were not measured and keep their earlier reading.
 
 Spot keeps its own attached-leg fields, and HyroTrader keeps first-and-remainder Full legs:
-the Hyro simulator ignores `tpslMode` and still replaced the first stop with a 300 one at 0.046.
+the Hyro simulator ignored `tpslMode` and still replaced the first stop with a 300 one at 0.046.
+Its demo simulator kept two Partial stops beside a Full one on 2027-01-02, so this may be out of date.
 
 A caller can ask for the opposite with `attachedStopScope: 'position'` (TEAL-644, Auto stop
 loss): the legs then go without `tpslMode`, so Bybit applies them Full and each fill replaces the

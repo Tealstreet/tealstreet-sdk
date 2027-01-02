@@ -250,12 +250,12 @@ pub mod code {
     /// An entry was placed again without the stop loss it had, because that stop was cancelled.
     /// Hosts show it to the user, with its `symbol`.
     pub const ORDER_WITHOUT_STOP: &str = "order.without_stop";
-    /// A stop for a whole position had no such position left to close, so the SDK cancelled it or
-    /// could not confirm that. Hosts show it to the user, with its `symbol` and `orderId`.
-    pub const STOP_WITHOUT_POSITION: &str = "order.stop_without_position";
     /// The venue cancelled a stop loss or take profit as it fired, so it did not close the position.
     /// Hosts show it to the user, with its `symbol` and `orderId`.
     pub const STOP_CANCELLED_ON_FIRING: &str = "order.stop_cancelled_on_firing";
+    /// A stop for a whole position had no such position left to close, so the SDK cancelled it or
+    /// could not confirm that. Hosts show it to the user, with its `symbol` and `orderId`.
+    pub const STOP_WITHOUT_POSITION: &str = "order.stop_without_position";
     /// The stop loss or take profit of an entry is an order of its own, and its entry went out without
     /// it, or the position is open without it. Hosts show it to the user, with its `symbol`.
     pub const ENTRY_STOP: &str = "order.entry_stop";
@@ -270,8 +270,8 @@ pub mod code {
         ORDER_PART_UNPROTECTED,
         STOP_TOO_SMALL,
         ORDER_WITHOUT_STOP,
-        STOP_WITHOUT_POSITION,
         STOP_CANCELLED_ON_FIRING,
+        STOP_WITHOUT_POSITION,
         ENTRY_STOP,
         ACCOUNT_UPDATES_MISSING,
     ];
