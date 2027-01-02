@@ -179,7 +179,16 @@ are `closeOrder` orders of their own, so they close whatever is open when they f
 
 - With no position open, both go out before the entry; KuCoin lets them rest without a position. If one is refused or not
   confirmed, the entry is not sent. If the entry is refused, or cancelled without a fill, the two just placed are
-  cancelled by ID. If the entry is not confirmed, they stay.
+  cancelled by ID. If the entry is not confirmed, they stay at first.
+- The stream can miss how an entry ended. When a list asked for at least 3 s after the entry shows nothing open on its
+  side, the entry is read by its order ID, or by `GET /api/v1/orders/byClientOid?clientOid=…` when KuCoin never
+  answered (8 s, since KuCoin refuses a request signed more than 5 s ago). One that ended unfilled, or that KuCoin does
+  not know, takes exactly its two legs along, if a current list still shows the side flat. One that filled keeps them,
+  since KuCoin removes them with the position; any other answer is asked for again after a later list. In hedge mode
+  only the entry's own side counts. Measured: both reads answer `100001 error.getOrder.orderNotExist` for an unknown
+  order, and the one by client order ID also finds a filled order and one that was cancelled unfilled.
+- A leg whose placement or cancel was not confirmed is cancelled by ID once a list shows it with its side flat. With a
+  position open on that side it stays.
 - A trigger the price has already passed would be accepted and then cancelled without a position, so it is refused
   against a price at most 5 s old before anything is sent.
 - In one-way mode, an entry that turns the position around gets them right after it has filled, because KuCoin cancels

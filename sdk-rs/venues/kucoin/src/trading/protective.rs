@@ -1086,10 +1086,7 @@ impl Kucoin {
             (200..300).contains(&status) && envelope.as_ref().is_some_and(|e| e.code == "200000");
         if pending.at == At::Proof {
             // right after a cancel KuCoin may deny the order for a moment, then show it cancelled
-            if envelope
-                .as_ref()
-                .is_some_and(|e| e.code == "100001" && e.msg == "error.getOrder.orderNotExist")
-            {
+            if envelope.as_ref().is_some_and(Envelope::order_unknown) {
                 self.protective_proof_again(cx, &pending, run);
                 return;
             }

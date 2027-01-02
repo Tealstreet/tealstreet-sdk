@@ -199,6 +199,7 @@ impl Kucoin {
             // A cancel by order ID can be repeated: the next list that still shows the stop decides.
             match &asked.why {
                 Why::UnfilledEntry { told } => {
+                    self.entry_leg_left(&asked.id, cx.now);
                     if *told {
                         return;
                     }

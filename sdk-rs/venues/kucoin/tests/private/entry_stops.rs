@@ -5,6 +5,7 @@ use safe_cex_engine::error::Outcome;
 use safe_cex_engine::log::code;
 
 const LONG: &str = r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":10,"stopLoss":80,"takeProfit":120}"#;
+const SHORT: &str = r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":10,"stopLoss":120,"takeProfit":80}"#;
 const FLIP: &str = r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":20,"stopLoss":80,"takeProfit":120}"#;
 const REFUSED: &str = r#"{"code":"300003","msg":"Balance insufficient"}"#;
 const CANCELLED: &str = r#"{"code":"200000","data":{"cancelledOrderIds":["any"]}}"#;
@@ -110,8 +111,12 @@ fn failed(h: &Harness) -> &safe_cex_engine::VenueError {
 
 /// Sends the long entry up to the entry itself; its stop and take profit rest.
 fn legs_rest() -> (Harness, HttpRequest, String) {
-    let mut h = listed(NO_POSITION);
-    place(&mut h, &[LONG]);
+    legs_rest_beside(NO_POSITION, LONG)
+}
+
+fn legs_rest_beside(held: &str, order: &str) -> (Harness, HttpRequest, String) {
+    let mut h = listed(held);
+    place(&mut h, &[order]);
     for id in ["leg-stop", "leg-target"] {
         let (leg, _) = placement(&mut h);
         accept(&mut h, &leg, id);
@@ -133,7 +138,6 @@ fn long_position() -> String {
 
 #[test]
 fn the_stop_and_take_profit_of_a_first_entry_rest_before_it_is_sent() {
-    let short = r#"{"symbol":"BTCUSDT","type":"market","side":"sell","amount":10,"stopLoss":120,"takeProfit":80}"#;
     for (held, order, side, closing, stop, target, leg_side, entry_side) in [
         (
             NO_POSITION.to_owned(),
@@ -148,7 +152,7 @@ fn the_stop_and_take_profit_of_a_first_entry_rest_before_it_is_sent() {
         // In hedge mode a long is no reason to hold back a short's own stop.
         (
             hedged_long(),
-            short,
+            SHORT,
             "sell",
             "buy",
             ("up", "120"),
@@ -557,4 +561,167 @@ fn an_entry_whose_stop_kucoin_does_not_show_is_not_edited() {
             );
         }
     }
+}
+
+const UNKNOWN_ORDER: &str = r#"{"code":"100001","msg":"error.getOrder.orderNotExist"}"#;
+
+/// Reads the account until the engine sends a request for `path`.
+fn read_until(h: &mut Harness, stops: &str, held: &str, path: &str) -> HttpRequest {
+    for _ in 0..40 {
+        if requested(h, path) > 0 {
+            break;
+        }
+        read_account(h, stops, held);
+    }
+    h.http(path)
+}
+
+fn read_often(h: &mut Harness, stops: &str, held: &str) {
+    for _ in 0..40 {
+        read_account(h, stops, held);
+    }
+}
+
+/// The stream can miss how the entry ended, so KuCoin is asked before its legs are cancelled.
+#[test]
+fn an_entry_that_left_no_position_is_asked_about_before_its_legs_are_cancelled() {
+    for (held, order) in [
+        (NO_POSITION.to_owned(), LONG),
+        // In hedge mode a long says nothing about the short this entry was for.
+        (hedged_long(), SHORT),
+    ] {
+        for (answer, cancelled) in [
+            (fill(false, 0), 1),
+            (UNKNOWN_ORDER.to_owned(), 1),
+            (fill(false, 10), 0),
+        ] {
+            let (mut h, entry, _) = legs_rest_beside(&held, order);
+            accept(&mut h, &entry, "entry");
+            let read = read_until(&mut h, EMPTY, &held, "/orders/entry?");
+            assert_eq!(read.method, Method::Get);
+            read_account(&mut h, EMPTY, &held);
+            assert_eq!(requested(&h, "/orders/entry?"), 0, "one question at a time");
+            assert_eq!(
+                requested(&h, "/orders/leg-"),
+                0,
+                "nothing before the answer"
+            );
+            h.respond(&read, 200, &answer);
+            for leg in ["/orders/leg-stop", "/orders/leg-target"] {
+                assert_eq!(requested(&h, leg), cancelled, "{leg} after {answer}");
+            }
+            for _ in 0..2 * cancelled {
+                let cancel = h.http("/orders/leg-");
+                assert_eq!(cancel.method, Method::Delete);
+                h.respond(&cancel, 200, CANCELLED);
+            }
+            read_often(&mut h, EMPTY, &held);
+            assert_eq!(requested(&h, "/orders/entry?"), 0, "settled");
+            assert_eq!(requested(&h, "/orders/leg-"), 0, "settled");
+            assert!(notices(&h).is_empty());
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_does_not_say_how_an_entry_ended_is_asked_for_again() {
+    for answer in [
+        Some(fill(true, 0)),
+        Some(r#"{"code":"200000","data":{"id":"other","isActive":false,"dealSize":0}}"#.into()),
+        Some(r#"{"code":"200000","data":{"id":"entry","isActive":false}}"#.into()),
+        Some(r#"{"code":"500000","msg":"Internal error"}"#.into()),
+        None,
+    ] {
+        let (mut h, entry, _) = legs_rest();
+        accept(&mut h, &entry, "entry");
+        let read = read_until(&mut h, EMPTY, NO_POSITION, "/orders/entry?");
+        match &answer {
+            Some(answer) => h.respond(&read, 200, answer),
+            None => unanswered(&mut h, &read),
+        }
+        assert_eq!(requested(&h, "/orders/leg-"), 0, "kept after {answer:?}");
+        let read = read_until(&mut h, EMPTY, NO_POSITION, "/orders/entry?");
+        h.respond(&read, 200, &fill(false, 0));
+        assert_eq!(requested(&h, "/orders/leg-"), 2);
+    }
+}
+
+#[test]
+fn an_entry_with_a_position_keeps_its_legs_without_a_question() {
+    let (mut h, entry, _) = legs_rest();
+    accept(&mut h, &entry, "entry");
+    read_often(&mut h, EMPTY, &long_position());
+    assert_eq!(requested(&h, "/orders/entry?"), 0);
+    assert_eq!(requested(&h, "/orders/leg-"), 0);
+}
+
+/// Without an answer there is no order ID, and KuCoin may take the entry for a few seconds more.
+#[test]
+fn an_unanswered_entry_is_looked_up_by_its_client_order_id() {
+    for (answer, cancelled) in [
+        (UNKNOWN_ORDER.to_owned(), 2),
+        (fill(false, 0), 2),
+        (fill(false, 10), 0),
+    ] {
+        let (mut h, entry, client) = legs_rest();
+        unanswered(&mut h, &entry);
+        let sent = h.now;
+        let path = format!("/orders/byClientOid?clientOid={client}");
+        let read = read_until(&mut h, EMPTY, NO_POSITION, &path);
+        assert!(h.now - sent >= 8_000.0, "asked after {}", h.now - sent);
+        assert_eq!(
+            requested(&h, "/orders/leg-"),
+            0,
+            "nothing before the answer"
+        );
+        h.respond(&read, 200, &answer);
+        assert_eq!(requested(&h, "/orders/leg-"), cancelled, "after {answer}");
+        assert_eq!(placements(&h), 0, "never sent twice");
+    }
+}
+
+/// KuCoin may have taken a leg it did not answer for, while its entry was never sent.
+#[test]
+fn a_leg_that_turns_up_later_is_cancelled_unless_it_protects_a_position() {
+    for (held, cancelled) in [(NO_POSITION.to_owned(), 1), (long_position(), 0)] {
+        let mut h = listed(NO_POSITION);
+        place(&mut h, &[LONG]);
+        let (stop, body) = placement(&mut h);
+        unanswered(&mut h, &stop);
+        settle(&mut h, 200.0);
+        let client = body["clientOid"].as_str().unwrap();
+        let row = leg_row("late-leg", "down", "80").replace("late-leg-client", client);
+        let stops = Harness::page(&row, 1);
+        read_often(&mut h, &stops, &held);
+        assert_eq!(requested(&h, "/orders/late-leg"), cancelled);
+        if cancelled > 0 {
+            let cancel = h.http("/orders/late-leg");
+            assert_eq!(cancel.method, Method::Delete);
+            h.respond(&cancel, 200, CANCELLED);
+            read_often(&mut h, EMPTY, &held);
+            assert_eq!(requested(&h, "/orders/late-leg"), 0);
+        }
+        assert!(notices(&h).is_empty());
+    }
+}
+
+#[test]
+fn an_unconfirmed_cancel_of_a_leg_is_told_once_and_sent_again_while_it_is_listed() {
+    let (mut h, entry, _) = legs_rest();
+    h.respond(&entry, 200, REFUSED);
+    settle(&mut h, 200.0);
+    let stop = h.http("/orders/leg-stop");
+    h.respond(&stop, 200, CANCELLED);
+    let stops = Harness::page(&leg_row("leg-target", "up", "120"), 1);
+    for _ in 0..3 {
+        let cancel = read_until(&mut h, &stops, NO_POSITION, "/orders/leg-target");
+        assert_eq!(cancel.method, Method::Delete);
+        unanswered(&mut h, &cancel);
+        assert_eq!(notices(&h).len(), 1);
+    }
+    let cancel = read_until(&mut h, &stops, NO_POSITION, "/orders/leg-target");
+    h.respond(&cancel, 200, CANCELLED);
+    read_often(&mut h, EMPTY, NO_POSITION);
+    assert_eq!(requested(&h, "/orders/leg-"), 0);
+    assert_eq!(notices(&h).len(), 1);
 }

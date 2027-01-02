@@ -16,7 +16,8 @@ stop for the whole position therefore goes out as `closeOrder` without a size (`
 An edit of a stop that can only close places the new one first and cancels the old one afterwards (`Run::first` in
 `src/trading/protective.rs`).
 A market entry that opens a position sends its stop and take profit as `closeOrder` orders before itself, or after its
-fill when it turns a position around (`src/trading/entry_stops.rs`); every other entry keeps `st-orders`. KuCoin hides the
+fill when it turns a position around (`src/trading/entry_stops.rs`); every other entry keeps `st-orders`. If its side is flat
+in a later list, the entry is read before those two are cancelled: only one that ended unfilled takes them along. KuCoin hides the
 legs of a resting `st-orders` entry, so an edit of one we did not place is refused (TEAL-1560).
 See the README's "Stops and take profits for the whole position".
 

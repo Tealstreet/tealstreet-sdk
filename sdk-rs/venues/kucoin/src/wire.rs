@@ -24,6 +24,12 @@ pub struct Envelope<'a> {
     #[serde(borrow)]
     pub data: Option<&'a RawValue>,
 }
+impl Envelope<'_> {
+    /// KuCoin's answer to the read of an order it does not have, by either of its IDs.
+    pub fn order_unknown(&self) -> bool {
+        self.code == "100001" && self.msg == "error.getOrder.orderNotExist"
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Message<'a> {

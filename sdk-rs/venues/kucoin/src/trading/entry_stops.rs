@@ -8,6 +8,8 @@ use safe_cex_engine::{Level, Store};
 
 /// How long a list of positions may be behind an order, and KuCoin behind a stop it cancels.
 const SETTLE_MS: f64 = 3_000.0;
+/// KuCoin refuses a request signed longer ago than this, so an unanswered one has arrived by then.
+const TAKEN_MS: f64 = 5_000.0;
 /// A list of positions older than this decides nothing.
 const LISTED_MS: f64 = 15_000.0;
 const MOST: usize = 64;
@@ -28,14 +30,28 @@ pub(super) enum Part {
 
 struct Entry {
     client_order_id: String,
+    /// None until KuCoin has accepted it.
+    id: Option<String>,
     symbol: String,
     side: OrderSide,
     legs: Vec<(OrderType, String)>,
     /// What is placed only once the entry has closed the `opposite` position.
     late: Vec<PlaceOrderOpts>,
     opposite: f64,
-    /// When the entry and every leg so far were known to be accepted.
+    /// When KuCoin had the entry and every leg so far, or would have by now.
     settled: Option<f64>,
+    /// KuCoin is being asked how it ended.
+    asking: bool,
+}
+/// The read of an entry that left no position behind.
+pub struct EndRead {
+    client: String,
+}
+/// A leg of an entry that is not open, which KuCoin may still have. The trader was told.
+struct Stray {
+    /// KuCoin's order ID, or the client order ID of a leg it did not answer for.
+    id: String,
+    since: f64,
 }
 /// A stop or take profit KuCoin made for an entry, and that fired.
 struct Fired {
@@ -49,6 +65,7 @@ struct Fired {
 pub(crate) struct State {
     entries: VecDeque<Entry>,
     fired: VecDeque<Fired>,
+    strays: VecDeque<Stray>,
     /// When an order last may have changed a symbol's position.
     moved: HashMap<String, f64>,
 }
@@ -212,12 +229,14 @@ impl Kucoin {
             &mut self.trading.entry_stops.entries,
             Entry {
                 client_order_id: client,
+                id: None,
                 symbol: order.symbol.clone(),
                 side: order.side,
                 legs: vec![],
                 late: if flips { legs } else { vec![] },
                 opposite: (-open).max(0.0),
                 settled: None,
+                asking: false,
             },
         );
         Ok(Some(steps))
@@ -320,6 +339,7 @@ impl Kucoin {
                     return;
                 };
                 entry.settled = Some(now);
+                entry.id = Some(id.into());
                 if !entry.late.is_empty() {
                     let step = self.entry_fill_read(cx, client, symbol, id, 0);
                     let job = self.trading.jobs.get_mut(&command).unwrap();
@@ -445,6 +465,9 @@ impl Kucoin {
                     )
                 };
                 self.entry_ended_unfilled(cx, client);
+                if !refused && let Some(receipt) = &request.step.receipt {
+                    self.entry_leg_left(&receipt.identity, cx.now + TAKEN_MS);
+                }
             }
             Part::Leg { kind, late: true } => {
                 keep_legs = true;
@@ -466,7 +489,9 @@ impl Kucoin {
             }
             Part::Entry if refused => self.entry_ended_unfilled(cx, client),
             Part::Entry => {
+                let taken = cx.now + TAKEN_MS;
                 if let Some(entry) = self.entry(client) {
+                    entry.settled.get_or_insert(taken);
                     let placed = words(entry.legs.iter().map(|(kind, _)| *kind));
                     let late = words(entry.late.iter().map(|leg| leg.kind));
                     error.message = if late.is_empty() {
@@ -532,6 +557,99 @@ impl Kucoin {
         }
     }
 
+    /// Watched until a list shows it, or KuCoin reports its end.
+    pub(super) fn entry_leg_left(&mut self, id: &str, since: f64) {
+        let id = id.into();
+        bounded(&mut self.trading.entry_stops.strays, Stray { id, since });
+    }
+
+    /// Whether a current list shows nothing open for an order of `side` to close.
+    fn entry_side_flat(&self, cx: &Cx<'_, Pending>, symbol: &str, side: OrderSide) -> bool {
+        self.entry_position_known(cx, symbol)
+            && cx.store.positions_complete_for(symbol)
+            && open_for(cx.store, symbol, side) == 0.0
+    }
+
+    fn entry_end_ask(&mut self, cx: &mut Cx<'_, Pending>, client: String) {
+        let Some(entry) = self.entry(&client) else {
+            return;
+        };
+        entry.asking = true;
+        let path = match &entry.id {
+            Some(id) => order_path(id, &api_symbol(cx.store, &entry.symbol)),
+            None => format!(
+                "/api/v1/orders/byClientOid?clientOid={}",
+                encode(&entry.client_order_id)
+            ),
+        };
+        let read = Pending::EntryEnd(EndRead { client });
+        self.signed(cx, Method::Get, &path, None, read);
+    }
+
+    /// How an entry without a position ended. Only one that never filled takes its legs along; an
+    /// answer that does not say is asked for again after a later list.
+    pub(crate) fn entry_end_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: EndRead,
+        status: u16,
+        body: &str,
+    ) {
+        let Some(entry) = self.entry(&read.client) else {
+            return;
+        };
+        entry.asking = false;
+        let unknown =
+            serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|row| row.order_unknown());
+        if !unknown {
+            let order = crate::success(status, body)
+                .ok()
+                .and_then(|row| serde_json::from_str::<FinalOrder<'_>>(row.data?.get()).ok())
+                .filter(|order| entry.id.as_deref().is_none_or(|id| order.id == id));
+            let Some((order, filled)) = order.and_then(|order| {
+                let filled = order.filled()?;
+                Some((order, filled))
+            }) else {
+                return;
+            };
+            if filled > 0.0 {
+                // Its position has closed again, and KuCoin cancels these legs with it.
+                self.entry_forget(&read.client);
+                return;
+            }
+            if order.is_active != Some(false) {
+                return;
+            }
+        }
+        let (symbol, closing) = (entry.symbol.clone(), entry.side.opposite());
+        if self.entry_side_flat(cx, &symbol, closing) {
+            self.entry_ended_unfilled(cx, &read.client);
+        }
+    }
+
+    /// Cancels the legs left over from entries that are not open, once a list shows them.
+    fn entry_strays_check(&mut self, cx: &mut Cx<'_, Pending>, asked: f64) {
+        for stray in std::mem::take(&mut self.trading.entry_stops.strays) {
+            if self.account.terminal.contains(&stray.id) {
+                continue;
+            }
+            let listed = cx.store.order(&stray.id);
+            let listed = listed.or_else(|| cx.store.order_by_client_id(&stray.id));
+            let leg = listed.filter(|_| asked >= stray.since + SETTLE_MS);
+            let leg = leg.map(|leg| (leg.id.clone(), leg.symbol.clone(), leg.side, leg.kind));
+            let Some((id, symbol, side, kind)) = leg else {
+                self.trading.entry_stops.strays.push_back(stray);
+                continue;
+            };
+            if self.entry_side_flat(cx, &symbol, side) {
+                self.entry_leg_cancel(cx, &symbol, kind, &id, true);
+            } else if open_for(cx.store, &symbol, side) == 0.0 {
+                self.trading.entry_stops.strays.push_back(stray);
+            }
+            // With a position open on its side it protects that one, so it stays.
+        }
+    }
+
     /// Every event of an order on the account's stream.
     pub(crate) fn entry_order_seen(
         &mut self,
@@ -583,10 +701,13 @@ impl Kucoin {
         }
     }
 
-    /// After every list of positions: a position left without the stop its entry came with is told.
+    /// After every list of positions: a position left without the stop its entry came with is told,
+    /// and an entry that left no position is asked about, so that its legs do not stay behind.
     pub(crate) fn entry_stops_check(&mut self, cx: &mut Cx<'_, Pending>) {
         let state = &mut self.trading.entry_stops;
-        if state.entries.is_empty() && state.fired.is_empty() || !whole_stop::is_known(cx.store) {
+        if state.entries.is_empty() && state.fired.is_empty() && state.strays.is_empty()
+            || !whole_stop::is_known(cx.store)
+        {
             return;
         }
         let Some(asked) = cx.store.positions_requested_at() else {
@@ -595,6 +716,7 @@ impl Kucoin {
         let store = &*cx.store;
         let terminal = &self.account.terminal;
         let mut told = vec![];
+        let mut ended = vec![];
         state.entries.retain(|entry| {
             let Some(settled) = entry.settled.filter(|_| entry.late.is_empty()) else {
                 return true;
@@ -603,6 +725,13 @@ impl Kucoin {
                 return true;
             }
             let closing = entry.side.opposite();
+            let open = open_for(store, &entry.symbol, closing) > 0.0;
+            if !open && entry.legs.iter().any(|(_, id)| !terminal.contains(id)) {
+                if !entry.asking {
+                    ended.push((entry.client_order_id.clone(), entry.symbol.clone(), closing));
+                }
+                return true;
+            }
             let lost: Vec<OrderType> = entry
                 .legs
                 .iter()
@@ -611,7 +740,7 @@ impl Kucoin {
                 })
                 .map(|(kind, _)| *kind)
                 .collect();
-            if !lost.is_empty() && open_for(store, &entry.symbol, closing) > 0.0 {
+            if !lost.is_empty() && open {
                 told.push((
                     entry.symbol.clone(),
                     format!(
@@ -647,5 +776,11 @@ impl Kucoin {
         for (symbol, message) in told {
             cx.event(Level::Warn, code::ENTRY_STOP, message, fields(&symbol));
         }
+        for (client, symbol, closing) in ended {
+            if self.entry_side_flat(cx, &symbol, closing) {
+                self.entry_end_ask(cx, client);
+            }
+        }
+        self.entry_strays_check(cx, asked);
     }
 }
