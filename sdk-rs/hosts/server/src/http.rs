@@ -2634,8 +2634,8 @@ mod tests {
                 let token = || login("router-1.access");
                 let refused = post(None, json!({"userId":"u"})).await.unwrap();
                 assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-                let other = post(login("someone-else.access"), json!({"userId":"u"}));
-                assert_eq!(other.await.unwrap().status(), StatusCode::FORBIDDEN);
+                let stranger = post(login("someone-else.access"), json!({"userId":"u"}));
+                assert_eq!(stranger.await.unwrap().status(), StatusCode::FORBIDDEN);
                 for invalid in [
                     json!({}),
                     json!({"userId":""}),
