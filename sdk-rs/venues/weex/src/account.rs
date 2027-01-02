@@ -214,6 +214,8 @@ pub struct State {
     position_stage: Option<(u64, Vec<StagedPosition>, Skipped)>,
     deferred: Vec<(TimerId, Request)>,
     order_parts: u8,
+    /// `Cx::order_read_epoch` when both order reads began.
+    orders_epoch: u64,
     orders_failed: bool,
     pub configs: HashMap<String, Config>,
     mode_known: bool,
@@ -419,6 +421,7 @@ impl WeexFutures {
         self.account.pending = if settings_due { 6 } else { 4 };
         self.account.failed = false;
         self.account.order_parts = 0;
+        self.account.orders_epoch = cx.order_read_epoch();
         self.account.orders_failed = false;
         self.account.order_stage.clear();
         self.account.order_skipped = Skipped::default();
@@ -798,6 +801,9 @@ impl WeexFutures {
                             .filter_map(|o| self.account.snapshot_order(o.clone())),
                     );
                     cx.store.set_orders(orders);
+                    if skipped.ids.is_empty() && !skipped.unidentified {
+                        cx.orders_listed(&[], self.account.orders_epoch);
+                    }
                     self.account.unreconciled_fills = false;
                     // A fresh authoritative read also replaces optimistic
                     // ownership; an older failed write must not roll it back.
@@ -1083,6 +1089,7 @@ impl WeexFutures {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                                 self.account
                                     .remember_terminal(order.id.clone(), order.last_update);
+                                cx.order_ended(&order.id);
                             }
                             cx.store.upsert_order(order);
                         }

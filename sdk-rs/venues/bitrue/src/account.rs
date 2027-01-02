@@ -1398,6 +1398,9 @@ impl Bitrue {
             return;
         }
         self.account.orders_revision += 1;
+        if terminal(status) {
+            cx.order_ended(&id);
+        }
         let filled = filled.max(previous);
         let amount = amount.max(filled);
         let price = if matches!(kind, OrderType::StopLoss | OrderType::TakeProfit) {

@@ -4314,8 +4314,32 @@ impl<P> Cx<'_, P> {
                 .core
                 .order_locks
                 .reconciled_except(unproven, token.min(epoch));
+            self.orders_listed(unproven, token.min(epoch));
         }
         #[cfg(not(feature = "order-locks"))]
+        let _ = (unproven, epoch);
+    }
+
+    /// A complete list of the account's orders was committed, first asked for in `epoch`
+    /// (`order_read_epoch`); it does not speak for the symbols in `unproven`, and an empty one there may
+    /// be any. It lifts no hold: `orders_reconciled` does that.
+    pub fn orders_listed(&mut self, unproven: &[String], epoch: u64) {
+        #[cfg(feature = "cancel-split")]
+        {
+            let core = &mut self.io.core;
+            if unproven.is_empty() {
+                return core.order_locks.note_list(None, epoch);
+            }
+            if unproven.iter().any(String::is_empty) {
+                return;
+            }
+            for symbol in core.cancel_splits.awaited() {
+                if !symbol.is_empty() && !unproven.contains(&symbol) {
+                    core.order_locks.note_list(Some(&symbol), epoch);
+                }
+            }
+        }
+        #[cfg(not(feature = "cancel-split"))]
         let _ = (unproven, epoch);
     }
 
@@ -4357,6 +4381,13 @@ impl<P> Cx<'_, P> {
         refused: Option<&[String]>,
         unproven: &[String],
     ) {
+        if let crate::order_read_cover::OrderReadScope::Account { key, account } = scope
+            && account == [key]
+            && let Some(refused) = refused
+        {
+            let unproven: Vec<String> = unproven.iter().chain(refused).cloned().collect();
+            self.orders_listed(&unproven, read.epoch);
+        }
         let core = &mut self.io.core;
         if let Some((owed, not_before)) =
             core.orders_refresh
@@ -4770,9 +4801,7 @@ impl crate::engine::CoreCx<'_> {
     #[cfg(feature = "cancel-split")]
     fn date_cancel_doubts(&mut self) {
         let core = &mut *self.io.core;
-        if core.cancel_splits.wants_newer(core.order_locks.token()) {
-            core.order_locks.advance();
-        }
+        core.cancel_splits.date(self.now, &mut core.order_locks);
     }
 
     /// `command` gives up its orders with `result`, its own part's where it goes out in parts.
@@ -7050,6 +7079,10 @@ impl<V: Venue> Engine<V> {
             return Err("frameFed must be configured before startup");
         }
         self.io.core.frame_fed = true;
+        #[cfg(feature = "cancel-split")]
+        {
+            self.io.core.cancel_splits.fed = true;
+        }
         self.io.core.public_feed_policy = PublicFeedPolicy::Disabled;
         self.io.core.account_startup = false;
         Ok(())
@@ -7887,7 +7920,11 @@ impl<V: Venue> Engine<V> {
     /// What an entry point owes the store once its event is handled.
     fn settle_store(&mut self) {
         #[cfg(feature = "cancel-split")]
-        self.note_sent_cancel_alls();
+        {
+            self.note_sent_cancel_alls();
+            let core = &mut self.io.core;
+            (core.cancel_splits).date(self.store.clock(), &mut core.order_locks);
+        }
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.settle_stream_gap();
@@ -12606,6 +12643,15 @@ mod streaming_tests {
         });
     }
 
+    /// A complete order list of A is asked for at `now` and read.
+    #[cfg(feature = "cancel-split")]
+    fn read_list(engine: &mut Engine<StreamVenue>, now: f64) {
+        let (socket, text) = (SocketId(1), "x");
+        engine.handle(now, Event::WsMessage { socket, text });
+        let locks = &mut engine.io.core.order_locks;
+        locks.reconciled(Some("A"), locks.token());
+    }
+
     /// The venue lists an order like `place`'s.
     #[cfg(feature = "cancel-split")]
     fn list(engine: &mut Engine<StreamVenue>, id: &str, fields: &str) {
@@ -13103,7 +13149,8 @@ mod streaming_tests {
             (limit, "nothing", Some("unknown"), "Unknown"),
             (limit, "nothing", Some("unsent"), "Unknown"),
             (limit, "its end", None, "partial"),
-            (limit, "a later list", None, "partial"),
+            (limit, "a list too soon", Some("ok"), "partial"),
+            (limit, "a list a minute later", None, "partial"),
             (limit, "an earlier list", Some("ok"), "partial"),
             (limit, "its cancel", None, "partial"),
             (limit, "nothing for an hour", Some("ok"), "partial"),
@@ -13126,7 +13173,8 @@ mod streaming_tests {
             let locks = &mut engine.io.core.order_locks;
             let later = locks.token();
             match known {
-                "a later list" => locks.reconciled(Some("A"), later),
+                "a list too soon" => locks.reconciled(Some("A"), later),
+                "a list a minute later" => read_list(&mut engine, 60_001.),
                 "an earlier list" => locks.reconciled(Some("A"), early),
                 "its end" => {
                     list(&mut engine, "8", order);
@@ -13184,7 +13232,8 @@ mod streaming_tests {
             ("its row", false),
             ("its fill at once", false),
             ("an earlier list", true),
-            ("a later list", false),
+            ("a list too soon", true),
+            ("a list a minute later", false),
         ] {
             let mut engine = with_orders(&["1"]);
             assert_eq!(engine.unconfirmed_orders(), Some(vec![]));
@@ -13206,7 +13255,8 @@ mod streaming_tests {
                     });
                 }
                 "an earlier list" => locks.reconciled(Some("A"), early),
-                "a later list" => locks.reconciled(Some("A"), later),
+                "a list too soon" => locks.reconciled(Some("A"), later),
+                "a list a minute later" => read_list(&mut engine, 60_001.),
                 _ => {}
             }
             let listed = if still { coin("A") } else { Some(vec![]) };
@@ -13303,6 +13353,88 @@ mod streaming_tests {
             assert_eq!(sent(&mut engine).last().unwrap(), asked);
             answer(&mut engine, 2, "ok");
             assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// Cancel all counts an accepted order until the exchange said that it ended, or a complete list
+    /// asked for a minute after it was accepted speaks for it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_counts_an_accepted_order_until_it_is_settled() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let event = |engine: &mut Engine<StreamVenue>, now: f64, text: &str| {
+            let socket = SocketId(1);
+            engine.handle(now, Event::WsMessage { socket, text });
+            ended(engine);
+        };
+        // What else is known, the answer to its own cancel (none: it is not asked for), and the end.
+        for (known, how, end) in [
+            ("nothing", Some("ok"), "done"),
+            ("nothing", Some("unknown"), "Unknown"),
+            ("nothing", Some("unsent"), "Unknown"),
+            ("nothing", Some("refused"), "Unknown"),
+            ("a list too soon", Some("ok"), "done"),
+            ("a list a minute later", None, "done"),
+            ("its end", None, "done"),
+            ("a data source", None, "done"),
+        ] {
+            for (beside, other) in [(false, true), (true, true), (true, false)] {
+                // An exchange that names accepted orders itself knows only those it has not listed.
+                for names in [false, true] {
+                    let case = format!("{known}, {how:?}, {beside}, {other}, {names}");
+                    let first: &[&str] = if other { &["1"] } else { &[] };
+                    let mut engine = with_orders(first);
+                    engine.venue.scoped = false;
+                    engine.venue.names_accepted = names;
+                    engine.io.core.cancel_splits.fed = known == "a data source";
+                    let rows = engine.store.orders().to_vec();
+                    place(&mut engine, 1, limit);
+                    answer(&mut engine, 1, "now 8");
+                    event(&mut engine, 1., "x");
+                    list(&mut engine, "8", limit);
+                    event(&mut engine, 2., "x");
+                    engine.store.set_orders(rows);
+                    event(&mut engine, 3., "x");
+                    match known {
+                        "a list too soon" => read_list(&mut engine, 50_000.),
+                        "a list a minute later" => read_list(&mut engine, 60_002.),
+                        "its end" => event(&mut engine, 4., "ended:8"),
+                        _ => {}
+                    }
+                    if beside {
+                        place(&mut engine, 3, stop);
+                    }
+                    sent(&mut engine);
+                    cancel_all(&mut engine, 2);
+                    let mut asked = sent(&mut engine);
+                    if other || !beside {
+                        answer(&mut engine, 2, "ok");
+                    }
+                    if beside {
+                        answer(&mut engine, 3, "now 9");
+                        list(&mut engine, "9", stop);
+                    }
+                    let mut all = ended(&mut engine);
+                    asked.extend(sent(&mut engine));
+                    let own = asked.iter().any(|own| own == "c2:8");
+                    assert_eq!(own, how.is_some(), "{case}: {asked:?}");
+                    for _ in 0..2 {
+                        if let Some(how) = how.filter(|_| !all.iter().any(|own| own.0 == 2)) {
+                            answer(&mut engine, 2, how);
+                            all.extend(ended(&mut engine));
+                        }
+                    }
+                    // The new stop stays, and cancel all says so.
+                    let end = if beside && end == "done" {
+                        "partial"
+                    } else {
+                        end
+                    };
+                    let last = all.iter().find(|own| own.0 == 2);
+                    assert_eq!(last, Some(&(2, end.to_owned())), "{case}");
+                }
+            }
         }
     }
 

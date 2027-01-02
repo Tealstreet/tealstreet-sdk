@@ -137,6 +137,8 @@ pub struct KucoinSpot {
     revision: u64,
     balance_revision: u64,
     orders_loading: bool,
+    /// `Cx::order_read_epoch` when that read began.
+    orders_epoch: u64,
     balance_loading: bool,
     balance_guard: StaleGuard,
     wallet_valuation_pending: bool,
@@ -169,6 +171,7 @@ impl KucoinSpot {
             revision: 0,
             balance_revision: 0,
             orders_loading: false,
+            orders_epoch: 0,
             balance_loading: false,
             balance_guard: StaleGuard::default(),
             wallet_valuation_pending: false,
@@ -580,6 +583,7 @@ impl KucoinSpot {
             return;
         }
         self.orders_loading = true;
+        self.orders_epoch = cx.order_read_epoch();
         self.request(
             cx,
             Method::Get,
@@ -1452,6 +1456,7 @@ impl Venue for KucoinSpot {
                     self.orders_loading = false;
                     if revision == self.revision {
                         cx.store.set_orders(vec![]);
+                        cx.orders_listed(&[], self.orders_epoch);
                     } else {
                         self.heal(cx, false);
                     }
@@ -1567,6 +1572,9 @@ impl Venue for KucoinSpot {
                             }
                             self.rearm_skips("order:", clean, mapped);
                             cx.store.set_orders(rows);
+                            if clean {
+                                cx.orders_listed(&[], self.orders_epoch);
+                            }
                         } else {
                             self.heal(cx, false);
                         }

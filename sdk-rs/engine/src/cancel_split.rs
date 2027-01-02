@@ -183,33 +183,65 @@ struct Placed {
     rests: bool,
 }
 
-/// An order an answer named that no row shows yet.
+/// How long after its acceptance an exchange may still leave an order out of its list.
+const LISTING_MS: f64 = 60_000.;
+
+/// An order an answer named, until the venue has said how it stands.
 struct Landed {
     id: String,
     /// The ID it had before an edit.
     was: Option<String>,
     /// The symbols it may be on; `None`: unknown.
     symbols: Option<Vec<String>>,
-    /// A complete list asked for since shows it, unless it has ended.
-    accepted: u64,
+    /// When its answer came.
+    at: f64,
+    /// Set `LISTING_MS` later: a complete list asked for in this epoch or after shows it, unless it
+    /// has ended.
+    since: Option<u64>,
+    /// The ID of the row it was seen under.
+    row: Option<String>,
+}
+
+/// What the store says of one.
+enum Seen {
+    Row(String),
+    /// Its row says that it ended, or the venue took it out itself.
+    Over,
+    /// No row has shown it yet, or a list left out the one it had.
+    Missing,
 }
 
 impl Landed {
-    /// Its own row names it now, under this ID or another. The kept copy of a row that a list left out
-    /// does not count, and a leg's row says nothing about its entry.
-    fn shown(&self, store: &Store) -> bool {
-        let own = |row: &Order| {
+    /// Its own row may name it under another ID. A leg's row says nothing about its entry.
+    fn seen(&self, store: &Store) -> Seen {
+        let own = |row: &&Order| {
             row.parent_id.is_none() && row.client_order_id.as_deref() == Some(&self.id)
         };
-        store.order(&self.id).is_some() || store.orders().iter().any(own)
+        let row = (store.order(&self.id)).or_else(|| store.orders().iter().find(own));
+        match (row, &self.row) {
+            (Some(row), _) if is_over(&row.id, store) => Seen::Over,
+            (Some(row), _) => Seen::Row(row.id.clone()),
+            (None, None) => Seen::Missing,
+            // The store keeps a copy of a row that a list left out, and of no other.
+            (None, Some(row)) => {
+                match store.lost_order(row).is_some() || store.lost_order_copies_evicted() {
+                    true => Seen::Missing,
+                    false => Seen::Over,
+                }
+            }
+        }
     }
 
-    /// A complete list was read since it was accepted.
+    fn is_missing(&self, store: &Store) -> bool {
+        matches!(self.seen(store), Seen::Missing)
+    }
+
+    /// A complete list was read that would show it.
     fn listed(&self, locks: &OrderLocks) -> bool {
-        match &self.symbols {
-            Some(own) => own.iter().all(|own| locks.listed_since(own, self.accepted)),
-            None => locks.listed_since("", self.accepted),
-        }
+        self.since.is_some_and(|since| match &self.symbols {
+            Some(own) => own.iter().all(|own| locks.listed_since(own, since)),
+            None => locks.listed_since("", since),
+        })
     }
 }
 
@@ -242,14 +274,14 @@ impl Write {
     }
 
     /// The orders `answer` names that may still be open and that no row shows.
-    fn landed(self, answer: &Answer, locks: &OrderLocks) -> Vec<Landed> {
-        // A list asked for before now may have been read too early.
-        let accepted = self.accepted.unwrap_or_else(|| locks.token() + 1);
+    fn landed(self, answer: &Answer, at: f64) -> Vec<Landed> {
         let new = |id: &String, was, symbols| Landed {
             id: id.clone(),
             was,
             symbols,
-            accepted,
+            at,
+            since: None,
+            row: None,
         };
         let Answer::Orders(ids) = answer else {
             return Vec::new();
@@ -321,6 +353,8 @@ struct Sweep {
     by_name: Vec<String>,
     /// Those of them the symbol-wide request was still to reach when they were placed.
     reached: Vec<String>,
+    /// Those accepted before it began that had no row then.
+    expected: Vec<String>,
     /// The orders its first request names.
     asked: Vec<String>,
     /// Those an answer to it, or to a cancel beside it, proved cancelled. None is asked for again.
@@ -429,6 +463,10 @@ pub(crate) struct Splits {
     writes: Vec<Write>,
     /// What those that ended left, until the venue says how it stands.
     landed: Vec<Landed>,
+    /// The order revision of the store when they were last looked for.
+    looked: Option<u64>,
+    /// The rows come from a data source, which alone knows why one is gone.
+    pub(crate) fed: bool,
     /// The orders the venue said have ended while an answer that may name them is still to come, each
     /// with its number among all it said.
     over: Vec<(u64, String)>,
@@ -532,10 +570,25 @@ impl Splits {
     /// Lets go of the accepted orders whose state the venue has told since.
     fn catch_up(&mut self, store: &Store, locks: &OrderLocks) {
         (self.doubts).retain(|(on, since)| !locks.listed_since(on, *since));
-        self.landed.retain(|own| !own.shown(store));
+        let mut over = Vec::new();
+        if self.looked != Some(store.orders_revision()) {
+            self.looked = Some(store.orders_revision());
+            let fed = self.fed;
+            self.landed.retain_mut(|own| match own.seen(store) {
+                Seen::Row(id) => {
+                    own.row = Some(id);
+                    !fed
+                }
+                Seen::Over => {
+                    over.push(own.id.clone());
+                    true
+                }
+                Seen::Missing => true,
+            });
+        }
         let listed = self.landed.iter().filter(|own| own.listed(locks));
-        let listed: Vec<String> = listed.map(|own| own.id.clone()).collect();
-        self.forget(&listed);
+        over.extend(listed.map(|own| own.id.clone()));
+        self.forget(&over);
     }
 
     /// Nothing of `ids` is open any more.
@@ -564,7 +617,7 @@ impl Splits {
     /// ended Unknown: what the next cancel-all would not be sure of either.
     pub(crate) fn unconfirmed(&self, store: &Store, locks: &OrderLocks) -> Vec<String> {
         let account = [String::new()];
-        let landed = (self.landed.iter()).filter(|own| !own.shown(store) && !own.listed(locks));
+        let landed = (self.landed.iter()).filter(|own| own.is_missing(store) && !own.listed(locks));
         let doubts = (self.doubts.iter()).filter(|(on, since)| !locks.listed_since(on, *since));
         let mut on: Vec<String> = landed
             .flat_map(|own| own.symbols.as_deref().unwrap_or(&account).to_vec())
@@ -583,9 +636,28 @@ impl Splits {
         }
     }
 
-    /// Whether something waits for a list newer than any asked for in epoch `at`.
-    pub(crate) fn wants_newer(&self, at: u64) -> bool {
-        self.doubts.iter().any(|(_, since)| *since > at)
+    /// Starts a new epoch for whatever waits for a list asked for from now on.
+    pub(crate) fn date(&mut self, now: f64, locks: &mut OrderLocks) {
+        let next = locks.token() + 1;
+        let due = |own: &&mut Landed| own.since.is_none() && now - own.at >= LISTING_MS;
+        for own in self.landed.iter_mut().filter(due) {
+            own.since = Some(next);
+        }
+        let landed = self.landed.iter().filter_map(|own| own.since);
+        if (self.doubts.iter().map(|(_, since)| *since).chain(landed)).any(|since| since >= next) {
+            locks.advance();
+        }
+    }
+
+    /// The symbols of the orders whose standing the venue has yet to say.
+    pub(crate) fn awaited(&self) -> Vec<String> {
+        let mut on: Vec<String> = (self.landed.iter())
+            .flat_map(|own| own.symbols.iter().flatten().cloned())
+            .chain(self.doubts.iter().map(|(on, _)| on.clone()))
+            .collect();
+        on.sort_unstable();
+        on.dedup();
+        on
     }
 
     /// The venue accepted a request of `command` in epoch `at`.
@@ -645,6 +717,8 @@ impl Splits {
         if self.sweeps.iter().any(|own| own.command == *command) {
             return Begun::Whole;
         }
+        // The venue may have taken out a row that was gone already, which moves no revision.
+        self.looked = None;
         self.catch_up(store, locks);
         let writes = self.writes.iter().filter(|own| own.on(symbol));
         // A stop still being placed must not be caught by a request for the whole symbol.
@@ -665,10 +739,11 @@ impl Splits {
         own.needs_row = shape.needs_row;
         own.covers = covers;
         let alone = beside.is_empty() && !(locked && locks.repairs_on(symbol));
-        for landed in &self.landed {
+        for landed in self.landed.iter().filter(|own| own.is_missing(store)) {
             // A venue may take the row of a leg for that of its entry.
             let legs = |row: &Order| row.parent_id.as_ref() == Some(&landed.id);
-            let named = shape.names_accepted && !store.orders().iter().any(legs);
+            let named =
+                shape.names_accepted && landed.row.is_none() && !store.orders().iter().any(legs);
             own.expect(landed, misses && !named, alone);
         }
         let whole = alone && own.by_name.is_empty() && own.strays.is_empty();
@@ -953,7 +1028,8 @@ impl Splits {
                 let ids: Vec<String> = ids.iter().filter(still).cloned().collect();
                 self.renamed.extend(ids);
             }
-            self.landed.extend(write.landed(&answer, locks));
+            self.landed.extend(write.landed(&answer, store.clock()));
+            self.looked = None;
             let over: Vec<String> = self.over.iter().map(|(_, id)| id.clone()).collect();
             self.forget(&over);
             // Only a write that was under way when it was told may yet name one.
@@ -1123,8 +1199,8 @@ impl Splits {
             // Nothing went out, but an earlier order may still arrive.
             Err(error)
                 if own.stage != Stage::Whole
-                    && error.outcome == Some(Outcome::NotSent)
-                    && unsure =>
+                    && (error.outcome == Some(Outcome::NotSent) && unsure
+                        || not_done(&error) && own.only_expected(store)) =>
             {
                 Err(unconfirmed())
             }
@@ -1311,6 +1387,7 @@ impl Sweep {
             arrived: Vec::new(),
             by_name: Vec::new(),
             reached: Vec::new(),
+            expected: Vec::new(),
             asked: Vec::new(),
             settled: Vec::new(),
             doubted: Vec::new(),
@@ -1437,6 +1514,12 @@ impl Sweep {
         ids
     }
 
+    /// Whether what it left is nothing but orders that were accepted before it and never shown.
+    fn only_expected(&self, store: &Store) -> bool {
+        let left = self.left(store);
+        !left.is_empty() && left.iter().all(|id| self.expected.contains(id))
+    }
+
     /// Whether order `id` may be asked for by ID: twice at most, and never after a lost answer.
     fn may_ask(&self, id: &String) -> bool {
         !self.doubted.contains(id) && self.asks.iter().filter(|own| *own == id).count() < 2
@@ -1480,6 +1563,7 @@ impl Sweep {
             self.arrived.push(id.clone());
             self.by_name.push(id.clone());
         }
+        self.expected.push(id.clone());
         self.unlisted.push(id.clone());
         self.covers.push(id);
     }

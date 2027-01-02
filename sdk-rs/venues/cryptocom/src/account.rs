@@ -1155,6 +1155,7 @@ impl Cryptocom {
                         .insert(order.id.clone(), self.account.revision);
                     if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         self.account.terminal.insert(order.id.clone());
+                        cx.order_ended(&order.id);
                     }
                     cx.store.upsert_order(order);
                 })?;

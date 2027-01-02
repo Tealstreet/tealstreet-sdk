@@ -2641,6 +2641,7 @@ impl Coinbase {
             if self.account.terminal.insert(o.id.clone()) {
                 self.account.terminal_fifo.push_back(o.id.clone());
             }
+            cx.order_ended(&o.id);
             while self.account.terminal_fifo.len() > MAX_ROWS {
                 if let Some(id) = self.account.terminal_fifo.pop_front() {
                     self.account.terminal.remove(&id);

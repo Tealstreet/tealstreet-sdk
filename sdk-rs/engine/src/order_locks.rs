@@ -960,12 +960,16 @@ impl OrderLocks {
     /// A complete order list on `symbol` (`None`: the account), read in epoch `token`.
     pub fn reconciled(&mut self, symbol: Option<&str>, token: u64) {
         #[cfg(feature = "cancel-split")]
-        {
-            let list = self.lists.entry(symbol.unwrap_or("").to_owned());
-            let newest = list.or_default();
-            *newest = token.max(*newest);
-        }
+        self.note_list(symbol, token);
         self.lift(symbol, token);
+    }
+
+    /// The same, but it lifts no hold.
+    #[cfg(feature = "cancel-split")]
+    pub fn note_list(&mut self, symbol: Option<&str>, token: u64) {
+        let list = self.lists.entry(symbol.unwrap_or("").to_owned());
+        let newest = list.or_default();
+        *newest = token.max(*newest);
     }
 
     /// Whether a complete order list on `symbol` was asked for in epoch `since` or later.
