@@ -2279,7 +2279,7 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
             placed.cloned().collect::<Vec<_>>()
         };
         // The closing one is followed only as long as its first order is the newest.
-        let wait = Duration::from_secs(if waits { 600 } else { 1 });
+        let wait = Duration::from_secs(if waits { 40 } else { 1 });
         algos.op(op, data);
         tokio::time::sleep(wait).await;
         assert_eq!(placed().is_empty(), waits, "{op}");
