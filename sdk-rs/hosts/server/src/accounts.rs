@@ -1615,7 +1615,7 @@ impl Drop for InitAttempt<'_> {
 pub struct Registry {
     pub user_automations: crate::user_automations::UserAutomations,
     sleeping: sleep::Sleeping,
-    pub fill_notices: sleep::FillNotices,
+    pub(crate) fill_notices: Arc<sleep::FillNotices>,
     pub public_topics: Arc<crate::public_topics::PublicTopics>,
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
@@ -2381,6 +2381,9 @@ impl Registry {
     }
 
     pub fn with_events(mut self, outbox: Option<Arc<crate::event_link::Outbox>>) -> Self {
+        if let Some(outbox) = &outbox {
+            self.fill_notices = outbox.fills.clone();
+        }
         self.events = outbox;
         self
     }

@@ -538,6 +538,20 @@ fn ack_slow_and_unknown_hub_frames() {
         .validate(),
         Err(Invalid::Bounds)
     );
+    let wire = json!({"type":"fills","owner":OWNER,"wanted":false,"leaseMs":900_000});
+    let fills: HubFrame = serde_json::from_value(wire.clone()).unwrap();
+    fills.validate().unwrap();
+    assert!(!format!("{fills:?}").contains(OWNER));
+    assert_eq!(serde_json::to_value(fills).unwrap(), wire);
+    for (field, value, why) in [
+        ("leaseMs", json!(900_001), Invalid::Bounds),
+        ("owner", json!(""), Invalid::Owner),
+    ] {
+        let mut wire = wire.clone();
+        wire[field] = value;
+        let fills: HubFrame = serde_json::from_value(wire).unwrap();
+        assert_eq!(fills.validate(), Err(why), "{field}");
+    }
     let later: HubFrame =
         serde_json::from_value(json!({"type":"rewind","owner":OWNER,"fromMs":1})).unwrap();
     assert!(

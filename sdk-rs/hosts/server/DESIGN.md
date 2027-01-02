@@ -74,6 +74,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                                                                                     |
 | `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup                                                                                |
 | `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY`                                     | unset          | Base64 of the router Worker's 32-byte Ed25519 automation dispatch key; unset or malformed refuses every `/proof/automation/dispatch` with 503 `unavailable`                                                                                                             |
+| `TEALSTREET_DELEGATED_SLEEP`                                                    | `0`            | `1` ends an unattended DELEGATED account the box has no job for after ten minutes and erases its key; `0` only counts them in `/health`. `DELEGATED_RETENTION.md` (TEAL-1581)                                                                                           |
 | `TEALSTREET_FARTHEST_BRACKET_URL`, `TEALSTREET_FARTHEST_BRACKET_TOKEN`          | unset          | The web app's box fold route and this box's bearer (TEAL-837). Unset or invalid refuses every governed automated order opening with `bracketUnacknowledged`; checked at the first one, not at startup. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md` |
 | `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                                                                                        |
 | `TEALSTREET_BOX_LEASE`                                                          | `off`          | `shadow` records what one lease for the whole box would have done, and decides nothing                                                                                                                                                                                  |
@@ -94,7 +95,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
-| `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
+| `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those                              |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -203,7 +204,7 @@ blocks or fails a trading path.
 
 ## HTTP routes
 
-- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, typedOutcomes}`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings".
+- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, typedOutcomes}`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings". `delegatedSleep: {on, slept, unattended, idle, jobs}` counts the DELEGATED accounts nobody is connected to: those without a job, those with each job (one can have several), and how many were put to sleep since the process began (`DELEGATED_RETENTION.md`).
 - **`GET /capabilities` and `GET /account/capabilities`:** the same JSON as `getExchangeServerRuntimeCapabilities()`, with `"runtime":"rust"` added.
 - **`OPTIONS`** on the three routes above returns 204 with the existing public CORS headers.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
@@ -399,6 +400,12 @@ rows. The idle-release route never invokes the park or cancel path. Its on-box
 admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
+
+### User automations (TEAL-1581)
+
+`POST /proof/user-automations {userId,present,revision}` uses the same Access verifier, request limits and
+no-store/no-CORS policy as every `/proof/*` route. The router says with it that a user got or lost a
+webhook or price-alert command. Contract: `DELEGATED_RETENTION.md`.
 
 ### Live Activity position read (TEAL-268)
 

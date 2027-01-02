@@ -88,7 +88,7 @@ impl FillNotices {
         users.insert(user.to_owned(), (wanted, now + lease));
     }
 
-    fn wanted(&self, user: &str) -> bool {
+    pub(crate) fn wanted(&self, user: &str) -> bool {
         let users = self.0.lock().unwrap();
         users
             .get(user)

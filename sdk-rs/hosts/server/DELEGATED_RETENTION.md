@@ -29,6 +29,47 @@ and receives a typed refusal. Expiry, signer failure,
 lease fence, drain, settings rebuild and `Registry::dispose` still stop every
 holder. LOCAL and COSIGNED accounts retain their existing lifecycle.
 
+## An account with nothing to do falls asleep (TEAL-1581)
+
+With `TEALSTREET_DELEGATED_SLEEP=1` an account nobody is connected to ends after ten minutes without a
+job, long before the 48 hours: its engine and sockets end and its key is erased. It ends with disposal
+kind `asleep` and in silence, since nothing of the user's ended: no event, no stop notice, no
+`waiting for your key`, and the 48-hour bar after an explicit Cosigned choice stays as it was. The next
+client hands the key over as on any first connect. Off (the default), `/health` only counts.
+
+These jobs keep it awake (`accounts/sleep.rs`, `Registry::jobs`). **An open position or a resting order is
+none**: a stop rests at the exchange, and the server does nothing with it.
+
+| Job in `/health` | What it is                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------- |
+| `algo`           | A chase, TWAP or grid that runs, is paused or is about to start                               |
+| `autoStop`       | Auto SL is on                                                                                 |
+| `filledPart`     | An open entry whose filled part the server gives its stop (`attachedStopStartsWhenWhole`)     |
+| `openWrite`      | An order, change or cancel without an answer or with an unknown outcome, or a stop still owed |
+| `automation`     | The user has a webhook or a price-alert command                                               |
+| `fillNotice`     | The user gets messages of their fills, and has an open order or position                      |
+| `unread`         | One of these could not be read, or no client has reported the risk settings                   |
+
+**Whatever the server does not know counts as a job.** Two answers come from elsewhere:
+
+- **Webhooks and alert commands: the exchange router.** It sets
+  `X-Tealstreet-Automations: {"present":bool,"revision":n}` on every upgrade, believed only beside a valid
+  Access JWT, and posts `{userId,present,revision}` to `POST /proof/user-automations` when the answer
+  changes; the box answers `{accepted:true,revision}` with the newest revision it holds. The highest
+  revision wins, and an equal one is taken again. An upgrade without a readable header means yes until
+  the next answer. In memory only: after a restart everybody has one until the router has spoken. The
+  router's messages are in `tests/data/user-automations.json`; its code and that file change together.
+- **Fill messages: the gateway**, by `fills {owner, wanted, leaseMs}` on the event link, for at most 15
+  minutes. Without a link, or once the lease has run out, everybody gets them.
+
+The account is looked at every 30 seconds, and the ten minutes start anew with each job and each client.
+Right before it ends, the jobs the box itself knows are read again under the guard that admits
+automations, and the client check runs under the locks that admit clients. So a client or a dispatched
+order comes either wholly before, and keeps the account, or after, and finds none.
+
+`Registry::end_retained` ends an unattended account for any given reason. Whoever calls it for an account
+that may have work must first let that work settle; a new reason belongs in a caller, never in `jobs`.
+
 A poisoned resident lock is recovered only to discard its provider and erase
 the protected material. It remains unavailable for signing or admission;
 revocation and owner drop still erase it while other provider references remain.
@@ -100,12 +141,12 @@ ${TEALSTREET_HOST_NOTIFY_URL}`) is no longer used. `src/host_notify.rs` holds
 the account scope, ids and drafts; `event_link::Outbox` queues them. The link
 rides on the same startup environment:
 
-| Variable | Meaning |
-|---|---|
-| `TEALSTREET_HOST_NOTIFY_URL` | Names the gateway host the link dials (`wss://<host>/internal/events`). Unset: no link, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
-| `TEALSTREET_HOST_NOTIFY_TOKEN` | Bearer secret, required when the URL is set. Never logged; the header is marked sensitive. |
-| `TEALSTREET_BOX` | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set. |
-| `TEALSTREET_EVENT_LINK_URL` | Optional override of the link URL on the same host, or `off`, which turns transitions off too. |
+| Variable                       | Meaning                                                                                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TEALSTREET_HOST_NOTIFY_URL`   | Names the gateway host the link dials (`wss://<host>/internal/events`). Unset: no link, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
+| `TEALSTREET_HOST_NOTIFY_TOKEN` | Bearer secret, required when the URL is set. Never logged; the header is marked sensitive.                                                                                       |
+| `TEALSTREET_BOX`               | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set.                                                             |
+| `TEALSTREET_EVENT_LINK_URL`    | Optional override of the link URL on the same host, or `off`, which turns transitions off too.                                                                                   |
 
 The outbox is in memory and bounded: 1000 transitions, at most 200 per user.
 At either cap a user's oldest live-only event goes first, then fill, then other

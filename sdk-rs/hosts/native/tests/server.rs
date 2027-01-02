@@ -118,6 +118,14 @@ impl Venue for TestVenue {
             for id in self.pending.drain(..) {
                 cx.done(id, format!("\"{}\"", self.label));
             }
+        } else if let Some(outcome) = text.strip_prefix("fail ") {
+            let outcome = match outcome {
+                "rejected" => safe_cex_engine::Outcome::Rejected,
+                _ => safe_cex_engine::Outcome::Unknown,
+            };
+            for id in self.pending.drain(..) {
+                cx.fail(id, safe_cex_engine::VenueError::new("no").outcome(outcome));
+            }
         } else {
             let amount: f64 = text.parse().unwrap();
             self.book.apply(BookSide::Bids, 99., amount);
@@ -132,6 +140,7 @@ impl Venue for TestVenue {
         self.observed.borrow_mut().push(command.clone());
         match command {
             Command::SubscribeOrderBook { .. } => cx.book_changed("BTCUSDT"),
+            Command::CancelOrders { command, .. } => self.pending.push(command),
             Command::FetchAccount { command } => cx.done(command, format!("\"{}\"", self.label)),
             Command::FetchLeverage { command, symbol } => {
                 self.pending.push(command);
@@ -896,6 +905,63 @@ async fn in_process_account_handle_snapshots_commands_and_disposes() {
         assert!(tape.0.borrow().as_ref().unwrap().is_closed(), "dispose drops the account transport");
         assert!(handle.join(3, false).await.is_err(), "a disposed account refuses joins");
     }).await;
+}
+
+/// TEAL-1581: a host ends no account whose order is out or may have landed.
+#[tokio::test]
+async fn an_account_says_whether_a_write_is_out_or_ended_without_proof() {
+    LocalSet::new()
+        .run_until(async {
+            let tape = Tape::default();
+            let engine = safe_cex_engine::test_support::seeded_engine(TestVenue {
+                label: "a",
+                book: Book::default(),
+                observed: Rc::default(),
+                pending: Vec::new(),
+                received: Rc::default(),
+                started: Rc::default(),
+                poll_scales: Rc::default(),
+                poll_intervals: Rc::default(),
+                poll_timer: None,
+            });
+            let host = Host::new(engine, tape.clone());
+            let (handle, _task) = safe_cex_native::spawn_account(host, config()).unwrap();
+            let _link = handle.join(1, false).await.unwrap();
+            let open = async |in_flight, unknown, when: &str| {
+                let expected = safe_cex_native::OpenWrites { in_flight, unknown };
+                let found = tokio::time::timeout(DEADLINE, async {
+                    while handle.open_writes().await != Some(expected) {
+                        tokio::task::yield_now().await;
+                    }
+                });
+                assert!(
+                    found.await.is_ok(),
+                    "{when}: {:?}",
+                    handle.open_writes().await
+                );
+            };
+            open(false, false, "nothing sent").await;
+            let leverage = r#"{"op":"fetchLeverage","command":1,"symbol":"BTCUSDT"}"#;
+            assert!(handle.input(1, leverage).unwrap());
+            open(false, false, "a read is no write").await;
+            let cancel = |command: u32| {
+                let sent = format!(r#"{{"op":"cancelOrders","command":{command},"ids":["o"]}}"#);
+                assert!(handle.input(1, &sent).unwrap());
+            };
+            cancel(2);
+            open(true, false, "a cancel is out").await;
+            tape.message("fail rejected");
+            open(false, false, "refused for certain").await;
+            cancel(3);
+            open(true, false, "another").await;
+            tape.message("fail unknown");
+            open(false, true, "it may have landed").await;
+            handle.dispose();
+            while handle.open_writes().await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
 }
 
 #[tokio::test]
