@@ -6,6 +6,7 @@ use super::*;
 use crate::transport::SendRefusal;
 use safe_cex_engine::VenueError;
 use safe_cex_engine::request_context::{Claim, Error, HttpAction, Permit, Preparation, Prepared};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Dropping any generation cancels only its own asynchronous work.
 pub(super) struct Task(pub(super) AbortHandle);
@@ -58,18 +59,98 @@ impl Requests {
     }
 }
 
-impl<V: Venue, T: Transport> Host<V, T> {
-    /// The combined send authority of every command this write belongs to.
-    fn write_fence(&self, request: RequestId) -> Option<CommandFence> {
-        if self.command_fences.is_empty() {
+/// A command's send authority on a venue whose engine cannot hold one (`Venue::names_command_writes`): asked as
+/// each of its writes leaves, never kept while one is signed.
+pub(super) struct WriteGuard {
+    authority: safe_cex_engine::CommandAuthority,
+    /// An edit may be a cancel and a placement. Once its first write left, the rest goes too: stopping in
+    /// between could leave the position without a stop.
+    finishes: bool,
+    /// The write that began it, or [`NONE_BEGUN`].
+    begun: AtomicU64,
+}
+const NONE_BEGUN: u64 = u64::MAX;
+
+const UNMATCHED_WRITE: &str = "This order could not be matched to its command, so it was not sent";
+
+impl WriteGuard {
+    pub(super) fn new(authority: safe_cex_engine::CommandAuthority, command: &Command) -> Self {
+        let finishes = matches!(
+            command,
+            Command::AmendOrder { .. } | Command::AmendOrderWithSymbol { .. }
+        );
+        Self {
+            authority,
+            finishes,
+            begun: AtomicU64::new(NONE_BEGUN),
+        }
+    }
+
+    fn check(&self, request: RequestId) -> Option<CommandFence> {
+        let begun = self.begun.load(Ordering::Acquire);
+        if self.finishes && begun != NONE_BEGUN && begun != request.0 {
             return None;
         }
-        let checks: Vec<_> = self
-            .engine
-            .http_write_commands(request)
-            .into_iter()
-            .filter_map(|command| self.command_fences.get(&command).cloned())
-            .collect();
+        self.begun.store(request.0, Ordering::Release);
+        let authority = self.authority.clone();
+        Some(std::sync::Arc::new(move || {
+            authority()
+                .map(drop)
+                .ok_or("The account changed before this order was sent")
+        }))
+    }
+
+    /// `request` never left, so nothing of the command has begun with it.
+    pub(super) fn not_sent(&self, request: RequestId) {
+        let _ =
+            self.begun
+                .compare_exchange(request.0, NONE_BEGUN, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+impl<V: Venue, T: Transport> Host<V, T> {
+    pub(super) fn forget_fences(&mut self, command: safe_cex_engine::CommandId) {
+        self.command_fences.remove(&command);
+        self.command_guards.remove(&command);
+    }
+
+    fn write_not_sent(&self, request: RequestId) {
+        for guard in self.command_guards.values() {
+            guard.not_sent(request);
+        }
+    }
+
+    /// The transport proved that `request` never left.
+    pub(super) fn settle_not_sent(&mut self, now: f64, request: RequestId, refusal: SendRefusal) {
+        self.write_not_sent(request);
+        let unmatched = refusal == SendRefusal::Authority(UNMATCHED_WRITE);
+        let (reason, error) = refusal.into_parts();
+        if unmatched {
+            // `http_not_sent` takes a write without a command for a read, which would leave it unknown. This
+            // settles an unmanaged one and leaves a managed one to the call below.
+            self.engine
+                .legacy_http_not_sent(now, request, reason, error.clone());
+        }
+        self.engine.http_not_sent(now, request, reason, error);
+    }
+
+    /// The combined send authority of every command this write belongs to.
+    fn write_fence(&self, request: RequestId) -> Option<CommandFence> {
+        if self.command_fences.is_empty() && self.command_guards.is_empty() {
+            return None;
+        }
+        // it may belong to a guarded command, so it is refused rather than sent unchecked
+        if !self.command_guards.is_empty() && self.engine.http_write_unnamed(request) {
+            return Some(std::sync::Arc::new(|| Err(UNMATCHED_WRITE)));
+        }
+        let commands = self.engine.http_write_commands(request);
+        let fences = commands
+            .iter()
+            .filter_map(|command| self.command_fences.get(command).cloned());
+        let guards = commands
+            .iter()
+            .filter_map(|command| self.command_guards.get(command)?.check(request));
+        let checks: Vec<_> = fences.chain(guards).collect();
         (!checks.is_empty()).then(|| {
             std::sync::Arc::new(move || checks.iter().try_for_each(|check| check())) as CommandFence
         })
@@ -424,9 +505,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 let task = match self.dispatch_http_packet(request, packet) {
                     Ok(task) => task,
                     Err(refusal) => {
-                        let (reason, error) = refusal.into_parts();
-                        self.engine
-                            .http_not_sent((self.clock)(), request, reason, error);
+                        self.settle_not_sent((self.clock)(), request, refusal);
                         return;
                     }
                 };

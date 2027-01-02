@@ -904,3 +904,216 @@ async fn an_unmanaged_write_queued_behind_a_session_refresh_is_never_sent_after_
         }
     }
 }
+
+/// One command, two writes: an edit that cancels before it places, or two cancels (TEAL-1617).
+enum TwoWrites {
+    First(safe_cex_engine::CommandId),
+    Second(safe_cex_engine::CommandId),
+    /// An order write its venue forgot to name.
+    Nameless,
+}
+#[derive(Default)]
+struct TwoWriteVenue {
+    refused: Vec<VenueError>,
+}
+impl TwoWriteVenue {
+    fn post(cx: &mut Cx<'_, TwoWrites>, path: &str, step: TwoWrites) {
+        cx.request(
+            Method::Post,
+            format!("https://venue.test/{path}"),
+            vec![],
+            None,
+            step,
+        );
+    }
+}
+impl Venue for TwoWriteVenue {
+    type Pending = TwoWrites;
+    fn names_command_writes() -> bool {
+        true
+    }
+    fn http_write_command(&self, pending: &TwoWrites) -> Option<safe_cex_engine::CommandId> {
+        match pending {
+            TwoWrites::First(command) | TwoWrites::Second(command) => Some(*command),
+            TwoWrites::Nameless => None,
+        }
+    }
+    fn http_budget_write_owned(&self, _: &TwoWrites) -> Option<bool> {
+        Some(true)
+    }
+    fn start(&mut self, _: &mut Cx<'_, TwoWrites>) {}
+    fn on_command(&mut self, cx: &mut Cx<'_, TwoWrites>, command: Command) {
+        match command {
+            Command::CancelOrders { ids, .. } if ids[0] == "nameless" => {
+                Self::post(cx, "nameless", TwoWrites::Nameless);
+            }
+            Command::CancelOrders { command, .. } | Command::AmendOrder { command, .. } => {
+                Self::post(cx, "first", TwoWrites::First(command));
+            }
+            _ => {}
+        }
+    }
+    fn on_response(&mut self, cx: &mut Cx<'_, TwoWrites>, step: TwoWrites, _: Response<'_>) {
+        if let TwoWrites::First(command) = step {
+            Self::post(cx, "second", TwoWrites::Second(command));
+        }
+    }
+    fn on_http_preparation_failed(
+        &mut self,
+        _: &mut Cx<'_, TwoWrites>,
+        _: TwoWrites,
+        _: Error,
+        error: VenueError,
+    ) {
+        self.refused.push(error);
+    }
+    fn on_request_failed(&mut self, _: &mut Cx<'_, TwoWrites>, _: TwoWrites, error: &str) {
+        panic!("a refused write is not a transport failure: {error}");
+    }
+    fn on_open(&mut self, _: &mut Cx<'_, TwoWrites>, _: SocketId) {}
+    fn on_message(&mut self, _: &mut Cx<'_, TwoWrites>, _: SocketId, _: &str) {}
+    fn on_close(&mut self, _: &mut Cx<'_, TwoWrites>, _: SocketId, _: u16) {}
+    fn on_timer(&mut self, _: &mut Cx<'_, TwoWrites>, _: TimerId) {}
+    fn book(&self, _: &str) -> Option<&Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+/// Runs `command`. `guarded`: a command whose send authority is asked, in force until `ends_after` of its
+/// writes were answered. What left, and what was refused.
+fn two_writes(
+    command: Command,
+    guarded: Option<(safe_cex_engine::CommandId, usize)>,
+) -> (Vec<String>, Vec<VenueError>) {
+    use std::sync::atomic::AtomicBool;
+    let sent = LegacySends::default();
+    let mut host = Host::new(
+        safe_cex_engine::test_support::seeded_engine(TwoWriteVenue::default()),
+        sent.clone(),
+    );
+    host.engine.start(0.);
+    let holds = Arc::new(AtomicBool::new(true));
+    if let Some((id, _)) = guarded {
+        let gate = holds.clone();
+        let authority: safe_cex_engine::CommandAuthority = Arc::new(move || {
+            gate.load(Ordering::Acquire)
+                .then(|| Box::new(()) as safe_cex_engine::AuthorityGuard)
+        });
+        host.command_guards
+            .insert(id, WriteGuard::new(authority, &command));
+    }
+    let ends_after = guarded.map_or(usize::MAX, |(_, writes)| writes);
+    holds.store(ends_after > 0, Ordering::Release);
+    host.engine.handle(now_ms(), Event::Command(command));
+    for answered in 1..=2 {
+        host.execute(&mut |_| {});
+        while let Ok(event) = host.inbox.try_recv() {
+            host.dispatch(event);
+            host.execute(&mut |_| {});
+        }
+        if sent.0.lock().unwrap().len() < answered {
+            break;
+        }
+        holds.store(answered < ends_after, Ordering::Release);
+        let request = sent.0.lock().unwrap()[answered - 1].0;
+        let response = Response {
+            status: 200,
+            headers: "",
+            body: "{}",
+        };
+        host.engine
+            .handle(now_ms(), Event::HttpResponse { request, response });
+    }
+    (sent.paths(), host.engine.venue().refused.clone())
+}
+
+fn two_cancels(first: &str) -> Command {
+    Command::CancelOrders {
+        command: 7,
+        ids: vec![first.into(), "other".into()],
+    }
+}
+
+fn two_step_edit() -> Command {
+    Command::AmendOrder {
+        command: 7,
+        id: "stop".into(),
+        price: Some(1.),
+        amount: None,
+    }
+}
+
+#[tokio::test]
+async fn a_guarded_command_is_refused_unsent_once_its_authority_ended() {
+    for command in [two_cancels("one"), two_step_edit()] {
+        let (sent, refused) = two_writes(command, Some((7, 0)));
+        assert_eq!(sent, Vec::<String>::new());
+        assert_eq!(refused.len(), 1);
+        assert_eq!(
+            refused[0].message,
+            "The account changed before this order was sent"
+        );
+        assert_eq!(
+            refused[0].outcome,
+            Some(safe_cex_engine::error::Outcome::NotSent)
+        );
+    }
+}
+
+// An edit that stopped after its cancel would leave the position without a stop.
+#[tokio::test]
+async fn an_edit_that_began_finishes_and_other_writes_are_each_asked() {
+    let (sent, refused) = two_writes(two_step_edit(), Some((7, 1)));
+    assert_eq!(sent, ["first", "second"]);
+    assert!(refused.is_empty());
+    let (sent, refused) = two_writes(two_cancels("one"), Some((7, 1)));
+    assert_eq!(sent, ["first"]);
+    assert_eq!(refused.len(), 1);
+    // control: an authority that holds
+    for command in [two_cancels("one"), two_step_edit()] {
+        let (sent, refused) = two_writes(command, Some((7, usize::MAX)));
+        assert_eq!(sent, ["first", "second"]);
+        assert!(refused.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn other_commands_are_never_asked_while_a_guarded_one_waits() {
+    for command in [two_cancels("one"), two_step_edit()] {
+        let (sent, refused) = two_writes(command, Some((8, 0)));
+        assert_eq!(
+            sent,
+            ["first", "second"],
+            "another command's check is not theirs"
+        );
+        assert!(refused.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_names_no_command_is_refused_only_while_a_guarded_command_waits() {
+    let (sent, refused) = two_writes(two_cancels("nameless"), Some((8, usize::MAX)));
+    assert_eq!(sent, Vec::<String>::new());
+    assert!(refused[0].message.contains("could not be matched"));
+    assert_eq!(
+        refused[0].outcome,
+        Some(safe_cex_engine::error::Outcome::NotSent)
+    );
+    let (sent, refused) = two_writes(two_cancels("nameless"), None);
+    assert_eq!(sent, ["nameless"], "as without any guard");
+    assert!(refused.is_empty());
+}
+
+#[test]
+fn an_edit_whose_first_write_never_left_is_asked_again() {
+    let authority: safe_cex_engine::CommandAuthority = Arc::new(|| None);
+    let guard = WriteGuard::new(authority, &two_step_edit());
+    let asked = |request| guard.check(RequestId(request)).is_some();
+    assert!(asked(0) && asked(0), "the same write, asked twice");
+    assert!(!asked(1), "the write after it finishes the edit");
+    guard.not_sent(RequestId(0));
+    assert!(asked(1), "nothing had begun");
+}
