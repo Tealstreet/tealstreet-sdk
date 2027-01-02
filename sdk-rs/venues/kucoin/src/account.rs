@@ -3,6 +3,7 @@ use crate::{Kucoin, Pending};
 use safe_cex_engine::Level;
 use safe_cex_engine::error::{ErrorKind, Outcome};
 use safe_cex_engine::exchange_cancel::CancelReason;
+use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
@@ -121,6 +122,12 @@ pub(crate) struct Account {
     execution_queue: VecDeque<String>,
     /// Unified symbols (empty when unreadable) of rejected position rows already logged.
     position_skips: HashSet<String>,
+    /// Number of the newest positions read, and whether it is still unanswered.
+    positions_read: u32,
+    positions_reading: bool,
+    /// A position event since that read was issued that only the next read can fill in.
+    positions_unread: bool,
+    pub(crate) fresh_positions: FreshPositions,
 }
 
 /// A placement KuCoin has not decided, with what its refusal must say.
@@ -809,6 +816,9 @@ impl Kucoin {
         let path = request.path(cx.store);
         match request.read {
             Read::Positions => {
+                self.account.positions_read += 1;
+                self.account.positions_reading = true;
+                self.account.positions_unread = false;
                 self.signed_streamed(
                     cx,
                     Method::Get,
@@ -851,6 +861,47 @@ impl Kucoin {
         self.account.busy = reads.len();
         for read in reads {
             self.account_issue(cx, Request::new(read, self.account.revision));
+        }
+    }
+    /// `readPositions`: only a list asked for after the command answers it.
+    pub(crate) fn read_positions(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.count == 0 {
+            let error =
+                VenueError::new("KuCoin account is not loaded").kind(ErrorKind::InvalidInput);
+            fresh_positions::refuse(cx, error);
+            return;
+        }
+        let need = self.account.positions_read + 1;
+        if self.account.fresh_positions.admit(cx, vec![(0, need)]) {
+            self.fresh_positions_issue(cx);
+        }
+    }
+    /// Beside the account's other reads; an unanswered positions read is followed by its own.
+    fn fresh_positions_issue(&mut self, cx: &mut Cx<'_, Pending>) {
+        if !self.account.positions_reading {
+            self.account.busy += 1;
+            self.account_issue(cx, Request::new(Read::Positions, self.account.revision));
+        }
+    }
+    /// Answers the commands waiting for the newest positions read. `None` is a list an order or
+    /// position event overtook: it proves nothing, so the next read answers.
+    fn fresh_positions_landed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        answer: Option<Result<&[String], VenueError>>,
+    ) {
+        let read = self.account.positions_read;
+        self.account.positions_reading = false;
+        let waiting = &mut self.account.fresh_positions;
+        match answer {
+            Some(Ok(skipped)) => waiting.committed(cx, 0, read, skipped),
+            Some(Err(error)) => waiting.unmapped(cx, 0, read, &error),
+            None => {}
+        }
+        if waiting.predates(0, read) {
+            self.fresh_positions_issue(cx);
+        } else if waiting.owed(0) && self.account.refresh.is_none() {
+            self.account.refresh = Some(cx.set_timer(500.0));
         }
     }
     pub(crate) fn account_metadata_ready(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -1119,6 +1170,7 @@ impl Kucoin {
             // A failed read cannot keep proving absence.
             if matches!(request.read, Read::Positions) {
                 cx.store.invalidate_positions();
+                self.fresh_positions_landed(cx, Some(Err(error)));
             }
             self.account_finished(cx);
             return;
@@ -1151,6 +1203,8 @@ impl Kucoin {
         match request.read.clone() {
             Read::Positions => {
                 let mut positions = Vec::new();
+                let mut overtaken =
+                    request.revision != self.account.revision || self.account.positions_unread;
                 for mut row in request.positions {
                     let version = self
                         .account
@@ -1172,6 +1226,8 @@ impl Kucoin {
                         .get(&row.id)
                         .is_some_and(|stamp| row.last_update.unwrap_or(0.0) <= *stamp)
                     {
+                        // KuCoin still lists what the store holds closed: not proven flat.
+                        overtaken |= row.contracts != 0.0;
                         continue;
                     }
                     if request.revision >= self.account.settings_revision {
@@ -1224,6 +1280,16 @@ impl Kucoin {
                     request.revision == self.account.revision,
                     &request.missing,
                 );
+                let answer = if request.missing.iter().any(String::is_empty) {
+                    Some(Err(VenueError::new(
+                        "A KuCoin position could not be read; the account may still have open positions",
+                    )))
+                } else if overtaken {
+                    None
+                } else {
+                    Some(Ok(request.missing.as_slice()))
+                };
+                self.fresh_positions_landed(cx, answer);
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1480,6 +1546,8 @@ impl Kucoin {
             self.account.refresh = None;
             if self.account.busy == 0 {
                 self.account_start(cx);
+            } else if self.account.fresh_positions.owed(0) {
+                self.fresh_positions_issue(cx);
             }
             return true;
         }
@@ -1651,6 +1719,7 @@ impl Kucoin {
             if row.current_qty.get() != 0.0
                 && cx.store.market(&symbol(cx.store, row.symbol)).is_none()
             {
+                self.account.positions_unread = true;
                 cx.notice(
                     Level::Warn,
                     code::SNAPSHOT_DISCARDED,
@@ -1659,6 +1728,7 @@ impl Kucoin {
                 return;
             }
             if cx.store.hedged() && row.position_side.is_empty() {
+                self.account.positions_unread = true;
                 if let Some(timer) = self.account.refresh.take() {
                     cx.clear_timer(timer);
                 }
@@ -1697,6 +1767,7 @@ impl Kucoin {
                     || row.leverage.is_none()
                     || row.liquidation_price.is_none())
             {
+                self.account.positions_unread = true;
                 if let Some(timer) = self.account.refresh.take() {
                     cx.clear_timer(timer);
                 }

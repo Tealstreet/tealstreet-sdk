@@ -1117,6 +1117,7 @@ impl Venue for Kucoin {
             // `placement` sends `reduceOnly` on every shape and mode: "If the order would result in an
             // increased position, it will be rejected" (KuCoin, Add Order). Attached legs carry none.
             closing_orders_only_close: true,
+            fresh_positions: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1698,6 +1699,24 @@ impl Venue for Kucoin {
                 }
                 return;
             }
+        }
+    }
+    fn read_root_retired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        _pending: Vec<Pending>,
+    ) {
+        self.account.fresh_positions.retired(owner);
+    }
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        match action {
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
