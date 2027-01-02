@@ -70,6 +70,11 @@ enum Effect {
         orders: Vec<Order>,
         parent: Option<String>,
     },
+    /// One leg of a positional pair, edited off while the other rests (TEAL-1546).
+    SwitchOff {
+        order: Box<Order>,
+        parent: String,
+    },
     Amend {
         id: String,
     },
@@ -98,7 +103,7 @@ enum Restore {
         stop: Option<f64>,
         take: Option<f64>,
     },
-    /// It is the put-back, or a cancel's surviving legs: if it fails, those legs are gone.
+    /// It is the put-back: if it fails, those legs are gone.
     Protection { stop: bool, take: bool },
 }
 /// The legs a failed positional write took away, as a notice names them.
@@ -530,6 +535,35 @@ impl Orderly {
             effect: Effect::Cancel { orders, parent },
         })
     }
+    fn switch_off(&self, order: &Order, parent: &str) -> Result<Step, String> {
+        native_id(parent)?;
+        native_id(&order.id)?;
+        #[derive(Serialize)]
+        struct Child<'a> {
+            order_id: &'a str,
+            is_activated: bool,
+        }
+        #[derive(Serialize)]
+        struct Edit<'a> {
+            order_id: u64,
+            child_orders: [Child<'a>; 1],
+        }
+        Ok(Step {
+            method: Method::Put,
+            path: "/v1/algo/order".into(),
+            body: Some(json(&Edit {
+                order_id: parent.parse().unwrap(),
+                child_orders: [Child {
+                    order_id: &order.id,
+                    is_activated: false,
+                }],
+            })),
+            effect: Effect::SwitchOff {
+                order: Box::new(order.clone()),
+                parent: parent.into(),
+            },
+        })
+    }
     fn validate_order(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Result<(), String> {
         let market = cx.store.market(&o.symbol).ok_or("Orderly unknown symbol")?;
         if (matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
@@ -796,46 +830,24 @@ impl Orderly {
                     .get(&order.id)
                     .ok_or("Orderly algo cancellation requires margin provenance")?
                     .mode;
-                let survivors: Vec<_> = siblings
+                let (dropped, kept): (Vec<_>, Vec<_>) = siblings
                     .iter()
-                    .filter(|o| !requested.contains(parent) && !requested.contains(&o.id))
-                    .collect();
-                let mut stop = None;
-                let mut take = None;
-                for o in survivors {
-                    if self
-                        .account
-                        .proofs
-                        .get(&o.id)
-                        .is_none_or(|p| p.mode != mode_ || !p.positional_repair)
-                        || o.side != order.side
-                    {
-                        return Err("Orderly cannot safely recreate this sibling; cancel the whole parent instead".into());
-                    }
-                    match o.kind {
-                        OrderType::StopLoss => {
-                            if stop.replace(o.price).is_some() {
-                                return Err("Orderly duplicate protective sibling".into());
-                            }
-                        }
-                        OrderType::TakeProfit => {
-                            if take.replace(o.price).is_some() {
-                                return Err("Orderly duplicate protective sibling".into());
-                            }
-                        }
-                        _ => return Err("Orderly cannot safely recreate this algo sibling".into()),
-                    }
+                    .partition(|o| requested.contains(parent) || requested.contains(&o.id));
+                // Cancelling the parent ends every leg, so one of two is switched off in place.
+                if kept.is_empty() {
+                    steps.push_back(self.cancel(siblings, Some(parent.clone()))?);
+                    continue;
                 }
-                steps.push_back(self.cancel(siblings, Some(parent.clone()))?);
-                if stop.is_some() || take.is_some() {
-                    let mut post = self.pair(cx, &order.symbol, order.side, mode_, stop, take)?;
-                    if let Effect::Pair { restore, .. } = &mut post.effect {
-                        *restore = Restore::Protection {
-                            stop: stop.is_some(),
-                            take: take.is_some(),
-                        };
-                    }
-                    steps.push_back(post);
+                if siblings.iter().any(|o| {
+                    !matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                        || o.side != order.side
+                        || (self.account.proofs.get(&o.id))
+                            .is_none_or(|p| p.mode != mode_ || !p.positional_repair)
+                }) {
+                    return Err("Orderly can’t cancel this order on its own here. Cancel the whole order instead.".into());
+                }
+                for o in dropped {
+                    steps.push_back(self.switch_off(o, parent)?);
                 }
             } else {
                 steps.push_back(self.cancel(vec![order.clone()], None)?);
@@ -1428,6 +1440,11 @@ impl Orderly {
                 self.account.order_revisions[0] += 1;
                 self.account.order_revisions[1] += 1;
             }
+            Effect::SwitchOff { order, .. } => {
+                cx.store
+                    .update_order(&order.id, |o| o.status = OrderStatus::Canceling);
+                self.account.order_revisions[1] += 1;
+            }
             Effect::Amend { id } => {
                 cx.store
                     .update_order(id, |o| o.status = OrderStatus::Updating);
@@ -1605,6 +1622,7 @@ impl Orderly {
                             ids,
                             legs: *legs,
                             present: true,
+                            off: None,
                             snapshot: self.account.algo_snapshots,
                             timer: cx.set_timer(250.0),
                             deadline: cx.now + 20000.0,
@@ -1665,6 +1683,25 @@ impl Orderly {
                             ids: vec![],
                             legs: 0,
                             present: false,
+                            off: None,
+                            snapshot: self.account.algo_snapshots,
+                            timer: cx.set_timer(250.0),
+                            deadline: cx.now + 20000.0,
+                        };
+                        self.trading.active.as_mut().unwrap().waiting = Some(wait);
+                        self.account_poll(cx, true);
+                    }
+                }
+                Effect::SwitchOff { order, parent } => {
+                    self.account.order_revisions[1] += 1;
+                    let job = self.trading.active.as_ref().unwrap();
+                    if !job.superseded && !self.root_terminal(parent) {
+                        let wait = Waiting {
+                            parent: parent.clone(),
+                            ids: vec![],
+                            legs: 0,
+                            present: false,
+                            off: Some(order.clone()),
                             snapshot: self.account.algo_snapshots,
                             timer: cx.set_timer(250.0),
                             deadline: cx.now + 20000.0,
@@ -1878,6 +1915,15 @@ impl Orderly {
                     });
                 }
             }
+            Effect::SwitchOff { order, .. } if !uncertain => {
+                cx.store.update_order(&order.id, |o| {
+                    if o.status == OrderStatus::Canceling {
+                        o.status = order.status;
+                    }
+                });
+                // Another device may have changed the pair: the next try needs the list as it is.
+                self.account_poll(cx, true);
+            }
             Effect::Pair {
                 legs,
                 ref symbol,
@@ -1932,6 +1978,7 @@ impl Orderly {
                             ids: vec![],
                             legs,
                             present: true,
+                            off: None,
                             snapshot: self.account.algo_snapshots,
                             timer,
                             deadline: cx.now,
@@ -2043,6 +2090,12 @@ impl Orderly {
             })
     }
     fn waiting_satisfied(&self, cx: &Cx<'_, Pending>, w: &Waiting, detached: bool) -> bool {
+        if let Some(off) = &w.off {
+            return self.root_terminal(&w.parent)
+                || self.order_terminal(&off.id)
+                || self.account.algo_snapshots > w.snapshot
+                    && !(cx.store.orders().iter()).any(|o| o.id == off.id && live(o));
+        }
         if w.present && w.parent.is_empty() && w.ids.is_empty() {
             return detached && self.account.algo_snapshots > w.snapshot;
         }
@@ -2088,6 +2141,14 @@ impl Orderly {
                 .take()
                 .unwrap();
             cx.clear_timer(wait.timer);
+            // Both legs were switched off, by another device too: Orderly keeps the empty pair.
+            if let Some(off) = wait.off
+                && self.account.empty_roots.contains(&wait.parent)
+                && !self.root_terminal(&wait.parent)
+                && let Ok(cancel) = self.cancel(vec![*off], Some(wait.parent))
+            {
+                (self.trading.active.as_mut().unwrap().steps).push_front(cancel);
+            }
             self.trade_next(cx);
         }
     }
@@ -2171,6 +2232,8 @@ struct Waiting {
     ids: Vec<String>,
     legs: usize,
     present: bool,
+    /// The leg this command switched off; only a list asked for since proves it.
+    off: Option<Box<Order>>,
     snapshot: u64,
     timer: safe_cex_engine::TimerId,
     deadline: f64,

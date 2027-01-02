@@ -1073,8 +1073,11 @@ fn rest_proven_positional_sibling_keeps_provenance_on_a_partial_stream_update() 
     );
     let r = requests(&mut e)
         .pop()
-        .expect("same verified child/root remains repairable");
-    assert!(r.url.contains("/v1/algo/order?order_id=100&"));
+        .expect("same verified child/root remains editable");
+    // TEAL-1546: one leg is switched off in place; the pair used to be cancelled and placed again.
+    assert_eq!(r.method, safe_cex_engine::Method::Put);
+    assert!(r.url.ends_with("/v1/algo/order"));
+    assert_eq!(body(&r)["child_orders"][0]["order_id"], "101");
 }
 
 #[test]
@@ -2511,47 +2514,6 @@ fn an_unknown_rebuild_puts_nothing_back() {
         ]
     );
     assert!(done(out, 1).is_err());
-}
-
-/// Cancelling only the take profit re-posts the surviving stop alone; if that is refused the side
-/// has no stop, and it is said loudly rather than left as a plain cancel failure.
-#[test]
-fn a_refused_survivor_after_a_take_profit_cancel_says_the_side_has_no_stop() {
-    let (mut e, s) = ready_with(ORDER, ALGO, POSITIONS);
-    requests(&mut e);
-    e.handle(
-        2000.0,
-        Event::Command(Command::CancelOrders {
-            command: 1,
-            ids: vec!["102".into()],
-        }),
-    );
-    let cancel = requests(&mut e).pop().unwrap();
-    reply(
-        &mut e,
-        &cancel,
-        200,
-        r#"{"success":true,"data":{"status":"CANCEL_SENT"}}"#,
-    );
-    ws(
-        &mut e,
-        s,
-        r#"{"topic":"algoexecutionreportv2","ts":3000,"data":{"algoOrderId":100,"rootAlgoOrderId":100,"symbol":"PERP_BTC_USDC","algoType":"POSITIONAL_TP_SL","algoStatus":"CANCELLED","seq":5}}"#,
-    );
-    let survivor = posts(&actions(&mut e))[0].clone();
-    let b = body(&survivor);
-    assert_eq!(b["child_orders"].as_array().unwrap().len(), 1);
-    assert_eq!(b["child_orders"][0]["trigger_price"], "49000");
-    reply(&mut e, &survivor, 400, REFUSED);
-    let out = actions(&mut e);
-    assert!(posts(&out).is_empty());
-    assert_eq!(
-        events(&out, safe_cex_engine::log::code::CHILD_LEG_FAILED),
-        vec![
-            "Orderly could not put back the stop on BTCUSDC, so it has no stop. Check open orders"
-        ]
-    );
-    assert!(done(out, 1).unwrap_err().contains("so it has no stop"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

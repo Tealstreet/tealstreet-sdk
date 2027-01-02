@@ -50,9 +50,22 @@ the opposite leg. External trailing stops and quantity-based `TP_SL` orders
 remain independent and are neither canceled nor rewritten. Mixed or contradictory
 parents fail before any write. A rebuild whose POST is refused after its old pair was
 cancelled re-posts that pair at its own prices once (an `orders.replaced` warning naming
-what it put back; the command still fails as `rejected`, since nothing changed). A refused put-back, or a refused re-post of the leg surviving a
-partial cancel, raises error-level `child_leg.failed`, and the notice and command error
-name every leg it lost (the trader's take profit too). An Unknown rebuild is never put back (TEAL-956). SDK `cancelAllOrders`
+what it put back; the command still fails as `rejected`, since nothing changed). A refused put-back raises
+error-level `child_leg.failed`, and the notice and command error
+name every leg it lost (the trader's take profit too). An Unknown rebuild is never put back (TEAL-956).
+
+Cancelling one leg of a `POSITIONAL_TP_SL` pair never cancels the pair (TEAL-1546). `PUT /v1/algo/order` on the root
+with that child's `is_activated: false` switches it off, as Orderly's own web SDK does (`cancelTPSLChildOrder`), and the
+other leg keeps its ID and price. The command ends once a list asked for afterwards no longer shows the leg as on. A
+refused or unanswered edit is never followed by a cancel. Two cancels at the same moment can leave a pair with no leg on,
+and Orderly allows one pair per side: if the list shows that, the root is cancelled. Legs of a BRACKET or a sized `TP_SL`
+are still refused on their own.
+
+A child listed with `is_activated: false` is no order, with or without a price; it must not make its whole root
+unreadable, which would hide the leg that is on. The exception is a leg that waits for its BRACKET entry: its container
+reads `false` too and it has a price (`switched_off`). Not yet checked live: no broker has a usable test key.
+
+SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when
 the latest SDK store frame has no orders.
 

@@ -54,6 +54,7 @@ pub enum Request {
         page_count: u32,
         stamps: HashMap<String, (Option<u64>, u64)>,
         coverage: RowAdmission<String>,
+        empty_roots: HashSet<String>,
     },
 }
 impl Request {
@@ -462,6 +463,18 @@ fn order_lineages<'r, 'a>(
     Ok(out)
 }
 
+/// A TP/SL leg Orderly lists without having it: switched off, or never set. One waiting for its
+/// BRACKET entry reads `is_activated: false` as well, but so does its container, and it has a price.
+fn switched_off(lineage: &[&OrderRow<'_>]) -> bool {
+    let Some((leg, above)) = lineage.split_last() else {
+        return false;
+    };
+    let waits = (above.last()).is_none_or(|container| container.is_activated == Some(false));
+    matches!(leg.algo_type.as_ref(), "STOP_LOSS" | "TAKE_PROFIT")
+        && leg.is_activated == Some(false)
+        && (!waits || leg.trigger_price.is_none_or(|price| price.0 <= 0.0))
+}
+
 pub struct Account {
     pub credentials: Option<sign::Credentials>,
     pub socket: Connection,
@@ -474,6 +487,8 @@ pub struct Account {
     pub leverage: HashMap<(String, bool), f64>,
     pub fallback_leverage: f64,
     pub algo_snapshots: u64,
+    /// Positional pairs the last complete list showed with every leg switched off.
+    pub(crate) empty_roots: HashSet<String>,
     pub positions_revision: u64,
     pub order_revisions: [u64; 2],
     pub settings_revision: u64,
@@ -524,6 +539,7 @@ impl Default for Account {
             leverage: HashMap::new(),
             fallback_leverage: 1.0,
             algo_snapshots: 0,
+            empty_roots: HashSet::new(),
             positions_revision: 0,
             order_revisions: [0; 2],
             settings_revision: 0,
@@ -829,6 +845,7 @@ impl Orderly {
                             page_count: 0,
                             stamps: HashMap::new(),
                             coverage: RowAdmission::default(),
+                            empty_roots: HashSet::new(),
                         },
                     );
                 }
@@ -949,6 +966,9 @@ impl Orderly {
         let mut ids = HashSet::new();
         for lineage in order_lineages(r, algo)? {
             let row = *lineage.last().unwrap();
+            if algo && switched_off(&lineage) {
+                continue;
+            }
             let native = lineage
                 .iter()
                 .rev()
@@ -1363,6 +1383,7 @@ impl Orderly {
                     page_count,
                     stamps,
                     coverage,
+                    empty_roots,
                     ..
                 } => {
                     *page_count += 1;
@@ -1399,6 +1420,14 @@ impl Orderly {
                     for id in unknown {
                         let message = format!("Orderly skipped order {id} on an unknown market");
                         coverage.skip(cx, Some(id), Level::Warn, message);
+                    }
+                    if let Ok(root) = &parsed
+                        && *algo
+                        && root.algo_type == "POSITIONAL_TP_SL"
+                        && !root.child_orders.is_empty()
+                        && (root.child_orders.iter()).all(|leg| switched_off(&[root, leg]))
+                    {
+                        empty_roots.insert(root.algo_order_id.0.clone());
                     }
                     if let Some((id, proof)) = self.proof(cx, item).filter(|_| !*algo) {
                         proofs.insert(id, proof);
@@ -1646,6 +1675,7 @@ impl Orderly {
                 page_count,
                 stamps,
                 coverage,
+                empty_roots,
             } => {
                 let i = algo as usize;
                 if invalid || revision != self.account.order_revisions[i] {
@@ -1695,6 +1725,7 @@ impl Orderly {
                             page_count: 0,
                             stamps,
                             coverage,
+                            empty_roots,
                         },
                     );
                     return;
@@ -1709,6 +1740,7 @@ impl Orderly {
                 self.account.loaded[i] = true;
                 if algo {
                     self.account.algo_snapshots += 1;
+                    self.account.empty_roots = empty_roots;
                 } else {
                     for id in self.account.uncertain_placements.drain() {
                         cx.store.remove_orders(&[&id]);
