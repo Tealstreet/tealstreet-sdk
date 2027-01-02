@@ -7518,6 +7518,15 @@ impl<V: Venue> Engine<V> {
         None
     }
 
+    /// Whether a filled part's separate stop is still the host's to look after (`cover_due`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watches_filled_parts(&self, _now: f64) -> bool {
+        #[cfg(feature = "command-cover-filled-part")]
+        return self.io.core.cover_due.watches(&self.store, _now);
+        #[cfg(not(feature = "command-cover-filled-part"))]
+        false
+    }
+
     /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
     /// answer was lost and no fresh order read has settled it, each with the side of those orders
     /// where all of them are known to share one. So is a coin whose accepted order has no row yet, and

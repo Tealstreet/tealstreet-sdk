@@ -435,6 +435,9 @@ pub struct OpenWrites {
     pub in_flight: bool,
     /// One ended with an unknown outcome, and no later read of the account's orders settled it.
     pub unknown: bool,
+    /// The separate stop of a filled part may still have to be changed or taken back, also once its
+    /// entry has ended (`Engine::watches_filled_parts`).
+    pub filled_part: bool,
 }
 
 /// How long after a write ended unknown a read of the orders must have been asked for to prove what
@@ -1520,6 +1523,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         OpenWrites {
             in_flight: self.pending.values().any(|pending| pending.writes),
             unknown: fenced || self.unknown_write_at.is_some_and(|at| !settled(at)),
+            filled_part: engine.watches_filled_parts((self.host.clock)()),
         }
     }
 

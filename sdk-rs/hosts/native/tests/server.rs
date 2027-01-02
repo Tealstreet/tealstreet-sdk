@@ -928,7 +928,11 @@ async fn an_account_says_whether_a_write_is_out_or_ended_without_proof() {
             let (handle, _task) = safe_cex_native::spawn_account(host, config()).unwrap();
             let _link = handle.join(1, false).await.unwrap();
             let open = async |in_flight, unknown, when: &str| {
-                let expected = safe_cex_native::OpenWrites { in_flight, unknown };
+                let expected = safe_cex_native::OpenWrites {
+                    in_flight,
+                    unknown,
+                    filled_part: false,
+                };
                 let found = tokio::time::timeout(DEADLINE, async {
                     while handle.open_writes().await != Some(expected) {
                         tokio::task::yield_now().await;

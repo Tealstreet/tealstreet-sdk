@@ -18,9 +18,10 @@ pub(super) const LOOK_EVERY: Duration = Duration::from_secs(30);
 pub enum Job {
     /// A running, paused or pending chase, TWAP or grid.
     Algo,
-    /// Auto SL is on.
+    /// Auto SL is on, or a stop it placed still rests.
     AutoStop,
-    /// An open entry whose filled part the server gives its stop (`attachedStopStartsWhenWhole`).
+    /// An open entry whose filled part the server gives its stop (`attachedStopStartsWhenWhole`), or
+    /// such a stop that outlived its entry.
     FilledPart,
     /// An order out or of unknown outcome, or a stop still owed.
     OpenWrite,
@@ -115,7 +116,10 @@ impl Registry {
             jobs.remove(&Job::FillNotice);
         }
         match account.handle.open_writes().await {
-            Some(open) => jobs.extend((open.in_flight || open.unknown).then_some(Job::OpenWrite)),
+            Some(open) => {
+                jobs.extend((open.in_flight || open.unknown).then_some(Job::OpenWrite));
+                jobs.extend(open.filled_part.then_some(Job::FilledPart));
+            }
             None => {
                 jobs.insert(Job::Unread);
             }
@@ -138,7 +142,9 @@ impl Registry {
         let holds = self.resident_holds(&account.user, account.registry_name());
         // Taken by a round right now, it may be about to owe one. Never waited for: the caller may
         // hold the account locks.
-        let owed = holds.try_lock().map_or(true, |holds| holds.owes());
+        let (owed, placed) =
+            (holds.try_lock()).map_or((true, false), |holds| (holds.owes(), holds.has_confirmed()));
+        jobs.extend(placed.then_some(Job::AutoStop));
         jobs.extend((owed || account.running.has_sent_orders()).then_some(Job::OpenWrite));
         let automation = self.user_automations.present(&account.user);
         jobs.extend(automation.then_some(Job::Automation));
@@ -182,7 +188,8 @@ impl Registry {
 
     /// Ends an account whose jobs were just read as none. Nothing may have started since: an
     /// automation's order is handed off under the user's own guard, and a client joins under the
-    /// account locks, so each comes wholly before or after this.
+    /// account locks, so each comes wholly before or after this. So does a write of the resident
+    /// Auto SL: it is admitted under the holders' lock and holds the signer until it has settled.
     fn fall_asleep(&self, account: &Arc<Account>, clock: u64) -> bool {
         let Some(user) = account.running.user() else {
             return false;
@@ -192,7 +199,8 @@ impl Registry {
             return false;
         };
         let asleep = self.end_retained(account, clock, |_| {
-            self.jobs_known_here(account).is_empty().then_some(Ending {
+            let idle = self.jobs_known_here(account).is_empty() && !account.signing.busy();
+            idle.then_some(Ending {
                 disposal: Disposal::Asleep,
                 reason: "nothing to do for 10 minutes",
                 // Nothing of the user's ended, so nobody is told.

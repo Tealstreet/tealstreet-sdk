@@ -40,15 +40,15 @@ client hands the key over as on any first connect. Off (the default), `/health` 
 These jobs keep it awake (`accounts/sleep.rs`, `Registry::jobs`). **An open position or a resting order is
 none**: a stop rests at the exchange, and the server does nothing with it.
 
-| Job in `/health` | What it is                                                                                    |
-| ---------------- | --------------------------------------------------------------------------------------------- |
-| `algo`           | A chase, TWAP or grid that runs, is paused or is about to start                               |
-| `autoStop`       | Auto SL is on                                                                                 |
-| `filledPart`     | An open entry whose filled part the server gives its stop (`attachedStopStartsWhenWhole`)     |
-| `openWrite`      | An order, change or cancel without an answer or with an unknown outcome, or a stop still owed |
-| `automation`     | The user has a webhook or a price-alert command                                               |
-| `fillNotice`     | The user gets messages of their fills, and has an open order or position                      |
-| `unread`         | One of these could not be read, or no client has reported the risk settings                   |
+| Job in `/health` | What it is                                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `algo`           | A chase, TWAP or grid that runs, is paused or is about to start                                                           |
+| `autoStop`       | Auto SL is on, or a stop it placed still rests: only the server cancels one left over                                     |
+| `filledPart`     | An open entry whose filled part the server gives its stop (`attachedStopStartsWhenWhole`), or that stop while it rests on |
+| `openWrite`      | An order, change or cancel without an answer or with an unknown outcome, or a stop still owed                             |
+| `automation`     | The user has a webhook or a price-alert command                                                                           |
+| `fillNotice`     | The user gets messages of their fills, and has an open order or position                                                  |
+| `unread`         | One of these could not be read, or no client has reported the risk settings                                               |
 
 **Whatever the server does not know counts as a job.** Two answers come from elsewhere:
 
@@ -64,8 +64,13 @@ none**: a stop rests at the exchange, and the server does nothing with it.
 
 The account is looked at every 30 seconds, and the ten minutes start anew with each job and each client.
 Right before it ends, the jobs the box itself knows are read again under the guard that admits
-automations, and the client check runs under the locks that admit clients. So a client or a dispatched
-order comes either wholly before, and keeps the account, or after, and finds none.
+automations, and the client check runs under the locks that admit clients. A write of the resident Auto SL is
+admitted under those locks too and holds the signer until it has settled, so one that is out keeps the account. So a
+client, a dispatched order or such a write comes either wholly before, and keeps the account, or after, and finds none.
+
+**A Live Activity of a position is no job, by decision.** Once the account sleeps, `POST /proof/live-activity/position`
+answers `unavailable` for it, as for any account that is not here, and the card on the Lock Screen may go out of date
+until the user opens the app. The position and its orders at the exchange are not touched.
 
 `Registry::end_retained` ends an unattended account for any given reason. Whoever calls it for an account
 that may have work must first let that work settle; a new reason belongs in a caller, never in `jobs`.

@@ -186,6 +186,18 @@ impl CoverDue {
         });
     }
 
+    /// Whether an entry, or a separate stop of ours that outlived it, still has to be looked after:
+    /// only the host takes such a stop back once its position closes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn watches(&self, store: &Store, now: f64) -> bool {
+        self.0.iter().any(|watched| {
+            watched.asked.is_some()
+                || watched.ended.is_none()
+                || now - watched.ended_at < LATE_MS
+                || resting_of_ours(store, &watched.entry).count > 0
+        })
+    }
+
     /// The command for `entry` is being carried out.
     pub(crate) fn asked(&mut self, command: CommandId, entry: &str) {
         if let Some(watched) = self.0.iter_mut().find(|watched| watched.entry == entry) {

@@ -1,4 +1,4 @@
-use super::super::delegated_retention_tests::resident_with_identity;
+use super::super::delegated_retention_tests::{resident_with_identity, resident_with_venue};
 use super::*;
 use crate::algos::AlgoInput;
 use crate::user_automations::Told;
@@ -17,6 +17,12 @@ type Inbox = mpsc::UnboundedReceiver<AlgoInput>;
 /// An account with nothing to do whose one client, 7, is still connected.
 fn idle_account(registry: &Registry, user: &str) -> (Arc<Account>, Inbox) {
     let (account, inbox) = resident_with_identity(registry, user, Some("synthetic-key"));
+    nothing_to_do(registry, &account);
+    (account, inbox)
+}
+
+fn nothing_to_do(registry: &Registry, account: &Account) {
+    let user = &account.user;
     account
         .running
         .report_auto_stop(1, &json!({"enabled": false}));
@@ -27,7 +33,6 @@ fn idle_account(registry: &Registry, user: &str) -> (Arc<Account>, Inbox) {
     registry
         .fill_notices
         .heard(user, false, Duration::from_secs(48 * 60 * 60));
-    (account, inbox)
 }
 
 fn ended(inbox: &mut Inbox) -> Option<String> {
@@ -273,4 +278,166 @@ fn only_an_entry_the_server_covers_or_a_possible_fill_message_counts_in_the_list
         assert_eq!(read(vec![plain], true), jobs(&[Job::FillNotice]));
     }
     assert_eq!(jobs_in(&Store::default(), true), None, "not loaded");
+}
+
+/// An entry that fills in part, is cancelled five seconds later, and leaves the separate stop its
+/// filled part was given.
+struct LeavesItsStop;
+impl LeavesItsStop {
+    fn list(cx: &mut safe_cex_engine::Cx<'_, ()>, order: Order) {
+        cx.store.set_orders(vec![order]);
+    }
+    fn entry() -> Order {
+        let mut entry: Order = safe_cex_engine::model::CancelOrderRef {
+            id: "entry".into(),
+            symbol: "BTCUSDT".into(),
+        }
+        .limit_stand_in();
+        (entry.amount, entry.filled, entry.remaining) = (10.0, 4.0, 6.0);
+        entry.stop_loss = Some(90.0);
+        entry
+    }
+    fn stop() -> Order {
+        const RULES: safe_cex_engine::cover::Rules = safe_cex_engine::cover::Rules {
+            venue: "fixture",
+            least: |_| 0.0,
+            last_resort: 0.0,
+            keep: 2,
+        };
+        let mut stop = Self::entry();
+        (stop.id, stop.kind) = ("stop".into(), OrderType::StopLoss);
+        (stop.reduce_only, stop.stop_loss) = (true, None);
+        stop.side = safe_cex_engine::model::OrderSide::Sell;
+        stop.client_order_id = Some(RULES.tied("0".repeat(32), "entry"));
+        stop
+    }
+}
+impl safe_cex_engine::Venue for LeavesItsStop {
+    type Pending = ();
+    fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        safe_cex_engine::Capabilities {
+            attached_stop_starts_when_whole: true,
+            ..safe_cex_engine::Capabilities::BASE
+        }
+    }
+    fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+        cx.store.set_positions(Vec::<Position>::new());
+        Self::list(cx, Self::entry());
+        cx.set_timer(5_000.0);
+    }
+    fn on_timer(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::TimerId) {
+        Self::list(cx, Self::stop());
+    }
+    fn on_open(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::SocketId) {}
+    fn on_message(
+        &mut self,
+        _: &mut safe_cex_engine::Cx<'_, ()>,
+        _: safe_cex_engine::SocketId,
+        _: &str,
+    ) {
+    }
+    fn on_close(
+        &mut self,
+        _: &mut safe_cex_engine::Cx<'_, ()>,
+        _: safe_cex_engine::SocketId,
+        _: u16,
+    ) {
+    }
+    fn on_response(
+        &mut self,
+        _: &mut safe_cex_engine::Cx<'_, ()>,
+        _: (),
+        _: safe_cex_engine::Response<'_>,
+    ) {
+    }
+    fn on_request_failed(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: (), _: &str) {}
+    fn on_command(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::Command) {}
+    fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+        None
+    }
+    fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+        Box::new(std::iter::empty())
+    }
+}
+
+/// Nobody else takes that stop back once its position closes, so its account must not sleep.
+#[tokio::test(start_paused = true)]
+async fn a_filled_parts_stop_that_outlived_its_entry_keeps_the_account_awake() {
+    run(async || {
+        for looked_after in [true, false] {
+            let registry = Arc::new(box_with_sleep(true));
+            let (account, _inbox) = resident_with_venue(LeavesItsStop, &registry, "A");
+            nothing_to_do(&registry, &account);
+            let mut due = account.handle.join(5, false).await.unwrap();
+            if looked_after {
+                // As the resident asks while the entry rests, and again once it has ended.
+                for command in [1, 2] {
+                    assert!(account.handle.command(
+                        5,
+                        safe_cex_engine::Command::Venue {
+                            command,
+                            action: safe_cex_engine::VenueAction::FilledPartsDue,
+                        },
+                    ));
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }
+            while due.outgoing.try_recv().is_ok() {}
+            registry.release(&account, 7, Disposal::SocketClosed);
+            tokio::time::sleep(60 * MINUTE).await;
+            assert_eq!(registry.account_count(), usize::from(looked_after));
+            if looked_after {
+                assert_eq!(registry.sleep_counts()["jobs"]["filledPart"], 1);
+                assert_eq!(registry.sleep_counts()["jobs"]["openWrite"], 0);
+            }
+        }
+    })
+    .await;
+}
+
+/// Where a venue does not enforce reduce-only, only the server cancels its own Auto SL stop after
+/// the position has closed, also with Auto SL off.
+#[tokio::test(start_paused = true)]
+async fn a_resting_stop_of_the_servers_auto_sl_keeps_the_account_awake() {
+    run(async || {
+        let registry = Arc::new(box_with_sleep(true));
+        let (account, _inbox) = idle_account(&registry, "A");
+        let holds = registry.resident_holds("A", account.registry_name());
+        let stop = safe_cex_enforced_risk::host::state::ScopedStop {
+            id: "stop".into(),
+            symbol: "BTCUSDT".into(),
+            side: safe_cex_enforced_risk::types::PositionSide::Long,
+            at: 1.0,
+        };
+        let now = safe_cex_algos::executor::now_ms();
+        holds.lock().unwrap().keep_confirmed([stop], None, now);
+        registry.release(&account, 7, Disposal::SocketClosed);
+        tokio::time::sleep(60 * MINUTE).await;
+        assert_eq!(registry.sleep_counts()["jobs"]["autoStop"], 1);
+        // An orders read no longer lists it.
+        let gone = Some(&BTreeSet::new());
+        holds.lock().unwrap().keep_confirmed([], gone, now);
+        tokio::time::sleep(11 * MINUTE).await;
+        assert_eq!(registry.account_count(), 0);
+    })
+    .await;
+}
+
+/// A write of the resident Auto SL that began after the last look holds the signer until it settles.
+#[tokio::test(start_paused = true)]
+async fn a_write_of_the_servers_auto_sl_in_the_last_moment_is_not_cut_off() {
+    run(async || {
+        let registry = Arc::new(box_with_sleep(true));
+        let (account, _inbox) = idle_account(&registry, "A");
+        registry.release(&account, 7, Disposal::SocketClosed);
+        let clock = {
+            let holders = account.holders.lock().unwrap();
+            holders.retention.as_ref().unwrap().generation
+        };
+        let write = account.signing.hold_resident().expect("a resident key");
+        assert!(!registry.fall_asleep(&account, clock));
+        drop(write);
+        assert!(registry.fall_asleep(&account, clock));
+    })
+    .await;
 }
