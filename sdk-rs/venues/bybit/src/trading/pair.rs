@@ -16,7 +16,7 @@ pub(super) fn not_added(symbol: &str, was: OrderType, unknown: bool) -> String {
     let (this, other) = names(was);
     if unknown {
         format!(
-            "Your {symbol} {this} was not cancelled, because Bybit didn’t confirm the new {other}. Check your open orders for a new {other}."
+            "Your {symbol} {this} was not cancelled, because Bybit didn’t confirm the new {other}, which may still be open. Check your open orders."
         )
     } else {
         format!("Your {symbol} {this} is unchanged, because the new {other} was not set.")
@@ -29,13 +29,26 @@ pub(super) fn old_one_stays(order: &Order, unknown: bool) -> String {
     let symbol = &order.symbol;
     if unknown {
         format!(
-            "Your new {symbol} {other} is set, but Bybit didn’t confirm that the old {this} is cancelled. Check your open orders and cancel it if it is still there."
+            "Your new {symbol} {other} is set, but Bybit didn’t confirm that the old {this} is cancelled. It may still be open. Check your open orders."
         )
     } else {
         format!(
-            "Your new {symbol} {other} is set, but Bybit didn’t cancel the old {this}. Both are open now. Cancel the one you don’t want."
+            "Your new {symbol} {other} is set, but Bybit didn’t cancel the old {this}, which may still be open. Check your open orders and cancel the one you don’t want."
         )
     }
+}
+
+/// The new one is set, and Bybit answered that the old one was no longer there to cancel.
+pub(super) fn old_one_ended(symbol: &str, was: OrderType) -> String {
+    let (this, other) = names(was);
+    format!(
+        "Your old {symbol} {this} already triggered or was cancelled before this edit was done. The new {other} may still be open. Check your position and cancel the new {other} if you don’t need it."
+    )
+}
+
+/// Bybit refused to change the order in place.
+pub(super) fn unchanged(order: &Order) -> String {
+    format!("Your {} {} is unchanged.", order.symbol, name(order.kind))
 }
 
 /// What an order of `kind` is called, and the other half of its pair.

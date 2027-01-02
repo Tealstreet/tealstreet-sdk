@@ -122,6 +122,8 @@ struct Run {
     clears: Vec<ClearCheck>,
     /// A split reduce-only market order whose later lots may find nothing left to close.
     close: Option<Close>,
+    /// The order an edit across the price replaces, once Bybit accepted the new one.
+    replaced: Option<(String, OrderType)>,
 }
 
 struct ClearCheck {
@@ -244,6 +246,8 @@ struct Active {
     local: Option<LocalWrite>,
     results: Option<Vec<ElementResult>>,
     create_peers: Vec<ack::CreatePeer>,
+    /// Bybit answered that an order this cancel names was no longer there.
+    found_gone: bool,
 }
 
 fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<ack::CreatePeer> {
@@ -435,14 +439,36 @@ fn crossed_edit_text(
     }
 }
 
-fn name_crossed_edit(
+/// A refused edit in place says that the order is unchanged. Not when Bybit says it is gone.
+fn unchanged_text(
+    store: &safe_cex_engine::Store,
+    command: &Command,
+    call: &Call,
+    error: &VenueError,
+) -> Option<String> {
+    let (Command::AmendOrder { id, .. }, Call::Amend) = (command, call) else {
+        return None;
+    };
+    let gone = matches!(error.venue_code.as_deref(), Some("110001" | "170213"));
+    let refused = matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
+    store
+        .order(id)
+        .filter(|order| {
+            refused && !gone && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        })
+        .map(super::pair::unchanged)
+}
+
+fn name_failed_stop_edit(
     store: &safe_cex_engine::Store,
     command: &Command,
     call: &Call,
     error: &mut VenueError,
 ) {
     let unknown = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
-    if let Some(text) = crossed_edit_text(store, command, call, unknown) {
+    if let Some(text) = crossed_edit_text(store, command, call, unknown)
+        .or_else(|| unchanged_text(store, command, call, error))
+    {
         error.message = safe_cex_engine::error::with_detail(&text, &error.message);
         error.presents = true;
     }
@@ -925,6 +951,7 @@ impl BybitLinear {
             continue_on_error: job.continue_on_error,
             stop_after_spot_order: false,
             deferred_error: job.deferred_error,
+            replaced: None,
             ids: Vec::new(),
             error: None,
             unlisted: Vec::new(),
@@ -1154,6 +1181,7 @@ impl BybitLinear {
             local,
             results: None,
             create_peers,
+            found_gone: false,
         });
         self.park(id, entry);
         if !self.send_ordinary(cx, id, context, Method::Post, path, body) {
@@ -1566,6 +1594,17 @@ impl BybitLinear {
                 {
                     self.note_replaced_order_canceled(id);
                 }
+                match &active.leg.planned.call {
+                    Call::AddBeforeCancel { symbol, was } => {
+                        run.replaced = Some((symbol.clone(), *was));
+                    }
+                    Call::Cancel { .. } if active.found_gone => {
+                        if let Some((symbol, was)) = &run.replaced {
+                            cx.command_error(id, super::pair::old_one_ended(symbol, *was));
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(close) = &mut run.close {
                     close.placed.extend_from_slice(&ids);
                 }
@@ -1658,7 +1697,7 @@ impl BybitLinear {
                     );
                     error.presents = true;
                 }
-                name_crossed_edit(
+                name_failed_stop_edit(
                     cx.store,
                     &entry.command,
                     &active.leg.planned.call,
@@ -1970,7 +2009,7 @@ impl BybitLinear {
             error
         };
         let mut error = unknown_outcome(error);
-        name_crossed_edit(
+        name_failed_stop_edit(
             cx.store,
             &entry.command,
             &active.leg.planned.call,
@@ -2170,7 +2209,7 @@ impl BybitLinear {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         id: CommandId,
-        active: &Active,
+        active: &mut Active,
         code: i64,
         message: String,
         result: Option<&serde_json::value::RawValue>,
@@ -2367,6 +2406,7 @@ impl BybitLinear {
             (Verdict::Satisfied(_), call) => {
                 if let Call::Cancel { ids } = call {
                     let absent: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    active.found_gone = true;
                     super::cancels_found_gone(cx, id, &absent);
                     // Absent at Bybit: a dropped row's kept copy ends; the order read relists it if live.
                     super::forget_lost_trees(cx, &absent);
@@ -2712,6 +2752,7 @@ impl BybitLinear {
                         })
                         .map(|(id, _)| id.as_str())
                         .collect();
+                    active.found_gone = !absent.is_empty();
                     super::cancels_found_gone(cx, context_command(context), &absent);
                     super::forget_lost_trees(cx, &absent);
                     let canceled: Vec<String> = rows

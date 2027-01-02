@@ -169,7 +169,8 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   - Size `0` is refused before sending: it cannot turn into one for the whole position by an edit.
   - Dragged across the price it has to become the other kind, which Amend Order refuses (`10001`). The new one is set first
     through Set Trading Stop, and only once Bybit accepts it is the old one cancelled. If that cancel fails, both stay and
-    the trader is told. One bound to another order, or with a limit price, is refused instead.
+    the trader is told. If the old one triggered between the two writes, the trader is told to check the position and the
+    new order. One bound to another order, or with a limit price, is refused instead.
   - A position holds at most 20 Partial stops and take profits together (`110061`); its whole-position stop is not counted.
 - Private reconnects require the existing correlated auth/subscription handshake
   and REST snapshots. A timeout/transport failure is not proof of a rejected

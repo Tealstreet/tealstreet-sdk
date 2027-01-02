@@ -431,11 +431,20 @@ describe('Bybit frame-fed COSIGNED protective edits (real WASM)', () => {
       await expect(fixture.cross()).rejects.toMatchObject({
         outcome: 'unknown',
         message: expect.stringContaining(
-          'Your BTCUSDT stop was not cancelled, because Bybit didn’t confirm the new take profit.',
+          'Your BTCUSDT stop was not cancelled, because Bybit didn’t confirm the new take profit, which may still be open',
         ),
       });
       expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/position/trading-stop']);
       expect(fixture.page.store.orders).toContainEqual(fixture.order);
+      await expect(
+        fixture.page.placeOrder({
+          symbol: 'BTCUSDT',
+          side: OrderSide.Buy,
+          type: OrderType.Limit,
+          amount: 1,
+          price: 100,
+        }),
+      ).rejects.toThrow('An earlier order hasn’t been confirmed');
     }, 15_000);
   }
   for (const kind of ['StopLoss', 'TakeProfit'] as const) {
@@ -472,7 +481,11 @@ describe('Bybit frame-fed COSIGNED protective edits (real WASM)', () => {
     it(`leaves ${kind} unchanged when Bybit refuses the amend`, async () => {
       const fixture = await account(kind);
       fixture.refuseAmend();
-      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'rejected', venueCode: '110060' });
+      await expect(fixture.edit()).rejects.toMatchObject({
+        outcome: 'rejected',
+        venueCode: '110060',
+        message: expect.stringContaining(`Your BTCUSDT ${kind === 'StopLoss' ? 'stop' : 'take profit'} is unchanged`),
+      });
       expect(fixture.pageCalls().map((call) => call.path)).toEqual(['/v5/order/amend']);
       expect(fixture.page.store.orders).toContainEqual(fixture.order);
     }, 15_000);
@@ -495,7 +508,7 @@ describe('Bybit frame-fed COSIGNED protective edits (real WASM)', () => {
     const fixture = await account('StopLoss');
     fixture.afterAdd(() => fixture.disableSigner());
     await expect(fixture.cross()).rejects.toThrow(
-      'Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop. Both are open now.',
+      'Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop, which may still be open.',
     );
     expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/position/trading-stop']);
     expect(fixture.page.store.orders).toContainEqual(fixture.order);

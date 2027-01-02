@@ -518,6 +518,7 @@ impl BybitLinear {
             writes,
             queue: legs,
             active: None,
+            replaced: None,
             continue_on_error: false,
             stop_after_spot_order: false,
             deferred_error: None,
