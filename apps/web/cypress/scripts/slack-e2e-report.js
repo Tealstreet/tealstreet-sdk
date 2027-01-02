@@ -12,6 +12,9 @@
  *   { exchange, totalPassed, totalFailed, tests: [{ name, state, duration }] }
  *
  * Environment variables:
+ *   E2E_EXPECTED_EXCHANGES - planned matrix as JSON (required in Actions)
+ *   E2E_JOB_RESULT         - matrix job result
+ *   E2E_DOWNLOAD_RESULT    - download step outcome
  *   SLACK_E2E_BOT_TOKEN    - Slack bot token (xoxb-...)
  *   SLACK_E2E_CHANNEL_ID   - Slack channel ID
  *   GITHUB_RUN_ID          - GitHub Actions run ID
@@ -126,6 +129,10 @@ async function uploadSlackFile(token, channelId, content, filename, title, threa
   return completeData;
 }
 
+function unfinished(ex) {
+  return ex.tests.some((test) => ['skipped', 'pending'].includes(test.state));
+}
+
 /**
  * Classify an exchange result into one of five buckets so the report can
  * separate real regressions from infra outages.
@@ -136,6 +143,7 @@ async function uploadSlackFile(token, channelId, content, filename, title, threa
  * `blocked-at-load` via the loadFailureDiagnostics path.
  */
 function bucketExchange(ex) {
+  if (unfinished(ex)) return 'partial';
   const failed = ex.totalFailed || 0;
   const passed = ex.totalPassed || 0;
   const blocked = ex.totalBlocked || 0;
@@ -196,11 +204,8 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
   // Per-exchange sections — one section block per exchange to stay under
   // Slack's 3000 character limit per section text field.
   for (const ex of exchanges) {
-    const totalRan = (ex.totalPassed || 0) + (ex.totalFailed || 0);
-    const specCrashed = totalRan === 0;
-    // A spec that crashed before any test ran has totalRan === 0; we don't want to render
-    // it as a green-ish "(0/0 passed)" so we mark it with :x: and a denominator only.
-    const exchangeIcon = specCrashed ? ':x:' : ex.totalFailed === 0 ? ':white_check_mark:' : ':x:';
+    const specCrashed = ex.tests.length === 0;
+    const exchangeIcon = unfinished(ex) ? ':warning:' : specCrashed || ex.totalFailed ? ':x:' : ':white_check_mark:';
     const name = ex.runUrl ? `<${ex.runUrl}|${ex.exchange.toUpperCase()}>` : ex.exchange.toUpperCase();
     let transportSuffix = '';
     const tc = ex.transportConfig;
@@ -211,7 +216,7 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
       if (parts.length > 0) transportSuffix = `  — _${parts.join(', ')}_`;
     }
 
-    const countSuffix = specCrashed ? '(0/0)' : `(${ex.totalPassed}/${ex.totalPassed + ex.totalFailed} passed)`;
+    const countSuffix = specCrashed ? '(0/0)' : `(${ex.totalPassed}/${ex.tests.length} passed)`;
     // Prepend a satellite emoji when the run hit a transport-side failure so
     // operators can spot infra outages at a glance vs scrolling per-test.
     const transportPrefix = ex.transportFailureReason ? ':satellite_antenna: ' : '';
@@ -249,7 +254,7 @@ function buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl,
               ? ':large_green_circle:'
               : t.state === 'blocked'
                 ? ':black_circle:'
-                : t.state === 'skipped'
+                : ['skipped', 'pending'].includes(t.state)
                   ? ':white_circle:'
                   : ':red_circle:';
           const duration = formatDuration(t.duration);
@@ -318,9 +323,9 @@ function buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, trigger
   lines.push('');
 
   for (const ex of exchanges) {
-    const status = ex.totalFailed === 0 && ex.totalPassed > 0 ? 'PASSED' : 'FAILED';
+    const status = unfinished(ex) ? 'INCOMPLETE' : ex.totalFailed === 0 && ex.totalPassed > 0 ? 'PASSED' : 'FAILED';
     lines.push('-'.repeat(80));
-    lines.push(`${ex.exchange.toUpperCase()} — ${status} (${ex.totalPassed}/${ex.totalPassed + ex.totalFailed})`);
+    lines.push(`${ex.exchange.toUpperCase()} — ${status} (${ex.totalPassed}/${ex.tests.length})`);
     if (ex.runUrl) lines.push(`Cypress Cloud: ${ex.runUrl}`);
     const tc = ex.transportConfig;
     if (tc) {
@@ -341,7 +346,7 @@ function buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, trigger
       lines.push('Tests:');
       for (const t of ex.tests) {
         const icon =
-          t.state === 'passed' ? 'PASS' : t.state === 'blocked' ? 'BLOCKED' : t.state === 'skipped' ? 'SKIP' : 'FAIL';
+          t.state === 'passed' ? 'PASS' : t.state === 'blocked' ? 'BLOCKED' : ['skipped', 'pending'].includes(t.state) ? 'SKIP' : 'FAIL';
         const dur = formatDuration(t.duration);
         const blockedSuffix = t.state === 'blocked' ? ` — ${t.blockedReason || 'unknown'}` : '';
         lines.push(`  [${icon}] ${t.name} (${dur})${blockedSuffix}`);
@@ -449,32 +454,69 @@ async function main() {
     process.exit(1);
   }
 
-  // Read result JSON files
+  // A failed job can leave no artifact. Never infer the denominator from
+  // just the subset that made it through the download.
+  const issues = [];
   const exchanges = [];
-  if (fs.existsSync(resultsDir)) {
-    for (const file of fs.readdirSync(resultsDir)) {
-      const filePath = path.join(resultsDir, file);
-      if (fs.statSync(filePath).isFile()) {
-        try {
-          const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-          exchanges.push(data);
-        } catch {
-          const outcome = fs.readFileSync(filePath, 'utf8').trim();
-          exchanges.push({
-            exchange: path.basename(file, path.extname(file)),
-            totalPassed: outcome === 'success' ? 1 : 0,
-            totalFailed: outcome === 'success' ? 0 : 1,
-            tests: [],
-          });
-        }
-      }
+  const seen = new Set();
+  const matrix = process.env.E2E_EXPECTED_EXCHANGES;
+  let expected;
+  if (matrix !== undefined || process.env.GITHUB_ACTIONS === 'true') {
+    try {
+      const names = JSON.parse(matrix);
+      if (
+        !Array.isArray(names) ||
+        !names.length ||
+        names.some((name) => typeof name !== 'string' || !name) ||
+        new Set(names).size !== names.length
+      )
+        throw new Error('Invalid exchange list');
+      expected = names;
+    } catch {
+      issues.push('No valid exchange matrix');
     }
   }
-
-  if (exchanges.length === 0) {
-    console.log('No result files found. Skipping Slack report.');
-    return;
+  const { E2E_JOB_RESULT: job, E2E_DOWNLOAD_RESULT: download } = process.env;
+  const inActions = process.env.GITHUB_ACTIONS === 'true';
+  if ((inActions || download !== undefined) && download !== 'success') issues.push('Artifact download did not succeed');
+  for (const file of fs.existsSync(resultsDir) ? fs.readdirSync(resultsDir) : []) {
+    if (file === 'detailed-diagnostics.txt') continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(resultsDir, file), 'utf8'));
+      const { exchange, totalPassed, totalFailed, tests } = data;
+      if (
+        typeof exchange !== 'string' ||
+        !exchange ||
+        file !== exchange + '.json' ||
+        seen.has(exchange) ||
+        (expected && !expected.includes(exchange)) ||
+        data.partial ||
+        !Array.isArray(tests) ||
+        tests.some((test) => !['passed', 'failed', 'blocked', 'skipped', 'pending'].includes(test.state)) ||
+        tests.some((test) => typeof test.name !== 'string' || !test.name.trim()) ||
+        new Set(tests.map((test) => test.name)).size !== tests.length ||
+        (data.totalBlocked === undefined ? 0 : data.totalBlocked) !== tests.filter((t) => t.state === 'blocked').length ||
+        !Number.isSafeInteger(totalPassed) ||
+        !Number.isSafeInteger(totalFailed) ||
+        totalPassed !== tests.filter((t) => t.state === 'passed').length ||
+        totalFailed !== tests.filter((t) => ['failed', 'blocked'].includes(t.state)).length
+      ) {
+        throw new Error('Invalid exchange result');
+      }
+      if (unfinished(data)) {
+        issues.push('Skipped or pending tests: ' + exchange);
+      }
+      exchanges.push(data);
+      seen.add(exchange);
+    } catch {
+      issues.push('Invalid or partial result: ' + file);
+    }
   }
+  if (Array.isArray(expected)) {
+    const missing = expected.filter((exchange) => !seen.has(exchange));
+    if (missing.length) issues.push('Missing results: ' + missing.join(', '));
+  }
+  if (!exchanges.length) issues.push('No valid results received');
 
   // Sort alphabetically
   exchanges.sort((a, b) => a.exchange.localeCompare(b.exchange));
@@ -484,13 +526,19 @@ async function main() {
   let totalPassed = 0;
   let totalFailed = 0;
   for (const ex of exchanges) {
-    totalTests += ex.totalPassed + ex.totalFailed;
+    totalTests += ex.tests.length;
     totalPassed += ex.totalPassed;
     totalFailed += ex.totalFailed;
   }
 
-  const crashedSpecs = exchanges.filter((ex) => ex.totalPassed + ex.totalFailed === 0).length;
-  const allPassed = totalFailed === 0 && crashedSpecs === 0;
+  const crashedSpecs = exchanges.filter((ex) => ex.tests.length === 0).length;
+  // A normal test failure already explains a red job. A red job with only
+  // passing results means the files alone are insufficient evidence.
+  if ((inActions || job !== undefined) && job !== 'success' && !(job === 'failure' && (totalFailed || crashedSpecs))) {
+    issues.push('Exchange job did not succeed');
+  }
+  const allPassed = !issues.length && totalFailed === 0 && crashedSpecs === 0;
+  if (!allPassed) process.exitCode = 1;
 
   // Build URLs
   const runUrl = `${process.env.GITHUB_SERVER_URL || 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
@@ -504,8 +552,13 @@ async function main() {
 
   // Build messages
   const blocks = buildSlackBlocks(exchanges, totalPassed, totalTests, allPassed, runUrl, cypressCloudUrl, triggerText);
-  const detailedReport = buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, triggerText);
-  const summaryText = `[v3][e2e] E2E: ${totalPassed}/${totalTests} passed across ${exchanges.length} exchanges`;
+  const warning = issues.length ? 'E2E run incomplete: ' + issues.join(' | ') : '';
+  if (warning) {
+    blocks.splice(1, 0, { type: 'section', text: { type: 'plain_text', text: warning.slice(0, 2900) } });
+  }
+  const detailedReport =
+    (warning ? warning + '\n' : '') + buildDetailedReport(exchanges, totalPassed, totalTests, runUrl, triggerText);
+  const summaryText = warning || blocks[0].text.text + ` across ${exchanges.length} exchanges`;
 
   // Send to Slack — DM mode sends to a user instead of channel
   const token = process.env.SLACK_E2E_BOT_TOKEN;
@@ -544,6 +597,7 @@ async function main() {
   }
 
   // Always write to disk for GitHub artifact
+  fs.mkdirSync(resultsDir, { recursive: true });
   const reportPath = path.join(resultsDir, 'detailed-diagnostics.txt');
   fs.writeFileSync(reportPath, detailedReport);
   console.log(`Detailed report written to: ${reportPath}`);

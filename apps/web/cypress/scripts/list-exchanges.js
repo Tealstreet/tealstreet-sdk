@@ -6,7 +6,7 @@
 //   node cypress/scripts/list-exchanges.js            -> all configured exchanges
 //   node cypress/scripts/list-exchanges.js --valid    -> every configured exchange
 
-const { VALID_EXCHANGES, DEFAULT_EXCHANGES } = require('../config/exchangeLists.js');
+const { VALID_EXCHANGES, selectExchanges } = require('../config/exchangeLists.js');
 
-const list = process.argv.includes('--valid') ? VALID_EXCHANGES : DEFAULT_EXCHANGES;
+const list = process.argv[2] === '--valid' ? VALID_EXCHANGES : selectExchanges(process.env.E2E_SELECTION ?? 'all');
 process.stdout.write(`${JSON.stringify(list)}\n`);
