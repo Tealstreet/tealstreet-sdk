@@ -285,7 +285,7 @@ pub(super) struct OrderRow<'a> {
     #[serde(rename = "isTriggered")]
     pub(super) is_triggered: Option<bool>,
     #[serde(rename = "isActivated")]
-    is_activated: Option<bool>,
+    pub(super) is_activated: Option<bool>,
     #[serde(deserialize_with = "optional_number")]
     quantity: Option<f64>,
     #[serde(deserialize_with = "optional_number", alias = "orderQuantity")]

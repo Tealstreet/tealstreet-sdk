@@ -122,8 +122,18 @@ snapshots and the stream leave it out without a skipped-row warning. So (`src/tr
   - The leg never shows: `Unknown`, and the message says whether the other leg was still seen.
   - The first read shows no such leg: refused `NotSent`, never replaced by cancelling.
 - **A resting leg moves, same trigger source:** the same edit, without the reads.
-- **Cancel and place again** only where no edit is known to do it: one leg of a pair is
-  cancelled alone, or a resting leg changes its trigger source (untried live). The algo is
+- **One leg of a pair is cancelled:** `PUT /v3/algo/order/{root}` with that child's `isActivated: false`,
+  then a read must show it off (TEAL-1545). The other leg never leaves WOO and keeps its ID and price.
+  - Edit refused: nothing changed, and nothing else is sent.
+  - Edit unknown: settled by reading, never resent. Still on after the last read: `Unknown`.
+  - Both legs off: WOO keeps the empty algo (two cancels at the same moment), so the root is cancelled.
+  - `-1005` with `errorCode` 317123: the other leg is off already, and WOO refuses to switch off the last
+    one. One read has to show that before the root is cancelled; otherwise the refusal stands and nothing is
+    sent. If the cancelled root shows a leg switched on again, that leg is placed again.
+  - The algo ended meanwhile, by another device or by WOO: the other leg went with it. The error says so, and
+    nothing is placed, since both may have been cancelled on purpose.
+- **Cancel and place again** only where no edit is known to do it: a resting leg changes its trigger
+  source (untried live). The algo is
   cancelled, `GET /v3/algo/order/{root}` must say `CANCELLED` with nothing triggered, then the
   wanted legs are placed. Legs are taken from that read, not from our rows. `CANCEL_SENT` and a
   missing row prove nothing. Reads go up to 8, 250 ms apart, here and above.
@@ -134,7 +144,7 @@ snapshots and the stream leave it out without a skipped-row warning. So (`src/tr
   - Cancellation not proven: nothing is placed, and the message says the position may be
     unprotected. Stop triggered meanwhile: nothing is placed or put back.
 
-Legs put back or kept after a cancel have a new root and new IDs, and no link to an entry: a reused
+Legs put back after a cancel have a new root and new IDs, and no link to an entry: a reused
 client ID might be refused, which would cost the stop. An entry's cancel then warns that its TP/SL
 may still be open. Auto SL reads such a stop as the trader's, so a trader's stop stays theirs; one
 of Auto SL's own keeps protecting, but Auto SL no longer moves it after a refusal or a cancel. An
@@ -148,6 +158,12 @@ second whole-position order (`-1012`, 90000, classified as a proven refusal only
 a take profit already past the mark (`-1103`, 317078). After a cancel the first read already said
 `CANCELLED`. A whole-position stop is accepted while flat, so no refusal (302138 included) is read
 as "no position" here. Putting legs back after a refusal has not been tried live.
+
+**Evidence (live, 2027-01-02, one-way mode, a linear perp at small size).** Each leg switched off answered
+`EDIT_SENT`, and the next read showed it with `isActivated: false` and no price, the other leg unchanged.
+Switched on again with a new price, it worked as before. Two edits at the same moment switched both off and
+left the algo `NEW` with no leg on. A sized stop is accepted beside a pair; WOO lists it without
+`isActivated`, which does not mean off. Hedge mode was not tried.
 
 ## Trailing-stop amends (TEAL-249)
 

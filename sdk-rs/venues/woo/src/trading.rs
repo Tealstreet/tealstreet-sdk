@@ -1072,14 +1072,14 @@ impl Woo {
             if algo(order.kind) {
                 let parent = order.parent_id.as_ref().unwrap_or(&id);
                 if seen.insert(format!("a{parent}")) {
-                    // WOO cancels the whole algo, so a leg the caller keeps goes back.
+                    // WOO cancels the whole algo, so one of two legs is switched off in place.
                     let legs = self.positional_legs(cx, parent)?;
                     if legs.iter().any(|(leg, _)| *leg == id)
                         && legs.iter().any(|(leg, _)| !named.contains(leg))
                     {
                         let old = legs.into_iter().map(|(_, leg)| leg).collect();
                         let change = swap::Change::Drop(order.kind);
-                        steps.push_back(self.swap(cx, order, old, change, swap::Phase::Cancel)?);
+                        steps.push_back(self.swap(cx, order, old, change, swap::Phase::Off(id))?);
                         continue;
                     }
                     steps.push_back(write(
@@ -2410,6 +2410,7 @@ fn leg_edit(
     trigger_price: Option<String>,
     trigger_price_type: Option<&'static str>,
     quantity: Option<String>,
+    is_activated: Option<bool>,
 ) -> Result<String, String> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -2426,6 +2427,8 @@ fn leg_edit(
         trigger_price_type: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         quantity: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        is_activated: Option<bool>,
     }
     json(&Edit {
         child_orders: [ChildEdit {
@@ -2433,6 +2436,7 @@ fn leg_edit(
             trigger_price,
             trigger_price_type,
             quantity,
+            is_activated,
         }],
     })
 }
@@ -2447,7 +2451,13 @@ fn edit_leg(
         Method::Put,
         format!("/v3/algo/order/{root}"),
         vec![],
-        Some(leg_edit(id, trigger_price, trigger_price_type, quantity)?),
+        Some(leg_edit(
+            id,
+            trigger_price,
+            trigger_price_type,
+            quantity,
+            None,
+        )?),
         Accepted::Ids(vec![id.into()]),
     ))
 }
@@ -2521,6 +2531,12 @@ fn second_positional(response: &Response<'_>) -> bool {
         (r.code, r.error_code) == (-1012, 90_000)
             && r.message.contains("at most one positional TP/SL order")
     })
+}
+
+/// "Inactivated all TP/SL is not allowed.": the pair's other leg is off already
+/// (tests/fixtures/whole-position-edit.json).
+fn only_active_leg(response: &Response<'_>) -> bool {
+    coded_refusal(response).is_some_and(|r| (r.code, r.error_code) == (-1005, 317_123))
 }
 
 fn trailing_value_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {

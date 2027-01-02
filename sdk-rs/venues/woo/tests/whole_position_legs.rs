@@ -1,6 +1,6 @@
 //! WOO keeps a side's whole-position stop and take profit in one algo. Adding or cancelling one
 //! leg must never leave the position without the other, or say nothing when it does.
-//! Rows and answers have the shapes WOO gave live on 2026-12-27
+//! Rows and answers have the shapes WOO gave live on 2026-12-27 and 2027-01-02
 //! (`fixtures/whole-position-edit.json`).
 mod support;
 use safe_cex_engine::error::{Protection, carries_guidance, stop_gone_text};
@@ -523,7 +523,7 @@ fn the_live_answers_read_as_they_were() {
     // In a replacement it means another one rests, so the stop isn't called gone.
     let ran = run(
         &mut engine(&[SL, TP]),
-        cancel(&["102"]),
+        add_tp(),
         &[
             SENT,
             (200, &read("100", "CANCELLED", &[SL, TP])),
@@ -784,11 +784,7 @@ fn a_leg_that_fired_is_named_and_an_unclear_one_is_not_guessed() {
         (false, false, "stop or take profit"),
     ] {
         let proof = read(stop, profit);
-        let ran = run(
-            &mut engine(&[SL, TP]),
-            cancel(&["102"]),
-            &[SENT, (200, &proof)],
-        );
+        let ran = run(&mut engine(&[SL, TP]), add_tp(), &[SENT, (200, &proof)]);
         assert_eq!(ran.calls(), [CANCEL, PROOF]);
         assert_eq!(
             ran.error().message,
@@ -827,29 +823,258 @@ fn replacing_one_leg_of_a_pair_edits_it_in_place() {
     }
 }
 
+/// A read of the pair with each leg on or off; WOO keeps no price for one that is off.
+fn switched(status: &str, stop: bool, profit: bool) -> String {
+    let row = root_row("100", status, &[SL, TP], false);
+    let mut root: serde_json::Value = serde_json::from_str(&row).unwrap();
+    for (child, on) in [(0, stop), (1, profit)] {
+        if !on {
+            let leg = root["childOrders"][child].as_object_mut().unwrap();
+            leg.insert("isActivated".into(), false.into());
+            leg.remove("triggerPrice");
+        }
+    }
+    serde_json::json!({"success": true, "data": root}).to_string()
+}
+fn only_leg_left() -> (u16, String) {
+    let live: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/whole-position-edit.json")).unwrap();
+    let refusal = &live["lastLegSwitchedOff"];
+    (
+        refusal["status"].as_u64().unwrap() as u16,
+        refusal["body"].to_string(),
+    )
+}
+
 #[test]
-fn cancelling_only_the_take_profit_keeps_the_stop() {
-    let gone = read("100", "CANCELLED", &[SL, TP]);
+fn cancelling_one_leg_switches_it_off_and_leaves_the_other_alone() {
+    for (id, stop, profit) in [("102", true, false), ("101", false, true)] {
+        let on = switched("NEW", true, true);
+        let off = switched("NEW", stop, profit);
+        // The edit's answer may be lost, and the first read may still show the leg.
+        for answer in [EDITED, LOST] {
+            let ran = run(
+                &mut engine(&[SL, TP]),
+                cancel(&[id]),
+                &[answer, (200, &on), (200, &off)],
+            );
+            assert_eq!(ran.calls(), [EDIT, PROOF, PROOF]);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&ran.calls[0].1).unwrap(),
+                serde_json::json!({"childOrders": [{"algoOrderId": id, "isActivated": false}]})
+            );
+            assert_eq!(ran.result.unwrap(), "[]");
+        }
+    }
+}
+
+#[test]
+fn a_refused_switch_off_changes_nothing_and_cancels_nothing() {
+    let ran = run(&mut engine(&[SL, TP]), cancel(&["102"]), &[REFUSED]);
+    assert_eq!(ran.calls(), [EDIT]);
+    assert_eq!(ran.error().outcome, Some(Outcome::Rejected));
+    assert!(
+        (ran.error().message)
+            .starts_with("Your BTCUSDT take profit wasn’t cancelled, and nothing was changed")
+    );
+}
+
+#[test]
+fn a_leg_that_never_reads_as_off_is_unconfirmed_and_nothing_is_cancelled() {
+    let on = switched("NEW", true, true);
+    for answer in [EDITED, LOST] {
+        let ran = run(
+            &mut engine(&[SL, TP]),
+            cancel(&["102"]),
+            &[answer, (200, &on)],
+        );
+        assert_eq!(ran.calls()[0], EDIT);
+        assert!(ran.calls()[1..].iter().all(|call| *call == PROOF));
+        assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
+        assert!(carries_guidance(
+            &ran.error().message,
+            "Your BTCUSDT take profit’s cancellation wasn’t confirmed. Check your open orders before trying again."
+        ));
+    }
+}
+
+#[test]
+fn a_pair_with_both_legs_off_is_cancelled() {
+    // Both were switched off at the same moment: each edit was accepted.
+    let empty = switched("NEW", false, false);
+    let gone = switched("CANCELLED", false, false);
     let ran = run(
         &mut engine(&[SL, TP]),
         cancel(&["102"]),
-        &[SENT, (200, &gone), ALONE],
+        &[EDITED, (200, &empty), SENT, (200, &gone)],
     );
-    assert_eq!(ran.calls(), [CANCEL, PROOF, PLACE]);
-    assert_eq!(
-        legs(ran.posts()[0]),
-        [leg("STOP_LOSS", "58000", "MARK_PRICE")]
-    );
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
     assert_eq!(ran.result.unwrap(), "[]");
-    // The other way round.
+    // Another device cancelled the empty pair first: the refusal is settled by reading.
     let ran = run(
         &mut engine(&[SL, TP]),
-        cancel(&["101"]),
-        &[SENT, (200, &gone), ALONE],
+        cancel(&["102"]),
+        &[EDITED, (200, &empty), REFUSED, (200, &gone)],
     );
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn the_last_leg_that_is_on_goes_with_its_pair() {
+    // Our list still showed both; WOO had switched the stop off already.
+    let (status, refusal) = only_leg_left();
+    let alone = switched("NEW", false, true);
+    let gone = switched("CANCELLED", false, true);
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[(status, &refusal), (200, &alone), SENT, (200, &gone)],
+    );
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn the_refusal_for_a_last_leg_cancels_nothing_while_the_other_reads_as_on() {
+    let (status, refusal) = only_leg_left();
+    let both = switched("NEW", true, true);
+    // Read as on, or never read at all.
+    for (script, reads) in [
+        (vec![(status, refusal.as_str()), (200, both.as_str())], 1),
+        (vec![(status, refusal.as_str()), (500, "")], 8),
+    ] {
+        let ran = run(&mut engine(&[SL, TP]), cancel(&["102"]), &script);
+        assert_eq!(ran.calls()[0], EDIT);
+        assert_eq!(ran.calls()[1..], vec![PROOF; reads]);
+        assert_eq!(ran.error().outcome, Some(Outcome::Rejected));
+        assert!(
+            (ran.error().message)
+                .starts_with("Your BTCUSDT take profit wasn’t cancelled, and nothing was changed")
+        );
+    }
+}
+
+#[test]
+fn an_algo_that_ended_with_the_kept_leg_says_so_and_places_nothing() {
+    for (id, stop, profit, text) in [
+        (
+            "102",
+            true,
+            false,
+            "Your BTCUSDT long position may be unprotected: its stop was cancelled together with its take profit.",
+        ),
+        (
+            "101",
+            false,
+            true,
+            "Your BTCUSDT long position may have no take profit: its take profit was cancelled together with its stop.",
+        ),
+    ] {
+        for answer in [EDITED, LOST] {
+            for status in ["CANCELLED", "REJECTED"] {
+                let ended = switched(status, stop, profit);
+                let ran = run(
+                    &mut engine(&[SL, TP]),
+                    cancel(&[id]),
+                    &[answer, (200, &ended)],
+                );
+                assert_eq!(ran.calls(), [EDIT, PROOF]);
+                assert_eq!(ran.error().protection, Some(Protection::Unprotected));
+                assert_eq!(ran.error().outcome, None);
+                assert!(carries_guidance(
+                    &ran.error().message,
+                    &format!("{text} Check your open orders before adding protection.")
+                ));
+            }
+        }
+    }
+    // The other leg was off already, so nothing was lost with it.
+    let empty = switched("CANCELLED", false, false);
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty)],
+    );
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn a_leg_listed_as_off_with_a_price_is_not_placed_again() {
+    let empty = switched("NEW", false, false);
+    let mut gone: serde_json::Value =
+        serde_json::from_str(&switched("CANCELLED", false, false)).unwrap();
+    gone["data"]["childOrders"][0]["triggerPrice"] = 58000.into();
+    let gone = gone.to_string();
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty), SENT, (200, &gone)],
+    );
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn an_empty_pair_that_may_remain_is_named() {
+    let empty = switched("NEW", false, false);
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty), SENT, (200, &empty)],
+    );
+    assert!(ran.posts().is_empty());
+    assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
+    assert!(carries_guidance(
+        &ran.error().message,
+        "Your BTCUSDT take profit’s cancellation wasn’t confirmed, and WOO may still hold the order that kept it. Check your open orders before trying again."
+    ));
+}
+
+#[test]
+fn a_leg_switched_on_again_before_the_pairs_cancel_is_placed_again() {
+    let empty = switched("NEW", false, false);
+    let gone = switched("CANCELLED", true, false);
+    let back = read("300", "NEW", &[SL]);
+    let refused_once = [
+        EDITED,
+        (200, empty.as_str()),
+        SENT,
+        (200, gone.as_str()),
+        REFUSED,
+        ALONE,
+        (200, back.as_str()),
+    ];
+    let placed: Vec<_> = (refused_once[..4].iter().copied()).chain([ALONE]).collect();
+    for (script, posts) in [(placed, 1), (refused_once.to_vec(), 2)] {
+        let ran = run(&mut engine(&[SL, TP]), cancel(&["102"]), &script);
+        assert_eq!(ran.posts().len(), posts);
+        for post in ran.posts() {
+            assert_eq!(legs(post), [leg("STOP_LOSS", "58000", "MARK_PRICE")]);
+        }
+        assert_eq!(ran.result.unwrap(), "[]");
+    }
+    // Refused twice, the position has no stop, and the message says so.
+    let ran = run(&mut engine(&[SL, TP]), cancel(&["102"]), &refused_once[..5]);
+    assert_eq!(ran.error().protection, Some(Protection::Unprotected));
+    assert!(ran.error().message.starts_with(&no_stop(false)));
+}
+
+#[test]
+fn a_leg_that_fires_while_the_other_is_cancelled_is_named() {
+    let fired = format!(
+        r#"{{"success":true,"data":{}}}"#,
+        root_row("100", "FILLED", &[SL, TP], true)
+    );
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &fired)],
+    );
+    assert_eq!(ran.calls(), [EDIT, PROOF]);
     assert_eq!(
-        legs(ran.posts()[0]),
-        [leg("TAKE_PROFIT", "65000", "MARKET_PRICE")]
+        ran.error().message,
+        "Your BTCUSDT stop or take profit triggered while it was being changed. Check your open orders and positions before trying again."
     );
 }
 
@@ -859,33 +1084,4 @@ fn cancelling_both_legs_or_a_lone_leg_places_nothing() {
     assert_eq!(ran.calls(), [CANCEL]);
     let ran = run(&mut engine(&[SL]), cancel(&["101"]), &[SENT]);
     assert_eq!(ran.calls(), [CANCEL]);
-}
-
-#[test]
-fn a_kept_stop_refused_after_the_cancel_brings_the_pair_back_or_says_there_is_no_stop() {
-    let gone = read("100", "CANCELLED", &[SL, TP]);
-    let back = read("300", "NEW", &[SL, TP]);
-    let ran = run(
-        &mut engine(&[SL, TP]),
-        cancel(&["102"]),
-        &[SENT, (200, &gone), REFUSED, ALONE, (200, &back)],
-    );
-    assert_eq!(ran.error().protection, Some(Protection::Restored));
-    assert!((ran.error().message).starts_with(
-        "Your BTCUSDT take profit wasn’t cancelled, and your stop and take profit are back in place unchanged"
-    ));
-    let ran = run(
-        &mut engine(&[SL, TP]),
-        cancel(&["102"]),
-        &[SENT, (200, &gone), REFUSED],
-    );
-    assert_eq!(ran.error().protection, Some(Protection::Unprotected));
-    assert!(ran.error().message.starts_with(&no_stop(false)));
-    let ran = run(
-        &mut engine(&[SL, TP]),
-        cancel(&["102"]),
-        &[SENT, (200, &gone), VAGUE],
-    );
-    assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
-    assert!(carries_guidance(&ran.error().message, &no_stop(true)));
 }
