@@ -1554,6 +1554,8 @@ account, symbol, { at, hedged })` reserves each working opening row no
   as could be those earlier executions, so it never shrinks below the truth
   only while premise 1 holds (below). A `Creating` row from a send made while
   the mode was off is skipped, and counts only while its ghost lives.
+  What its row shows filled is read through `nativeFilledOf` (Rust `native_filled_of`), never as a bare ratio of
+  `filled` and `remaining`: Bybit and Bitget inverse rows have those two in different units (TEAL-1641).
 - **Heard fills no reservation holds count** (round 10, review A N1). An order
   placed elsewhere can fill and leave before any gate reserves it. Each heard
   fill without a reservation that opens its side (one-way, either direction; a
