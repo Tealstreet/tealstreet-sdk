@@ -188,20 +188,22 @@ device or server finds nothing and the old ID still reads cancelled. The client 
   lag an edit by half a second, keeps the "already closed" words: no such order ever rested;
 - an entry with a filled part is looked for the same way, but only after the stop for what filled has gone
   out. That read only adds the warning;
-- a whole-stop move looks for an old stop it could not find the same way, and says both may be open unless that
+- a stop move looks for an old stop it could not find the same way, and says both may be open unless that
   proves it gone. Whether it fired or was cancelled does not matter there.
 
-**A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
-Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
+**A stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158), a whole-position one
+and a sized reduce-only one that nothing has filled. Both kinds rest side by side on HL (whole: live, TEAL-1182;
+sized: two that together exceed the position, live 2027-01-01), so the old one is cancelled only
 once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
 (TEAL-1087). While it waits (up to `stop_move::SHOWN_WAIT_MS`, 10 s, shared with Auto SL) the job sits
 in the queue and other trades go out. A refused new stop leaves the old one untouched. One never
 listed, or an unknown answer, keeps the old one and says both may still be open; so does a cancel
 that fails, naming both prices. If the position looks closed meanwhile, a position read issued after
-that decides: flat cancels both stops, still open cancels only the old one. Sized stops, a whole stop
-given a size and every take profit still cancel first; the put-back below serves all three.
+that decides: flat cancels both stops, still open cancels only the old one. A sized stop can fire and
+close only part of the position: then the new one stays and the trader is told. A stop that is not
+reduce-only, a whole stop given a size and every take profit still cancel first; the put-back below serves all three.
 The order list it waits on, and the position read that proves a side flat, are fence reads:
-critical and unstaged, so a history backfill or
+critical and unstaged, and the order list is only of the exchange (dex) the coin trades on, so a history backfill or
 background reads holding the shared `/info` budget cannot hold it back (TEAL-797). The old stop's
 cancel follows the listed new stop, not the amend's 5 s sizing bound: inheriting that bound left a
 cancel listed after it never sent ("HTTP request was not released") and both stops open (live

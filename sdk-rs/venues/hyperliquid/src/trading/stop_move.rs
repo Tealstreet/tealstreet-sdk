@@ -1,5 +1,5 @@
-//! A whole-position stop moves by placing the new one first: whole stops rest side by side
-//! (TEAL-1182), so the position is never left without one while it moves.
+//! A stop moves by placing the new one first: whole stops (TEAL-1182) and sized reduce-only ones
+//! rest side by side, so the position is never left without one while it moves.
 use super::*;
 use safe_cex_engine::stop_move::{SHOWN_WAIT_MS, names};
 
@@ -58,7 +58,7 @@ impl StopMove {
                 && order.symbol == self.old.symbol
                 && order.side == self.old.side
                 && order.kind == self.old.kind
-                && order.amount == 0.
+                && (order.amount == 0.) == (self.old.amount == 0.)
                 && order.status == OrderStatus::Open
         })
     }
@@ -145,12 +145,16 @@ fn told(message: String) -> VenueError {
 }
 
 /// The one rule for which edit places the new stop before the old one goes: a whole-position stop
-/// that stays one. Take profits were not proven to rest side by side.
-pub(crate) fn moves_whole_stop(order: &Order, target: OrderType, amount: Option<f64>) -> bool {
+/// that stays one, or an untouched sized one that can only close. Take profits were not proven to
+/// rest side by side, and two stops that are not reduce-only could both open.
+pub(crate) fn moves_stop_first(order: &Order, target: OrderType, amount: Option<f64>) -> bool {
     order.kind == OrderType::StopLoss
         && target == OrderType::StopLoss
-        && order.amount == 0.
-        && amount.is_none_or(|amount| amount == 0.)
+        && if order.amount == 0. {
+            amount.is_none_or(|amount| amount == 0.)
+        } else {
+            order.reduce_only && order.filled == 0. && amount.is_none_or(|amount| amount > 0.)
+        }
 }
 
 impl Hyperliquid {
@@ -165,14 +169,14 @@ impl Hyperliquid {
             .filter(|_| job.protection.is_some() && !job.effective)?;
         cx.stop_edit_held(&old.symbol, old.kind, true)
     }
-    /// Turns a proven whole stop's cancel-then-place into place-then-cancel, before either is sent.
+    /// Turns a proven stop's cancel-then-place into place-then-cancel, before either is sent.
     pub(super) fn place_stop_first(&mut self) {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
-        let whole =
-            (job.protection.as_ref()).is_some_and(|amend| amend.moves_whole_stop(job.amend_total));
-        if !whole || job.effective || job.stop_move.is_some() {
+        let first =
+            (job.protection.as_ref()).is_some_and(|amend| amend.moves_stop_first(job.amend_total));
+        if !first || job.effective || job.stop_move.is_some() {
             return;
         }
         let Some(Step::Cancel(orders)) = job.steps.front() else {
@@ -214,8 +218,9 @@ impl Hyperliquid {
             looks: 0,
             flat_read: None,
         });
+        let symbol = job.stop_move.as_ref().unwrap().old.symbol.clone();
         self.trading.queue.push_front(job);
-        self.read_orders_for_write(cx);
+        self.read_orders_for_write(cx, &symbol);
         true
     }
     pub(super) fn look_for_new_stop(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
@@ -252,6 +257,18 @@ impl Hyperliquid {
             }
         }
         if let Some(new) = shown.filter(|_| open || flat) {
+            // A sized stop can close only part of the position: the new one stays for the rest.
+            let listed = cx.store.order(&moving.old.id);
+            if filled && !flat && listed.is_none_or(|old| old.status != OrderStatus::Open) {
+                let (symbol, from, to) = (&moving.old.symbol, moving.old.price, moving.to);
+                let error = told(format!(
+                    "Your {symbol} stop at {from} was reached while it was moving. The new one at {to} stays for what is left of the position."
+                ));
+                let error = error.partial_ids(&job.ids);
+                self.finish_trade_owner(cx, &job, Err(error), UnknownReporter::Venue);
+                self.pump_trades(cx);
+                return;
+            }
             let mut cancels = vec![
                 cx.store
                     .order(&moving.old.id)
@@ -271,7 +288,7 @@ impl Hyperliquid {
         if cx.now < wait.until {
             wait.timer = cx.set_timer(LOOK_MS);
             if wait.looks.is_multiple_of(READ_EVERY) {
-                self.read_orders_for_write(cx);
+                self.read_orders_for_write(cx, &moving.old.symbol);
             }
             moving.wait = Some(wait);
             self.trading.queue.insert(index, job);

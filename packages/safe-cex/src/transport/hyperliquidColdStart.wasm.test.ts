@@ -104,6 +104,8 @@ it.each<[number, number, boolean, boolean]>([
     let amendAt: number | undefined;
     let amendIndex = 0;
     let amendResult: unknown;
+    // The stops the first account has open: a move keeps the old one until a list shows the new one (TEAL-1158).
+    const stops = new Map<number, { triggerPx: string; cloid?: string }>();
     let amendError: unknown;
     let candleError: unknown;
     let candleDone = false;
@@ -138,6 +140,11 @@ it.each<[number, number, boolean, boolean]>([
               at: Date.now() - startedAt,
               readClass: request.readClass,
             });
+            if (action.type === 'order') {
+              const [{ c: cloid, t }] = action.orders;
+              stops.set(10, { triggerPx: t.trigger.triggerPx, cloid });
+            }
+            if (action.type === 'cancel') action.cancels.forEach((row: { o: number }) => stops.delete(row.o));
             return {
               status: 200,
               headers: '',
@@ -225,6 +232,21 @@ it.each<[number, number, boolean, boolean]>([
                   orderType: 'Limit',
                   tif: 'Gtc',
                 },
+                ...(account === 0 && !dex ? [...stops] : []).map(([oid, { triggerPx, cloid }]) => ({
+                  coin: 'BTC',
+                  oid,
+                  cloid,
+                  side: 'A',
+                  limitPx: triggerPx,
+                  triggerPx,
+                  origSz: '1',
+                  sz: '1',
+                  reduceOnly: true,
+                  orderType: 'Stop Market',
+                  isTrigger: true,
+                  isPositionTpsl: false,
+                  children: [],
+                })),
               ];
               break;
             default:
@@ -372,6 +394,7 @@ it.each<[number, number, boolean, boolean]>([
       }
       if (withAmend && elapsed === 20_000) {
         expect(completed.filter((row) => row.type === 'frontendOpenOrders').length).toBeLessThan(engineCount * 11);
+        stops.set(9, { triggerPx: '80' });
         deliveries[0]({
           channel: 'orderUpdates',
           data: [
@@ -439,6 +462,12 @@ it.each<[number, number, boolean, boolean]>([
       expect(nextRead!.at - amendAt!).toBeLessThan(1500);
       expect(amendError).toBeUndefined();
       expect(amendResult).toBeDefined();
+      expect([...stops.keys()]).toEqual([10]);
+      expect(stops.get(10)!.triggerPx).toBe('75');
+      // A move reads the order list of its own exchange only: eleven would hold up every account's startup.
+      const placed = sends.findIndex((row) => row.type === 'order');
+      const fenced = sends.slice(placed).filter((row) => row.account === 0 && row.readClass === 'critical');
+      expect(fenced.filter((row) => row.type === 'frontendOpenOrders' && row.dex)).toEqual([]);
     }
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(

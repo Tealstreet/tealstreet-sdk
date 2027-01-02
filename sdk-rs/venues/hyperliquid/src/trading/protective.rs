@@ -499,9 +499,10 @@ impl Hyperliquid {
 }
 
 impl Amend {
-    /// `moves_whole_stop`, proven by the exchange's own row.
-    pub(super) fn moves_whole_stop(&self, amount: Option<f64>) -> bool {
-        self.grouping.is_some() && moves_whole_stop(&self.before, self.target_kind, amount)
+    /// `moves_stop_first`, proven by the exchange's own row.
+    pub(super) fn moves_stop_first(&self, amount: Option<f64>) -> bool {
+        self.grouping.is_some() == (self.before.amount == 0.)
+            && moves_stop_first(&self.before, self.target_kind, amount)
     }
     fn restore_unconfirmed(&self) -> String {
         let noun = match self.before.kind {

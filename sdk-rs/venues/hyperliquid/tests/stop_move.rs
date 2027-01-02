@@ -1,5 +1,5 @@
-//! TEAL-1158: a whole-position stop moves by placing the new one first, and the old one is
-//! cancelled only once an order list shows the new one.
+//! TEAL-1158: a stop, whole-position or sized, moves by placing the new one first, and the old one
+//! is cancelled only once an order list shows the new one.
 mod support;
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::{
@@ -13,6 +13,8 @@ const TAGGED: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
 const TRADERS: &str = "0x11111111111111111111111111111111";
 const WAITING: &str =
     r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+const RESTING: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
 const CANCELLED: &str =
     r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
 
@@ -93,9 +95,14 @@ struct Moving {
     s: SocketId,
     clock: Clock,
     place: HttpRequest,
+    size: &'static str,
 }
 fn moving(cloid: &Value) -> Moving {
-    let row = stop(9, "80", "0", cloid);
+    moving_a(cloid, "0")
+}
+/// Moves a stop of this size from 80 to 75; "0" is the whole position.
+fn moving_a(cloid: &Value, size: &'static str) -> Moving {
+    let row = stop(9, "80", size, cloid);
     let (mut e, s) = ready("disabled");
     let mut clock = Clock(Vec::new());
     clock.0.extend(stream(&mut e, s, &row, "open"));
@@ -124,11 +131,19 @@ fn moving(cloid: &Value) -> Moving {
     clock.0.extend(actions);
     let sent = action(&place);
     assert_eq!(sent["type"], "order", "the new stop goes first");
-    assert_eq!(sent["grouping"], "positionTpsl");
+    let grouping = if size == "0" { "positionTpsl" } else { "na" };
+    assert_eq!(sent["grouping"], grouping);
+    assert_eq!(sent["orders"][0]["r"], true);
     assert_eq!(sent["orders"][0]["t"]["trigger"]["triggerPx"], "75");
-    assert_eq!(sent["orders"][0]["s"], "0");
+    assert_eq!(sent["orders"][0]["s"], size);
     assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
-    Moving { e, s, clock, place }
+    Moving {
+        e,
+        s,
+        clock,
+        place,
+        size,
+    }
 }
 impl Moving {
     fn cloid(&self) -> Value {
@@ -140,7 +155,9 @@ impl Moving {
     }
     fn accept(&mut self) {
         let place = self.place.clone();
-        let actions = self.answer(&place, WAITING);
+        // HL answers a sized stop with its order ID, also one that fires at once.
+        let answer = if self.size == "0" { WAITING } else { RESTING };
+        let actions = self.answer(&place, answer);
         assert!(
             writes(&actions).is_empty(),
             "an answer proves nothing rests"
@@ -149,7 +166,7 @@ impl Moving {
         self.clock.0.extend(actions);
     }
     fn show(&mut self) {
-        let row = stop(12, "75", "0", &self.cloid());
+        let row = stop(12, "75", self.size, &self.cloid());
         let actions = stream(&mut self.e, self.s, &row, "open");
         self.clock.0.extend(actions);
     }
@@ -178,12 +195,14 @@ fn state(at: f64, open: bool) -> Value {
 
 #[test]
 fn the_old_stop_is_cancelled_only_once_a_list_shows_the_new_one() {
-    for (cloid, tagged) in [
-        (json!(TAGGED), true),
-        (json!(TRADERS), false),
-        (Value::Null, false),
+    for (cloid, tagged, size) in [
+        (json!(TAGGED), true, "0"),
+        (json!(TRADERS), false, "0"),
+        (Value::Null, false, "0"),
+        (json!(TAGGED), true, "1"),
+        (json!(TRADERS), false, "1"),
     ] {
-        let mut m = moving(&cloid);
+        let mut m = moving_a(&cloid, size);
         let new = m.cloid();
         assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
         assert_ne!(new, cloid);
@@ -454,8 +473,6 @@ fn old_stop_is(m: &mut Moving, actions: &[Action], status: &str, open: &[Value])
 #[test]
 fn an_old_stop_the_cancel_could_not_find_is_looked_for() {
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
-    let mut edited = stop(1_013, "79", "0", &Value::Null);
-    edited["timestamp"] = 0.into();
     // (what its status reads, or nothing; whether an edited one is listed; whether the move is done)
     for (status, listed, moved) in [
         (Some("canceled"), true, false),
@@ -464,15 +481,22 @@ fn an_old_stop_the_cancel_could_not_find_is_looked_for() {
         (Some("triggered"), false, true),
         (None, false, false),
     ] {
-        for cloid in [json!(TRADERS), Value::Null] {
-            let mut m = moving(&cloid);
+        for (cloid, size) in [
+            (json!(TRADERS), "0"),
+            (Value::Null, "0"),
+            (json!(TRADERS), "1"),
+            (Value::Null, "1"),
+        ] {
+            let mut edited = stop(1_013, "79", size, &Value::Null);
+            edited["timestamp"] = 0.into();
+            let mut m = moving_a(&cloid, size);
             m.accept();
             m.show();
             let actions = m.until(5000.);
             let cancel = writes(&actions)[0].clone();
             assert_eq!(cancelled_oids(&action(&cancel)), [9]);
             let actions = m.answer(&cancel, gone);
-            let case = format!("{status:?} {listed} {cloid}");
+            let case = format!("{status:?} {listed} {cloid} size {size}");
             let actions = match status {
                 Some(status) => {
                     let open = if listed { vec![edited.clone()] } else { vec![] };
@@ -515,12 +539,54 @@ fn a_new_stop_gone_before_the_cancel_keeps_the_old_one() {
     );
 }
 
-/// Sized stops keep cancel-then-place, and a hand move keeps the tag there too: where an amend
-/// keeps the order (Bybit, OKX) the stop stays Auto SL's.
+/// The position is 2 and the stop 1, so the other half still needs a stop.
 #[test]
-fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
-    for (cloid, tagged) in [(json!(TAGGED), true), (json!(TRADERS), false)] {
-        let row = stop(9, "80", "1", &cloid);
+fn a_sized_stop_that_fires_meanwhile_leaves_the_new_one_for_the_rest() {
+    let mut m = moving_a(&json!(TRADERS), "1");
+    m.accept();
+    let row = stop(9, "80", "1", &json!(TRADERS));
+    let actions = stream(&mut m.e, m.s, &row, "filled");
+    m.clock.0.extend(actions);
+    let fill = json!({"channel":"userFills","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325",
+        "fills":[{"coin":"BTC","px":"80","sz":"1","side":"A","time":2300,"startPosition":"2",
+            "dir":"Close Long","closedPnl":"0","hash":"0x1","oid":9,"crossed":true,"fee":"0","tid":7,
+            "feeToken":"USDC"}]}});
+    message(&mut m.e, m.s, 2300., &fill.to_string());
+    let actions = prepared_now(&mut m.e);
+    m.clock.0.extend(actions);
+    m.show();
+    let actions = m.until(3000.);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let read = actions.iter().find_map(|a| match a {
+        Action::Http(r) if kind(r) == "clearinghouseState" => Some(r.clone()),
+        _ => None,
+    });
+    let mut seen = actions.clone();
+    if let Some(read) = read {
+        let actions = m.answer(&read, &state(3100., true).to_string());
+        m.clock.0.extend(actions);
+        seen.extend(m.until(4000.));
+    }
+    assert!(writes(&seen).is_empty(), "the new stop stays: {seen:?}");
+    let error = failure(&seen).expect("told");
+    for text in [
+        "80 was reached while it was moving",
+        "75 stays for what is left",
+    ] {
+        assert!(error.message.contains(text), "{}", show_error(error));
+    }
+    assert!(m.e.store().order("12").is_some());
+}
+
+/// Two stops that are not reduce-only could both open, and one that has partly filled is not whole.
+#[test]
+fn other_sized_stops_still_cancel_first() {
+    for change in ["not reduce-only", "partly filled"] {
+        let mut row = stop(9, "80", "1", &json!(TRADERS));
+        match change {
+            "partly filled" => row["origSz"] = json!("2"),
+            _ => row["reduceOnly"] = json!(false),
+        }
         let (mut e, s) = ready("disabled");
         stream(&mut e, s, &row, "open");
         let amend = Command::AmendOrder {
@@ -531,24 +597,17 @@ fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
         };
         e.handle(2000., Event::Command(amend));
         let actions = prepared_now(&mut e);
-        let read = actions
-            .iter()
-            .find_map(|a| match a {
-                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
-                _ => None,
-            })
-            .unwrap();
+        let read = actions.iter().find_map(|a| match a {
+            Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+            _ => None,
+        });
         let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
-        reply(&mut e, read, 200, &text);
-        let actions = prepared_now(&mut e);
-        let cancel = writes(&actions)[0].clone();
-        assert_eq!(cancelled_oids(&action(&cancel)), [9]);
-        reply(&mut e, &cancel, 200, CANCELLED);
-        let actions = prepared_now(&mut e);
-        let actions = advance_packet_timers(&mut e, actions, 2334.);
-        let new = action(writes(&actions)[0])["orders"][0]["c"].clone();
-        assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
-        assert_ne!(new, cloid);
+        reply(&mut e, read.unwrap(), 200, &text);
+        let sent = prepared_now(&mut e);
+        let first = writes(&sent)
+            .first()
+            .map(|write| action(write)["type"].clone());
+        assert_ne!(first, Some(json!("order")), "{change}");
     }
 }
 

@@ -1716,21 +1716,26 @@ impl Hyperliquid {
             .chain(self.dex_names.iter().cloned())
             .collect();
         for dex in dexes {
-            if self.account.inflight.contains(&format!("orders:{dex}")) {
-                if !cx.reconcile_reask() {
-                    self.account.orders_refresh_due.insert(dex.clone());
-                    if let Some(read) = self.account.reads.iter_mut().find(|read| matches!(&read.continuation,
-                        ReadContinuation::Account(Request::Orders { dex: queued, .. }) if queued == &dex)) {
-                        // Promotion preserves the census epoch captured before the uncertain write.
-                        read.priority = ReadPriority::Foreground;
-                    }
-                    self.pump_reads(cx);
+            self.reconcile_dex_orders(cx, &dex);
+        }
+    }
+    fn reconcile_dex_orders(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
+        if self.account.inflight.contains(&format!("orders:{dex}")) {
+            if !cx.reconcile_reask() {
+                self.account.orders_refresh_due.insert(dex.to_owned());
+                if let Some(read) = self.account.reads.iter_mut().find(|read| {
+                    matches!(&read.continuation,
+                    ReadContinuation::Account(Request::Orders { dex: queued, .. }) if queued == dex)
+                }) {
+                    // Promotion preserves the census epoch captured before the uncertain write.
+                    read.priority = ReadPriority::Foreground;
                 }
-            } else {
-                self.account.fence_read = true;
-                self.refresh_orders_scope(cx, &dex);
-                self.account.fence_read = false;
+                self.pump_reads(cx);
             }
+        } else {
+            self.account.fence_read = true;
+            self.refresh_orders_scope(cx, dex);
+            self.account.fence_read = false;
         }
     }
     fn refresh_owed_orders(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
@@ -1790,13 +1795,15 @@ impl Hyperliquid {
             );
         }
     }
-    /// An order write waits on this list. On perps it is a fence read, critical and unstaged, so
-    /// it never waits behind background reads or history (TEAL-797); spot keeps its own refresh.
-    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// An order write on `symbol` waits on this list. On perps it is a fence read, critical and unstaged, so it never
+    /// waits behind background reads or history (TEAL-797), and only of the symbol's own exchange: every other one
+    /// costs the shared budget as much and says nothing about this order. Spot keeps its own refresh.
+    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         if self.spot {
             self.schedule_orders(cx);
         } else {
-            self.reconcile_order_scopes(cx, None);
+            let dex = self.dex_of(cx, symbol).to_owned();
+            self.reconcile_dex_orders(cx, &dex);
         }
     }
     pub(crate) fn schedule_position_refresh(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {

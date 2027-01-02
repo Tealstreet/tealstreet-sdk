@@ -345,8 +345,9 @@ fn terminal_cancel_miss_then_failed_replacement_never_says_cancelled() {
 #[test]
 fn terminal_cancel_miss_then_declined_sized_stop_replacement_never_says_removed() {
     // TEAL-58: on a stop this miss most likely means it triggered; never claim "removed".
+    // Partly filled: an untouched one places the new stop first (TEAL-1158).
     let source = json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
-        "origSz":"1","sz":"1","reduceOnly":true,"children":[],"orderType":"Stop Market",
+        "origSz":"2","sz":"1","reduceOnly":true,"children":[],"orderType":"Stop Market",
         "isTrigger":true,"isPositionTpsl":false,"cloid":"0x11111111111111111111111111111111"});
     let (failure, _, _) = amend_source_trace_failure(
         source,

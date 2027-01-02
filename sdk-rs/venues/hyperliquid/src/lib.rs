@@ -1563,15 +1563,15 @@ impl Venue for Hyperliquid {
         self.hurry_cancel(cx, running, asked);
     }
 
-    /// A whole-position stop: the new one is listed before the old one goes
-    /// (`trading/stop_move.rs`). Sized stops and take profits cancel first.
+    /// A whole-position or sized reduce-only stop: the new one is listed before the old one goes
+    /// (`trading/stop_move.rs`). Take profits cancel first.
     fn moves_stop_in_place(
         &self,
         _store: &safe_cex_engine::store::Store,
         order: &safe_cex_engine::model::Order,
         amount: Option<f64>,
     ) -> bool {
-        trading::moves_whole_stop(order, order.kind, amount)
+        trading::moves_stop_first(order, order.kind, amount)
     }
 
     fn reconcile_uncertain(&mut self, cx: &mut Cx<'_, Pending>, symbols: Option<&[String]>) {
