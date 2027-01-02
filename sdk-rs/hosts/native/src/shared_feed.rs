@@ -53,6 +53,12 @@ pub struct Board {
     asked: watch::Sender<u64>,
 }
 
+impl std::fmt::Debug for Board {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Board { .. }")
+    }
+}
+
 impl Default for Board {
     fn default() -> Self {
         Self {

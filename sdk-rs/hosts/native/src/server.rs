@@ -5747,6 +5747,113 @@ mod tests {
         assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
     }
 
+    /// BTCUSDT at one price. `crash` ends its actor by a panic, a second after the start.
+    struct OnePrice {
+        crash: bool,
+        source: bool,
+    }
+    impl Venue for OnePrice {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            let market = serde_json::json!({
+                "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 0.001, "price": 0.1},
+                "limits": {"amount": {"min": 0.001, "max": 100.0}, "leverage": {"min": 1.0, "max": 50.0}},
+            });
+            (cx.store).set_markets(vec![serde_json::from_value(market).unwrap()]);
+            let price = |last| safe_cex_engine::model::Ticker {
+                id: "BTCUSDT".into(),
+                symbol: "BTCUSDT".into(),
+                last,
+                ..Default::default()
+            };
+            (cx.store).set_tickers(vec![price(if self.source { 2. } else { 1. })]);
+            if self.crash {
+                cx.set_timer(1_000.);
+            }
+        }
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {
+            panic!("the source crashed");
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1575: a source that crashes ends the prices it brought and no account, and the next one
+    /// makes them current again.
+    #[tokio::test]
+    async fn a_crashed_source_ends_its_prices_and_no_account() {
+        let board = Arc::new(crate::shared_feed::Board::default());
+        let spawn = |venue: OnePrice| {
+            let source = venue.source;
+            let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+            if !source {
+                let shared = safe_cex_engine::PublicFeedPolicy::Shared;
+                engine.set_public_feed_policy(shared).unwrap();
+            }
+            let config = ServerConfig {
+                shared_feed: (!source).then(|| board.clone()),
+                feeds: source.then(|| board.clone()),
+                flush_every: Duration::from_millis(5),
+                ..Default::default()
+            };
+            spawn_account(Host::new(engine, NoTransport), config).unwrap()
+        };
+        let sees = async |account: &AccountHandle, expected: (f64, bool)| {
+            let read = async || {
+                account
+                    .read(|store| {
+                        let price = store.ticker("BTCUSDT").unwrap().last;
+                        (price, store.awaits_quote("BTCUSDT"))
+                    })
+                    .await
+            };
+            let seen = tokio::time::timeout(Duration::from_secs(10), async {
+                while read().await != Some(expected) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(seen.await.is_ok(), "{expected:?}: {:?}", read().await);
+        };
+        let run = async {
+            let accounts: Vec<_> = (0..2)
+                .map(|_| {
+                    spawn(OnePrice {
+                        crash: false,
+                        source: false,
+                    })
+                })
+                .collect();
+            let source = |crash| OnePrice {
+                crash,
+                source: true,
+            };
+            let (_first, first) = spawn(source(true));
+            for (account, _) in &accounts {
+                sees(account, (2., false)).await;
+            }
+            assert!(first.await.is_err(), "it panicked");
+            for (account, _) in &accounts {
+                sees(account, (2., true)).await;
+            }
+            let _second = spawn(source(false));
+            for (account, _) in &accounts {
+                sees(account, (2., false)).await;
+            }
+        };
+        tokio::task::LocalSet::new().run_until(run).await;
+    }
+
     /// Tells one resting stop too small as it starts.
     #[derive(Default)]
     struct TellsSmallStop {
