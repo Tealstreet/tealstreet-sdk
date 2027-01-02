@@ -12,9 +12,13 @@ cancels instead of refusing".
 
 A fired stop larger than what is left of the position is cancelled too, and the position stays open (TEAL-1543). A
 stop for the whole position therefore goes out as `closeOrder` without a size (`mark_whole`, shared rule in
-`engine/src/whole_stop.rs`).
+`engine/src/whole_stop.rs`). In one-way mode `src/trading/side_stop.rs` cancels our own one whose position is gone.
 An edit of a stop that can only close places the new one first and cancels the old one afterwards (`Run::first` in
 `src/trading/protective.rs`).
+A market entry that opens a position sends its stop and take profit as `closeOrder` orders before itself, or after its
+fill when it turns a position around (`src/trading/entry_stops.rs`); every other entry keeps `st-orders`. If its side is flat
+in a later list, the entry is read before those two are cancelled: only one that ended unfilled takes them along. KuCoin hides the
+legs of a resting `st-orders` entry, so an edit of one we did not place is refused (TEAL-1560).
 See the README's "Stops and take profits for the whole position".
 
 Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live

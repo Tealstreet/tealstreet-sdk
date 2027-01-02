@@ -108,7 +108,7 @@ pub(crate) struct Account {
     order_fills: HashMap<String, f64>,
     order_books: HashMap<String, bool>,
     initial_order_books: u8,
-    terminal: HashSet<String>,
+    pub(crate) terminal: HashSet<String>,
     order_absences: HashMap<String, u64>,
     incomplete_orders: HashSet<String>,
     // REST rows may omit submitted brackets; retain them until terminal proof.
@@ -504,7 +504,7 @@ pub(crate) fn stop_beside(store: &Store, body: &str, own: &str, old: &str) -> Be
         {
             continue;
         }
-        let open = closable(store, own);
+        let open = crate::trading::entry_stops::open_for(store, &own.symbol, own.side);
         // A stop with a size does not grow with the position, as a whole-position one does.
         let whole = stop.close == Some(true)
             || own.close != Some(true)
@@ -517,20 +517,6 @@ pub(crate) fn stop_beside(store: &Store, body: &str, own: &str, old: &str) -> Be
         beside = Beside::Unsure;
     }
     beside
-}
-/// What is open of the position a closing order is for.
-fn closable(store: &Store, order: &Order) -> f64 {
-    let closes = if order.side == OrderSide::Sell {
-        PositionSide::Long
-    } else {
-        PositionSide::Short
-    };
-    store
-        .positions()
-        .iter()
-        .filter(|position| position.symbol == order.symbol && position.side == closes)
-        .map(|position| position.contracts)
-        .sum()
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -820,7 +806,7 @@ impl Kucoin {
         {
             return;
         }
-        let open = closable(cx.store, order);
+        let open = crate::trading::entry_stops::open_for(cx.store, &order.symbol, order.side);
         if open <= 0.0 {
             return;
         }
@@ -1297,6 +1283,8 @@ impl Kucoin {
                     request.revision == self.account.revision,
                     &request.missing,
                 );
+                self.side_stops_check(cx);
+                self.entry_stops_check(cx);
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1439,6 +1427,12 @@ impl Kucoin {
                     }
                     self.account.order_books.insert(row.id.clone(), stop);
                     self.account.incomplete_orders.remove(&row.id);
+                    // KuCoin took it: the stream's first event can come before we subscribe.
+                    if let Some(id) = &row.client_order_id {
+                        self.account
+                            .undecided
+                            .retain(|own| own.client_order_id != *id);
+                    }
                     if row.status == OrderStatus::Open && !orders.iter().any(|o| o.id == row.id) {
                         orders.push(row);
                     }
@@ -1636,6 +1630,7 @@ impl Kucoin {
                 }
             }
             self.account.revision += 1;
+            self.entry_order_seen(cx, row.event, row.client_oid, &orders[0]);
             self.account_order_decided(cx, &row, &orders[0]);
             if matches!(
                 orders[0].status,

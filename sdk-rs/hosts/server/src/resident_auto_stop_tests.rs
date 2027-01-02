@@ -4088,6 +4088,40 @@ async fn a_write_cut_short_is_reported_and_a_held_side_warns_once() {
     set_current(previous);
 }
 
+// TEAL-1543: KuCoin lists a resting stop for the whole position with size 0. It covers the position,
+// also after the position grew.
+#[tokio::test]
+async fn a_kucoin_whole_stop_listed_with_size_0_covers_the_position() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "kucoin".into();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    let placed = world.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(placed[0].amount, 0.0, "a stop for the whole position");
+    world.venue.store.borrow_mut().orders = vec![engine::Order {
+        close: Some(true),
+        ..full_stop_at("auto-1", placed[0].trigger_price.unwrap())
+    }];
+    for at in [1_030_000.0, 1_060_000.0, 1_120_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
+
+    world.venue.store.borrow_mut().positions[0].contracts *= 2.0;
+    for at in [1_150_000.0, 1_180_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "the stop covers the added size");
+    set_current(previous);
+}
+
 /// The Full stop the resident places on Bybit, resting at `price`.
 fn full_stop_at(id: &str, price: f64) -> engine::Order {
     let mut stop = resting_stop(id);
