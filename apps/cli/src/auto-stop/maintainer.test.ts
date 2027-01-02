@@ -2774,6 +2774,21 @@ describe('Auto SL steps that send nothing (TEAL-1176, TEAL-1150)', () => {
   });
 
   it.each([
+    ['done', 'flat', { open: [], skipped: [] }],
+    ['failed', 'open', { open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 1 }], skipped: [] }],
+    ['failed', 'unlisted', { open: [], skipped: ['BTCUSDT'] }],
+    ['failed', 'unreadable', undefined],
+  ])('answers a position read %s where the side is %s', async (kind, _position, read) => {
+    reads().capabilities = { freshPositions: true };
+    reads().readPositions = vi.fn(async () => read);
+    step({ kind: 'readPosition', symbol: 'BTCUSDT', side: 'long' });
+    driver.start();
+    await run(6_000);
+    expect(crate.results[0]).toMatchObject({ kind });
+    expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['flat', { open: [], skipped: [] }],
     ['open', { open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 1 }], skipped: [] }],
     ['unlisted', { open: [], skipped: ['BTCUSDT'] }],

@@ -2683,6 +2683,52 @@ async fn a_restarted_resident_asks_the_exchange_about_a_trade_it_never_saw() {
     assert!(open > flat, "25 stops closer than the 100 set now");
 }
 
+// TEAL-1571: one left resting would close the next position at the old price. BloFin itself must say the side is flat.
+#[tokio::test]
+async fn a_blofin_stop_left_after_a_close_goes_once_the_exchange_says_flat() {
+    let open = r#"{"symbol":"BTCUSDT","side":"long","contracts":0.1}"#;
+    for (answer, goes) in [
+        (Some(""), true),
+        (Some(open), false),
+        // no such read
+        (None, false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "blofin".into();
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1__stop_loss", trigger)];
+        world.settle_shown();
+        world.round(true).await;
+        world.venue.fresh_positions.set(answer.is_some());
+        let reply = format!(
+            r#"{{"skipped":[],"open":[{}]}}"#,
+            answer.unwrap_or_default()
+        );
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
+            Ok(match command {
+                Command::Venue {
+                    action: VenueAction::ReadPositions,
+                    ..
+                } => reply.clone(),
+                _ => "null".to_owned(),
+            })
+        }));
+        world.venue.close();
+        world.venue.sent.borrow_mut().clear();
+        world.round(true).await;
+        assert!(world.writes().is_empty(), "it waits first");
+        clock.set(1_004_000.0);
+        world.round(true).await;
+        assert_eq!(world.venue.asked(), usize::from(answer.is_some()));
+        let writes = world.writes();
+        let cancelled = writes.iter().filter(|write| **write == "cancel").count();
+        assert_eq!(cancelled, usize::from(goes), "{answer:?}");
+    }
+}
+
 // TEAL-1071: a restarted box holds the settings before its engine has read a list. Where the exchange has no
 // positions read, the first complete list asked for after them ends a trade that closed meanwhile; time never does.
 #[tokio::test]
