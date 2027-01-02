@@ -137,3 +137,32 @@ async fn an_account_that_needs_few_prices_reads_only_those_and_all_again_later()
     assert!(reader.want_prices(None).is_empty());
     assert_eq!(prices(&mut reader), [of("A", 2.), of("B", 2.)]);
 }
+
+/// Two connections never tick in step: only what differs while both stand still is a difference.
+#[tokio::test(start_paused = true)]
+async fn a_shadow_counts_a_difference_only_once_it_lasts() {
+    let board = Arc::new(Board::default());
+    let source = board.publisher();
+    let (mut reader, mut shadow) = (board.reader(), Shadow::default());
+    let mut own = Store::default();
+    let row = |last| safe_cex_engine::model::Ticker {
+        id: "A".into(),
+        symbol: "A".into(),
+        last,
+        ..Default::default()
+    };
+    own.set_tickers(vec![row(1.)]);
+    let mut look = |last: f64, mine: f64| {
+        source.publish(price("A", last));
+        own.update_ticker("A", |ticker| ticker.last = mine);
+        shadow.look(&mut reader, &own);
+        let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        let tally = board.tally();
+        (count(&tally.compared), count(&tally.different))
+    };
+    assert_eq!(look(1., 1.), (1, 0));
+    assert_eq!(look(2., 1.), (2, 0), "the board was quicker");
+    assert_eq!(look(3., 2.), (3, 0), "both move");
+    assert_eq!(look(3., 2.), (4, 1), "both stand still");
+    assert_eq!(look(3., 3.), (5, 1));
+}

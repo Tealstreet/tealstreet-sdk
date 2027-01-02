@@ -6,8 +6,9 @@
 //! sign of life: an account then counts its prices as old (`PriceSockets`), as it does on a
 //! connection of its own.
 use safe_cex_engine::model::Interval;
-use safe_cex_engine::{PublicBook, PublicCandle, PublicFeedUpdate, PublicTicker};
+use safe_cex_engine::{PublicBook, PublicCandle, PublicFeedUpdate, PublicTicker, Store};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
@@ -54,6 +55,19 @@ pub struct Board {
     news: watch::Sender<u64>,
     /// Raised whenever a reader comes, goes or needs something else.
     asked: watch::Sender<u64>,
+    tally: Tally,
+}
+
+/// What accounts that only compare the board with their own connection found (`Shadow`).
+#[derive(Debug, Default)]
+pub struct Tally {
+    /// Prices looked at on both sides.
+    pub compared: AtomicU64,
+    /// Prices that differed twice in a row although neither side had moved.
+    pub different: AtomicU64,
+    /// Coins that were current on the account's own connection and not on the board, or the other way
+    /// round, twice in a row.
+    pub not_current: AtomicU64,
 }
 
 impl std::fmt::Debug for Board {
@@ -68,6 +82,7 @@ impl Default for Board {
             state: Mutex::default(),
             news: watch::channel(0).0,
             asked: watch::channel(0).0,
+            tally: Tally::default(),
         }
     }
 }
@@ -106,6 +121,10 @@ impl Board {
             prices: None,
             named: BTreeSet::new(),
         }
+    }
+
+    pub fn tally(&self) -> &Tally {
+        &self.tally
     }
 
     /// How many accounts read it.
@@ -370,6 +389,73 @@ impl Drop for Reader {
     fn drop(&mut self) {
         self.board.state().wanted.remove(&self.id);
         self.board.asked.send_modify(|count| *count += 1);
+    }
+}
+
+/// How often an account that only compares looks.
+pub const SHADOW_LOOK: Duration = Duration::from_secs(10);
+
+/// A coin's bid, ask and last on the board and on the account's own connection; `None` where it is
+/// not current.
+type Both = [Option<[f64; 3]>; 2];
+
+/// Compares the board with the prices of an account that still has a connection of its own. Two
+/// connections never move in step, so a difference counts only once it outlasts a look on both sides.
+#[derive(Default)]
+pub struct Shadow {
+    looked: Option<Instant>,
+    differed: HashMap<String, Both>,
+}
+
+impl Shadow {
+    pub fn due(&self) -> bool {
+        self.looked.is_none_or(|at| at.elapsed() >= SHADOW_LOOK)
+    }
+
+    /// `reader` must read everything (`Reader::read_again`). Whatever it finds, the account uses
+    /// nothing of it.
+    pub fn look(&mut self, reader: &mut Reader, own: &Store) {
+        self.looked = Some(Instant::now());
+        reader.read_again();
+        let Some(taken) = reader.take() else {
+            return;
+        };
+        let rows = taken.update.tickers.into_iter().map(|row| {
+            let value = |value: Option<f64>| value.unwrap_or_default();
+            let prices = [value(row.bid), value(row.ask), value(row.last)];
+            (row.symbol, Some(prices))
+        });
+        let ended = taken
+            .update
+            .ended_tickers
+            .into_iter()
+            .map(|row| (row, None));
+        let mut differed = HashMap::new();
+        let (mut compared, mut different, mut not_current) = (0, 0, 0);
+        for (symbol, board) in rows.chain(ended) {
+            let Some(ticker) = own.ticker(&symbol) else {
+                continue;
+            };
+            let own = (!own.awaits_quote(&symbol)).then_some([ticker.bid, ticker.ask, ticker.last]);
+            compared += 1;
+            if board == own {
+                continue;
+            }
+            let both = [board, own];
+            if self.differed.get(&symbol) == Some(&both) {
+                if board.is_some() && own.is_some() {
+                    different += 1;
+                } else {
+                    not_current += 1;
+                }
+            }
+            differed.insert(symbol, both);
+        }
+        self.differed = differed;
+        let tally = reader.board.tally();
+        tally.compared.fetch_add(compared, Ordering::Relaxed);
+        tally.different.fetch_add(different, Ordering::Relaxed);
+        tally.not_current.fetch_add(not_current, Ordering::Relaxed);
     }
 }
 

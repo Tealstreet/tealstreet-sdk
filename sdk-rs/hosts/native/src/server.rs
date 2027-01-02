@@ -96,6 +96,9 @@ pub struct ServerConfig {
     /// Where this account reads its exchange's public data. Its engine must be built for it
     /// (`PublicFeedPolicy::Shared`).
     pub shared_feed: Option<Arc<crate::shared_feed::Board>>,
+    /// The account keeps its own public connection, asks the board for the same and only compares.
+    /// Its engine is then built as without a board.
+    pub shared_feed_shadow: bool,
     /// Where this engine brings its public data for others: it is that board's source.
     pub feeds: Option<Arc<crate::shared_feed::Board>>,
     /// Optional deployment-owned observation of actual upstream socket topics.
@@ -126,6 +129,7 @@ impl Default for ServerConfig {
             report_user: None,
             signing_mode: None,
             shared_feed: None,
+            shared_feed_shadow: false,
             feeds: None,
             interest_observer: None,
             #[cfg(feature = "venues")]
@@ -1037,6 +1041,7 @@ struct SharedFeed {
     looked_at: HashMap<String, tokio::time::Instant>,
     /// What its clients named with `SetTickerSymbols`.
     named: Vec<String>,
+    shadow: Option<crate::shared_feed::Shadow>,
 }
 
 struct Feeds {
@@ -1046,8 +1051,8 @@ struct Feeds {
 
 async fn feed_changed(shared: &mut Option<SharedFeed>) {
     match shared {
-        Some(shared) => shared.reader.changed().await,
-        None => std::future::pending().await,
+        Some(shared) if shared.shadow.is_none() => shared.reader.changed().await,
+        _ => std::future::pending().await,
     }
 }
 
@@ -1243,6 +1248,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             catalogue: None,
             looked_at: HashMap::new(),
             named: Vec::new(),
+            shadow: config.shared_feed_shadow.then(Default::default),
         });
         let feeds = config.feeds.as_ref().map(|board| Feeds {
             publisher: board.publisher(),
@@ -1513,6 +1519,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let store = self.host.engine.store();
         let held = || safe_cex_engine::ticker_interest::account_symbols(store).map(str::to_owned);
         (shared.reader).name(held().chain(shared.named.iter().cloned()).collect());
+        if shared.shadow.is_some() {
+            return;
+        }
         let needed = self.streamed_for.as_ref().map(|algos| {
             let now = tokio::time::Instant::now();
             (shared.looked_at).retain(|_, at| now.duration_since(*at) < LOOKED_AT_FOR);
@@ -1542,6 +1551,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let store = self.host.engine.store();
         // A row of a market the account does not know yet would be lost.
         if !store.loaded().markets {
+            return;
+        }
+        if let Some(shadow) = &mut shared.shadow {
+            if shadow.due() {
+                shadow.look(&mut shared.reader, store);
+            }
             return;
         }
         if (shared.catalogue).is_none_or(|read| store.catalogue_changed_since(read)) {
@@ -2433,11 +2448,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn handle(&mut self, command: Command) {
-        if let Some(SharedFeed { reader, named, .. }) = &mut self.shared {
+        if let Some(shared) = &mut self.shared {
+            let SharedFeed { reader, named, .. } = shared;
             match &command {
                 Command::SetTickerSymbols { symbols } => named.clone_from(symbols),
                 // The account has no subscription of its own to renew; the board has the whole state.
-                Command::RepairSubscription(_) => return reader.read_again(),
+                Command::RepairSubscription(_) if shared.shadow.is_none() => {
+                    return reader.read_again();
+                }
                 Command::SubscribeOrderBook { symbol } => reader.want_book(symbol, true),
                 Command::UnsubscribeOrderBook { symbol } => reader.want_book(symbol, false),
                 Command::SubscribeCandles { symbol, interval } => {

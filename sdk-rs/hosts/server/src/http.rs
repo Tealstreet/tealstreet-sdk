@@ -231,6 +231,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "uptime": app.started.elapsed().as_secs(),
         "release": app.config.release,
         "region": app.config.region,
+        "sharedFeed": app.registry.shared_feeds.state(),
         "connections": connections,
         "accounts": app.registry.account_count(),
         "hyperliquidStreams": {

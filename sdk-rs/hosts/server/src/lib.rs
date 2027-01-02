@@ -35,6 +35,7 @@ mod publication;
 pub mod resident_auto_stop;
 pub mod router_lease;
 pub mod session;
+pub mod shared_feeds;
 mod signing_diagnostics;
 pub mod state;
 /// The shared symbol module, plus resolution against a session's own markets.

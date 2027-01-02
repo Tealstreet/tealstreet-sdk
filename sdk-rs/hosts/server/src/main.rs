@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_resident_limits(resident_limits)
                 .with_flowstack_limits(flowstack_limits)
                 .with_hyperliquid_streams(hyperliquid_streams)
+                .with_shared_feeds(safe_cex_exchange_server::shared_feeds::SharedFeeds::from_env())
                 .with_router_lease(config.router_lease.clone())
                 .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))
                 .with_events(outbox.clone()),
