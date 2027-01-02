@@ -139,7 +139,7 @@ pub fn chart_candles_in_range(interval: &str, from: f64, to: f64) -> f64 {
 /// `getCandleCacheKey(exchange, symbol, interval)` for a live (non-testnet) account.
 pub fn cache_key(exchange: &str, symbol: &str, interval: &str) -> String {
     let suffix = if is_calendar(interval) { "-cal" } else { "" };
-    // Same list as `volume_now_in_coins` in safe-cex-candle-cache.
+    // Same list as `VOLUME_NOW_IN_COINS` in packages/safe-cex/src/candleCache/CandleCache.ts.
     let unit = if matches!(exchange, "mexc" | "kucoin" | "bitunix" | "binanceinverse") {
         "-coins"
     } else {

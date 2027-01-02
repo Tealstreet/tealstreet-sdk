@@ -90,7 +90,7 @@ describe('CandleCache', () => {
     // Their saved candles held volume in contracts or dollars, so they must not be read again.
     for (const exchange of ['mexc', 'kucoin', 'bitunix', 'binanceinverse'] as const) {
       expect(getCandleCacheKey(exchange, 'BTCUSDT', '5m')).toBe(`${exchange}-BTCUSDT-5m-coins`);
-      expect(getCandleCacheKey(exchange, 'BTCUSDT', '1M')).toBe(`${exchange}-BTCUSDT-1M-cal-coins`);
+      expect(getCandleCacheKey(exchange, 'BTCUSDT', '1M' as Timeframe)).toBe(`${exchange}-BTCUSDT-1M-cal-coins`);
     }
   });
 

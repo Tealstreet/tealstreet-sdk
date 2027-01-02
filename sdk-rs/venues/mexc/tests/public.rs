@@ -790,5 +790,5 @@ fn past_and_live_candles_carry_the_same_volume_in_coins() {
     let live = live_candle_volume(e.take_frame(200.0).unwrap()).unwrap();
     assert_eq!(live, 53.9844);
     // The exchange's own dollar volume, back in coins.
-    assert!((live - 2_535_734.94396 / 46_970.).abs() < 0.02);
+    assert!((live - 2_535_734.943_96 / 46_970.).abs() < 0.02);
 }

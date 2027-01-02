@@ -70,10 +70,13 @@ fn seeded_with(count: usize, first: &str) -> (Engine<Kucoin>, Vec<HttpRequest>) 
         &format!(r#"{{"code":"200000","data":[{markets}]}}"#),
     );
     let r = requests(&mut e).remove(0);
+    let id = first.split('"').nth(3).unwrap();
     answer(
         &mut e,
         &r,
-        r#"{"code":"200000","data":[{"symbol":"XBTUSDTM","price":"100","bestBidPrice":"99","bestAskPrice":"101","size":12}]}"#,
+        &format!(
+            r#"{{"code":"200000","data":[{{"symbol":"{id}","price":"100","bestBidPrice":"99","bestAskPrice":"101","size":12}}]}}"#
+        ),
     );
     let r = requests(&mut e);
     (e, r)
