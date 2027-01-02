@@ -89,7 +89,8 @@ fn new_stop(h: &mut Harness, hedged: bool) -> (HttpRequest, serde_json::Value) {
 fn sent(h: &mut Harness, hedged: bool) -> Option<(HttpRequest, serde_json::Value)> {
     sent_beside(h, hedged, &stops(&[ours(20)]))
 }
-/// Answers the reads before a write until the new stop goes out. `fresh` are KuCoin's stops then.
+/// Answers the reads before a write until the new stop goes out. `fresh` are KuCoin's stops then;
+/// empty, the connection fails instead.
 fn sent_beside(
     h: &mut Harness,
     hedged: bool,
@@ -112,7 +113,13 @@ fn sent_beside(
             ),
             (FRESH, fresh),
         ] {
-            if requested(h, path) > 0 {
+            if requested(h, path) == 0 {
+                continue;
+            }
+            if body.is_empty() {
+                let request = h.http(path);
+                unanswered(h, &request);
+            } else {
                 h.reply(path, body);
             }
         }
@@ -485,16 +492,18 @@ fn every_other_stop_is_left_alone() {
 fn a_stop_from_another_device_keeps_a_second_one_from_going_out() {
     let twin = || sized("other", "ts-fit-other", 10);
     let old = stops(&[ours(20)]);
-    for (fresh, words) in [
-        (stops(&[ours(20), twin()]), "was just placed"),
-        (stops(&[twin()]), "no longer lists this stop"),
+    for (fresh, words, told) in [
+        (stops(&[ours(20), twin()]), "was just placed", 0),
+        (stops(&[twin()]), "no longer lists this stop", 0),
         (
             old.replace(r#""totalNum":1"#, r#""totalNum":101"#),
             "couldn't be read",
+            1,
         ),
         (
             r#"{"code":"400100","msg":"no"}"#.to_owned(),
             "couldn't be read",
+            1,
         ),
     ] {
         let mut h = oversized(&old, &long(10));
@@ -504,7 +513,7 @@ fn a_stop_from_another_device_keeps_a_second_one_from_going_out() {
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{words}");
         assert!(error.message.contains(words), "{}", error.message);
         assert_eq!(requested(&h, "/orders/old"), 0, "{words}");
-        assert!(notices(&h).is_empty(), "{:?}", notices(&h));
+        assert_eq!(notices(&h).len(), told, "{:?}", notices(&h));
 
         // Once the other one is in our own list, nothing is due while it covers the position.
         watch(&mut h, &stops(&[ours(20), twin()]), &long(10), 6_000.0);
@@ -512,6 +521,35 @@ fn a_stop_from_another_device_keeps_a_second_one_from_going_out() {
         watch(&mut h, &old, &long(10), 6_000.0);
         assert_eq!(due(&mut h)["due"][0]["id"], "old", "{words}");
     }
+}
+
+/// Nothing is sent on a guess, and the trader hears of it once until a list could be read again.
+#[test]
+fn a_list_of_stops_that_cannot_be_read_is_told_once() {
+    let old = stops(&[ours(20)]);
+    let refused = r#"{"code":"400100","msg":"no"}"#.to_owned();
+    let another = stops(&[ours(20), sized("other", "ts-fit-other", 10)]);
+    let mut h = oversized(&old, &long(10));
+    for (step, (fresh, told)) in [
+        (String::new(), 1),
+        (refused.clone(), 1),
+        (another, 1),
+        (refused, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(due(&mut h)["due"], one("old", step > 0), "{step}");
+        fit(&mut h, "old");
+        assert!(sent_beside(&mut h, false, &fresh).is_none(), "{step}");
+        assert_eq!(failed(&h).outcome, Some(Outcome::NotSent), "{step}");
+        assert_eq!(notices(&h).len(), told, "{step}: {:?}", notices(&h));
+        watch(&mut h, &old, &long(10), 45_000.0);
+    }
+    assert_eq!(
+        notices(&h)[0],
+        "Your BTCUSDT stop is larger than your position, and KuCoin would cancel it without closing anything. KuCoin's open stops couldn't be read, so it wasn't made smaller yet. This is tried again."
+    );
 }
 
 /// KuCoin makes the stop of a limit entry itself, without a client ID.

@@ -220,8 +220,9 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
 - The capability `resizesOversizedStops` says so. `filledPartsDue` names the stops that are due, and the host sends
   `coverFilledPart` for each, one at a time. Two devices may do so for the same stop.
 - Right before the smaller stop goes out, KuCoin's open stops for the coin are read. Nothing is placed if the old stop is
-  no longer listed, if a stop is listed that our own list does not have yet, or if the list cannot be read whole. Two
-  devices within about 0.1 s of each other can still both place one.
+  no longer listed, if a stop is listed that our own list does not have yet, or if the list cannot be read whole. In the
+  last case the trader gets an `ENTRY_STOP` notice, and no second one until a list could be read again. Two devices
+  within about 0.1 s of each other can still both place one.
 - A stop is due once the position has not changed for 3 s, or 30 s after the stop became too large if it keeps changing.
   The position list must be current and asked at least 3 s after the last fill. After 30 s, one asked since then is
   enough. A stop first seen or edited in the last 10 s is left alone.

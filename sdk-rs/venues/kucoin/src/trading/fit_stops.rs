@@ -40,6 +40,8 @@ struct Watched {
     retry_at: f64,
     /// When a smaller one went out that was not refused. Until a later list, no second one follows.
     sent: Option<f64>,
+    /// The trader knows that KuCoin's open stops couldn't be read for it.
+    unread_told: bool,
 }
 /// An entry of ours with a stop of its own that has filled. Times are KuCoin's.
 struct Filled {
@@ -243,6 +245,7 @@ impl Kucoin {
                     tries: 0,
                     retry_at: 0.0,
                     sent: None,
+                    unread_told: false,
                 });
                 watched.len() - 1
             });
@@ -335,6 +338,30 @@ impl Kucoin {
             row.tries += 1;
         }
         Ok(())
+    }
+
+    /// Whether KuCoin's open stops could be read for a smaller `old`. The trader is told once if not,
+    /// and again only after a list that could be read.
+    pub(super) fn stops_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        old: Option<&str>,
+        readable: bool,
+    ) {
+        let mut watched = self.trading.fit_stops.watched.iter_mut();
+        let row = watched.find(|row| Some(row.id.as_str()) == old);
+        let Some((row, stop)) = row.and_then(|row| Some((row, cx.store.order(old?)?))) else {
+            return;
+        };
+        let told = std::mem::replace(&mut row.unread_told, !readable);
+        if readable || told {
+            return;
+        }
+        let symbol = stop.symbol.clone();
+        let message = format!(
+            "Your {symbol} stop is larger than your position, and KuCoin would cancel it without closing anything. KuCoin's open stops couldn't be read, so it wasn't made smaller yet. This is tried again."
+        );
+        cx.event(Level::Warn, code::ENTRY_STOP, message, fields(&symbol));
     }
 }
 

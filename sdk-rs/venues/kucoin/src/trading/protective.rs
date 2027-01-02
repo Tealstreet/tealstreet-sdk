@@ -156,6 +156,13 @@ impl Ahead {
             Ahead::Stops { .. } => fit_stops::UNREADABLE.into(),
         }
     }
+    /// The stop that gets a smaller size.
+    fn old(&self) -> Option<&str> {
+        match self {
+            Ahead::Band(_) => None,
+            Ahead::Stops { old, .. } => Some(old),
+        }
+    }
 }
 pub struct AheadRead {
     command: CommandId,
@@ -723,10 +730,12 @@ impl Kucoin {
         let context = match context {
             Ok(context) => context,
             Err(error) => {
+                self.stops_read(cx, what.old(), false);
                 let _ = cx.fail_preflight(preflight, error.venue_error().outcome(Outcome::NotSent));
                 return;
             }
         };
+        let old = what.old().map(str::to_owned);
         let path = what.path();
         let unreadable = what.unreadable();
         run.ahead = Some(context.clone());
@@ -764,6 +773,7 @@ impl Kucoin {
         };
         if !sent {
             self.trading.protective.runs.remove(&command);
+            self.stops_read(cx, old.as_deref(), false);
             let _ = cx.fail_preflight(preflight, not_sent(unreadable));
         }
     }
@@ -794,7 +804,10 @@ impl Kucoin {
         let Some(mut run) = self.ahead_run(&read) else {
             return;
         };
-        if let Err(message) = read.what.check(cx.store, status, body) {
+        let checked = read.what.check(cx.store, status, body);
+        let readable = checked.as_ref().err().map(String::as_str) != Some(fit_stops::UNREADABLE);
+        self.stops_read(cx, read.what.old(), readable);
+        if let Err(message) = checked {
             let _ = cx.fail_preflight(&read.preflight, not_sent(message));
             return;
         }
@@ -814,6 +827,7 @@ impl Kucoin {
         error: VenueError,
     ) {
         if self.ahead_run(&read).is_some() {
+            self.stops_read(cx, read.what.old(), false);
             let error = if error.kind == Some(ErrorKind::RateLimited)
                 && error.outcome == Some(Outcome::NotSent)
             {
