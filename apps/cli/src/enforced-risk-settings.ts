@@ -13,7 +13,8 @@ import {
 } from '@tealstreet/cli-core/src/order/enforcedRisk/policy';
 import type { SpikePositionLock } from '@tealstreet/script-api-core/src/order/spikeTriggers/accountView';
 import type { SpikeTriggersSetting } from '@tealstreet/script-api-core/src/order/spikeTriggers/types';
-import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
+import { getAuthState, getProxyTokenFromConfig } from './auth';
+import { siteFetch } from './site-fetch';
 import { logger } from './logger';
 import {
   captureStorageSession,
@@ -459,7 +460,7 @@ export function refreshEnforcedRiskSettings(): Promise<void> {
   const seq = ++requestSeq;
   const pending = (async () => {
     try {
-      const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+      const response = await siteFetch(ROUTE, {
         headers: { authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
@@ -539,7 +540,7 @@ async function changeCriticalSettings({
   const seq = ++requestSeq;
   let response: Response;
   try {
-    response = await fetch(`${getTealstreetApiBaseUrl()}${route}`, {
+    response = await siteFetch(route, {
       method: 'PATCH',
       headers: {
         authorization: `Bearer ${token}`,
@@ -646,7 +647,7 @@ export async function writeAutoStopFrozen(
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
   const seq = ++requestSeq;
-  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+  const response = await siteFetch(ROUTE, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ enforcedRiskAutoStopFrozen: change, enforcedRiskAutoStopFrozenBase: base }),
@@ -685,7 +686,7 @@ export async function writeAutoStopOwned(record: unknown): Promise<void> {
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
   const seq = ++requestSeq;
-  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+  const response = await siteFetch(ROUTE, {
     method: 'PATCH',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ enforcedRiskAutoStopOwned: record }),
@@ -712,7 +713,7 @@ export async function writeAutoStopExcludedForget(
   const token = getProxyTokenFromConfig();
   if (getAuthState().state !== 'signed_in' || !token) throw new Error('not signed in');
   const seq = ++requestSeq;
-  const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+  const response = await siteFetch(ROUTE, {
     method: 'PATCH',
     headers: {
       authorization: `Bearer ${token}`,

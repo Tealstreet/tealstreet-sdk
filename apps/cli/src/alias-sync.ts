@@ -16,7 +16,8 @@ import {
   type AliasSyncReport,
   type AliasSyncResponse,
 } from '@tealstreet/cli-core';
-import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
+import { getAuthState, getProxyTokenFromConfig } from './auth';
+import { siteFetch } from './site-fetch';
 import { logger } from './logger';
 import type { FilePreprocessStore } from './preprocess-store';
 
@@ -39,7 +40,7 @@ async function call(changes: AliasChange[], since: number): Promise<AliasSyncRes
   const token = getProxyTokenFromConfig();
   if (!token) return null;
   try {
-    const response = await fetch(`${getTealstreetApiBaseUrl()}/api/cli/aliases`, {
+    const response = await siteFetch('/api/cli/aliases', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
       body: JSON.stringify({ changes, since }),

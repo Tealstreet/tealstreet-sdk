@@ -117,7 +117,8 @@ process.on('unhandledRejection', (reason: unknown) => {
   // Don't exit on unhandled rejection - let the app continue
   // The error will be logged and a clean message shown to user
 });
-import { checkForUpdatesBackground, performUpdate, forceCheckForUpdates, getCurrentVersion } from './updater';
+import { checkForUpdatesBackground, performUpdate, forceCheckForUpdates } from './updater';
+import { getCurrentVersion } from './version';
 import { registerCrossTradeCommand } from './commands/cross-trade';
 import { BRAND } from './brand';
 import { setCliBrand } from '@tealstreet/cli-core';

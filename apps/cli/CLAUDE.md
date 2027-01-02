@@ -136,6 +136,9 @@ CLI-local tradetunnel socket or route tradetunnel through bare Bun native
 clients from Bun's HTTP/2 upgrade behavior by using `tcp-websocket`. It is not
 the HoW/tradetunnel auth path and should not replace `HOWWebSocket`.
 
+**Every call to the web app's API goes through `siteFetch` (`src/site-fetch.ts`)**, never a bare `fetch`: it names the
+CLI and its version in the user agent, as `ws-shim.ts` does for its sockets. Bun's own says only `Bun/<version>`.
+
 ## Architecture
 
 ```

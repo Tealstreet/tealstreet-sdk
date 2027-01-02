@@ -15,14 +15,15 @@
  * ReconnectingWebSocket.
  */
 
+import { cliUserAgent } from './version';
+
 const isBun = typeof process !== 'undefined' && !!(process as any).isBun;
 
 if (isBun) {
   const NativeWebSocket = globalThis.WebSocket;
   const TEALSTREET_WS_HEADERS = {
     Origin: 'https://preview.tealstreet.io',
-    'User-Agent':
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
+    'User-Agent': `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 ${cliUserAgent()}`,
   };
 
   // Lazy-load tcp-websocket only when needed

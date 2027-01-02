@@ -1,7 +1,8 @@
 // The signed-in user's Builder Fee Opt Out (TEAL-571), resolved by the server for the CLI's own login and passed into
 // the engines this CLI builds as `builderFeeExempt`. Anything but a confirmed answer keeps the fee, as on web.
 
-import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
+import { getAuthState, getProxyTokenFromConfig } from './auth';
+import { siteFetch } from './site-fetch';
 import { logger } from './logger';
 import { getStorageEpoch, onStorageOwnerChange } from './storage-context';
 
@@ -25,7 +26,7 @@ export const __resetBuilderFeePolicyForTest = (): void => {
 
 const read = async (token: string, epoch: number): Promise<boolean> => {
   try {
-    const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}`, {
+    const response = await siteFetch(ROUTE, {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -56,7 +57,9 @@ export function readBuilderFeeExempt(): Promise<boolean> {
   try {
     token = getAuthState().state === 'signed_in' ? getProxyTokenFromConfig() : null;
   } catch (error) {
-    logger.warn(`builder fee policy: ${error instanceof Error ? error.message : String(error)}; keeping the builder fee`);
+    logger.warn(
+      `builder fee policy: ${error instanceof Error ? error.message : String(error)}; keeping the builder fee`,
+    );
     return Promise.resolve(false);
   }
   if (!token) return Promise.resolve(false);

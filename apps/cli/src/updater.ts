@@ -5,8 +5,8 @@ import chalk from 'chalk';
 import { getConfigDir } from './config';
 import { captureStorageSession, assertStorageSession } from './storage-context';
 import { swapInPlace, updatePaths } from './windows-update';
-import packageJson from '../package.json';
 import { BRAND, releaseAssetName } from './brand';
+import { getCurrentVersion } from './version';
 
 const PACKAGE_NAME = BRAND.npmPackage;
 const PUBLIC_REPO = BRAND.releaseRepo;
@@ -41,13 +41,6 @@ function saveUpdateState(state: UpdateCheckState): void {
     }
     writeFileSync(UPDATE_CHECK_FILE(), JSON.stringify(state, null, 2));
   } catch {}
-}
-
-export function getCurrentVersion(): string {
-  // Release builds inline the real version via `--define TEALSTREET_CLI_VERSION`
-  // (see scripts/build.sh). In dev (`yarn dev`) that define is absent, so fall
-  // back to package.json's version instead of a frozen literal that drifts.
-  return process.env.TEALSTREET_CLI_VERSION || packageJson.version;
 }
 
 /** Is `version` actually ahead of the binary we are running? */

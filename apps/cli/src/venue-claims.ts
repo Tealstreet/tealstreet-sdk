@@ -5,7 +5,8 @@ import {
   VENUE_ACCOUNT_CLAIM_PATH,
   type VenueClaimEngine,
 } from '../../../packages/safe-cex/src/venueAccounts/claimVenueAccounts';
-import { getProxyTokenFromConfig, getTealstreetApiBaseUrl } from './auth';
+import { getProxyTokenFromConfig } from './auth';
+import { siteFetch } from './site-fetch';
 import { captureCliWarning } from './sentry';
 import { captureStorageSession } from './storage-context';
 
@@ -22,7 +23,7 @@ const claimer = createVenueAccountClaimer({
     const token = getProxyTokenFromConfig();
     // Not logged in: forgotten like a 401, so the next connect after `login` claims.
     if (!token) return { status: 401 };
-    const response = await fetch(`${getTealstreetApiBaseUrl()}${VENUE_ACCOUNT_CLAIM_PATH}`, {
+    const response = await siteFetch(VENUE_ACCOUNT_CLAIM_PATH, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
