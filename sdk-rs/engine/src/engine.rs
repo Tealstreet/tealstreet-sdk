@@ -15671,7 +15671,7 @@ mod streaming_tests {
             let held = Err(format!(
                 "Your {what} wasn’t placed, because an earlier A order is still being confirmed. Check your open orders, then try again."
             ));
-            for (case, lost, read, amount, expected) in [
+            for (sized, case, lost, read, amount, expected) in [
                 ("fits", close(), OPEN, 3., Ok(3.)),
                 ("too large", close(), OPEN, 8., Ok(5.)),
                 ("no position", close(), NONE, 8., nothing.clone()),
