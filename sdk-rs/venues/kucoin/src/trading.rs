@@ -61,7 +61,7 @@ struct Replacement {
     filled: f64,
     polls: u8,
     read_retries: u8,
-    /// A read after the cancel said something else than that KuCoin doesn't know the order.
+    /// KuCoin didn't name the order as cancelled, or a read said something else than "unknown order".
     not_only_denied: bool,
 }
 /// An amended stop's final pre-cancel check, and what puts it back.
@@ -1451,6 +1451,24 @@ impl Kucoin {
                         let job = self.trading.jobs.get_mut(&request.command).unwrap();
                         job.ids.push(created.order_id.into());
                     }
+                    Call::Cancel { id, .. } => {
+                        #[derive(Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct Cancelled {
+                            cancelled_order_ids: Vec<String>,
+                        }
+                        let named = row
+                            .data
+                            .and_then(|data| serde_json::from_str::<Cancelled>(data.get()).ok())
+                            .is_some_and(|data| data.cancelled_order_ids.contains(&id));
+                        let job = self.trading.jobs.get_mut(&request.command).unwrap();
+                        if !named
+                            && let Some(Call::ConfirmCancel(replacement)) =
+                                job.steps.front_mut().map(|step| &mut step.call)
+                        {
+                            replacement.not_only_denied = true;
+                        }
+                    }
                     Call::ConfirmCancel(mut replacement) => {
                         #[derive(Deserialize)]
                         #[serde(rename_all = "camelCase")]
@@ -1649,9 +1667,10 @@ impl Kucoin {
             if let Some(symbol) = gone {
                 // Cancelled and no longer known to KuCoin: only how much had filled is unknown.
                 error.outcome = Some(Outcome::Unknown);
-                error.message = format!(
+                let text = format!(
                     "Your {symbol} order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled. Check Open Orders and Positions before trying again."
                 );
+                error.message = safe_cex_engine::error::with_detail(&text, &error.message);
             } else if confirming {
                 // The cancel was accepted; only its outcome is unproven. Whether
                 // the order still stands is unknown, so nothing replaces it.

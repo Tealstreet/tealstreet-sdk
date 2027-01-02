@@ -1508,7 +1508,7 @@ fn an_edit_waits_while_kucoin_denies_the_order_it_just_cancelled() {
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             assert_eq!(
                 error.message,
-                "Your BTCUSDT order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled. Check Open Orders and Positions before trying again."
+                "Your BTCUSDT order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled: KuCoin API Error 100001: error.getOrder.orderNotExist (HTTP 200). Check Open Orders and Positions before trying again."
             );
             assert!(writes(&h).is_empty(), "{:?}", writes(&h));
             assert!(!h.has("/orders/old"), "no further reads");
@@ -1516,7 +1516,7 @@ fn an_edit_waits_while_kucoin_denies_the_order_it_just_cancelled() {
     }
 }
 
-/// An order last seen resting may still rest, so a denial at the end doesn't prove it gone.
+/// An order last seen resting, or not named as cancelled, may still rest: a denial doesn't prove it gone.
 #[test]
 fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel() {
     let denied = (
@@ -1528,12 +1528,19 @@ fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel()
         r#"{"code":"200000","data":{"id":"old","isActive":true,"size":10,"filledSize":4}}"#,
     );
     let failed = (500, "{}");
-    for (first, count, denials) in [
-        (active, 30, 1),
-        (active, 31, 1),
-        (active, 29, 2),
-        (active, 1, 30),
-        (failed, 1, 31),
+    let named = r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#;
+    let other = r#"{"code":"200000","data":{"cancelledOrderIds":["other"]}}"#;
+    let none = r#"{"code":"200000","data":{"cancelledOrderIds":[]}}"#;
+    let missing = r#"{"code":"200000"}"#;
+    for (cancelled, first, count, denials) in [
+        (named, active, 30, 1),
+        (named, active, 31, 1),
+        (named, active, 29, 2),
+        (named, active, 1, 30),
+        (named, failed, 1, 31),
+        (other, denied, 0, 31),
+        (none, denied, 0, 31),
+        (missing, denied, 0, 31),
     ] {
         let mut h = Harness::new();
         h.set_order("old", OrderType::Limit, 6.0);
@@ -1545,10 +1552,7 @@ fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel()
         });
         h.metadata(false, "CROSS");
         h.in_band();
-        h.reply(
-            "/orders/old",
-            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
-        );
+        h.reply("/orders/old", cancelled);
         h.pace();
         for attempt in 1..=count + denials {
             let (status, body) = if attempt <= count { first } else { denied };
