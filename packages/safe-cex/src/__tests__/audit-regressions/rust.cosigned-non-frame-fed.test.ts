@@ -300,6 +300,20 @@ describe('Worker-mirror manual writes without a frame-fed implementation', () =>
     });
   }
 
+  it('leaves a failed question about filled parts to its caller, and still reports a refused stop (FRW)', async () => {
+    setWasmEngineLoader(async () => {
+      throw new Error('synthetic module failure');
+    });
+    const { exchange, calls } = mirror('bybit', { signingMode: 'local' });
+    const errors: unknown[] = [];
+    exchange.on('error', (error: unknown) => errors.push(error));
+    await expect(exchange.filledPartsDue()).rejects.toMatchObject({ kind: 'unsupported', outcome: 'notSent' });
+    expect(errors).toEqual([]);
+    await expect(exchange.coverFilledPart('1')).rejects.toMatchObject({ kind: 'unsupported', outcome: 'notSent' });
+    expect(errors).toHaveLength(1);
+    expect(calls).toEqual([]);
+  });
+
   it.each(['local', 'cosigned', undefined] as const)(
     'explains unsupported frame-fed %s operations without suggesting a mode change',
     async (signingMode) => {

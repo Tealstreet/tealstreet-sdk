@@ -325,7 +325,8 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     await expect(Reflect.apply(exchange.callMethodInWorker, exchange, [method])).rejects.toMatchObject({
       outcome: 'notSent',
     });
-    expect(errors).toHaveBeenCalledOnce();
+    // `filledPartsDue` sends nothing, so since FRW its refusal is left to the caller, who asks again. Every write reports.
+    expect(errors).toHaveBeenCalledTimes(method === 'filledPartsDue' ? 0 : 1);
     expect(mirror.calls).toEqual([]);
     expect(fake.commands).toEqual([]);
   });

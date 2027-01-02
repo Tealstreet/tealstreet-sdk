@@ -3132,9 +3132,11 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrentData?.();
       return await (finishing ? this.finishWrite(send) : send());
     } catch (error) {
+      // Asking which filled parts need a stop sends nothing, and its caller asks again by itself (FRW).
       const callerReports =
-        (this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
-        (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
+        method === 'filledPartsDue' ||
+        ((this.options.callerReportsPlacementFailures || isOrderFenced(error)) &&
+          (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId'));
       if (!callerReports) {
         const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
         const report = () => this.reportCommandError(error, undefined, requestId);
