@@ -4772,21 +4772,24 @@ fn a_new_stop_stays_beside_orders_that_no_edit_just_placed() {
 /// position and came first, both stay and the trader is told.
 #[test]
 fn both_new_stops_stay_when_the_other_one_may_not_be_enough() {
-    // (the other edit's stop, lots open, whether the positions are known)
-    for (other, lots, known) in [
-        (stop_row("other", 5, PLACED - 60), 6.0, true),
-        (stop_row("other", 6, PLACED - 60), 7.0, true),
-        (stop_row("other", 6, PLACED - 60), 6.0, false),
+    // (lots of the edit's own stop, the other edit's stop, lots open, whether the positions are known)
+    for (own, other, lots, known) in [
+        // stops for a part: the other one may be a second part the trader wants as well
+        (3, stop_row("other", 3, PLACED - 60), 6.0, true),
+        (3, stop_row("other", 5, PLACED - 60), 6.0, true),
+        (6, stop_row("other", 5, PLACED - 60), 6.0, true),
+        (6, stop_row("other", 6, PLACED - 60), 7.0, true),
+        (6, stop_row("other", 6, PLACED - 60), 6.0, false),
         // the other edit takes its own back if it has to: ours came first
-        (whole_stop_row("other", PLACED + 60), 6.0, true),
-        (stop_row("other", 6, PLACED), 6.0, true),
+        (6, whole_stop_row("other", PLACED + 60), 6.0, true),
+        (6, stop_row("other", 6, PLACED), 6.0, true),
     ] {
         let mut h = Harness::new();
         old_ended_elsewhere(&mut h, false);
         lots_open(&mut h, lots, known);
         for look in 0..11 {
             assert!(h.failures.is_empty(), "{look}: {:?}", h.failures);
-            open_stops_read(&mut h, &[stop_row("new", 6, PLACED), other.clone()]);
+            open_stops_read(&mut h, &[stop_row("new", own, PLACED), other.clone()]);
             assert!(writes(&h).is_empty(), "{other}: {:?}", writes(&h));
             if look < 10 {
                 h.advance(100.0);
@@ -4800,6 +4803,34 @@ fn both_new_stops_stay_when_the_other_one_may_not_be_enough() {
         );
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
+    }
+}
+
+/// A stop for a part goes when the other edit's covers the whole position, and stays when alone.
+#[test]
+fn a_new_stop_for_a_part_goes_only_beside_one_for_the_whole_position() {
+    for other in [
+        Some(stop_row("other", 6, PLACED - 60)),
+        Some(whole_stop_row("other", PLACED - 60)),
+        None,
+    ] {
+        let mut h = Harness::new();
+        old_ended_elsewhere(&mut h, false);
+        let own = stop_row("new", 3, PLACED);
+        if let Some(other) = other {
+            open_stops_read(&mut h, &[own, other]);
+            then_withdraw(&mut h);
+            continue;
+        }
+        for look in 0..4 {
+            open_stops_read(&mut h, std::slice::from_ref(&own));
+            if look < 3 {
+                h.advance(100.0);
+            }
+        }
+        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()));
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
     }
 }
 
