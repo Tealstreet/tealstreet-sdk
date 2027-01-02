@@ -38,7 +38,12 @@ describe('workerErrorProtectionTags', () => {
   });
 
   // TEAL-288: the page's venue-refusal grouping must not demote a write that partly landed.
-  it.each([{ partialOrderIds: ['1'] }, { partialOrderCount: 2 }, { elements: [{ index: 0, status: 'placed' }] }])(
+  it.each([
+    { partialOrderIds: ['1'] },
+    { partialOrderCount: 2 },
+    { elements: [{ index: 0, status: 'placed' }] },
+    { elements: [{ index: 0, status: 'applied', effect: 'cancel' }, { index: 1, status: 'notSent' }] },
+  ])(
     'retains a partial effect across the native Error clone boundary: %j',
     (fields) => {
       const error = Object.assign(new Error('Order 2: Qty will be truncated to zero'), fields);
@@ -69,6 +74,8 @@ describe('workerErrorProtectionTags', () => {
     { partialOrderCount: 0 },
     { elements: [] },
     { elements: [null, 'placed', { status: 'Placed' }] },
+    // TEAL-804: an amend whose order read timed out reports its plan rows, all unsent.
+    { elements: [{ index: 0, status: 'notSent' }, { index: 1, status: 'notSent', error: { outcome: 'notSent' } }] },
     { partialOrderIds: 'private' },
     { partialOrderCount: '2' },
   ])('does not infer a partial effect from %j', (fields) => {
