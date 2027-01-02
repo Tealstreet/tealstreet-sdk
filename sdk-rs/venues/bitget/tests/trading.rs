@@ -2971,6 +2971,34 @@ fn an_order_that_triggered_unseen_is_let_go_once_a_later_list_leaves_it_out() {
     }
 }
 
+/// With nothing beside it, cancel all reaches an order that triggered before it was listed as well.
+#[test]
+fn cancel_all_alone_asks_for_an_order_that_triggered_unseen() {
+    let mut h = uta();
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_value(
+                json!({"symbol":"BTCUSDT","type":"stop_market","side":"sell",
+                "amount":0.01,"price":79,"triggerPrice":80,"reduceOnly":true}),
+            )
+            .unwrap(),
+        ],
+    });
+    let first = h.take("/place-strategy-order");
+    h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"usdt-futures","orderId":"S1","symbol":"BTCUSDT","qty":"0.01","stopLoss":"80","slOrderType":"limit","slLimitPrice":"79","side":"sell","posSide":"long","status":"triggered"}]}"#);
+    h.reply(first.id, 200, r#"{"code":"00000","data":{"orderId":"S1"}}"#);
+    h.command(Command::CancelSymbolOrders {
+        command: 3,
+        symbol: "BTCUSDT".into(),
+    });
+    let asked = (h.requests.iter())
+        .filter(|r| r.url.contains("cancel-strategy-order"))
+        .filter(|r| r.body.as_deref().is_some_and(|body| body.contains("S1")))
+        .count();
+    assert_eq!(asked, 1, "{:?}", h.requests);
+}
+
 /// Recorded live 2027-01-01: a one-way full close that ends resting reduce-only orders is accepted without an order ID.
 #[test]
 fn a_unified_close_accepted_without_an_order_id_answers_with_our_client_id() {

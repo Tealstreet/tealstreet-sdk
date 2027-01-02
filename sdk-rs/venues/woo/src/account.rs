@@ -174,6 +174,8 @@ pub(crate) struct AlgoMeta {
 }
 struct OrdersJoin {
     token: OrderSnapshotToken,
+    /// `Cx::order_read_epoch` when both reads began.
+    epoch: u64,
     generation: u64,
     revision: u64,
     regular: Vec<Order>,
@@ -703,6 +705,7 @@ impl Woo {
         let generation = self.account.generation;
         self.account.orders = Some(OrdersJoin {
             token,
+            epoch: cx.order_read_epoch(),
             generation,
             revision: self.account.revision,
             regular: vec![],
@@ -1533,6 +1536,8 @@ impl Woo {
                 }
                 if join.algo_done && join.regular_done {
                     let join = self.account.orders.take().unwrap();
+                    let whole = !join.unidentified && join.skipped.is_empty();
+                    let epoch = join.epoch;
                     let admitted = cx.store.commit_orders_snapshot([join.token], |current| {
                         for (id, positional) in join.classifications {
                             if self.account_revision(&id) <= join.revision {
@@ -1582,6 +1587,9 @@ impl Woo {
                     });
                     if !admitted {
                         return;
+                    }
+                    if whole {
+                        cx.orders_listed(&[], epoch);
                     }
                     self.account_metadata(cx);
                     // A read built before the ticker seed skipped its stops; once
@@ -1850,6 +1858,7 @@ impl Woo {
                     .order(id)
                     .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
+                    cx.order_ended(id);
                     if !filled {
                         self.account.terminal.insert(id.clone(), (status, cx.now));
                         self.account_stamp(id);
@@ -1935,6 +1944,9 @@ impl Woo {
             self.account
                 .cumulative
                 .insert(order.id.clone(), observed.quantity());
+        }
+        if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+            cx.order_ended(&order.id);
         }
         self.account_upsert(cx, order.clone());
         if let Some(prepared) = prepared {

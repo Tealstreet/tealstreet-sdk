@@ -2377,6 +2377,62 @@ fn an_unreadable_row_is_named_only_on_an_unlisted_market() {
     }
 }
 
+/// KuCoin lists regular orders and stops apart, page by page. An accepted order without a row is let go
+/// once both lists were read whole, asked for a minute after it was accepted.
+#[test]
+fn only_whole_lists_of_both_kinds_speak_for_an_accepted_order() {
+    let waits = |h: &Harness| {
+        let coins = h.engine.unconfirmed_orders();
+        coins.is_some_and(|coins| !coins.is_empty())
+    };
+    // The regular list, the answer to the stop list, and whether the order still waits then.
+    for (regular, stops, still) in [
+        (EMPTY.to_owned(), None, true),
+        (EMPTY.to_owned(), Some(Harness::page(ORDER, 2)), true),
+        (Harness::page(ORDER, 2), Some(EMPTY.to_owned()), true),
+        (EMPTY.to_owned(), Some(EMPTY.to_owned()), false),
+    ] {
+        let mut h = Harness::new();
+        h.ready();
+        let due = h.now + 500.0;
+        h.event(Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":1,"price":80,"reduceOnly":true}"#,
+                )
+                .unwrap(),
+            ],
+        }));
+        h.reply(
+            "/api/v1/orders",
+            r#"{"code":"200000","data":{"orderId":"own-stop"}}"#,
+        );
+        h.pace();
+        assert!(waits(&h));
+        // Too soon after it was accepted.
+        h.advance(due - h.now);
+        h.reply("/orders?", EMPTY);
+        h.reply("/stopOrders?", EMPTY);
+        h.reply("/positions", r#"{"code":"200000","data":[]}"#);
+        assert!(waits(&h));
+        h.now += 61_000.0;
+        h.ws("/contractMarket/tradeOrders", "{}");
+        let poll = (h.actions.iter())
+            .rposition(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms <= h.now))
+            .expect("the next poll");
+        let Action::SetTimer { timer, .. } = h.actions.remove(poll) else {
+            unreachable!()
+        };
+        h.event(Event::TimerFired { timer });
+        h.reply("/orders?", &regular);
+        if let Some(stops) = &stops {
+            h.reply("/stopOrders?", stops);
+        }
+        assert_eq!(waits(&h), still, "{regular}, {stops:?}");
+    }
+}
+
 /// KuCoin's row of 2027-01-01 for a stop that rests for the whole position, with synthetic IDs.
 const WHOLE_STOP: &str = r#"{"id":"whole-stop","symbol":"XBTUSDTM","type":"market","side":"sell","price":"0","size":0,"value":"0","dealValue":"0","dealSize":0,"stp":null,"stop":"down","stopPriceType":"TP","stopTriggered":false,"stopPrice":"80","timeInForce":"GTC","postOnly":false,"hidden":false,"iceberg":false,"leverage":"3","forceHold":false,"closeOrder":true,"visibleSize":0,"clientOid":"own","remark":null,"tags":"","isActive":false,"cancelExist":false,"createdAt":1610000000000,"updatedAt":1610000000000,"endAt":null,"orderTime":1610000000000000000,"settleCurrency":"USDT","marginMode":"CROSS","avgDealPrice":null,"positionSide":"BOTH","filledValue":"0","filledSize":0,"status":"done","reduceOnly":true}"#;
 

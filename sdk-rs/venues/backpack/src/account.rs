@@ -1207,6 +1207,9 @@ impl Backpack {
                 if let Some(error) = refusal {
                     cx.exchange_cancelled_row(Some(&order), &error);
                 }
+                if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    cx.order_ended(&order.id);
+                }
                 cx.store.upsert_order(order);
             }
             self.retire_unsafe_replacements(cx);

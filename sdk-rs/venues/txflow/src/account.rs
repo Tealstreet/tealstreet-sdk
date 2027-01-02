@@ -26,6 +26,8 @@ pub struct AccountState {
     generation: u64,
     state_revision: u64,
     orders_revision: u64,
+    /// `Cx::order_read_epoch` when the list read under way began.
+    orders_epoch: u64,
     settings_revision: u64,
     state_time: f64,
     order_times: HashMap<String, f64>,
@@ -421,6 +423,7 @@ impl TxFlow {
         if !self.account.started || !self.account.inflight.insert("orders".into()) {
             return;
         }
+        self.account.orders_epoch = cx.order_read_epoch();
         let request = Request::Orders {
             fence: Fence {
                 generation: self.account.generation,
@@ -992,6 +995,7 @@ impl TxFlow {
                 for order in orders.rows() {
                     self.remember_order(order);
                 }
+                let clean = orders.rejected() == 0;
                 let orders = orders.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
                 cx.store.set_orders(
                     orders
@@ -999,6 +1003,9 @@ impl TxFlow {
                         .filter(|o| !self.account.terminal.contains(&o.id))
                         .collect(),
                 );
+                if clean {
+                    cx.orders_listed(&[], self.account.orders_epoch);
+                }
                 self.trim_order_memo(cx);
                 self.trading_reconcile(cx);
             }

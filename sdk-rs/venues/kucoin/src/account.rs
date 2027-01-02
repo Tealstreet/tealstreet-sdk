@@ -32,6 +32,8 @@ pub struct Request {
     pub(crate) budget_write_owned: bool,
     read: Read,
     revision: u64,
+    /// `Cx::order_read_epoch` when it began.
+    epoch: u64,
     positions: Vec<Position>,
     orders: Vec<Order>,
     native_ids: HashSet<String>,
@@ -53,6 +55,7 @@ impl Request {
             budget_write_owned: false,
             read,
             revision,
+            epoch: 0,
             positions: vec![],
             orders: vec![],
             native_ids: HashSet::new(),
@@ -108,6 +111,8 @@ pub(crate) struct Account {
     order_fills: HashMap<String, f64>,
     order_books: HashMap<String, bool>,
     initial_order_books: u8,
+    /// When the last complete list of regular orders and of stops began (`Request::epoch`).
+    listed: [Option<u64>; 2],
     terminal: HashSet<String>,
     order_absences: HashMap<String, u64>,
     incomplete_orders: HashSet<String>,
@@ -850,7 +855,9 @@ impl Kucoin {
         self.account.count += 1;
         self.account.busy = reads.len();
         for read in reads {
-            self.account_issue(cx, Request::new(read, self.account.revision));
+            let mut request = Request::new(read, self.account.revision);
+            request.epoch = cx.order_read_epoch();
+            self.account_issue(cx, request);
         }
     }
     pub(crate) fn account_metadata_ready(&self, cx: &Cx<'_, Pending>, symbol: &str) -> bool {
@@ -1375,6 +1382,13 @@ impl Kucoin {
                     let part = if stop { "stop" } else { "regular" };
                     cx.store
                         .set_orders_part(orders, Some((part, &["regular", "stop"])));
+                    if request.skipped_orders.is_empty() {
+                        self.account.listed[usize::from(stop)] = Some(request.epoch);
+                    }
+                    // Neither book speaks for the other's orders.
+                    if let [Some(regular), Some(stops)] = self.account.listed {
+                        cx.orders_listed(&[], regular.min(stops));
+                    }
                 } else {
                     // Publish the valid book without claiming the other book was read.
                     let removed: Vec<_> = cx

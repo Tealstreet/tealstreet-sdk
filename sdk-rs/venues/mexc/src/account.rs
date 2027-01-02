@@ -100,6 +100,8 @@ pub struct Snapshot {
     pub symbol: Option<String>,
     pub scope: Scope,
     pub revision: u64,
+    /// `Cx::order_read_epoch` when it began.
+    pub epoch: u64,
     pub page: u32,
     pub page_count: usize,
     /// A structural failure (scope mismatch, held catalogue exposure): nothing commits.
@@ -136,6 +138,8 @@ pub struct Account {
     pub mode_revision: u64,
     pub staged: Vec<Order>,
     pub stage_mask: u8,
+    /// The earliest of the staged reads' epochs; `None` once a row of theirs was skipped.
+    staged_epoch: Option<u64>,
     pub full_failed: bool,
     pub needs_full: bool,
     pub mode_ready: bool,
@@ -303,6 +307,7 @@ impl MexcFutures {
             symbol,
             scope,
             revision: self.account.revision,
+            epoch: cx.order_read_epoch(),
             page: 1,
             page_count: 0,
             bad: false,
@@ -495,6 +500,12 @@ impl MexcFutures {
                         && (order.status != OrderStatus::Canceled || order.filled > 0.0)
                     {
                         cx.order_accepted(&order.id);
+                    }
+                    // A plan in state 3 has triggered, which is no end.
+                    if order.status == OrderStatus::Canceled
+                        || order.status == OrderStatus::Closed && scope == Scope::Regular
+                    {
+                        cx.order_ended(&order.id);
                     }
                     self.apply_order(cx, order, scope, revision);
                 }
@@ -1393,7 +1404,8 @@ impl MexcFutures {
                     }
                     scope => {
                         let mapped = mapped_ids(&s.orders, |o| &o.id);
-                        self.rearm_skips("order:", s.orders.rejected() == 0, mapped);
+                        let skipped = s.orders.rejected();
+                        self.rearm_skips("order:", skipped == 0, mapped);
                         // Rejected rows keep the stored open orders of this scope and symbol.
                         let current: Vec<Order> = cx
                             .store
@@ -1429,6 +1441,11 @@ impl MexcFutures {
                                 return;
                             }
                             self.account.staged.extend(orders);
+                            let began = match self.account.stage_mask {
+                                0 => Some(s.epoch),
+                                _ => self.account.staged_epoch.map(|own| own.min(s.epoch)),
+                            };
+                            self.account.staged_epoch = began.filter(|_| skipped == 0);
                             self.account.stage_mask |= match scope {
                                 Scope::Regular => 1,
                                 Scope::Plan => 2,
@@ -1465,6 +1482,11 @@ impl MexcFutures {
                                 }
                             }
                             Self::commit_order_snapshot(cx, rows, s.symbol.is_none());
+                            if let Some(epoch) = self.account.staged_epoch.take()
+                                && s.symbol.is_none()
+                            {
+                                cx.orders_listed(&[], epoch);
+                            }
                         } else {
                             let mut rows = orders;
                             for o in cx.store.orders() {
@@ -1814,6 +1836,7 @@ mod auth_envelopes {
             symbol: None,
             scope,
             revision: 0,
+            epoch: 0,
             page: 1,
             page_count: 0,
             bad: rejected_rows,
