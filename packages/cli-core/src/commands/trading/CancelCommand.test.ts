@@ -662,6 +662,25 @@ describe('CancelCommand', () => {
     });
   });
 
+  // TEAL-1576: a waiting short's stop is a buy order of its own
+  describe.each([
+    { word: 'buy', side: OrderSide.Sell, legSide: OrderSide.Buy },
+    { word: 'sell', side: OrderSide.Buy, legSide: OrderSide.Sell },
+  ])('cancel $word stops beside a waiting $side entry', ({ word, side, legSide }) => {
+    const entry = createMockOrder('entry', 'BTCUSDT', side, OrderType.Limit);
+    const attached = {
+      ...createMockOrder('entry__stop_loss', 'BTCUSDT', legSide, OrderType.StopLoss),
+      parentId: 'entry',
+    } as Order;
+    const own = createMockOrder('own', 'BTCUSDT', legSide, OrderType.StopLoss);
+
+    it('takes the stop attached to it, since stops were asked for', async () => {
+      const exchange = createMockExchange([entry, attached, own]);
+      await command.execute(createMockContext(['cancel', word, 'stops'], exchange));
+      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([attached, own]);
+    });
+  });
+
   // ─── New ichibot-style filters ─────────────────────────────────────
 
   function limitOrderRO(

@@ -275,6 +275,10 @@ says "Cancel 25 orders" and a filter would cancel every resting order matching
 it — that gap between preview and execution is what `CancelFilter.ids` was
 added to the SDK to close.
 
+**A cancel by side or by reduce-only leaves a waiting entry's stop and take profit** (`ordersToCancel`, TEAL-1576), unless
+that entry is in the same cancel. The producer names the entry in `attachedTo`. When nothing else matches, the step is
+rejected with that reason, so the card never offers an empty cancel.
+
 Consequences that look like bugs and are not:
 
 - **Every `close_positions` command uses `closePosition`.** The SDK sizes

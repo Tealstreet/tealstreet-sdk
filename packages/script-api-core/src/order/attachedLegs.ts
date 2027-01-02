@@ -96,6 +96,56 @@ export const isRestingEntryLeg = (order: Order, orders: readonly Order[]): boole
 export const isWaitingEntryLeg = (order: Order, orders: readonly Order[]): boolean =>
   order.extra?.stopScope !== OrderStopScope.Standalone && isLegOfEntry(order, orders, WAITING_ENTRY_STATUSES);
 
+/** The entry still waiting in `orders` that the stop or take profit `order` is attached to, by either rule above. */
+export const waitingEntryOf = <T extends Order>(order: Order, orders: readonly T[]): T | undefined => {
+  if (!LEG_TYPES.has(order.type) || order.extra?.stopScope === OrderStopScope.Standalone) return undefined;
+  const waiting = orders.filter((row) => WAITING_ENTRY_STATUSES.has(row.status));
+  return (
+    attachedLegEntry(order, waiting) ??
+    (isWaitingEntryLeg(order, waiting) ? waiting.find((row) => row.id === entryIdOf(order)) : undefined)
+  );
+};
+
+export interface SideCancelScope {
+  readonly symbol?: string;
+  readonly side?: `${OrderSide}`;
+  readonly reduceOnly?: boolean;
+}
+
+export interface SideCancelOptions<T extends Order> {
+  /** Narrows what may be cancelled, such as to the rows a filtered list shows. `orders` itself stays the whole list. */
+  readonly among?: (order: T) => boolean;
+}
+
+/**
+ * The orders a cancel by side or by reduce-only takes, for every host: `cancelled` is what to send, and its length the
+ * number to show. `orders` is ONE account's whole list. A waiting short's stop is a buy row of its own, so "cancel buys"
+ * would take it and leave the short; the stop and take profit of an entry that stays are `kept` instead (TEAL-1576).
+ * For a list or command of stops alone the attached ones are what was asked for: take `cancelled` and `kept`.
+ * A scope with neither side nor reduce-only keeps nothing. Never for a list of ids, which means exactly those orders.
+ */
+export const ordersCancelledBySide = <T extends Order>(
+  orders: readonly T[],
+  { symbol, side, reduceOnly }: SideCancelScope,
+  { among = () => true }: SideCancelOptions<T> = {},
+): { readonly cancelled: T[]; readonly kept: T[] } => {
+  const matching = orders.filter(
+    (order) =>
+      (symbol === undefined || order.symbol === symbol) &&
+      (side === undefined || order.side === side) &&
+      (reduceOnly === undefined || Boolean(order.reduceOnly) === Boolean(reduceOnly)) &&
+      among(order),
+  );
+  if (side === undefined && reduceOnly === undefined) return { cancelled: matching, kept: [] };
+  const ids = new Set(matching.map(({ id }) => id));
+  const stays = (order: T): boolean => {
+    const entry = waitingEntryOf(order, orders);
+    return entry !== undefined && !ids.has(entry.id);
+  };
+  const kept = new Set(matching.filter(stays));
+  return { cancelled: matching.filter((order) => !kept.has(order)), kept: [...kept] };
+};
+
 /**
  * Whether `stop` is the SDK's row for a stop that is part of `entry` itself, not an order of its own (its id is made from
  * the entry's, which it names as its parent), so a new size of the entry is the stop's too. Only while nothing of the
