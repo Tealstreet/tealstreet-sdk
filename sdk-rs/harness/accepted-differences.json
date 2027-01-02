@@ -11523,6 +11523,22 @@
       ]
     },
     {
+      "venue": "bitunix",
+      "tape": "sdk-rs/harness/tapes/bitunix-private.jsonl",
+      "tapeSha256": "e0a991e4577cedfd8f1f2d18293d27a44f722a839b5815f361b35a0c71ef3d0a",
+      "diagnostics": [
+        {
+          "failures": [
+            "command results[11].ok[0].volume: ts=100 rust=0.00104",
+            "command results[11].ok[1].volume: ts=200 rust=0.00208"
+          ],
+          "category": "rust-better",
+          "rationale": "Bitunix history gives candle volume in coins (baseVol) and in dollars (quoteVol), and its live candles use coins. Rust reads coins in both; TS reads dollars in history, so its live bar does not fit its past bars.",
+          "evidence": "sdk-rs/harness/private-tape-bitunix.mjs kline rows; venues/bitunix/tests/public.rs pins a recorded minute, past and live."
+        }
+      ]
+    },
+    {
       "venue": "kucoin",
       "tape": "sdk-rs/harness/tapes/kucoin-private.jsonl",
       "tapeSha256": "45adc71fb25ae37e94f52bc25310863d7d369070a3117c519751edc3bcb85a45",
@@ -11552,6 +11568,14 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The kucoin TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/kucoin-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "command results[4].ok[0].volume: ts=10 rust=0.01"
+          ],
+          "category": "rust-better",
+          "rationale": "KuCoin counts candle volume in contracts. Rust converts it to coins, the unit its live candles use too; TS passes the contracts on.",
+          "evidence": "sdk-rs/harness/private-tape-kucoin.mjs kline row with 10 contracts of 0.001 BTC; venues/kucoin/tests/public.rs pins recorded past and live rows."
         }
       ]
     },
