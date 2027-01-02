@@ -71,6 +71,8 @@ pub(super) struct WriteGuard {
 }
 const NONE_BEGUN: u64 = u64::MAX;
 
+const UNMATCHED_WRITE: &str = "This order could not be matched to its command, so it was not sent";
+
 impl WriteGuard {
     pub(super) fn new(authority: safe_cex_engine::CommandAuthority, command: &Command) -> Self {
         let finishes = matches!(
@@ -112,10 +114,24 @@ impl<V: Venue, T: Transport> Host<V, T> {
         self.command_guards.remove(&command);
     }
 
-    pub(super) fn write_not_sent(&self, request: RequestId) {
+    fn write_not_sent(&self, request: RequestId) {
         for guard in self.command_guards.values() {
             guard.not_sent(request);
         }
+    }
+
+    /// The transport proved that `request` never left.
+    pub(super) fn settle_not_sent(&mut self, now: f64, request: RequestId, refusal: SendRefusal) {
+        self.write_not_sent(request);
+        let unmatched = refusal == SendRefusal::Authority(UNMATCHED_WRITE);
+        let (reason, error) = refusal.into_parts();
+        if unmatched {
+            // `http_not_sent` takes a write without a command for a read, which would leave it unknown. This
+            // settles an unmanaged one and leaves a managed one to the call below.
+            self.engine
+                .legacy_http_not_sent(now, request, reason, error.clone());
+        }
+        self.engine.http_not_sent(now, request, reason, error);
     }
 
     /// The combined send authority of every command this write belongs to.
@@ -125,9 +141,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
         // it may belong to a guarded command, so it is refused rather than sent unchecked
         if !self.command_guards.is_empty() && self.engine.http_write_unnamed(request) {
-            return Some(std::sync::Arc::new(|| {
-                Err("This order could not be matched to its command, so it was not sent")
-            }));
+            return Some(std::sync::Arc::new(|| Err(UNMATCHED_WRITE)));
         }
         let commands = self.engine.http_write_commands(request);
         let fences = commands
@@ -491,10 +505,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 let task = match self.dispatch_http_packet(request, packet) {
                     Ok(task) => task,
                     Err(refusal) => {
-                        self.write_not_sent(request);
-                        let (reason, error) = refusal.into_parts();
-                        self.engine
-                            .http_not_sent((self.clock)(), request, reason, error);
+                        self.settle_not_sent((self.clock)(), request, refusal);
                         return;
                     }
                 };

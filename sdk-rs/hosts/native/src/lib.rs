@@ -584,11 +584,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
             }
             HostEvent::HttpNotSent(request, refusal) => {
-                for guard in self.command_guards.values() {
-                    guard.not_sent(request);
-                }
-                let (reason, error) = refusal.into_parts();
-                engine.http_not_sent(now, request, reason, error)
+                self.settle_not_sent(now, request, refusal)
             }
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
