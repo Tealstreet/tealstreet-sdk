@@ -26,6 +26,17 @@ export const cleanCandles = <TCandle extends { timestamp: number }>(candles: TCa
   uniqBy(candles, (candle) => candle.timestamp).sort((a, b) => a.timestamp - b.timestamp);
 
 /**
+ * Exchanges whose candle volume used to be in contracts or dollars. The same list is in `volume_now_in_coins`
+ * (`sdk-rs/safe-cex-candle-cache`) and `cache_key` (`sdk-rs/hosts/candle-server`).
+ */
+const VOLUME_NOW_IN_COINS: ReadonlySet<ExchangeName> = new Set<ExchangeName>([
+  'mexc',
+  'kucoin',
+  'bitunix',
+  'binanceinverse',
+]);
+
+/**
  * Cache key for a candle series.
  *
  * `testnet` is part of the key because a testnet account and a live account
@@ -43,14 +54,21 @@ export const cleanCandles = <TCandle extends { timestamp: number }>(candles: TCa
  * chunk persisted under the old key would be read at the wrong offsets — and
  * it can hold a still-forming week or month that the old epoch-floor
  * "closed" check stored as final.
+ *
+ * `-coins` keeps a chart from mixing saved candles in the old unit with new ones
+ * in coins (see `VOLUME_NOW_IN_COINS`).
  */
 export const getCandleCacheKey = (
   exchangeName: ExchangeName,
   symbol: string,
   interval: Timeframe,
   testnet?: boolean,
-): string =>
-  `${exchangeName}${testnet ? '-testnet' : ''}-${symbol}-${interval}${calendarPeriodForInterval(interval) ? '-cal' : ''}`;
+): string => {
+  const environment = testnet ? '-testnet' : '';
+  const calendar = calendarPeriodForInterval(interval) ? '-cal' : '';
+  const unit = VOLUME_NOW_IN_COINS.has(exchangeName) ? '-coins' : '';
+  return `${exchangeName}${environment}-${symbol}-${interval}${calendar}${unit}`;
+};
 
 /**
  * Width of one cache slot. A slot must be no wider than the shortest candle,

@@ -74,6 +74,7 @@ pub enum Pending {
     Candles {
         context: Context,
         limit: usize,
+        contract_size: f64,
     },
 }
 
@@ -673,14 +674,18 @@ impl MexcFutures {
             reduce_only_market: true,
         }))
     }
-    fn candle(raw: Kline<'_>) -> Candle {
+    /// MEXC counts candle volume in contracts; ours is in coins.
+    fn candle_volume(contracts: f64, contract_size: f64) -> f64 {
+        safe_cex_engine::num::adjust(contracts * contract_size, contract_size)
+    }
+    fn candle(raw: Kline<'_>, contract_size: f64) -> Candle {
         Candle {
             timestamp: (millis(raw.t) / 1000.0).floor(),
             open: raw.o,
             high: raw.h,
             low: raw.l,
             close: raw.c,
-            volume: raw.q,
+            volume: Self::candle_volume(raw.q, contract_size),
         }
     }
     fn connect_public(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -984,8 +989,9 @@ impl Venue for MexcFutures {
                             s == &symbol && wire::interval(*i) == Some(raw.interval.as_ref())
                         })
                         .map(|(_, i)| *i);
-                    if let Some(interval) = interval {
-                        cx.candle(&symbol, interval, Self::candle(raw));
+                    if let (Some(interval), Some(market)) = (interval, cx.store.market(&symbol)) {
+                        let contract_size = market.contract_size.unwrap_or(1.0);
+                        cx.candle(&symbol, interval, Self::candle(raw, contract_size));
                     }
                 }
             }
@@ -1292,7 +1298,11 @@ impl Venue for MexcFutures {
                 }
             }
             Pending::BookQuery { .. } => unreachable!(),
-            Pending::Candles { context, limit } => {
+            Pending::Candles {
+                context,
+                limit,
+                contract_size,
+            } => {
                 let result = Envelope::checked(response.body).and_then(|e| {
                     let k: Klines =
                         serde_json::from_str(e.payload()?).map_err(|e| e.to_string())?;
@@ -1316,7 +1326,7 @@ impl Venue for MexcFutures {
                             high: k.high[i],
                             low: k.low[i],
                             close: k.close[i],
-                            volume: k.vol[i],
+                            volume: Self::candle_volume(k.vol[i], contract_size),
                         })
                         .collect();
                     serde_json::to_string(&rows).map_err(|e| e.to_string())
@@ -1682,6 +1692,7 @@ impl Venue for MexcFutures {
                     Pending::Candles {
                         context,
                         limit: limit.map_or(usize::MAX, |n| n as usize),
+                        contract_size: m.contract_size.unwrap_or(1.0),
                     },
                 ) {
                     self.on_sign_error(cx, pending, error.venue_error());

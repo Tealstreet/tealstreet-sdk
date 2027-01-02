@@ -174,7 +174,7 @@ fn incomplete_stream_never_commits_a_partial_market_list() {
     assert!(!e.store().loaded().markets);
 }
 #[test]
-fn candle_reads_use_quote_volume_and_seconds() {
+fn candle_reads_use_coin_volume_and_seconds() {
     let (mut e, _) = ready();
     safe_cex_engine::test_support::prepared_now(&mut e)
         .into_iter()
@@ -203,7 +203,7 @@ fn candle_reads_use_quote_volume_and_seconds() {
     response(
         &mut e,
         r.id,
-        r#"{"code":0,"data":[{"time":1000,"open":"1","high":"3","low":"1","close":"2","quoteVol":"99"}]}"#,
+        r#"{"code":0,"data":[{"time":1000,"open":"1","high":"3","low":"1","close":"2","baseVol":"99","quoteVol":"198"}]}"#,
     );
     assert!(safe_cex_engine::test_support::prepared_now(&mut e).into_iter().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::CommandDone {command:9,result:s}) if s.contains("\"timestamp\":1.0") && s.contains("\"volume\":99.0"))));
 }
@@ -906,4 +906,69 @@ fn discovery_stream_errors_never_echo_raw_envelopes_into_failure_or_degradation(
             );
         }
     }
+}
+
+fn live_candle_volume(frame: &[u8]) -> Option<f64> {
+    let (_, rows) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)?;
+    assert_eq!(u32::from_le_bytes(rows[..4].try_into().unwrap()), 1);
+    Some(f64::from_le_bytes(
+        rows[rows.len() - 8..].try_into().unwrap(),
+    ))
+}
+
+/// BTCUSDT, the minute of 2027-01-02 07:17 UTC.
+#[test]
+fn past_and_live_candles_carry_the_same_volume_in_coins() {
+    let (mut e, socket) = ready();
+    safe_cex_engine::test_support::prepared_now(&mut e)
+        .into_iter()
+        .for_each(drop);
+    e.handle(
+        1000.0,
+        Event::Command(Command::FetchCandles {
+            command: 9,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(1),
+            from_ms: Some(1_798_874_220_000.),
+            to_ms: Some(1_798_874_220_000.),
+        }),
+    );
+    let r = safe_cex_engine::test_support::prepared_actions(&mut e, 1000.)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Http(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    response(
+        &mut e,
+        r.id,
+        r#"{"code":0,"data":[{"open":"46953.6","high":"46966.9","low":"46948.8","close":"46952.2","quoteVol":"136157.41147","baseVol":"2.8999","time":"1798874220000"}],"msg":"Success"}"#,
+    );
+    let past = safe_cex_engine::test_support::prepared_now(&mut e)
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 9, result }) => {
+                Some(serde_json::from_str::<serde_json::Value>(&result).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(past[0]["volume"], 2.8999);
+
+    e.handle(
+        1000.0,
+        Event::Command(Command::SubscribeCandles {
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+        }),
+    );
+    e.take_frame(1000.0);
+    e.handle(1001.0, Event::WsMessage { socket, text: r#"{"channel":"market_btcusdt_klineop_1min","data":{"time":1798874220,"open":"46953.6","close":"46952.2","high":"46966.9","low":"46948.8","volume":"2.8999","amount":"136157.41147","symbol":"BTCUSDT"},"ts":"2027-01-02T15:18:00+08:00","showId":""}"# });
+    assert_eq!(
+        live_candle_volume(e.take_frame(1001.0).unwrap()),
+        Some(2.8999)
+    );
 }

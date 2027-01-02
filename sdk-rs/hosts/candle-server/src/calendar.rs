@@ -139,7 +139,13 @@ pub fn chart_candles_in_range(interval: &str, from: f64, to: f64) -> f64 {
 /// `getCandleCacheKey(exchange, symbol, interval)` for a live (non-testnet) account.
 pub fn cache_key(exchange: &str, symbol: &str, interval: &str) -> String {
     let suffix = if is_calendar(interval) { "-cal" } else { "" };
-    format!("{exchange}-{symbol}-{interval}{suffix}")
+    // Same list as `VOLUME_NOW_IN_COINS` in packages/safe-cex/src/candleCache/CandleCache.ts.
+    let unit = if matches!(exchange, "mexc" | "kucoin" | "bitunix" | "binanceinverse") {
+        "-coins"
+    } else {
+        ""
+    };
+    format!("{exchange}-{symbol}-{interval}{suffix}{unit}")
 }
 
 #[cfg(test)]
@@ -185,6 +191,16 @@ mod tests {
     fn cache_keys_carry_the_calendar_suffix() {
         assert_eq!(cache_key("bybit", "BTCUSDT", "1m"), "bybit-BTCUSDT-1m");
         assert_eq!(cache_key("bybit", "BTCUSDT", "1M"), "bybit-BTCUSDT-1M-cal");
+        for exchange in ["mexc", "kucoin", "bitunix", "binanceinverse"] {
+            assert_eq!(
+                cache_key(exchange, "BTCUSDT", "1m"),
+                format!("{exchange}-BTCUSDT-1m-coins")
+            );
+            assert_eq!(
+                cache_key(exchange, "BTCUSDT", "1M"),
+                format!("{exchange}-BTCUSDT-1M-cal-coins")
+            );
+        }
         assert_eq!(INTERVALS.len(), 27);
     }
 }

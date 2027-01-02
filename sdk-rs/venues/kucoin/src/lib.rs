@@ -128,6 +128,7 @@ pub enum Pending {
     },
     Candles {
         command: CommandId,
+        multiplier: f64,
         rows: Vec<Candle>,
         invalid: bool,
     },
@@ -1240,7 +1241,11 @@ impl Venue for Kucoin {
                 candles: Vec<Number>,
             }
             if let (Some(timeframe), Ok(row)) = (timeframe, serde_json::from_str::<Row>(data.get()))
-                && let Some(candle) = wire::candle(&row.candles, false)
+                && let Some(candle) = wire::candle(
+                    &row.candles,
+                    false,
+                    crate::account::contract_size(cx.store, &symbol),
+                )
             {
                 cx.candle(&symbol, timeframe, candle);
             }
@@ -1316,10 +1321,15 @@ impl Venue for Kucoin {
                 }
                 Err(_) => safe_cex_engine::startup::skipped_row(cx),
             },
-            Pending::Candles { rows, invalid, .. } => {
+            Pending::Candles {
+                rows,
+                invalid,
+                multiplier,
+                ..
+            } => {
                 match serde_json::from_str::<Vec<Number>>(item)
                     .ok()
-                    .and_then(|row| wire::candle(&row, true))
+                    .and_then(|row| wire::candle(&row, true, *multiplier))
                 {
                     Some(c) => rows.push(c),
                     None => *invalid = true,
@@ -1523,6 +1533,7 @@ impl Venue for Kucoin {
                 command,
                 rows,
                 invalid,
+                ..
             } => {
                 {
                     let result: Result<String, String> = success(status, body).and_then(|_| {
@@ -1805,8 +1816,18 @@ impl Venue for Kucoin {
                             let _ = cx.fail_context(&context, "invalid KuCoin candle range");
                             return;
                         }
+                        let Some(multiplier) =
+                            cx.store.market(&symbol).and_then(|m| m.contract_size)
+                        else {
+                            let Ok(context) = cx.admit_http_command(local_read_command_policy())
+                            else {
+                                return;
+                            };
+                            let _ = cx.fail_context(&context, "Unknown KuCoin market");
+                            return;
+                        };
                         let api = api_symbol(cx.store, &symbol);
-                        self.public(cx,&format!("/api/v1/kline/query?symbol={api}&granularity={minutes}&from={}&to={}",start as u64,end as u64),Some(ArrayAt::EnvelopeField("data")),Pending::Candles{command,rows:vec![],invalid:false});
+                        self.public(cx,&format!("/api/v1/kline/query?symbol={api}&granularity={minutes}&from={}&to={}",start as u64,end as u64),Some(ArrayAt::EnvelopeField("data")),Pending::Candles{command,multiplier,rows:vec![],invalid:false});
                     }
                     Err(e) => {
                         let Ok(context) = cx.admit_http_command(local_read_command_policy()) else {

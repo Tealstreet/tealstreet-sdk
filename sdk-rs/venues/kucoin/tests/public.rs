@@ -45,6 +45,9 @@ fn answer(e: &mut Engine<Kucoin>, request: &HttpRequest, body: &str) {
     );
 }
 fn seeded(count: usize) -> (Engine<Kucoin>, Vec<HttpRequest>) {
+    seeded_with(count, MARKET)
+}
+fn seeded_with(count: usize, first: &str) -> (Engine<Kucoin>, Vec<HttpRequest>) {
     let mut e = safe_cex_engine::test_support::seeded_engine(Kucoin::new(Options {
         public_data_only: true,
         ..Default::default()
@@ -54,7 +57,7 @@ fn seeded(count: usize) -> (Engine<Kucoin>, Vec<HttpRequest>) {
     let markets = (0..count)
         .map(|i| {
             if i == 0 {
-                MARKET.into()
+                first.into()
             } else {
                 MARKET.replace("XBTUSDTM", &format!("T{i}USDTM"))
             }
@@ -67,10 +70,13 @@ fn seeded(count: usize) -> (Engine<Kucoin>, Vec<HttpRequest>) {
         &format!(r#"{{"code":"200000","data":[{markets}]}}"#),
     );
     let r = requests(&mut e).remove(0);
+    let id = first.split('"').nth(3).unwrap();
     answer(
         &mut e,
         &r,
-        r#"{"code":"200000","data":[{"symbol":"XBTUSDTM","price":"100","bestBidPrice":"99","bestAskPrice":"101","size":12}]}"#,
+        &format!(
+            r#"{{"code":"200000","data":[{{"symbol":"{id}","price":"100","bestBidPrice":"99","bestAskPrice":"101","size":12}}]}}"#
+        ),
     );
     let r = requests(&mut e);
     (e, r)
@@ -85,7 +91,10 @@ fn welcome(e: &mut Engine<Kucoin>, socket: SocketId) {
     );
 }
 fn ready() -> (Engine<Kucoin>, SocketId) {
-    let (mut e, requests) = seeded(1);
+    ready_with(MARKET)
+}
+fn ready_with(market: &str) -> (Engine<Kucoin>, SocketId) {
+    let (mut e, requests) = seeded_with(1, market);
     for (i, r) in requests.iter().enumerate() {
         answer(
             &mut e,
@@ -409,7 +418,7 @@ fn fetched_candles_use_minutes_and_milliseconds_on_wire() {
         &r,
         r#"{"code":"200000","data":[[3600000,100,110,90,105,7]]}"#,
     );
-    assert!(e.drain_actions().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::CommandDone{command:7,result:s})if s.contains(r#""timestamp":3600.0"#)&&s.contains(r#""volume":7.0"#))));
+    assert!(e.drain_actions().any(|a|matches!(a,Action::Notice(safe_cex_engine::Notice::CommandDone{command:7,result:s})if s.contains(r#""timestamp":3600.0"#)&&s.contains(r#""volume":0.007"#))));
 }
 #[test]
 fn rejects_sandbox_before_any_request() {
@@ -1036,4 +1045,100 @@ fn spot_symbol_amend_rejects_once_without_io_or_state_changes_on_futures() {
         );
         assert_eq!(engine.snapshot_frame(0.0), before);
     }
+}
+
+fn live_candle_volume(frame: &[u8]) -> Option<f64> {
+    let (_, rows) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)?;
+    assert_eq!(u32::from_le_bytes(rows[..4].try_into().unwrap()), 1);
+    Some(f64::from_le_bytes(
+        rows[rows.len() - 8..].try_into().unwrap(),
+    ))
+}
+
+/// The minute of 2027-01-02 07:15 UTC. History ends in contracts, turnover; live in turnover, contracts.
+#[test]
+fn past_and_live_candles_carry_the_same_volume_in_coins() {
+    const XRP: &str = r#"{"symbol":"XRPUSDTM","baseCurrency":"XRP","settleCurrency":"USDT","status":"Open","lotSize":1,"tickSize":0.00001,"maxOrderQty":1000000,"maxLeverage":75,"multiplier":10,"expireDate":null,"isInverse":false}"#;
+    for (market, symbol, api, past, live, coins) in [
+        (
+            MARKET,
+            "BTCUSDT",
+            "XBTUSDTM",
+            "[1798874100000,47052.6,47073.7,47043.8,47043.8,190,8942.2257]",
+            r#"["1798874100","47052.6","47043.8","47073.7","47043.8","8942.2257","190"]"#,
+            0.19,
+        ),
+        (
+            XRP,
+            "XRPUSDT",
+            "XRPUSDTM",
+            "[1798874100000,0.7179,0.71809,0.71776,0.71776,8990,64546.6665]",
+            r#"["1798874100","0.7179","0.71776","0.71809","0.71776","64546.6665","8990"]"#,
+            89_900.,
+        ),
+    ] {
+        let (mut e, socket) = ready_with(market);
+        e.handle(
+            0.0,
+            Event::Command(Command::FetchCandles {
+                command: 7,
+                symbol: symbol.into(),
+                interval: safe_cex_engine::model::Interval::M1,
+                limit: Some(1),
+                from_ms: None,
+                to_ms: Some(1_798_874_160_000.),
+            }),
+        );
+        let r = requests(&mut e).remove(0);
+        answer(
+            &mut e,
+            &r,
+            &format!(r#"{{"code":"200000","data":[{past}]}}"#),
+        );
+        let result = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::Notice(safe_cex_engine::Notice::CommandDone { command: 7, result }) => {
+                    Some(serde_json::from_str::<serde_json::Value>(&result).unwrap())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result[0]["volume"], coins, "{symbol} past");
+
+        e.handle(
+            0.0,
+            Event::Command(Command::SubscribeCandles {
+                symbol: symbol.into(),
+                interval: safe_cex_engine::model::Interval::M1,
+            }),
+        );
+        e.take_frame(0.0);
+        e.handle(1.0, Event::WsMessage { socket, text: &format!(r#"{{"type":"message","topic":"/contractMarket/limitCandle:{api}_1min","data":{{"symbol":"{api}","candles":{live},"time":1798874160000}}}}"#) });
+        assert_eq!(
+            live_candle_volume(e.take_frame(1.0).unwrap()),
+            Some(coins),
+            "{symbol} live"
+        );
+    }
+}
+
+#[test]
+fn a_candle_read_for_an_unknown_market_is_refused_rather_than_sent_without_a_contract_size() {
+    let (mut e, _) = ready();
+    e.handle(
+        0.0,
+        Event::Command(Command::FetchCandles {
+            command: 7,
+            symbol: "NOPEUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(1),
+            from_ms: None,
+            to_ms: Some(7200000.0),
+        }),
+    );
+    let actions: Vec<_> = e.drain_actions().collect();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 7, error }) if error.message == "Unknown KuCoin market")));
 }

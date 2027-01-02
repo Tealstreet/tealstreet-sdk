@@ -155,7 +155,7 @@ fn candles_wait_for_route_binding_and_final_claim_without_signing() {
     let rows: serde_json::Value = serde_json::from_str(results[0]).unwrap();
     assert_eq!(
         rows,
-        serde_json::json!([{"timestamp":1700000060.0,"open":2.0,"high":4.0,"low":1.5,"close":3.0,"volume":20.0}])
+        serde_json::json!([{"timestamp":1700000060.0,"open":2.0,"high":4.0,"low":1.5,"close":3.0,"volume":0.002}])
     );
     assert!(reply(&mut e, 1_504., &bound).is_empty());
 }

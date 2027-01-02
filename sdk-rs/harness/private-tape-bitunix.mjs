@@ -118,8 +118,8 @@ read('trade/get_history_trades', 'symbol=BTCUSDT&startTime=1700000000000&endTime
 command({ op: 'fetchPublicTrades', symbol: 'BTCUSDT' });
 command({ op: 'fetchCandles', symbol: 'BTCUSDT', interval: '1m', from: 1700000000000, to: 1700000100000, limit: 2 });
 read('market/kline', 'symbol=BTCUSDT&interval=1m&startTime=1699999980000&endTime=1700000100000&limit=2', [
-  { time: 1700000040000, open: '96000', high: '96010', low: '95990', close: '96005', quoteVol: '100' },
-  { time: 1700000100000, open: '96005', high: '96020', low: '96000', close: '96010', quoteVol: '200' },
+  { time: 1700000040000, open: '96000', high: '96010', low: '95990', close: '96005', quoteVol: '100', baseVol: '0.00104' },
+  { time: 1700000100000, open: '96005', high: '96020', low: '96000', close: '96010', quoteVol: '200', baseVol: '0.00208' },
 ]);
 command({ op: 'subscribeCandles', symbol: 'BTCUSDT', interval: '1m' });
 read('account/get_leverage_margin_mode', 'symbol=BTCUSDT&marginCoin=USDT', { leverage: 30, marginMode: 'ISOLATION' });

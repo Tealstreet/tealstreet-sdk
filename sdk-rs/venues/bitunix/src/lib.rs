@@ -517,7 +517,8 @@ fn candle(k: &Kline, rest: bool) -> Candle {
         high: k.high.0,
         low: k.low.0,
         close: k.close.0,
-        volume: if rest { k.quote_vol.0 } else { k.volume.0 },
+        // Both in coins. History's `quoteVol` is in dollars.
+        volume: if rest { k.base_vol.0 } else { k.volume.0 },
     }
 }
 impl Venue for BitunixFutures {

@@ -160,6 +160,16 @@ fn keys_cleaning_and_reset() {
         ),
         "bybit-testnet-BTCUSDT-1w-cal"
     );
+    for venue in ["mexc", "kucoin", "bitunix", "binanceinverse"] {
+        assert_eq!(
+            get_candle_cache_key(&exchange_name(venue), "BTCUSDT", &timeframe("1m"), None),
+            format!("{venue}-BTCUSDT-1m-coins")
+        );
+        assert_eq!(
+            get_candle_cache_key(&exchange_name(venue), "BTCUSDT", &timeframe("1M"), None),
+            format!("{venue}-BTCUSDT-1M-cal-coins")
+        );
+    }
     let e = Executor::default();
     let cache = CandleCache::new(Default::default(), e.runtime());
     cache.reset(None, None);

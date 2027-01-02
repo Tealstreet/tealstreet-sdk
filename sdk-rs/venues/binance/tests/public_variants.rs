@@ -163,9 +163,20 @@ fn coin_m_requires_futures_previous_final_id_and_preserves_native_book_sizes() {
 
 #[test]
 fn variant_public_testnet_urls_and_candles_use_their_family() {
-    for (variant, host, endpoint) in [
-        (Variant::Spot, "https://testnet.binance.vision", "/api/v3"),
-        (Variant::CoinM, "https://demo-dapi.binance.com", "/dapi/v1"),
+    // Coins come sixth on Spot and eighth on COIN-M, where the sixth field counts contracts.
+    for (variant, host, endpoint, volume) in [
+        (
+            Variant::Spot,
+            "https://testnet.binance.vision",
+            "/api/v3",
+            "\"volume\":8.0",
+        ),
+        (
+            Variant::CoinM,
+            "https://demo-dapi.binance.com",
+            "/dapi/v1",
+            "\"volume\":16.0",
+        ),
     ] {
         let mut h = Harness::started(Options {
             variant,
@@ -199,13 +210,7 @@ fn variant_public_testnet_urls_and_candles_use_their_family() {
             "",
             r#"[[1000,"1","3","1","2","8",2000,"16",1,"0","0","0"]]"#,
         );
-        assert!(
-            h.result(99)
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .contains("\"volume\":8.0")
-        );
+        assert!(h.result(99).unwrap().as_ref().unwrap().contains(volume));
     }
 }
 
@@ -525,4 +530,26 @@ fn spot_reads_its_minimum_order_value_from_the_notional_filter() {
         .engine
         .order_minimum(market, safe_cex_engine::model::OrderType::Market);
     assert_eq!(minimum.value, 5.0);
+}
+
+/// BTCUSD_PERP, the minute of 2027-01-02 07:15 UTC as the stream sent it: 275 contracts of 100 USD.
+#[test]
+fn coin_m_live_candles_carry_volume_in_coins() {
+    let mut h = inverse();
+    h.event(Event::Command(Command::SubscribeCandles {
+        symbol: "BTCUSD_PERP".into(),
+        interval: safe_cex_engine::model::Interval::M1,
+    }));
+    h.engine.take_frame(h.now);
+    h.message(
+        "dstream.binance.com",
+        r#"{"e":"kline","E":1798874160000,"s":"BTCUSD_PERP","k":{"t":1798874100000,"T":1798874159999,"s":"BTCUSD_PERP","i":"1m","f":1177133876,"L":1177133900,"o":"46906.6","c":"46896.0","h":"46920.0","l":"46896.0","v":"275","n":25,"x":true,"q":"0.58621762","V":"206","Q":"0.43911994","B":"0"}}"#,
+    );
+    let frame = h.engine.take_frame(h.now).unwrap();
+    let (_, rows) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)
+        .unwrap();
+    let volume = f64::from_le_bytes(rows[rows.len() - 8..].try_into().unwrap());
+    assert_eq!(volume, 0.58621762);
+    assert!((volume - 275. * 100. / 46_906.).abs() < 0.001);
 }

@@ -731,3 +731,64 @@ fn a_public_pong_reports_half_the_ping_round_trip_as_latency() {
     );
     assert_eq!(e.store().latency(), Some(20.0));
 }
+
+fn live_candle_volume(frame: &[u8]) -> Option<f64> {
+    let (_, rows) = safe_cex_engine::wire::sections(frame)
+        .find(|(kind, _)| *kind == safe_cex_engine::wire::section::CANDLES)?;
+    assert_eq!(u32::from_le_bytes(rows[..4].try_into().unwrap()), 1);
+    Some(f64::from_le_bytes(
+        rows[rows.len() - 8..].try_into().unwrap(),
+    ))
+}
+
+/// BTC_USDT, the minute of 2027-01-02 07:15 UTC: 539,844 contracts of 0.0001 BTC, worth 2,535,734.94396 USDT.
+#[test]
+fn past_and_live_candles_carry_the_same_volume_in_coins() {
+    let (mut e, socket) = started();
+    e.drain_actions().for_each(drop);
+    e.handle(
+        150.0,
+        Event::Command(Command::FetchCandles {
+            command: 7,
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+            limit: Some(1),
+            from_ms: Some(1_798_874_100_000.),
+            to_ms: Some(1_798_874_100_000.),
+        }),
+    );
+    let r = public_requests(&mut e, 150.).remove(0);
+    response(
+        &mut e,
+        &r,
+        r#"{"success":true,"code":0,"data":{"time":[1798874100],"open":[46970.3],"close":[46956.8],"high":[46985.5],"low":[46956.7],"vol":[539844.0],"amount":[2535734.94396]}}"#,
+    );
+    let past = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::CommandDone { command: 7, result }) => {
+                Some(serde_json::from_str::<serde_json::Value>(&result).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(past[0]["volume"], 53.9844);
+
+    e.handle(
+        150.0,
+        Event::Command(Command::SubscribeCandles {
+            symbol: "BTCUSDT".into(),
+            interval: safe_cex_engine::model::Interval::M1,
+        }),
+    );
+    e.take_frame(150.0);
+    ws(
+        &mut e,
+        socket,
+        r#"{"symbol":"BTC_USDT","data":{"symbol":"BTC_USDT","interval":"Min1","t":1798874100,"o":46970.3,"c":46956.8,"h":46985.5,"l":46956.7,"a":2535734.94396,"q":539844,"ro":46970.4,"rc":46956.8,"rh":46985.5,"rl":46956.7},"channel":"push.kline","ts":1798874160000}"#,
+    );
+    let live = live_candle_volume(e.take_frame(200.0).unwrap()).unwrap();
+    assert_eq!(live, 53.9844);
+    // The exchange's own dollar volume, back in coins.
+    assert!((live - 2_535_734.943_96 / 46_970.).abs() < 0.02);
+}
