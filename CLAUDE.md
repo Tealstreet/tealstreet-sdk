@@ -103,14 +103,17 @@ There a cancel first gives the filled part its own stop (not on Bitunix, which l
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
 The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's
-own works; other venues refuse it `Unsupported`. Only the holder of the account's Auto SL lease sends it, Auto SL on
-or off: the hosted resident, or the page. It asks the engine `filledPartsDue` (`sdk-rs/engine/src/cover_due.rs`) which
-entries are due and when to ask again, checks its lease right before each send, and sends one at a time.
+own works; other venues refuse it `Unsupported`. While Auto SL is on, only the holder of the
+account's Auto SL lease sends it: the hosted resident, or the page, which checks its lease right before each send. While
+Auto SL is off, no device is elected: each tab waits a random 0.5 to 8.5 s before it sends. The engine reads the venue's
+open stops right before the stop goes out and places nothing if a new one is there. If that list can't be read, nothing
+is sent on a guess and the trader is told. A host asks the engine `filledPartsDue` (`sdk-rs/engine/src/cover_due.rs`) which
+entries are due and when to ask again, and sends one at a time.
 Unknown or older records read `false`.
 
 The capability `resizesOversizedStops` (TEAL-1543, extension word bit 6; KuCoin futures) says the venue cancels a stop
 larger than the position instead of closing with it. There `filledPartsDue` names our own stops that became too large, and
-`coverFilledPart` replaces each with one of the position's size, under the same lease and one at a time. A host that gates
+`coverFilledPart` replaces each with one of the position's size, by the same rules for who sends it. A host that gates
 those two commands reads both flags. Unknown or older records read `false`.
 
 The capability `linkedSellExits` (TEAL-1285, extension word bit 3) says one `conditional` sell with a
