@@ -683,7 +683,7 @@ fn assert_split_refusals(refused: &[usize]) {
         assert_eq!(row.element.client_order_id.as_ref(), Some(&clients[index]));
         if refused.contains(&index) {
             assert!(
-                matches!(&row.result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected) && error.message == format!("Phemex 11001 refused-{index}"))
+                matches!(&row.result, ElementResult::NotSent { error: Some(error) } if error.outcome == Some(safe_cex_engine::Outcome::Rejected) && error.kind == Some(safe_cex_engine::ErrorKind::InsufficientBalance) && error.message == format!("Phemex 11001 refused-{index}"))
             );
         } else {
             assert!(
@@ -2741,7 +2741,7 @@ fn documented_create_business_errors_do_not_fence_cancel_all() {
     // Official business-rejection definitions, never duplicate/routing/internal errors:
     // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
     for code in [
-        11001, 11027, 11034, 11035, 11036, 11053, 11055, 11056, 11058, 11081, 11082,
+        11001, 11027, 11034, 11035, 11036, 11053, 11055, 11056, 11058, 11081, 11082, 11083, 11084,
     ] {
         for null in [false, true] {
             let a = cancel_all_after_create_result(|_| {
@@ -2968,7 +2968,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
         (
             400,
             r#"{"code":11001,"msg":"insufficient balance","data":null}"#,
-            Some(ErrorKind::Rejected),
+            Some(ErrorKind::InsufficientBalance),
             Some("11001"),
             Some("insufficient balance"),
         ),
@@ -3017,7 +3017,7 @@ fn non_success_write_keeps_typed_native_diagnostics_without_proving_rejection() 
         (
             400,
             r#"{"code":11001,"msg":"insufficient balance","data":{"orderID":"unproven-id"}}"#,
-            Some(ErrorKind::Rejected),
+            Some(ErrorKind::InsufficientBalance),
             Some("11001"),
             Some("insufficient balance"),
         ),
@@ -4872,6 +4872,24 @@ fn an_answer_mid_ladder_keeps_its_code() {
         limit.message
     );
     assert_eq!(answered, 3);
+    // Each refused leg says why itself, not only the last (TEALSTREET-NEXT-FKC).
+    let refused: Vec<_> = limit
+        .elements
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter_map(|leg| match &leg.result {
+            safe_cex_engine::write_plan::ElementResult::NotSent { error } => error.as_deref(),
+            _ => None,
+        })
+        .map(|error| (error.venue_code.as_deref(), error.kind, error.outcome))
+        .collect();
+    let own = (
+        Some("11032"),
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        Some(Outcome::Rejected),
+    );
+    assert_eq!(refused, [own; 3]);
 }
 
 // 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.

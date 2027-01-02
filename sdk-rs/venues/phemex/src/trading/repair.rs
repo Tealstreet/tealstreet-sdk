@@ -795,7 +795,10 @@ mod tests {
                 },
             );
             assert_eq!(engine.venue().settled, vec![vec![Effect::Rejected]]);
-            assert_eq!(engine.venue().kinds, vec![Some(ErrorKind::Rejected)]);
+            assert_eq!(
+                engine.venue().kinds,
+                vec![Some(ErrorKind::InsufficientBalance)]
+            );
             assert_eq!(
                 engine.store().order("one").unwrap().status,
                 OrderStatus::Open

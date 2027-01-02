@@ -207,8 +207,8 @@ fn nothing_placed(code: i64) -> bool {
 const REFUSALS: CodeTable = CodeTable {
     rows: &[
         Row {
-            key: Key::Range(11001, 11001),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
+            key: Key::Int(11001),
+            verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
         Row {
@@ -327,14 +327,6 @@ fn refusal_text(code: i64, message: &str) -> String {
         _ => return format!("Phemex {code} {message}"),
     };
     format!("Your account is at Phemex’s {limit} limit. Cancel some orders, then try again.")
-}
-/// How a failed write ended, which decides when its open orders are read.
-pub(crate) enum Outcome {
-    /// The venue proved no order was created; no read is owed.
-    Rejected,
-    /// No proof either way (unproven answer, transport, non-2xx): Phemex may still
-    /// accept the write until its signed expiry, so read once that passes.
-    Unknown,
 }
 /// Margin for the client clock running ahead of Phemex's when bounding a late write.
 const CLOCK_SKEW_MS: f64 = 5_000.;
@@ -733,6 +725,15 @@ fn reject(cx: &mut Cx<'_, Pending>, preflight: &Preflight, error: VenueError) {
 /// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(safe_cex_engine::Outcome::NotSent)
+}
+
+/// A refusal that proves nothing was placed, with the type and code the table gave it.
+fn proven_refusal(message: String, classified: Option<&VenueError>) -> VenueError {
+    VenueError {
+        kind: classified.and_then(|error| error.kind),
+        venue_code: classified.and_then(|error| error.venue_code.clone()),
+        ..VenueError::new(message).outcome(safe_cex_engine::Outcome::Rejected)
+    }
 }
 
 fn trading_capacity_refusal() -> VenueError {
@@ -2730,6 +2731,7 @@ impl PhemexPerpetuals {
             .then(|| serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).ok())
             .flatten();
         let mut classified_http_error = None;
+        let mut classified_refusal = None;
         let result = (|| {
             if !(200..300).contains(&response.status) {
                 return Err(format!("HTTP {}: {}", response.status, response.body));
@@ -3056,6 +3058,7 @@ impl PhemexPerpetuals {
                     if !(200..300).contains(&response.status) {
                         classified_http_error = Some(fact.error().clone());
                     }
+                    classified_refusal = Some(fact.error().clone());
                     WriteFact::Failed {
                         fact,
                         known_effects,
@@ -3163,8 +3166,7 @@ impl PhemexPerpetuals {
                             .clone()
                             .map(reduce_only_abort)
                             .unwrap_or_else(|| {
-                                VenueError::new(message.clone())
-                                    .outcome(safe_cex_engine::Outcome::Rejected)
+                                proven_refusal(message.clone(), classified_refusal.as_ref())
                             });
                         job.record_placement(
                             &order.client_order_id,
@@ -3269,12 +3271,14 @@ impl PhemexPerpetuals {
                     self.finish_failed_trade(cx, request, reduce_only_abort(code), false);
                     return;
                 }
-                let outcome = if resolved {
-                    Outcome::Rejected
-                } else {
-                    Outcome::Unknown
-                };
-                self.trade_failed(cx, request, error, outcome)
+                if resolved {
+                    let error = proven_refusal(error, classified_refusal.as_ref());
+                    self.finish_failed_trade(cx, request, error, false);
+                    return;
+                }
+                // No proof either way: Phemex may still accept the write until its signed expiry.
+                let error = VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown);
+                self.finish_failed_trade(cx, request, error, true);
             }
         }
     }
@@ -3370,20 +3374,6 @@ impl PhemexPerpetuals {
             .jobs
             .get(&request.native.command?)
             .filter(|job| job.plan.owner() == request.plan.owner())
-    }
-
-    pub(crate) fn trade_failed(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        request: Request,
-        error: impl Into<String>,
-        outcome: Outcome,
-    ) {
-        let error = VenueError::new(error).outcome(match outcome {
-            Outcome::Rejected => safe_cex_engine::Outcome::Rejected,
-            Outcome::Unknown => safe_cex_engine::Outcome::Unknown,
-        });
-        self.finish_failed_trade(cx, request, error, matches!(outcome, Outcome::Unknown));
     }
 
     fn fail_unissued_trade(
