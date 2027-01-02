@@ -2,7 +2,7 @@
 //! symbol until a complete order read, which may take long or never come. An order that can only
 //! close needs no order read: a fresh position read says how much is open, so it goes out with no
 //! more than that. The host reads, hands the answer to `Engine::positions_read` and sends again.
-use crate::model::{Market, OrderType, PlaceOrderOpts, PositionSide};
+use crate::model::{MarginType, Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_locks::OrderLocks;
 use crate::{Command, Store, num, order_minimum};
 use serde::Deserialize;
@@ -16,12 +16,14 @@ pub(crate) const NOTHING_OPEN: &str =
     "There is nothing left to close on this position. Nothing was sent.";
 
 /// A `readPositions` answer and when it was asked for, on the engine's clock.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct PositionsRead {
     asked_at: f64,
     answer: Answer,
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Clone))]
 struct Answer {
     /// Symbols the read could not represent: unknown, never flat.
     skipped: Vec<String>,
@@ -29,10 +31,14 @@ struct Answer {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Clone))]
+#[serde(rename_all = "camelCase")]
 struct Open {
     symbol: String,
     side: PositionSide,
     contracts: f64,
+    /// Older engines do not name it.
+    margin_type: Option<MarginType>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,34 +63,68 @@ impl PositionsRead {
         if self.answer.skipped.contains(symbol) || locks.wrote_after(symbol, self.asked_at) {
             return None;
         }
-        let closes = match order.side {
-            crate::model::OrderSide::Sell => PositionSide::Long,
-            crate::model::OrderSide::Buy => PositionSide::Short,
-        };
-        let rows = self.answer.open.iter();
-        Some(
-            rows.filter(|row| row.symbol == *symbol && row.side == closes)
-                .map(|row| row.contracts.abs())
-                .sum(),
-        )
+        Some(self.rows(order).map(|row| row.contracts.abs()).sum())
+    }
+
+    /// The positions `order` closes.
+    fn rows(&self, order: &PlaceOrderOpts) -> impl Iterator<Item = &Open> {
+        (self.answer.open.iter())
+            .filter(move |row| row.symbol == order.symbol && row.side == closes(order.side))
     }
 }
 
-/// Whether the fence lets `command` by on what `read` says, cutting its orders to what is open.
+/// The last position read, and the positions the closes waiting for one were meant for.
+#[derive(Default)]
+pub(crate) struct Reads {
+    pub last: Option<PositionsRead>,
+    /// Per held close, its symbol, its side and the margin mode of the position listed then. A venue
+    /// that keeps a cross and an isolated position on one side lists one of them at a time.
+    meant: Vec<(String, OrderSide, Option<MarginType>)>,
+}
+
+impl Reads {
+    /// `orders` are held back: a read has to find the positions listed now.
+    fn hold(&mut self, store: &Store, orders: &[PlaceOrderOpts]) {
+        for order in orders {
+            let mode = (store.positions().iter())
+                .find(|row| row.symbol == order.symbol && row.side == closes(order.side))
+                .and_then(|row| row.margin_type);
+            self.meant
+                .retain(|(symbol, side, _)| *symbol != order.symbol || *side != order.side);
+            self.meant.push((order.symbol.clone(), order.side, mode));
+        }
+    }
+
+    /// The read shows another position than `order` was meant for.
+    fn replaced(&self, read: &PositionsRead, order: &PlaceOrderOpts) -> bool {
+        let meant = (self.meant.iter())
+            .find(|(symbol, side, _)| *symbol == order.symbol && *side == order.side)
+            .and_then(|(.., mode)| *mode);
+        let found = read.rows(order).find_map(|row| row.margin_type);
+        matches!((meant, found), (Some(meant), Some(found)) if meant != found)
+    }
+}
+
+/// The side of the positions an order on `side` closes.
+fn closes(side: OrderSide) -> PositionSide {
+    match side {
+        OrderSide::Sell => PositionSide::Long,
+        OrderSide::Buy => PositionSide::Short,
+    }
+}
+
+/// Whether the fence lets `command` by on what the last read says, cutting its orders to what is
+/// open.
 // Out of line: one copy for every venue (wasm size budget).
 #[inline(never)]
 pub(crate) fn beside(
     store: &Store,
     locks: &OrderLocks,
     command: &mut Command,
-    read: Option<&PositionsRead>,
+    reads: &mut Reads,
     now: f64,
 ) -> Beside {
     let Command::PlaceOrders { command, orders } = command else {
-        return Beside::Fenced;
-    };
-    let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
-    let Some(read) = read.filter(fresh) else {
         return Beside::Fenced;
     };
     if locks.contains(*command)
@@ -93,23 +133,48 @@ pub(crate) fn beside(
     {
         return Beside::Fenced;
     }
+    match sizes(store, locks, orders, reads, now) {
+        Ok(sizes) => {
+            for (order, size) in orders.iter_mut().zip(sizes) {
+                order.amount = size;
+            }
+            Beside::Closes
+        }
+        Err(said) => {
+            if said == Beside::Fenced {
+                reads.hold(store, orders);
+            }
+            said
+        }
+    }
+}
+
+/// How much of each order may go out, or why none does.
+fn sizes(
+    store: &Store,
+    locks: &OrderLocks,
+    orders: &[PlaceOrderOpts],
+    reads: &Reads,
+    now: f64,
+) -> Result<Vec<f64>, Beside> {
+    let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
+    let read = reads.last.as_ref().filter(fresh).ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
-    for order in orders.iter() {
-        let market = store.market(&order.symbol);
+    for order in orders {
         // An inverse order is sized from the position's value, which the read does not carry.
         let sized =
             |market: &&Market| market.is_spot != Some(true) && market.is_inverse != Some(true);
-        let Some(market) = market.filter(sized) else {
-            return Beside::Fenced;
-        };
-        let Some(open) = read.open(locks, order) else {
-            return Beside::Fenced;
-        };
+        let market = store.market(&order.symbol).filter(sized);
+        let market = market.ok_or(Beside::Fenced)?;
+        let open = read.open(locks, order).ok_or(Beside::Fenced)?;
+        if reads.replaced(read, order) {
+            return Err(Beside::Fenced);
+        }
         let mut open = order_minimum::per_contract(market, open);
         // A stop waits beside the closes; a market or limit order takes its part now.
-        if trades_now(order) {
+        if open > 0. && trades_now(order) {
             if !locks.never_trades(&order.symbol, order.side) {
-                return Beside::EarlierClose;
+                return Err(Beside::EarlierClose);
             }
             let taken: f64 = (orders.iter().zip(&sizes))
                 .filter(|(other, _)| {
@@ -118,17 +183,26 @@ pub(crate) fn beside(
                 .map(|(_, size)| size)
                 .sum();
             open = num::significant15(open - taken);
+            if open <= 0. {
+                return Err(Beside::NothingOpen);
+            }
         }
         if open <= 0. {
-            return Beside::NothingOpen;
+            // The unconfirmed order may still open what this one is for.
+            let opens = match order.side {
+                OrderSide::Sell => OrderSide::Buy,
+                OrderSide::Buy => OrderSide::Sell,
+            };
+            return Err(if locks.never_trades(&order.symbol, opens) {
+                Beside::NothingOpen
+            } else {
+                Beside::Fenced
+            });
         }
         // Zero is a whole-position stop's own size.
         sizes.push(order.amount.min(open));
     }
-    for (order, size) in orders.iter_mut().zip(sizes) {
-        order.amount = size;
-    }
-    Beside::Closes
+    Ok(sizes)
 }
 
 fn trades_now(order: &PlaceOrderOpts) -> bool {

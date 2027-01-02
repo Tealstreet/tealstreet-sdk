@@ -73,7 +73,11 @@ fn ask(
     read: &PositionsRead,
 ) -> (Beside, Vec<f64>) {
     let mut command = place(9, orders);
-    let said = beside(&store(), locks, &mut command, Some(read), 1_000.);
+    let mut reads = Reads {
+        last: Some(read.clone()),
+        ..Reads::default()
+    };
+    let said = beside(&store(), locks, &mut command, &mut reads, 1_000.);
     let Command::PlaceOrders { orders, .. } = command else {
         unreachable!()
     };
@@ -126,41 +130,110 @@ fn a_read_that_cannot_tell_leaves_the_fence_as_it_is() {
     fenced(&read(1_001., &open, &[]));
     fenced(&read(900., &open, &["XRP"]));
     fenced(&read(900., &[], &["XRP"]));
-    let old = read(900., &open, &[]);
     let mut command = place(9, vec![close("XRP", 5.)]);
-    let said = beside(
-        &store(),
-        &locks,
-        &mut command,
-        Some(&old),
-        900. + FRESH_MS + 1.,
-    );
-    assert_eq!(said, Beside::Fenced);
-    assert_eq!(
-        beside(&store(), &locks, &mut command, None, 1_000.),
-        Beside::Fenced
-    );
+    let mut reads = Reads::default();
+    let mut ask_at = |reads: &mut Reads, now| beside(&store(), &locks, &mut command, reads, now);
+    assert_eq!(ask_at(&mut reads, 1_000.), Beside::Fenced);
+    reads.last = Some(read(900., &open, &[]));
+    assert_eq!(ask_at(&mut reads, 901. + FRESH_MS), Beside::Fenced);
+    assert_eq!(ask_at(&mut reads, 900. + FRESH_MS), Beside::Closes);
     for body in ["", "null", "{}", r#"{"skipped":[]}"#] {
         assert!(PositionsRead::parse(900., body).is_none(), "{body}");
     }
 }
 
 #[test]
-fn a_position_that_is_gone_gets_no_close() {
-    let locks = opening("XRP");
+fn a_position_that_is_gone_gets_no_close_or_stop() {
     let other_rows: [&[(&str, &str, f64)]; 3] =
         [&[], &[("XRP", "short", 5.)], &[("TEN", "long", 5.)]];
     for open in other_rows {
         let flat = read(900., open, &[]);
-        assert_eq!(
-            ask(&locks, vec![close("XRP", 5.)], &flat).0,
-            Beside::NothingOpen
-        );
-        assert_eq!(
-            ask(&locks, vec![stop("XRP", 5.)], &flat).0,
-            Beside::NothingOpen
-        );
+        for order in [close("XRP", 5.), stop("XRP", 5.)] {
+            let locks = unconfirmed(100., vec![stop("XRP", 5.)]);
+            assert_eq!(ask(&locks, vec![order], &flat).0, Beside::NothingOpen);
+        }
     }
+}
+
+/// Flat now says nothing of a position the unconfirmed entry may still open: to call its stop
+/// needless would hide that it has none.
+#[test]
+fn a_flat_read_beside_an_entry_that_may_still_fill_says_nothing() {
+    let flat = read(900., &[], &[]);
+    for entry in ["limit", "market", "conditional"] {
+        let locks = unconfirmed(100., vec![order("XRP", entry, "buy", 1., false)]);
+        for order in [stop("XRP", 5.), close("XRP", 5.)] {
+            assert_eq!(ask(&locks, vec![order], &flat).0, Beside::Fenced, "{entry}");
+        }
+    }
+    let mut anything = OrderLocks::fencing_placements(true);
+    anything.fence(Some(&["XRP".to_owned()]));
+    assert_eq!(
+        ask(&anything, vec![stop("XRP", 5.)], &flat).0,
+        Beside::Fenced
+    );
+}
+
+/// A venue can keep a cross and an isolated position on one side and list one of them. When that
+/// one closes, the other takes its place, and a close meant for the first must not hit it.
+#[test]
+fn a_close_never_reaches_the_position_that_took_its_place() {
+    let listed = |mode: MarginType| {
+        let mut store = store();
+        store.set_positions(vec![crate::model::Position {
+            id: "XRP".into(),
+            symbol: "XRP".into(),
+            side: PositionSide::Long,
+            entry_price: 1.,
+            notional: 5.,
+            leverage: 1.,
+            margin_type: Some(mode),
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: 5.,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        }]);
+        store
+    };
+    let found = |mode: &str| {
+        let row = r#"{"symbol":"XRP","side":"long","contracts":5,"marginType":"MODE"}"#;
+        let body = format!(r#"{{"skipped":[],"open":[{}]}}"#, row.replace("MODE", mode));
+        PositionsRead::parse(900., &body)
+    };
+    let locks = opening("XRP");
+    let mut command = place(9, vec![close("XRP", 5.)]);
+    let mut reads = Reads::default();
+    let mut press =
+        |store: &Store, reads: &mut Reads| beside(store, &locks, &mut command, reads, 1_000.);
+    assert_eq!(
+        press(&listed(MarginType::Cross), &mut reads),
+        Beside::Fenced,
+        "held back"
+    );
+    reads.last = found("isolated");
+    assert_eq!(
+        press(&listed(MarginType::Isolated), &mut reads),
+        Beside::Fenced
+    );
+    // pressed again, it is meant for the one listed now
+    assert_eq!(
+        press(&listed(MarginType::Isolated), &mut reads),
+        Beside::Closes
+    );
+
+    let mut reads = Reads::default();
+    assert_eq!(
+        press(&listed(MarginType::Cross), &mut reads),
+        Beside::Fenced
+    );
+    reads.last = found("cross");
+    assert_eq!(
+        press(&listed(MarginType::Cross), &mut reads),
+        Beside::Closes
+    );
 }
 
 #[test]

@@ -107,6 +107,9 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   turned unknown after that. A coin in `skipped` is unknown, never flat.
 - The engine cuts each order to what the read left open on the side it closes. The market and limit orders of one
   command share that size; a stop keeps the whole of it. Nothing open: nothing is sent, and the answer says so.
+  Flat says nothing while an unconfirmed entry may still fill: the order stays held then, a stop too.
+- The engine remembers the margin mode of the position each held close was meant for. When the read names another one
+  (`marginType`), that position took the first one's place, and the close stays held.
 - **A close waits when the unconfirmed order may be a close too**, that is, any market, limit or conditional order on the same
   side, or one nobody knows the side of. The read cannot say whether that one still fills. It goes out once an order
   read ends the hold. A stop that is unconfirmed closes nothing yet, so it holds no close back.

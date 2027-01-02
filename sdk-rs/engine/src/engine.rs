@@ -2488,7 +2488,7 @@ struct IoCore {
     setting_commands: std::collections::HashSet<CommandId>,
     held_openings: crate::held_openings::HeldOpenings,
     #[cfg(feature = "order-locks")]
-    positions_read: Option<crate::close_read::PositionsRead>,
+    close_reads: crate::close_read::Reads,
     untold_sizes: crate::order_size::UntoldSizes,
     /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
     #[cfg(feature = "command-referrer")]
@@ -2827,7 +2827,7 @@ impl Default for IoCore {
             setting_commands: Default::default(),
             held_openings: Default::default(),
             #[cfg(feature = "order-locks")]
-            positions_read: None,
+            close_reads: Default::default(),
             untold_sizes: Default::default(),
             #[cfg(feature = "command-referrer")]
             background_writes: Default::default(),
@@ -7614,8 +7614,9 @@ impl<V: Venue> Engine<V> {
     pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
         #[cfg(feature = "order-locks")]
         {
-            self.io.core.positions_read = crate::close_read::PositionsRead::parse(asked_at, body);
-            self.io.core.positions_read.is_some()
+            let read = close_read::PositionsRead::parse(asked_at, body);
+            self.io.core.close_reads.last = read;
+            self.io.core.close_reads.last.is_some()
         }
         #[cfg(not(feature = "order-locks"))]
         {
@@ -9306,9 +9307,9 @@ impl<V: Venue> Engine<V> {
                 let beside = if enforced {
                     Beside::Fenced
                 } else {
-                    let core = &cx.io.core;
-                    let read = core.positions_read.as_ref();
-                    close_read::beside(cx.store, &core.order_locks, &mut command, read, now)
+                    let core = &mut *cx.io.core;
+                    let reads = &mut core.close_reads;
+                    close_read::beside(cx.store, &core.order_locks, &mut command, reads, now)
                 };
                 #[cfg(feature = "order-locks")]
                 if let Some(refused) = match beside {
@@ -14612,7 +14613,8 @@ mod streaming_tests {
             assert!(engine.positions_read(6., r#"{"skipped":[],"open":[]}"#));
             engine.handle(7., Event::Command(close(6)));
             let (cause, text) = refusal(&mut engine).unwrap();
-            assert_eq!((cause, text.as_str()), (None, close_read::NOTHING_OPEN));
+            assert_eq!(cause, fenced, "the unconfirmed order may still open it");
+            assert_ne!(text, close_read::NOTHING_OPEN);
             engine.handle(8., Event::Command(held_place(7, "A")));
             assert_eq!(refusal(&mut engine).unwrap().0, fenced, "an opening waits");
             assert_eq!(engine.venue.commands.len(), sent + 1);
