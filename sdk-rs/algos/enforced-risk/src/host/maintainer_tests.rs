@@ -4813,18 +4813,64 @@ fn blofin_never_resizes_a_stop_that_shares_its_order_with_a_take_profit() {
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
 
-/// As our engine lists BTC and DOGE on OKX: a minimum of 0.01 contract, in coins (TEAL-1572).
+// TS: "on %s count what orders count: %s" (stopLots.test.ts), each market as our engine lists it
 #[test]
-fn the_minimum_counts_contracts_where_it_is_listed_in_coins() {
-    for venue in ["blofin", "okx", "okxdemo", "okxeu", "okxeudemo"] {
-        for (listed, contract) in [(0.0001, 0.01), (10.0, 1_000.0)] {
-            let minimum = native_minimum_of(venue, listed, Some(contract));
-            assert!((minimum - 0.01).abs() < 1e-12, "{venue}: {minimum}");
-        }
-        assert_eq!(native_minimum_of(venue, 10.0, None), 0.0);
+fn a_sized_stops_lots_count_what_orders_count() {
+    let listed = |venue, size, step, min, max| {
+        let lots = StopLots::listed(venue, step, AmountLimits { min, max }, size);
+        [lots.step, lots.min, lots.max]
+    };
+    let okx = ["okx", "okxdemo", "okxeu", "okxeudemo"];
+    let mut cases = vec![
+        (
+            listed("blofin", Some(100.0), 0.01, 1.0, 100_000.0),
+            [0.01, 0.01, 100_000.0],
+        ),
+        (
+            listed("mexc", Some(100.0), 100.0, 100.0, 44_500_000.0),
+            [1.0, 1.0, 445_000.0],
+        ),
+        (
+            listed("mexc", Some(0.0001), 0.0001, 0.0005, 50.0),
+            [1.0, 5.0, 500_000.0],
+        ),
+        (
+            listed("mexc", None, 100.0, 100.0, 44_500_000.0),
+            [0.0, 0.0, 0.0],
+        ),
+        (
+            listed("kucoin", Some(0.001), 1.0, 1.0, 1_000_000.0),
+            [1.0, 1.0, 1_000_000.0],
+        ),
+        (
+            listed("coinbase", Some(0.01), 1.0, 1.0, 5_000.0),
+            [1.0, 1.0, 5_000.0],
+        ),
+        (
+            listed("okxspot", None, 0.01, 10.0, 24_000.0),
+            [0.01, 10.0, 24_000.0],
+        ),
+        (
+            listed("woo", None, 0.001, 0.001, 0.002),
+            [0.001, 0.001, 0.002],
+        ),
+    ];
+    for venue in okx {
+        cases.push((
+            listed(venue, Some(1_000.0), 0.01, 10.0, 24_000.0),
+            [0.01, 0.01, 24_000.0],
+        ));
+        cases.push((
+            listed(venue, Some(0.01), 0.01, 0.0001, 10_000.0),
+            [0.01, 0.01, 10_000.0],
+        ));
     }
-    for venue in ["okxspot", "woo", "kucoin"] {
-        assert_eq!(native_minimum_of(venue, 10.0, Some(1_000.0)), 10.0);
+    for (lots, expected) in cases {
+        let near = |(a, b): (&f64, &f64)| (a - b).abs() <= 1e-9 * b.max(1.0);
+        assert!(
+            lots.iter().zip(&expected).all(near),
+            "{lots:?} {expected:?}"
+        );
     }
 }
 

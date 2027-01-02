@@ -13,7 +13,7 @@ use parity::legacy;
 use safe_cex_enforced_risk::host::closed_trade::{SideAsk, SidePosition, TradesView, lists_live};
 use safe_cex_enforced_risk::host::maintainer::{
     Action, AmountLimits, CorePricing, Event, MaintainerState, OrdersRead, PassContext, PassStep,
-    SendResult, SidePass, StoreView, opening_on_its_way, placement_amount_of, side_open,
+    SendResult, SidePass, StopLots, StoreView, opening_on_its_way, placement_amount_of, side_open,
 };
 use safe_cex_enforced_risk::host::messages::{self, RuntimeMessage};
 use safe_cex_enforced_risk::host::opening::{
@@ -31,7 +31,7 @@ use safe_cex_enforced_risk::host::state::{
 };
 use safe_cex_enforced_risk::host::telemetry::FailureFields;
 use safe_cex_enforced_risk::js::book;
-use safe_cex_enforced_risk::js::wire::Wire;
+use safe_cex_enforced_risk::js::wire::{Wire, obj};
 use safe_cex_enforced_risk::settings::with_enforced_risk_defaults;
 use safe_cex_enforced_risk::types::{
     AutoStopOpening, BracketEntry, Candidate, GateMode, Market, Order, OrderSide, Position,
@@ -63,6 +63,7 @@ const FAMILIES: [&str; 23] = [
     "web.attachedStopVenues",
     "web.pastMaxLossAlone",
     "web.placementAmountOf",
+    "web.stopLots",
     "web.maintainer",
     "web.closedTrade",
     "web.savedMaxLoss",
@@ -415,6 +416,7 @@ fn run(family: &str, input: &Wire) -> Option<Wire> {
             side_of(input.get("side")),
         )),
         "web.placementAmountOf" => placement_amount(input),
+        "web.stopLots" => stop_lots(input),
         "web.maintainer"
         | "web.restingEntryStop"
         | "web.restingMaxLoss"
@@ -696,6 +698,27 @@ fn planned_stops_frame(
         }
     }
     effects
+}
+
+/// The lots of a sized stop (TEAL-1611).
+fn stop_lots(input: &Wire) -> Wire {
+    let number = |name: &str| input.get(name).num().unwrap();
+    let lots = StopLots::listed(
+        input.get("exchangeName").str().unwrap(),
+        number("step"),
+        AmountLimits {
+            min: number("min"),
+            max: number("max"),
+        },
+        input
+            .opt("contractSize")
+            .and_then(|size| size.maybe_number().unwrap()),
+    );
+    obj([
+        ("step", Wire::Num(lots.step)),
+        ("min", Wire::Num(lots.min)),
+        ("max", Wire::Num(lots.max)),
+    ])
 }
 
 fn placement_amount(input: &Wire) -> Wire {
@@ -2038,6 +2061,7 @@ web_family! {
     web_attached_stop_venues => "web.attachedStopVenues";
     web_past_max_loss_alone => "web.pastMaxLossAlone";
     web_placement_amount_of => "web.placementAmountOf";
+    web_stop_lots => "web.stopLots";
     web_maintainer_0 => "web.maintainer", shard 0 of 4;
     web_maintainer_1 => "web.maintainer", shard 1 of 4;
     web_maintainer_2 => "web.maintainer", shard 2 of 4;

@@ -3822,41 +3822,66 @@ struct PartsPlan {
     shrink: Option<(Rc<Order>, f64)>,
 }
 
-/// TS: nativeMinimumOf. BloFin and OKX list their minimum in coins, their step, maximum and order sizes in
-/// contracts (TEAL-1571, TEAL-1572). OKX spot has no contracts.
-fn native_minimum_of(exchange_name: &str, listed: f64, contract_size: Option<f64>) -> f64 {
+/// TS: nativeMinimumOf, nativeMaximumOf, nativeLotStep. What the market lists, in the unit orders are sent in: BloFin
+/// and OKX list their minimum in coins, their step and maximum in contracts (TEAL-1571, TEAL-1572); MEXC lists all three
+/// in coins (TEAL-1611). OKX spot has no contracts.
+fn native_lots_of(
+    exchange_name: &str,
+    step: f64,
+    limits: AmountLimits,
+    contract_size: Option<f64>,
+) -> (f64, f64, f64) {
+    let contracts = |listed: f64| match contract_size {
+        Some(size) if size > 0.0 => listed / size,
+        _ => 0.0,
+    };
     match exchange_name {
-        "blofin" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" => match contract_size {
-            Some(size) if size > 0.0 => listed / size,
-            _ => 0.0,
-        },
-        _ => listed,
+        "blofin" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" => {
+            (step, contracts(limits.min), limits.max)
+        }
+        "mexc" => (
+            contracts(step),
+            contracts(limits.min),
+            contracts(limits.max),
+        ),
+        _ => (step, limits.min, limits.max),
     }
 }
 
-/// Whole lots, rounded so the parts never cover less than the position nor leave WOO's limits.
+/// TS: stopLotsOf. Whole lots, rounded so the parts never cover less than the position nor leave WOO's limits.
 #[derive(Clone, Copy, Debug)]
-struct Lots {
-    step: f64,
-    min: f64,
-    max: f64,
+pub struct StopLots {
+    pub step: f64,
+    pub min: f64,
+    pub max: f64,
 }
 
-impl Lots {
+impl StopLots {
     fn of(view: &StoreView<'_>, market: &Market) -> Self {
-        let mut lots = Lots {
-            step: market.precision.amount,
+        Self::listed(
+            view.exchange_name,
+            market.precision.amount,
+            view.amount_limits,
+            market.contract_size,
+        )
+    }
+
+    pub fn listed(
+        exchange_name: &str,
+        step: f64,
+        limits: AmountLimits,
+        contract_size: Option<f64>,
+    ) -> Self {
+        let (step, min, max) = native_lots_of(exchange_name, step, limits, contract_size);
+        let mut lots = StopLots {
+            step,
             min: 0.0,
-            max: 0.0,
+            max,
         };
-        let limits = view.amount_limits;
-        let min = native_minimum_of(view.exchange_name, limits.min, market.contract_size);
-        lots.min = lots.up(math_max(min, lots.step));
-        lots.max = if lots.step > 0.0 {
-            (limits.max / lots.step + 1e-9).floor() * lots.step
-        } else {
-            limits.max
-        };
+        lots.min = lots.up(math_max(min, step));
+        if step > 0.0 {
+            lots.max = (max / step + 1e-9).floor() * step;
+        }
         lots
     }
 
@@ -3940,7 +3965,7 @@ fn shrink_parts(
             shrink: None,
         });
     }
-    let lots = Lots::of(view, market);
+    let lots = StopLots::of(view, market);
     let is_farthest = |o: &Order| {
         let mut parts = group.parts.iter();
         parts.all(|other| rests_as_near(other, o, side, market))
@@ -4001,7 +4026,7 @@ fn shrink_by_replacing(
         left.retain(|other| other.id != o.id);
         surplus.push(Rc::clone(o));
     }
-    let lots = Lots::of(view, market);
+    let lots = StopLots::of(view, market);
     let shrunk_to = |o: &Order| lots.up(rests(o) - (group.covered - sized));
     let shrink = surplus
         .is_empty()
@@ -7678,7 +7703,7 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, PART_LOOK_MS);
             return self.done(ctx);
         }
-        let lots = Lots::of(&view, &plan.market);
+        let lots = StopLots::of(&view, &plan.market);
         let tolerance = 1e-9 * sized;
         let no_amend = cannot_amend_stops(view.exchange_name);
         let refused_growths = &ctx.maintainer.refused_growths;

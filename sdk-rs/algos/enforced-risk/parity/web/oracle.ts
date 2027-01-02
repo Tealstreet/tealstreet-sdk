@@ -669,6 +669,26 @@ const FAMILIES: Record<string, Family> = {
       return { input, output: world.placementAmountOf(input.order as Order, input.size) ?? null };
     },
   },
+  // TEAL-1611: the lots of a sized stop, in the unit orders are sent in, wherever a contract is not one coin
+  'web.stopLots': {
+    cases: 1200,
+    run: async (rng) => {
+      const { stopLotsOf } = (await import(join(ORDER_DIR, 'stopLots.ts'))) as { stopLotsOf: (market: unknown, exchangeName: string) => Record<'step' | 'min' | 'max', number> };
+      const contractSize = rng.pick([undefined, 0, 0.0001, 0.001, 0.01, 1, 10, 100, 1_000]);
+      const unit = rng.pick([1, contractSize || 1]);
+      const input = drawn({
+        exchangeName: rng.pick(LOT_VENUES),
+        contractSize,
+        step: rng.pick([0.001, 0.01, 0.1, 1, 5]) * unit,
+        min: rng.pick([0, 0.01, 1, 2, 7]) * unit,
+        max: rng.pick([0, 15, 1_234.5, 100_000]) * unit,
+      });
+      const { exchangeName, step, min, max } = input;
+      const market = { symbol: SYMBOL, contractSize: input.contractSize, precision: { amount: step }, limits: { amount: { min, max } } };
+      const lots = stopLotsOf(market, exchangeName);
+      return { input, output: { step: lots.step, min: lots.min, max: lots.max } };
+    },
+  },
   'web.maintainer': {
     cases: 600,
     sample: { first: 300, keep: [309, 313, 333, 341, 357, 374, 410, 519, 578] },
@@ -1041,6 +1061,30 @@ const plannedStopsCase = (rng: Rng) => {
 };
 
 // --- the maintainer: seeded events on a clock ----------------------------------------------------------------
+
+/** One or more of each way an exchange counts its step, minimum and maximum (`OrderMinimum` in the engine). */
+const LOT_VENUES = [
+  'blofin',
+  'okx',
+  'okxdemo',
+  'okxeu',
+  'okxeudemo',
+  'okxspot',
+  'mexc',
+  'kucoin',
+  'coinbase',
+  'bitget',
+  'bitgetusdc',
+  'bitgetinverse',
+  'bybit',
+  'bybitinverse',
+  'binance',
+  'binanceinverse',
+  'bitrue',
+  'bitunix',
+  'woo',
+  'hyperliquid',
+];
 
 const MAINTAINER_VENUES = [
   'bybit',
