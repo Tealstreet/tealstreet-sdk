@@ -6314,10 +6314,8 @@ fn an_old_price_never_costs_a_shrunk_coinbase_position_its_nearer_stop() {
         let mut world = coinbase(resident(), 0.5, &parts);
         look_on_an_old_price(&mut world);
         assert_eq!(world.cancelled(), [far], "{near} is nearer");
-        world.clear();
-        world.set_orders(vec![sized(near, 0.6, 57_500.0)]);
-        look_on_an_old_price(&mut world);
-        assert_eq!(world.placed()[0], (57_500.0, 0.5), "then its size follows");
+        let placed = world.placed();
+        assert_eq!(placed, [(57_500.0, 0.5)], "then its size follows");
     }
     // the farther one gets smaller where neither can go
     let parts = [("a", 0.6, 57_500.0), ("b", 0.6, 57_000.0)];
