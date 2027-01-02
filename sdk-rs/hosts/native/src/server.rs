@@ -1394,7 +1394,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         // Snapshot and registration share this actor turn. Existing peers
         // establish the same baseline before a new peer takes its snapshot.
-        self.flush_for(self.hearing_of(client) != Hearing::Never);
+        self.flush_for(self.hearing_of(client) != Hearing::Never || self.page_listens());
         let snapshot = self
             .host
             .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
@@ -2004,9 +2004,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
         (text.len() <= limit).then_some(text)
     }
 
+    fn page_listens(&self) -> bool {
+        (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never)
+    }
+
     fn flush(&mut self) {
-        let page = (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never);
-        self.flush_for(page);
+        self.flush_for(self.page_listens());
     }
 
     /// `page`: a client outside this process hears this frame, or joins right after it. Without
@@ -5600,6 +5603,21 @@ mod tests {
         tokio::time::advance(Duration::from_millis(60)).await;
         actor.flush();
         assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+
+        // The algo host joins again after a stall: the open page still gets what changed.
+        let chase = serde_json::json!({
+            "id": "chase-1", "symbol": "BTCUSDT", "side": "buy", "size": 1.0, "attempts": 0,
+            "maxAttempts": 10, "reduceOnly": false, "isStopped": false, "stopReason": "",
+            "currentOrderIds": [], "remainingSize": 1.0,
+        });
+        let chasers = [serde_json::from_value(chase).unwrap()];
+        with_sections(&mut page);
+        let none = serde_json::json!([]);
+        actor.store_inputs.lock().unwrap().algos(&chasers, &none);
+        tokio::time::advance(2 * UNHEARD_SECTIONS_EVERY).await;
+        let _algos = hears(&mut actor, 3, Hearing::Never);
+        actor.flush();
+        assert_eq!(with_sections(&mut page), 1);
     }
 
     /// TEAL-1424: told with nobody there, or only the algos, it waits for the first client.
