@@ -117,6 +117,21 @@ impl UnprovenEvidence {
         }
     }
 
+    /// The reply's own code and text, when the venue's hook kept neither. Only for the
+    /// command: its rows may belong to another request.
+    pub(crate) fn common_body(&mut self, body: &str) {
+        if self.error.venue_code.is_some() || self.error.venue_message.is_some() {
+            return;
+        }
+        let (code, text) = crate::unknown_cause::reply(body);
+        if let Some(code) = code {
+            self.venue_code(&code);
+        }
+        if let Some(text) = text {
+            self.venue_message(&text);
+        }
+    }
+
     /// Venue context the sealed terminal must still carry, such as protective
     /// orders a multi-step command leaves unresolved. Budgeted like other text.
     pub fn note(&mut self, text: &str) {

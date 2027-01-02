@@ -572,7 +572,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
     assert_eq!(
         h.result(11),
         Some(&Err(
-            "The exchange reply didn’t confirm this change. Check your open orders before trying again."
+            "The exchange reply didn’t confirm this change: the exchange said \"Internal error; unable to process your request. Please try again\" (-1001). Check your open orders before trying again."
                 .into()
         ))
     );

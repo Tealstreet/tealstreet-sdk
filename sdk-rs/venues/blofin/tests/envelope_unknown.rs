@@ -38,9 +38,15 @@ fn unknown_envelopes_keep_the_journal_and_emit_outcome_unknown_once() {
         let h = answer(envelope);
         let error = h.failures.last().expect("uncertain batch failed");
         assert_eq!(error.outcome, Some(Outcome::Unknown));
+        let code = Some(envelope).filter(|code| !code.is_empty());
+        let cause = code.map_or(String::new(), |code| {
+            format!(": the exchange said \"envelope diagnostic\" ({code})")
+        });
         assert_eq!(
             error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
+            format!(
+                "We couldn’t confirm this change{cause}. Check your open orders before trying again."
+            )
         );
         assert!(
             error

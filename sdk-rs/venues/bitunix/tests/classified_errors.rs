@@ -86,7 +86,7 @@ fn write_failures_classify_http_before_body_and_keep_native_diagnostics() {
         if unproven {
             assert_eq!(
                 error.message,
-                "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change. Check your open orders before trying again."
+                "Bitunix couldn’t confirm this change.\nContext: The exchange reply didn’t confirm this change: the exchange said \"Sign signature error\" (10007). Check your open orders before trying again."
             );
         } else {
             assert_eq!(error.message, "Sign signature error");
@@ -679,7 +679,7 @@ fn undocumented_native_code_is_uncertain_even_with_an_empty_message() {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert_eq!(
         error.message,
-        "Bitunix couldn’t confirm this change.\nContext: We couldn’t confirm this change. Check your open orders before trying again."
+        "Bitunix couldn’t confirm this change.\nContext: We couldn’t confirm this change: exchange code 99999. Check your open orders before trying again."
     );
     assert_eq!(error.venue_code.as_deref(), Some("99999"));
 }

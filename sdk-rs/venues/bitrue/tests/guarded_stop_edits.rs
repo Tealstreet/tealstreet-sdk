@@ -596,7 +596,16 @@ fn ordinary_amend_refusal_wire_and_outcome_match_master() {
             status,
             &format!(r#"{{"code":"{code}","msg":"ordinary pin"}}"#),
         );
-        records.push(serde_json::json!({"status":status,"code":code,"error":failure(&h),"additionalOrderPosts":order_posts(&h)}));
+        let mut error = serde_json::json!(failure(&h));
+        error["message"] =
+            safe_cex_engine::test_support::without_cause(error["message"].as_str().unwrap()).into();
+        if status == 429 || status == 503 {
+            // The engine keeps what the exchange said (TEAL-1221); the oracle predates it.
+            let error = error.as_object_mut().unwrap();
+            assert_eq!(error.remove("venueCode"), Some(code.to_string().into()));
+            assert_eq!(error.remove("venueMessage"), Some("ordinary pin".into()));
+        }
+        records.push(serde_json::json!({"status":status,"code":code,"error":error,"additionalOrderPosts":order_posts(&h)}));
     }
     assert_eq!(serde_json::json!(records), expected["cases"]);
 }

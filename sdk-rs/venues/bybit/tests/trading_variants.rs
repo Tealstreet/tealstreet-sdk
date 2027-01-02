@@ -5060,7 +5060,7 @@ fn applied_cancel_unknown_has_actionable_guidance_and_native_diagnostics() {
     let error = spot_parity_error(&h, 120);
     assert_eq!(
         error.message,
-        "We couldn’t confirm this change. Check your open orders before trying again."
+        "We couldn’t confirm this change: the exchange said \"unknown cancellation outcome\" (10016). Check your open orders before trying again."
     );
     assert_eq!(error.venue_code.as_deref(), Some("10016"));
     assert_eq!(
