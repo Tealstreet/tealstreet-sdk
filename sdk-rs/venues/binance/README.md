@@ -513,9 +513,13 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 In one-way mode Binance refuses a reduce-only order with `-4118` when it and an open order on the
 same side would together be larger than the position ([USD-M error
 codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code): it
-"would create an opposite-side position and lead to insufficient margin"). Measured on Portfolio Margin USD-M on 2027-01-01 with a
-limit, a stop and a take profit for the whole size resting together. Plain USD-M and COIN-M
-take the same code path but are not measured. In hedge mode the same close went through.
+"would create an opposite-side position and lead to insufficient margin").
+
+Measured on Portfolio Margin USD-M on 2027-01-01, each resting order for the whole size: only a
+resting limit causes the refusal, for a close of all or half of the position. Beside a stop alone
+or a take profit alone the close fills, and that order stays open. With all three resting, the
+close fills once the limit alone is cancelled. In hedge mode the close is not refused. Plain
+USD-M and COIN-M take the same code path but are not measured.
 
 - **A market close of the whole position** (sent alone, as every close button, hotkey, script,
   CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
