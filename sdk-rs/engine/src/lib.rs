@@ -52,6 +52,8 @@ pub mod option_chains;
 pub mod option_interest;
 pub mod option_listing;
 #[cfg(feature = "order-locks")]
+mod close_read;
+#[cfg(feature = "order-locks")]
 mod order_locks;
 pub mod order_minimum;
 mod order_output;

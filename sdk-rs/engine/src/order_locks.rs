@@ -15,6 +15,11 @@ pub(crate) struct OrderLocks {
     #[cfg(feature = "order-command-proofs")]
     uncertain_commands: Vec<(u64, CommandId)>,
     epoch: u64,
+    /// The engine's clock at the event being handled.
+    pub clock: f64,
+    /// When a placement or amend on each symbol (`""`: unknown) last went out, was answered or
+    /// turned Unknown: a position read asked for before that says nothing of it.
+    wrote: Vec<(String, f64)>,
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
     fence_placements: bool,
@@ -48,6 +53,9 @@ struct Held {
     apart: Vec<String>,
     /// The side all of their orders have; `None` when they differ or one is unknown.
     side: Option<OrderSide>,
+    /// None of their orders can trade on this side, buy then sell: a stop or take profit only
+    /// waits. Not known is `false`.
+    never_trades: [bool; 2],
 }
 
 struct Scope {
@@ -111,6 +119,9 @@ fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, held: Optio
     if mark.blocks {
         mark.held.apart.retain(|id| held.apart.contains(id));
         mark.held.side = mark.held.side.filter(|side| held.side == Some(*side));
+        for (own, new) in mark.held.never_trades.iter_mut().zip(held.never_trades) {
+            *own &= new;
+        }
     } else {
         mark.held = held.clone();
     }
@@ -149,6 +160,25 @@ fn side_of(command: &Command, store: &Store) -> Option<OrderSide> {
         }
         _ => None,
     }
+}
+
+/// `Held::never_trades` for `command`.
+fn never_trades(command: &Command, store: &Store) -> [bool; 2] {
+    let quiet = |kind: OrderType, own: OrderSide, side: OrderSide| {
+        matches!(
+            kind,
+            OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+        ) || own != side
+    };
+    [OrderSide::Buy, OrderSide::Sell].map(|side| match command {
+        Command::PlaceOrders { orders, .. } => orders
+            .iter()
+            .all(|order| quiet(order.kind, order.side, side)),
+        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => store
+            .order(id)
+            .is_some_and(|order| quiet(order.kind, order.side, side)),
+        _ => false,
+    })
 }
 
 /// The stops `scope`'s write does not touch, as `Held::apart` names them.
@@ -290,6 +320,7 @@ fn scope_of(command: &Command, store: &Store, admission: Admission) -> Option<(C
                 stops_apart(input, &scope, store)
             },
             side: side_of(input, store),
+            never_trades: never_trades(input, store),
         };
     }
     Some((command, scope))
@@ -405,6 +436,7 @@ impl OrderLocks {
     fn mark(&mut self, command: CommandId, scope: &Scope) {
         if self.fence_placements && mutates(scope) {
             let symbols = (!scope.unknown_symbol).then(|| scope.symbols.clone());
+            self.note_wrote(symbols.as_deref());
             self.marks.push((command, symbols, scope.held.clone()));
         }
     }
@@ -437,6 +469,34 @@ impl OrderLocks {
             .unwrap_or_default()
     }
 
+    fn note_wrote(&mut self, symbols: Option<&[String]>) {
+        for symbol in symbols.unwrap_or(&[String::new()]) {
+            match self.wrote.iter_mut().find(|(name, _)| name == symbol) {
+                Some((_, at)) => *at = at.max(self.clock),
+                None => self.wrote.push((symbol.clone(), self.clock)),
+            }
+        }
+    }
+
+    /// Whether a write that may be on `symbol` went out or ended after `at`.
+    pub fn wrote_after(&self, symbol: &str, at: f64) -> bool {
+        (self.wrote.iter()).any(|(name, wrote)| (name.is_empty() || name == symbol) && *wrote > at)
+    }
+
+    /// Whether nothing on `symbol` that is unconfirmed or still without an answer can trade on
+    /// `side`.
+    pub fn never_trades(&self, symbol: &str, side: OrderSide) -> bool {
+        let sealed = ["", symbol].into_iter();
+        let sealed = sealed.filter_map(|name| self.uncertain.get(name).filter(|mark| mark.blocks));
+        let in_flight = (self.marks.iter()).filter(|(_, symbols, _)| {
+            (symbols.as_ref()).is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
+        });
+        sealed
+            .map(|mark| &mark.held)
+            .chain(in_flight.map(|(.., held)| held))
+            .all(|held| held.never_trades[usize::from(side == OrderSide::Sell)])
+    }
+
     #[cfg(test)]
     pub fn marked(&self) -> usize {
         self.marks.len()
@@ -451,6 +511,7 @@ impl OrderLocks {
     ) -> Option<Option<Vec<String>>> {
         let index = self.marks.iter().position(|(id, ..)| *id == command)?;
         let (_, symbols, held) = self.marks.swap_remove(index);
+        self.note_wrote(symbols.as_deref());
         unknown.then(|| {
             #[cfg(feature = "order-command-proofs")]
             let exclusive = symbols.as_ref().is_some_and(|symbols| {
@@ -602,6 +663,9 @@ impl OrderLocks {
             }
             marked.clone_from(&scope.symbols);
         }
+        if !marked.is_empty() {
+            self.note_wrote(Some(&marked));
+        }
         self.repairs.retain(|(id, _)| *id != root);
         marked
     }
@@ -732,6 +796,9 @@ impl OrderLocks {
                 marked.push(String::new());
             }
         }
+        if !marked.is_empty() {
+            self.note_wrote(Some(&marked));
+        }
         self.active.retain(|(id, _)| *id != command);
         self.marks.retain(|(id, ..)| *id != command);
         marked
@@ -746,7 +813,7 @@ impl OrderLocks {
     pub fn fence_apart(&mut self, symbols: Option<&[String]>, apart: &[String]) {
         let held = Held {
             apart: apart.to_vec(),
-            side: None,
+            ..Held::default()
         };
         self.seal_all(symbols, Some(&held));
     }
@@ -759,6 +826,9 @@ impl OrderLocks {
 
     fn seal_all(&mut self, symbols: Option<&[String]>, held: Option<&Held>) {
         self.epoch = self.epoch.saturating_add(1);
+        if held.is_some() {
+            self.note_wrote(symbols);
+        }
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {

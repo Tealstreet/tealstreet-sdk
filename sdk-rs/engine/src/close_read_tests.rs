@@ -1,0 +1,278 @@
+use super::*;
+use crate::CommandId;
+use crate::order_locks::Admission;
+
+fn store() -> Store {
+    let market = |symbol: &str, contract_size: f64, is_spot: bool| {
+        serde_json::from_value(serde_json::json!({
+            "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD", "active": true,
+            "isSpot": is_spot, "contractSize": contract_size,
+            "precision": {"amount": 1, "price": 1},
+            "limits": {"amount": {"min": 1, "max": 1000}, "leverage": {"min": 1, "max": 10}}
+        }))
+        .unwrap()
+    };
+    let mut store = Store::default();
+    store.set_markets(vec![
+        market("XRP", 1., false),
+        market("TEN", 10., false),
+        market("SPOT", 1., true),
+    ]);
+    store
+}
+
+fn order(symbol: &str, kind: &str, side: &str, amount: f64, reduce_only: bool) -> PlaceOrderOpts {
+    serde_json::from_value(serde_json::json!({
+        "symbol": symbol, "type": kind, "side": side, "amount": amount, "price": 1,
+        "reduceOnly": reduce_only
+    }))
+    .unwrap()
+}
+
+fn close(symbol: &str, amount: f64) -> PlaceOrderOpts {
+    order(symbol, "market", "sell", amount, true)
+}
+
+fn stop(symbol: &str, amount: f64) -> PlaceOrderOpts {
+    order(symbol, "stop_market", "sell", amount, true)
+}
+
+fn place(command: CommandId, orders: Vec<PlaceOrderOpts>) -> Command {
+    Command::PlaceOrders { command, orders }
+}
+
+/// `orders` went out at `at` and never got an answer.
+fn unconfirmed(at: f64, orders: Vec<PlaceOrderOpts>) -> OrderLocks {
+    let mut locks = OrderLocks::fencing_placements(true);
+    locks.clock = at;
+    (locks.admit_unscoped(&place(1, orders), &store(), Admission::default())).unwrap();
+    locks.settle_mark(1, true);
+    locks
+}
+
+fn opening(symbol: &str) -> OrderLocks {
+    unconfirmed(100., vec![order(symbol, "limit", "buy", 1., false)])
+}
+
+fn read(asked_at: f64, open: &[(&str, &str, f64)], skipped: &[&str]) -> PositionsRead {
+    let open: Vec<_> = (open.iter())
+        .map(|(symbol, side, contracts)| {
+            serde_json::json!({"symbol": symbol, "side": side, "contracts": contracts})
+        })
+        .collect();
+    let body = serde_json::json!({"skipped": skipped, "open": open}).to_string();
+    PositionsRead::parse(asked_at, &body).unwrap()
+}
+
+fn ask(
+    locks: &OrderLocks,
+    orders: Vec<PlaceOrderOpts>,
+    read: &PositionsRead,
+) -> (Beside, Vec<f64>) {
+    let mut command = place(9, orders);
+    let said = beside(&store(), locks, &mut command, Some(read), 1_000.);
+    let Command::PlaceOrders { orders, .. } = command else {
+        unreachable!()
+    };
+    (said, orders.iter().map(|order| order.amount).collect())
+}
+
+#[test]
+fn a_close_goes_out_with_no_more_than_the_read_left_open() {
+    let locks = opening("XRP");
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    for (asked, sent) in [(8., 5.), (5., 5.), (2., 2.)] {
+        assert_eq!(
+            ask(&locks, vec![close("XRP", asked)], &five),
+            (Beside::Closes, vec![sent])
+        );
+    }
+    // 30 coins are three contracts of ten
+    let locks = opening("TEN");
+    let thirty = read(900., &[("TEN", "long", 30.)], &[]);
+    assert_eq!(
+        ask(&locks, vec![close("TEN", 9.)], &thirty),
+        (Beside::Closes, vec![3.])
+    );
+}
+
+#[test]
+fn the_orders_of_one_command_share_what_is_open() {
+    let locks = opening("XRP");
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    let both = vec![close("XRP", 3.), stop("XRP", 5.), close("XRP", 4.)];
+    assert_eq!(ask(&locks, both, &five), (Beside::Closes, vec![3., 5., 2.]));
+    let too_many = vec![close("XRP", 5.), close("XRP", 1.)];
+    assert_eq!(
+        ask(&locks, too_many, &five),
+        (Beside::NothingOpen, vec![5., 1.])
+    );
+}
+
+#[test]
+fn a_read_that_cannot_tell_leaves_the_fence_as_it_is() {
+    let locks = opening("XRP");
+    let open = [("XRP", "long", 5.)];
+    let fenced = |read: &PositionsRead| {
+        assert_eq!(
+            ask(&locks, vec![close("XRP", 5.)], read),
+            (Beside::Fenced, vec![5.])
+        );
+    };
+    fenced(&read(99., &open, &[])); // asked for before the unconfirmed order
+    fenced(&read(1_001., &open, &[]));
+    fenced(&read(900., &open, &["XRP"]));
+    fenced(&read(900., &[], &["XRP"]));
+    let old = read(900., &open, &[]);
+    let mut command = place(9, vec![close("XRP", 5.)]);
+    let said = beside(
+        &store(),
+        &locks,
+        &mut command,
+        Some(&old),
+        900. + FRESH_MS + 1.,
+    );
+    assert_eq!(said, Beside::Fenced);
+    assert_eq!(
+        beside(&store(), &locks, &mut command, None, 1_000.),
+        Beside::Fenced
+    );
+    for body in ["", "null", "{}", r#"{"skipped":[]}"#] {
+        assert!(PositionsRead::parse(900., body).is_none(), "{body}");
+    }
+}
+
+#[test]
+fn a_position_that_is_gone_gets_no_close() {
+    let locks = opening("XRP");
+    let other_rows: [&[(&str, &str, f64)]; 3] =
+        [&[], &[("XRP", "short", 5.)], &[("TEN", "long", 5.)]];
+    for open in other_rows {
+        let flat = read(900., open, &[]);
+        assert_eq!(
+            ask(&locks, vec![close("XRP", 5.)], &flat).0,
+            Beside::NothingOpen
+        );
+        assert_eq!(
+            ask(&locks, vec![stop("XRP", 5.)], &flat).0,
+            Beside::NothingOpen
+        );
+    }
+}
+
+#[test]
+fn with_both_sides_open_each_close_takes_its_own_side() {
+    let locks = opening("XRP");
+    let both = read(900., &[("XRP", "long", 5.), ("XRP", "short", 2.)], &[]);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 9.)], &both),
+        (Beside::Closes, vec![5.])
+    );
+}
+
+#[test]
+fn a_second_close_waits_for_the_first_but_a_stop_does_not() {
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    let limit = order("XRP", "limit", "sell", 2., true);
+    for earlier in [
+        close("XRP", 5.),
+        limit,
+        order("XRP", "conditional", "sell", 1., false),
+    ] {
+        let locks = unconfirmed(100., vec![earlier]);
+        assert_eq!(
+            ask(&locks, vec![close("XRP", 5.)], &five).0,
+            Beside::EarlierClose
+        );
+        assert_eq!(
+            ask(&locks, vec![stop("XRP", 8.)], &five),
+            (Beside::Closes, vec![5.])
+        );
+    }
+    // a stop without an answer closes nothing yet
+    let locks = unconfirmed(100., vec![stop("XRP", 5.)]);
+    assert_eq!(ask(&locks, vec![close("XRP", 5.)], &five).0, Beside::Closes);
+    // one an earlier engine left may be anything
+    let mut locks = OrderLocks::fencing_placements(true);
+    locks.clock = 100.;
+    for symbol in [Some(&["XRP".to_owned()][..]), None] {
+        locks.fence(symbol);
+        assert_eq!(
+            ask(&locks, vec![close("XRP", 5.)], &five).0,
+            Beside::EarlierClose
+        );
+        assert_eq!(ask(&locks, vec![stop("XRP", 5.)], &five).0, Beside::Closes);
+    }
+}
+
+#[test]
+fn what_is_unconfirmed_adds_up_until_a_read_ends_it() {
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    let mut locks = unconfirmed(100., vec![close("XRP", 1.)]);
+    let opens = place(2, vec![order("XRP", "market", "buy", 1., false)]);
+    let passes = Admission {
+        only_closes: true,
+        ..Admission::default()
+    };
+    locks.admit_unscoped(&opens, &store(), passes).unwrap();
+    locks.settle_mark(2, true);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 5.)], &five).0,
+        Beside::EarlierClose
+    );
+}
+
+#[test]
+fn an_order_sent_or_answered_after_the_read_was_asked_for_ends_what_it_says() {
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    let passes = Admission {
+        only_closes: true,
+        ..Admission::default()
+    };
+    let mut locks = opening("XRP");
+    locks.clock = 950.;
+    (locks.admit_unscoped(&place(2, vec![close("XRP", 5.)]), &store(), passes)).unwrap();
+    assert_eq!(ask(&locks, vec![close("XRP", 5.)], &five).0, Beside::Fenced);
+    // in flight, a newer read does not say whether it will still close something
+    let newer = read(960., &[("XRP", "long", 5.)], &[]);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 5.)], &newer).0,
+        Beside::EarlierClose
+    );
+    locks.clock = 970.;
+    locks.settle_mark(2, false);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 5.)], &newer).0,
+        Beside::Fenced
+    );
+    let newest = read(970., &[("XRP", "long", 1.)], &[]);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 5.)], &newest),
+        (Beside::Closes, vec![1.])
+    );
+}
+
+#[test]
+fn an_order_that_can_open_and_a_spot_sell_stay_fenced() {
+    let locks = opening("XRP");
+    let five = read(900., &[("XRP", "long", 5.), ("SPOT", "long", 5.)], &[]);
+    let opens = order("XRP", "market", "sell", 1., false);
+    assert_eq!(ask(&locks, vec![opens.clone()], &five).0, Beside::Fenced);
+    assert_eq!(
+        ask(&locks, vec![close("XRP", 1.), opens], &five).0,
+        Beside::Fenced
+    );
+    assert_eq!(
+        ask(&opening("SPOT"), vec![close("SPOT", 1.)], &five).0,
+        Beside::Fenced
+    );
+    assert_eq!(
+        ask(&locks, vec![close("UNLISTED", 1.), close("XRP", 1.)], &five).0,
+        Beside::Fenced
+    );
+    // nothing is unconfirmed on it: no size is touched
+    assert_eq!(
+        ask(&locks, vec![close("TEN", 9.)], &five),
+        (Beside::Fenced, vec![9.])
+    );
+}
