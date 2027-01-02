@@ -952,6 +952,49 @@ fn an_order_that_vanishes_keeps_its_unfilled_part_until_a_current_list() {
     }
 }
 
+/// TEAL-1304: a vanished order whose size could not be read blocks what its row did, until a current list.
+#[test]
+fn an_order_of_unreadable_size_that_vanishes_blocks_as_its_row_did_until_a_current_list() {
+    for direction in DIRECTIONS {
+        let name = direction.name;
+        let mut host = Host::new(direction, HELD);
+        let price = |host: &Host| {
+            let side = if host.direction.long {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+            let book = host.book_with(Some(&host.landed));
+            format!(
+                "{:?}",
+                crate::auto_stop_price(&book, side, &AutoStopOptions::default())
+            )
+        };
+        let free = price(&host);
+        host.row("a", 59_900.0, 2.0, 0.0);
+        host.store.orders[0].remaining = f64::NAN;
+        host.observe(&[]);
+        let listed = price(&host);
+        assert_ne!(listed, free, "{name}: control");
+        host.drop_stream();
+        host.store.orders.clear();
+        for _ in 0..3 {
+            host.observe(&[]);
+            assert_eq!(price(&host), listed, "{name}");
+            host.clock += 20_000.0;
+        }
+        let fill = host.fill("a", 59_900.0, 0.5);
+        host.observe(&[fill]);
+        assert!(
+            host.counted().is_nan(),
+            "{name}: a part that filled does not size the rest"
+        );
+        host.list_again(HELD + 0.5);
+        host.observe(&[]);
+        host.assert_counts(HELD + 0.5, name);
+    }
+}
+
 /// TEAL-1099: what is heard of an order that vanished takes the place of as much of its unfilled part, a row that comes
 /// back or was amended under its client id speaks for itself, and an account reset ends nothing.
 #[test]
