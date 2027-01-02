@@ -444,49 +444,105 @@ fn a_stop_s_own_check_still_goes_out_beside_every_fills_read() {
     assert_eq!(e.http_read_class(check.id), HttpReadClass::Critical);
 }
 
-/// Right after a start, or a dozen moves, the routine reads have taken all of theirs. A move still reads the
-/// order, and afterwards what of it had filled, instead of warning about an order nothing filled of.
-#[test]
-fn a_moved_order_is_read_though_the_routine_reads_are_used_up() {
-    let (mut e, socket) = ready("disabled");
-    let order = open_order("BTC", 9);
-    let frame =
-        format!(r#"{{"channel":"orderUpdates","data":[{{"order":{order},"status":"open"}}]}}"#);
-    message(&mut e, socket, 1900., &frame);
+/// Takes every routine read there is, to the last unit: until not even a read of 2 leaves any more.
+fn use_up_routine_reads(e: &mut Engine<Hyperliquid>) {
+    let now = safe_cex_engine::test_support::dispatch_now(e).max(2000.);
     for command in 100..160 {
-        e.handle(2000., Event::Command(settle(command, "1")));
+        e.handle(now, Event::Command(settle(command, "1")));
     }
-    prepared_now(&mut e);
-    // To the last unit: until not even a read of 2 leaves any more.
-    let mut full = false;
+    prepared_now(e);
     for command in 200..400 {
         let query = Query::OrderByClientId {
             symbol: "BTC-PERP".into(),
             client_order_id: format!("0x{command:032x}"),
         };
-        e.handle(2000., Event::Command(Command::Query { command, query }));
-        let sent = prepared_now(&mut e);
-        if !sent.iter().any(|a| matches!(a, Action::Http(_))) {
-            full = true;
-            break;
+        e.handle(now, Event::Command(Command::Query { command, query }));
+        if !prepared_now(e).iter().any(|a| matches!(a, Action::Http(_))) {
+            return;
         }
     }
-    assert!(full, "the routine reads stop somewhere");
+    panic!("the routine reads stop somewhere");
+}
+/// The next request the move of order 9 sends, and when. It may wait for the order pacing, which wins
+/// back not even one read.
+fn next_of_move(e: &mut Engine<Hyperliquid>, what: &str) -> (HttpRequest, f64) {
+    let first = prepared_now(e);
+    let actions = advance_packet_timers(e, first, 2050.);
+    let found = actions.iter().find_map(|a| match a {
+        Action::Http(r) if what == "exchange" && r.url.ends_with("/exchange") => Some(r.clone()),
+        Action::Http(r)
+            if kind(r) == what && (what != "orderStatus" || r.body.as_deref()?.contains(":9}")) =>
+        {
+            Some(r.clone())
+        }
+        _ => None,
+    });
+    let seen = || -> Vec<String> {
+        (actions.iter())
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(kind(r)),
+                Action::SetTimer { at_ms, .. } => Some(format!("timer {at_ms}")),
+                Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let found = found.unwrap_or_else(|| panic!("{what} leaves at once: {:?}", seen()));
+    (found, safe_cex_engine::test_support::dispatch_now(e))
+}
+/// Right after a start, or a dozen moves, the routine reads have taken all of theirs. A move still
+/// reads the order first, and once it is accepted what of it had filled, instead of failing or
+/// warning about an order nothing filled of (TEAL-1600).
+fn moves_with_the_routine_reads_used_up(after_the_write: bool) {
+    answer_final_by_hand();
+    let (mut e, socket) = ready("disabled");
+    subscribe_amend_quote(&mut e, socket, 1900.);
+    let order = r#"{"coin":"BTC","oid":9,"cloid":"0x00000000000000000000000000000001","side":"B","limitPx":"40","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","tif":"Gtc","isTrigger":false,"children":[],"timestamp":900}"#;
+    let frame =
+        format!(r#"{{"channel":"orderUpdates","data":[{{"order":{order},"status":"open"}}]}}"#);
+    message(&mut e, socket, 1950., &frame);
+    prepared_now(&mut e);
+    if !after_the_write {
+        use_up_routine_reads(&mut e);
+    }
     e.handle(
         2000.,
         Event::Command(Command::AmendOrder {
-            command: 300,
+            command: 500,
             id: "9".into(),
             price: Some(41.),
             amount: None,
         }),
     );
-    let read = prepared_now(&mut e).into_iter().find_map(|a| match a {
-        Action::Http(r) if kind(&r) == "orderStatus" && r.body.as_deref()?.contains(":9}") => {
-            Some(r)
-        }
-        _ => None,
-    });
-    let read = read.expect("the order is read at once");
+    let (read, now) = next_of_move(&mut e, "orderStatus");
     assert_eq!(e.http_read_class(read.id), HttpReadClass::Critical);
+    let status = |state: &str| {
+        format!(r#"{{"status":"order","order":{{"order":{order},"status":"{state}"}}}}"#)
+    };
+    answer(&mut e, now, &read, 200, &status("open"));
+    let (list, now) = next_of_move(&mut e, "frontendOpenOrders");
+    answer(&mut e, now, &list, 200, &format!("[{order}]"));
+    let (write, now) = next_of_move(&mut e, "exchange");
+    if after_the_write {
+        use_up_routine_reads(&mut e);
+    }
+    let rested = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":12}}]}}}"#;
+    answer(&mut e, now, &write, 200, rested);
+    let (last, now) = next_of_move(&mut e, "orderStatus");
+    answer(&mut e, now, &last, 200, &status("canceled"));
+    let actions = prepared_now(&mut e);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 500, .. }))),
+        "{actions:?}"
+    );
+}
+#[test]
+fn a_moved_order_is_read_though_the_routine_reads_are_used_up() {
+    moves_with_the_routine_reads_used_up(false);
+}
+#[test]
+fn what_a_moved_order_had_filled_is_read_though_the_routine_reads_are_used_up() {
+    moves_with_the_routine_reads_used_up(true);
 }

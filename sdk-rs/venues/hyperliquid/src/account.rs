@@ -676,7 +676,7 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
-            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // At the start these fit in the 100 of Hyperliquid's 1,200 a minute that this budget never
             // hands out, so they take nothing from the reads an order waits on.
             Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
             Request::Owner => 60,
