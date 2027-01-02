@@ -925,8 +925,8 @@ fn an_add_is_refused_where_an_entrys_attached_stop_cannot_follow() {
                 message.text,
                 match held_by {
                     AutoStopRefusalReason::AttachedStop =>
-                        "Not sent. Auto stop loss could not tighten the stop for this order first (this venue \
-                         cannot move an attached stop without cancelling it first). The stop is unchanged.",
+                        "Not sent. Auto SL can’t move the stop on a resting entry here. Cancel your resting \
+                         entries, or add after they fill.",
                     _ =>
                         "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
                 }

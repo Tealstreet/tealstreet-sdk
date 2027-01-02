@@ -6,7 +6,7 @@ use std::rc::Rc;
 use safe_cex_num::{js_number_string, math_min, round_down_to_multiple};
 
 use super::maintainer::{CorePricing, Pricing, same_price};
-use super::messages::{self, Param, RuntimeMessage};
+use super::messages::{self, RuntimeMessage};
 use super::state::{
     AutoStopState, HostPosition, holds_one_whole_stop, is_full_stop, is_loss_stop_for,
     stop_trigger_of, takes_whole_stop_alone,
@@ -112,9 +112,8 @@ pub fn auto_stop_refusal(
         AutoStopRefusalReason::StopLimit => {
             messages::not_sent(messages::auto_stop_limit_cancel(symbol, side))
         }
-        AutoStopRefusalReason::AttachedStop => messages::auto_tighten_failed(Param::reason(
-            messages::auto_attached_move_unsupported().into(),
-        )),
+        // The ticket check's words (TEAL-1004): the send no longer says a tighten failed.
+        AutoStopRefusalReason::AttachedStop => messages::auto_resting_stop(),
         AutoStopRefusalReason::AttachedStopUnread => messages::auto_move_stuck(),
     }
 }
