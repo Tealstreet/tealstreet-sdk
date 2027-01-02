@@ -8431,6 +8431,16 @@ impl<V: Venue> Engine<V> {
 
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
+        #[cfg(feature = "order-locks")]
+        {
+            let locks = &mut self.io.core.order_locks;
+            locks.clock = now;
+            locks.settle_ms = if self.io.core.frame_fed {
+                0.
+            } else {
+                crate::frame_fed::FENCE_GRACE_MS
+            };
+        }
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
         // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
@@ -9789,6 +9799,12 @@ impl<V: Venue> Engine<V> {
             self.arm_reconcile_timer(next);
             return;
         }
+        // A venue may still be accepting an order that turned Unknown a moment ago, so the read that
+        // can end its hold is asked for after that, as for a write that turned Unknown just now.
+        for symbol in self.io.core.order_locks.settle(now) {
+            let scope = (!symbol.is_empty()).then(|| vec![symbol]);
+            self.io.queue_reconcile(scope, now);
+        }
         // A refresh read that never landed frees its slot; its asks retry once.
         // A refused read's follow-up starts once its time comes.
         let refresh = &mut self.io.core.orders_refresh;
@@ -9855,7 +9871,10 @@ impl<V: Venue> Engine<V> {
                         self.io.core.order_response_token = token;
                     }
                     let delay = (1_000. * f64::from(1u32 << attempts.min(5))).min(30_000.);
-                    self.io.core.fence_reread = Some((now + delay, attempts.saturating_add(1)));
+                    // No read ends a hold before it settles, and then one is asked for anyway.
+                    let at =
+                        (now + delay).max(self.io.core.order_locks.settles_next().unwrap_or(now));
+                    self.io.core.fence_reread = Some((at, attempts.saturating_add(1)));
                 }
             }
         }
@@ -9866,6 +9885,7 @@ impl<V: Venue> Engine<V> {
             .iter()
             .map(|(_, at)| *at)
             .chain(self.io.core.fence_reread.map(|(at, _)| at))
+            .chain(self.io.core.order_locks.settles_next())
             .chain(self.io.core.orders_refresh.deadline())
             .min_by(f64::total_cmp);
         self.arm_reconcile_timer(next);

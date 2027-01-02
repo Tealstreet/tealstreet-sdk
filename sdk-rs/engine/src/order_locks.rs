@@ -15,6 +15,11 @@ pub(crate) struct OrderLocks {
     #[cfg(feature = "order-command-proofs")]
     uncertain_commands: Vec<(u64, CommandId)>,
     epoch: u64,
+    /// The engine's clock at the event being handled.
+    pub clock: f64,
+    /// How long after a write turned Unknown a read must be asked for to end its hold: the venue
+    /// may only just be accepting it. Zero on a frame-fed engine, which times its source's reads.
+    pub settle_ms: f64,
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
     fence_placements: bool,
@@ -33,6 +38,8 @@ pub(crate) struct OrderLocks {
 /// Clears on an order read newer than `epoch`.
 struct Mark {
     epoch: u64,
+    /// No read ends it yet: at this time `OrderLocks::settle` gives it a newer epoch.
+    settles_at: Option<f64>,
     /// Refuses placements and amends until then. An order a plain cancel found gone only
     /// needs the read: a cancel cannot have created a duplicate (TEAL-1279).
     blocks: bool,
@@ -100,14 +107,22 @@ pub(crate) fn with_symbols(
 }
 
 /// `held`: `None` for a mark that blocks nothing.
-fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, held: Option<&Held>) {
+/// `settles_at`: `Mark::settles_at`, for a mark that blocks.
+fn seal(
+    marks: &mut HashMap<String, Mark>,
+    symbol: &str,
+    (epoch, settles_at): (u64, Option<f64>),
+    held: Option<&Held>,
+) {
     let mark = marks.entry(symbol.to_owned()).or_insert(Mark {
         epoch,
+        settles_at: None,
         blocks: false,
         held: Held::default(),
     });
     mark.epoch = epoch;
     let Some(held) = held else { return };
+    mark.settles_at = settles_at;
     if mark.blocks {
         mark.held.apart.retain(|id| held.apart.contains(id));
         mark.held.side = mark.held.side.filter(|side| held.side == Some(*side));
@@ -115,6 +130,11 @@ fn seal(marks: &mut HashMap<String, Mark>, symbol: &str, epoch: u64, held: Optio
         mark.held = held.clone();
     }
     mark.blocks = true;
+}
+
+/// `Mark::settles_at` for a write that turned Unknown at `now`.
+fn settles_at(now: f64, settle_ms: f64) -> Option<f64> {
+    (settle_ms > 0.0 && now.is_finite()).then_some(now + settle_ms)
 }
 
 /// A stop or take profit order of its own, open now.
@@ -597,8 +617,9 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == root && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
+            let at = (self.epoch, settles_at(self.clock, self.settle_ms));
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.held));
+                seal(&mut self.uncertain, symbol, at, Some(&scope.held));
             }
             marked.clone_from(&scope.symbols);
         }
@@ -723,12 +744,13 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == command && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
+            let at = (self.epoch, settles_at(self.clock, self.settle_ms));
             for symbol in &scope.symbols {
-                seal(&mut self.uncertain, symbol, self.epoch, Some(&scope.held));
+                seal(&mut self.uncertain, symbol, at, Some(&scope.held));
             }
             marked.clone_from(&scope.symbols);
             if scope.symbols.is_empty() {
-                seal(&mut self.uncertain, "", self.epoch, Some(&Held::default()));
+                seal(&mut self.uncertain, "", at, Some(&Held::default()));
                 marked.push(String::new());
             }
         }
@@ -759,13 +781,14 @@ impl OrderLocks {
 
     fn seal_all(&mut self, symbols: Option<&[String]>, held: Option<&Held>) {
         self.epoch = self.epoch.saturating_add(1);
+        let at = (self.epoch, settles_at(self.clock, self.settle_ms));
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
-                    seal(&mut self.uncertain, symbol, self.epoch, held);
+                    seal(&mut self.uncertain, symbol, at, held);
                 }
             }
-            None => seal(&mut self.uncertain, "", self.epoch, held),
+            None => seal(&mut self.uncertain, "", at, held),
         }
     }
 
@@ -892,6 +915,40 @@ impl OrderLocks {
         self.epoch
     }
 
+    /// The symbols (`""`: every symbol) a read can end the hold of from now on, if it is asked for
+    /// now: every read already out is older than their new epoch.
+    pub fn settle(&mut self, now: f64) -> Vec<String> {
+        let due = |mark: &Mark| {
+            mark.settles_at
+                .is_some_and(|at| at <= now || !now.is_finite())
+        };
+        if !self.uncertain.values().any(due) {
+            return Vec::new();
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        let mut settled = Vec::new();
+        for (symbol, mark) in &mut self.uncertain {
+            if due(mark) {
+                #[cfg(feature = "order-command-proofs")]
+                for (epoch, _) in &mut self.uncertain_commands {
+                    if *epoch == mark.epoch {
+                        *epoch = self.epoch;
+                    }
+                }
+                mark.epoch = self.epoch;
+                mark.settles_at = None;
+                settled.push(symbol.clone());
+            }
+        }
+        settled
+    }
+
+    /// When the next hold settles.
+    pub fn settles_next(&self) -> Option<f64> {
+        let waits = self.uncertain.values().filter_map(|mark| mark.settles_at);
+        waits.min_by(f64::total_cmp)
+    }
+
     /// Each symbol awaiting a read (`""`: every symbol) with the epoch that sealed it.
     pub fn uncertain_epochs(&self) -> impl Iterator<Item = (&str, u64)> {
         self.uncertain
@@ -995,12 +1052,13 @@ impl OrderLocks {
             if self
                 .uncertain
                 .get(symbol)
-                .is_some_and(|mark| mark.epoch <= token)
+                .is_some_and(|mark| mark.epoch <= token && mark.settles_at.is_none())
             {
                 self.uncertain.remove(symbol);
             }
         } else {
-            self.uncertain.retain(|_, mark| mark.epoch > token);
+            self.uncertain
+                .retain(|_, mark| mark.epoch > token || mark.settles_at.is_some());
         }
     }
 }
@@ -1434,5 +1492,85 @@ mod unconfirmed_tests {
     #[test]
     fn a_venue_that_tracks_no_unknown_write_cannot_tell() {
         assert_eq!(OrderLocks::default().unconfirmed(), None);
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::*;
+
+    fn unknown(at: f64) -> OrderLocks {
+        let mut locks = OrderLocks::fencing_placements(true);
+        locks.settle_ms = 3_000.;
+        locks.clock = at;
+        locks.fence(Some(&["A".to_owned()]));
+        locks
+    }
+
+    #[test]
+    fn only_a_read_asked_for_once_the_order_could_have_landed_ends_its_hold() {
+        for symbol in [Some("A"), None] {
+            let mut locks = unknown(100.);
+            let early = locks.advance();
+            locks.reconciled(symbol, early);
+            assert!(locks.uncertain("A"), "asked for too early");
+            assert_eq!(locks.settles_next(), Some(3_100.));
+            assert_eq!(locks.settle(3_099.), Vec::<String>::new());
+            assert_eq!(locks.settle(3_100.), ["A"]);
+            assert_eq!((locks.settles_next(), locks.settle(3_101.)), (None, vec![]));
+            locks.reconciled(symbol, early);
+            assert!(
+                locks.uncertain("A"),
+                "a late answer is still that early read's"
+            );
+            locks.reconciled(symbol, locks.token());
+            assert!(!locks.uncertain("A"));
+        }
+    }
+
+    #[test]
+    fn a_newer_unknown_write_waits_its_own_time() {
+        let mut locks = unknown(100.);
+        locks.clock = 2_000.;
+        locks.fence(Some(&["A".to_owned()]));
+        assert_eq!(locks.settle(3_100.), Vec::<String>::new());
+        assert_eq!(locks.settle(5_000.), ["A"]);
+    }
+
+    #[test]
+    fn a_read_that_only_a_cancel_asked_for_waits_for_nothing() {
+        let mut locks = OrderLocks::fencing_placements(true);
+        locks.settle_ms = 3_000.;
+        locks.mark_uncertain(Some(&["A".to_owned()]), false);
+        assert_eq!(locks.settles_next(), None);
+        // beside an unconfirmed order it takes nothing off that one's wait
+        let mut locks = unknown(100.);
+        locks.mark_uncertain(Some(&["A".to_owned()]), false);
+        locks.reconciled(None, locks.token());
+        assert!(locks.uncertain("A"));
+        assert_eq!(locks.settles_next(), Some(3_100.));
+    }
+
+    #[cfg(feature = "order-command-proofs")]
+    #[test]
+    fn a_proof_of_the_order_itself_needs_no_wait() {
+        for settled in [false, true] {
+            let mut locks = OrderLocks::fencing_placements(true);
+            locks.settle_ms = 3_000.;
+            let amend = Command::AmendOrderWithSymbol {
+                command: 1,
+                id: "1".into(),
+                symbol: "A".into(),
+                price: Some(1.),
+                amount: None,
+            };
+            (locks.admit_unscoped(&amend, &Store::default(), Admission::default())).unwrap();
+            locks.settle_mark(1, true);
+            if settled {
+                assert_eq!(locks.settle(3_000.), ["A"]);
+            }
+            locks.reconciled_command(1, "A", locks.token());
+            assert!(!locks.uncertain("A"), "settled {settled}");
+        }
     }
 }
