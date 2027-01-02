@@ -1121,7 +1121,7 @@ pub enum Command {
 impl Command {
     /// The logical intent a write under this command serves. Venue actions
     /// classify conservatively as placements.
-    pub(crate) fn write_intent(&self) -> crate::classify::Intent {
+    pub fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
             Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,
@@ -6099,7 +6099,13 @@ pub trait Venue {
     fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
         None
     }
-    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// Whether this order's family is an entry and its stops. False for orders that only end
+    /// together: none of them waits for an entry to be cancelled first.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family_has_entry(&self, _order: &crate::model::Order) -> bool {
+        true
+    }
+    /// `cancel_family` for an order whose placement the venue accepted but whose row has not arrived,
     /// when it can be cancelled by this ID. `None` for any other ID.
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
@@ -7516,6 +7522,15 @@ impl<V: Venue> Engine<V> {
             return held_symbols(symbols).map(|(_, named)| named);
         }
         None
+    }
+
+    /// Whether a filled part's separate stop is still the host's to look after (`cover_due`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watches_filled_parts(&self, _now: f64) -> bool {
+        #[cfg(feature = "command-cover-filled-part")]
+        return self.io.core.cover_due.watches(&self.store, _now);
+        #[cfg(not(feature = "command-cover-filled-part"))]
+        false
     }
 
     /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
@@ -9123,7 +9138,11 @@ impl<V: Venue> Engine<V> {
                     };
                     let begun = match all {
                         Begun::Waits => Begun::Waits,
-                        _ => splits.begin(&command, cx.store, shape, busy, group, family),
+                        _ => {
+                            splits.begin(&command, cx.store, shape, busy, group, family, |order| {
+                                venue.cancel_family_has_entry(order)
+                            })
+                        }
                     };
                     let shared = command.completion_id().map(|id| splits.shared(id));
                     // Known to wait for them first: the venue may end one at once.

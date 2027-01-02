@@ -1912,9 +1912,18 @@ impl Resident {
             && !(self.held_live)().writing
     }
 
+    /// Why the resident can send no stop on this venue, whoever else writes. Pages stand down where it
+    /// claims the account, so it must not claim it there.
+    fn cannot_write_here(&self) -> Option<&'static str> {
+        if refuses_auto_stops(&self.port.store().venue) {
+            return Some("holds no position to protect");
+        }
+        (!self.port.fences_commands()).then_some("cannot fence its writes")
+    }
+
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if self.would_write() && !refuses_auto_stops(&self.port.store().venue) {
+        if self.would_write() && self.cannot_write_here().is_none() {
             Writer::Resident
         } else {
             Writer::Client
@@ -1926,14 +1935,14 @@ impl Resident {
         if self.venue_refusal_logged || !self.would_write() {
             return;
         }
-        let venue = self.port.store().venue.clone();
-        if !refuses_auto_stops(&venue) {
+        let Some(why) = self.cannot_write_here() else {
             return;
-        }
+        };
         self.venue_refusal_logged = true;
         crate::state::Log::warn(&format!(
-            "{}: resident auto stop: {venue} holds no position to protect, so the resident writes nothing",
-            self.account
+            "{}: resident auto stop: {} {why}, so the resident writes nothing",
+            self.account,
+            self.port.store().venue
         ));
     }
 

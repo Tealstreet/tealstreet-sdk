@@ -1823,3 +1823,28 @@ async fn the_socket_is_never_polled_at_or_past_a_writes_deadline() {
         );
     }
 }
+
+/// TEAL-1581: the box takes it that an owner gets fill messages unless the hub says otherwise, and
+/// only while that lease runs.
+#[tokio::test(start_paused = true)]
+async fn who_gets_fill_messages_comes_from_the_hub_and_runs_out() {
+    let outbox = Outbox::new("exchange-01");
+    let mut leases = Leases::default();
+    let mut hear = |wanted: bool, lease_ms: u64| {
+        let frame = json!({"type":"fills","owner":"u","wanted":wanted,"leaseMs":lease_ms});
+        receive(&frame.to_string(), Instant::now(), &mut leases, &outbox);
+    };
+    assert!(outbox.fills.wanted("u"), "nothing said yet");
+    hear(false, 900_000);
+    assert!(!outbox.fills.wanted("u") && outbox.fills.wanted("v"));
+    hear(true, 900_000);
+    assert!(outbox.fills.wanted("u"));
+    hear(false, 900_001);
+    assert!(
+        outbox.fills.wanted("u"),
+        "a lease past the longest is dropped"
+    );
+    hear(false, 60_000);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(outbox.fills.wanted("u"), "run out");
+}

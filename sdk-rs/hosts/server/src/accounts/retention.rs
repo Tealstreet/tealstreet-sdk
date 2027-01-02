@@ -4,14 +4,25 @@ use tokio::time::Instant;
 
 pub(super) const DELEGATED_RETENTION: Duration = Duration::from_secs(48 * 60 * 60);
 
+/// How a retained account ends.
+pub(super) struct Ending {
+    pub disposal: Disposal,
+    pub reason: &'static str,
+    /// What its user is told; `None` ends it in silence.
+    pub told: Option<crate::host_notify::Draft>,
+}
+
 pub(super) struct Retention {
-    generation: u64,
+    pub(super) generation: u64,
     pub deadline: Instant,
     /// Wall-clock deadline, for host notifications only.
     deadline_ms: u64,
     proxy_expired: bool,
     pub(super) labels: std::collections::BTreeSet<String>,
     task: tokio::task::AbortHandle,
+    sleep: tokio::task::AbortHandle,
+    /// The server's jobs for the account at the last look.
+    pub(super) jobs: Option<super::sleep::Jobs>,
 }
 
 #[cfg(test)]
@@ -26,6 +37,7 @@ impl Holders {
     pub(super) fn cancel_retention(&mut self) {
         if let Some(retention) = self.retention.take() {
             retention.task.abort();
+            retention.sleep.abort();
         }
     }
 }
@@ -111,6 +123,11 @@ impl Registry {
                 registry.expire_delegated(&account, generation);
             }
         });
+        let sleep = tokio::spawn(Self::sleep_when_idle(
+            Arc::downgrade(self),
+            Arc::downgrade(account),
+            generation,
+        ));
         let labels = holders
             .departed_labels
             .iter()
@@ -130,6 +147,8 @@ impl Registry {
             deadline_ms,
             proxy_expired,
             task: task.abort_handle(),
+            sleep: sleep.abort_handle(),
+            jobs: None,
         });
     }
 
@@ -162,6 +181,32 @@ impl Registry {
     }
 
     fn expire_delegated(&self, account: &Arc<Account>, generation: u64) {
+        self.end_retained(account, generation, |retention| {
+            let told = crate::host_notify::retention_shutdown(
+                retention.proxy_expired,
+                retention.deadline_ms,
+            );
+            let (disposal, reason) = if retention.proxy_expired {
+                (Disposal::ProxyTokenExpired, "proxy-token-expired")
+            } else {
+                (Disposal::NoClient48h, "no client for 48 h")
+            };
+            (Instant::now() >= retention.deadline).then_some(Ending {
+                disposal,
+                reason,
+                told: Some(told),
+            })
+        });
+    }
+
+    /// Ends an account nobody holds and erases its key, unless `ending`, asked under the account
+    /// locks, says no. Whoever ends one that may have work first lets that settle (`jobs`).
+    pub(super) fn end_retained(
+        &self,
+        account: &Arc<Account>,
+        generation: u64,
+        ending: impl FnOnce(&Retention) -> Option<Ending>,
+    ) -> bool {
         // Map identity, account incarnation, timer generation and live admission
         // are checked under the same locks before any disposal can be attributed.
         let mut accounts = self.accounts.lock().unwrap();
@@ -170,41 +215,43 @@ impl Registry {
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, account))
         {
-            return;
+            return false;
         }
         let mut holders = account.holders.lock().unwrap();
-        if holders.disposed
-            || holders.by_id.values().any(Option::is_some)
-            || !holders.retention.as_ref().is_some_and(|retention| {
-                retention.generation == generation && Instant::now() >= retention.deadline
-            })
-        {
-            return;
+        if holders.disposed || holders.by_id.values().any(Option::is_some) {
+            return false;
         }
-        let shutdown = holders.retention.as_ref().map(|state| {
-            crate::host_notify::retention_shutdown(state.proxy_expired, state.deadline_ms)
-        });
-        let (disposal, reason) = if holders
-            .retention
-            .as_ref()
-            .is_some_and(|state| state.proxy_expired)
-        {
-            (Disposal::ProxyTokenExpired, "proxy-token-expired")
-        } else {
-            (Disposal::NoClient48h, "no client for 48 h")
+        let Some(Ending {
+            disposal,
+            reason,
+            told,
+        }) = (holders.retention.as_ref())
+            .filter(|retention| retention.generation == generation)
+            .and_then(ending)
+        else {
+            return false;
         };
         holders.disposed = true;
-        holders.retention = None;
+        if let Some(retention) = holders.retention.take()
+            && disposal == Disposal::Asleep
+        {
+            // Its clock would otherwise wait out the 48 hours; this runs in the other task.
+            retention.task.abort();
+        }
         if let Some(resident) = &account.delegated() {
             resident.revoke();
         }
         accounts.remove(&key);
         drop(holders);
         drop(accounts);
-        if let Some(shutdown) = shutdown {
-            self.emit_event(account, shutdown);
-        }
-        let stopped = self.keep_notice(account, "delegated-retention");
+        let stopped = if let Some(told) = told {
+            self.emit_event(account, told);
+            self.keep_notice(account, "delegated-retention")
+        } else {
+            // It had nothing to stop, so the next client has nothing to hear.
+            Box::new(|_| ())
+        };
         self.dispose_for(account, disposal, reason, Some(stopped));
+        true
     }
 }

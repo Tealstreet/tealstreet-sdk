@@ -144,6 +144,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(user_idle_release).with_state(proof.clone()),
         )
         .route(
+            "/proof/user-automations",
+            post(user_automations)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/proof/live-activity/position",
             post(live_activity_position).with_state(proof.clone()),
         )
@@ -252,6 +258,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "disposes": disposes,
         "typedOutcomes": crate::audit::typed_outcomes(),
         "delegatedMemory": delegated_memory_health(),
+        "delegatedSleep": app.registry.sleep_counts(),
     });
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE
@@ -426,6 +433,24 @@ fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(request)
+}
+
+/// The router's word that a user's webhooks or alert commands changed (TEAL-1581).
+async fn user_automations(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    match serde_json::from_slice::<crate::user_automations::Notice>(&body) {
+        Ok(notice) if !notice.user_id.is_empty() => {
+            axum::Json(proof.registry.user_automations.notice(&notice)).into_response()
+        }
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
 }
 
 async fn user_idle_release(
@@ -1370,6 +1395,11 @@ async fn upgrade(
         && app.registry.interruptions.record(user, marker).is_err()
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(user) = &identity.user {
+        let told = trusted_header(&access, &headers, "X-Tealstreet-Automations").await;
+        let told = told.and_then(crate::user_automations::Told::parse);
+        app.registry.user_automations.heard(user, told);
     }
     let public_ip = identity.user.is_none().then(|| client_ip(&headers, peer));
     if let Some(ip) = public_ip {

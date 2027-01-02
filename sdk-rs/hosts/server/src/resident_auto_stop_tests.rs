@@ -28,6 +28,8 @@ struct Venue {
     after_send: RefCell<Option<Box<dyn Fn()>>>,
     /// Never answers: a command whose answer is lost.
     silent: Cell<bool>,
+    /// The venue's engine cannot fence its writes, so it refuses each of the resident's.
+    unfenced: Cell<bool>,
     /// Runs on each ask for Coinbase's orders list, which is no write and is not in `sent`.
     on_refresh: RefCell<Option<Refresh>>,
     refreshes: Cell<usize>,
@@ -167,6 +169,9 @@ impl AccountPort for Venue {
         }
         Box::pin(async move { reply })
     }
+    fn fences_commands(&self) -> bool {
+        !self.unfenced.get()
+    }
     fn command_with_authority(
         &self,
         command: Command,
@@ -243,6 +248,7 @@ fn venue() -> Rc<Venue> {
         answer: RefCell::default(),
         after_send: RefCell::default(),
         silent: Cell::new(false),
+        unfenced: Cell::new(false),
         on_refresh: RefCell::default(),
         refreshes: Cell::new(0),
         reads: Cell::new(0),
@@ -6391,6 +6397,36 @@ async fn the_resident_writes_nothing_on_coinbase_spot_and_says_why_once() {
     assert!(shrunk.contains(&"amend"), "{shrunk:?}");
     assert_eq!(writers.last(), Some(&json!("resident")));
     assert_eq!(logged, Vec::<String>::new());
+}
+
+// Seen on KuCoin 2027-01-02: each of the resident's writes is refused unsent there.
+#[tokio::test]
+async fn the_page_keeps_auto_sl_where_the_engine_cannot_fence_the_residents_writes() {
+    for unfenced in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let capture = crate::state::log_capture::capture();
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "kucoin".into();
+        world.venue.unfenced.set(unfenced);
+        world.resident.deliver(&delivery(1, true));
+        for at in [1_020_000.0, 1_040_000.0, 1_060_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes().is_empty(), unfenced, "{:?}", world.writes());
+        // a page that offers to stand down hears who maintains
+        world.held.set(true);
+        world.stands_down.set(true);
+        world.resident.take_input(Input::Joined);
+        let writer = if unfenced { "client" } else { "resident" };
+        assert_eq!(world.writers().last(), Some(&json!(writer)));
+        let logged = capture
+            .finish()
+            .into_iter()
+            .filter(|line| line.contains("kucoin cannot fence its writes"))
+            .count();
+        assert_eq!(logged, usize::from(unfenced));
+    }
 }
 
 #[tokio::test]
