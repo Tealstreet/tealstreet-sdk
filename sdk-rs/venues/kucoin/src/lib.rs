@@ -106,7 +106,9 @@ pub enum Pending {
     Account(account::Request),
     Trade(trading::Request),
     Protective(trading::protective::Request),
-    Band(trading::protective::BandRead),
+    Ahead(trading::protective::AheadRead),
+    SideStop(trading::side_stop::Request),
+    EntryEnd(trading::entry_stops::EndRead),
     History(history::Request),
     Funding(funding::Request),
     Markets {
@@ -1009,6 +1011,10 @@ impl Venue for Kucoin {
     fn display_name(&self) -> Option<&str> {
         Some("KuCoin")
     }
+
+    fn oversized_stops_due(&mut self, store: &safe_cex_engine::Store, now: f64) -> String {
+        self.oversized_stops(store, now)
+    }
     // KuCoin futures orders and `minOrderQty` count lots.
     fn order_minimum(
         &self,
@@ -1043,10 +1049,15 @@ impl Venue for Kucoin {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, pending: &Pending) -> bool {
+        matches!(pending, Pending::SideStop(_))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Read(request) => self.http_budget_write_owned(&request.pending),
-            Pending::Trade(_) => Some(true),
+            Pending::Trade(_) | Pending::SideStop(_) => Some(true),
             Pending::Account(request) => Some(request.budget_write_owned),
             _ => Some(false),
         }
@@ -1122,6 +1133,8 @@ impl Venue for Kucoin {
             // `placement` sends `reduceOnly` on every shape and mode: "If the order would result in an
             // increased position, it will be rejected" (KuCoin, Add Order). Attached legs carry none.
             closing_orders_only_close: true,
+            // Measured with real orders, see `trading/fit_stops.rs` and the README (TEAL-1543).
+            resizes_oversized_stops: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1374,8 +1387,8 @@ impl Venue for Kucoin {
             self.protective_response(cx, request, response.status, response.body);
             return;
         }
-        if let Pending::Band(read) = pending {
-            self.protective_band_response(cx, read, response.status, response.body);
+        if let Pending::Ahead(read) = pending {
+            self.protective_ahead_response(cx, read, response.status, response.body);
             return;
         }
         let status = response.status;
@@ -1389,9 +1402,11 @@ impl Venue for Kucoin {
             | Pending::Identity { .. }
             | Pending::Leverage(_)
             | Pending::Protective(_)
-            | Pending::Band(_) => unreachable!(),
+            | Pending::Ahead(_) => unreachable!(),
             Pending::Account(request) => self.account_response(cx, request, status, body),
             Pending::Trade(request) => self.trading_response(cx, request, status, body),
+            Pending::SideStop(request) => self.side_stop_response(cx, request, status, body),
+            Pending::EntryEnd(read) => self.entry_end_read(cx, read, status, body),
             Pending::History(request) => self.history_response(cx, request, status, body),
             Pending::Funding(request) => self.funding_response(cx, request, status, body),
             Pending::Depth { symbol, generation } => {
@@ -1560,7 +1575,7 @@ impl Venue for Kucoin {
                 self.on_sign_error(cx, pending, error);
             }
             Pending::Trade(request) => self.trading_sign_failed(cx, request, error),
-            Pending::Band(read) => self.protective_band_failed(cx, read, error),
+            Pending::Ahead(read) => self.protective_ahead_failed(cx, read, error),
             Pending::Protective(request) => self.protective_failed(cx, request, error),
             Pending::Identity { command, root } => self.identity_failed(cx, command, root, error),
             Pending::Account(request) => self.account_failed(cx, request, Some(&error)),
@@ -1591,7 +1606,7 @@ impl Venue for Kucoin {
     ) {
         match pending {
             Pending::Protective(request) => self.protective_failed(cx, request, error),
-            Pending::Band(read) => self.protective_band_failed(cx, read, error),
+            Pending::Ahead(read) => self.protective_ahead_failed(cx, read, error),
             other => self.on_request_failed(cx, other, &error.message),
         }
     }
@@ -1622,9 +1637,11 @@ impl Venue for Kucoin {
                 request,
                 safe_cex_engine::VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown),
             ),
-            Pending::Band(read) => {
-                self.protective_band_failed(cx, read, safe_cex_engine::VenueError::new(error))
+            Pending::Ahead(read) => {
+                self.protective_ahead_failed(cx, read, safe_cex_engine::VenueError::new(error))
             }
+            Pending::SideStop(request) => self.side_stop_response(cx, request, 0, error),
+            Pending::EntryEnd(read) => self.entry_end_read(cx, read, 0, error),
             Pending::History(request) => self.history_response(cx, request, 0, error),
             Pending::Funding(request) => self.funding_response(cx, request, 0, error),
             Pending::Depth { symbol, generation } => {
@@ -1827,6 +1844,7 @@ impl Venue for Kucoin {
                     Command::PlaceOrders { command, .. }
                     | Command::CancelOrders { command, .. }
                     | Command::AmendOrder { command, .. }
+                    | Command::CoverFilledPart { command, .. }
                     | Command::CancelSymbolOrders { command, .. }
                     | Command::SetLeverage { command, .. }
                     | Command::SetMarginType { command, .. }

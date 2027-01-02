@@ -41,6 +41,8 @@ struct Venue {
     fresh_positions: Cell<bool>,
     /// An attached stop starts only once its entry has filled whole (TEAL-1292).
     late_stops: Cell<bool>,
+    /// The venue cancels a stop larger than its position, which is then made smaller (TEAL-1543).
+    oversized_stops: Cell<bool>,
     subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
     /// How the venue answers an orders read, and the tokens asked for (TEAL-1002).
     orders_read: Cell<ReadAnswer>,
@@ -200,6 +202,7 @@ impl AccountPort for Venue {
         safe_cex_engine::Capabilities {
             fresh_positions: self.fresh_positions.get(),
             attached_stop_starts_when_whole: self.late_stops.get(),
+            resizes_oversized_stops: self.oversized_stops.get(),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -263,6 +266,7 @@ fn venue() -> Rc<Venue> {
         reads: Cell::new(0),
         fresh_positions: Cell::new(false),
         late_stops: Cell::new(false),
+        oversized_stops: Cell::new(false),
         subscribers: RefCell::default(),
         orders_read: Cell::new(ReadAnswer::Covers),
         asked: RefCell::default(),
@@ -679,14 +683,16 @@ async fn says_which_stops_it_places_and_settles_before_its_first() {
 }
 
 // TEAL-1292, TEAL-1248: where a partly filled entry's own stop does not work, the resident gives that part
-// one with Auto SL on or off, and says so. While it cannot, a page that does is left to it.
+// one with Auto SL on or off, and says so. While it cannot, a page that does is left to it. The same holds
+// where a stop larger than its position is made smaller (TEAL-1543).
 #[tokio::test]
 async fn says_it_places_the_filled_parts_stops_with_auto_stop_on_and_off() {
-    for on in [true, false] {
+    for (on, late) in [(true, true), (false, true), (true, false), (false, false)] {
         let clock = ClockGuard::at(1_000_000.0);
         let outbox = crate::event_link::Outbox::new("box-1");
         let mut world = telling(world(), &outbox);
-        world.venue.late_stops.set(true);
+        world.venue.late_stops.set(late);
+        world.venue.oversized_stops.set(!late);
         world.resident.deliver(&delivery_known_as("asl:one", 1, on));
         world.round(true).await;
         let covers = match on {
@@ -4085,6 +4091,40 @@ async fn a_write_cut_short_is_reported_and_a_held_side_warns_once() {
     assert_eq!(count("resident_auto_stop.unresolved"), 1, "{lines:?}");
     assert_eq!(count("may rest; not placing another"), 1, "{lines:?}");
     assert!(successor.placed().is_empty());
+    set_current(previous);
+}
+
+// TEAL-1543: KuCoin lists a resting stop for the whole position with size 0. It covers the position,
+// also after the position grew.
+#[tokio::test]
+async fn a_kucoin_whole_stop_listed_with_size_0_covers_the_position() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "kucoin".into();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    let placed = world.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(placed[0].amount, 0.0, "a stop for the whole position");
+    world.venue.store.borrow_mut().orders = vec![engine::Order {
+        close: Some(true),
+        ..full_stop_at("auto-1", placed[0].trigger_price.unwrap())
+    }];
+    for at in [1_030_000.0, 1_060_000.0, 1_120_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
+
+    world.venue.store.borrow_mut().positions[0].contracts *= 2.0;
+    for at in [1_150_000.0, 1_180_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "the stop covers the added size");
     set_current(previous);
 }
 

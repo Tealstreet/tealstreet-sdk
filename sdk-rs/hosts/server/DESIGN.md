@@ -2059,7 +2059,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the
   account stops it. A failure is a `warning` to the clients. A refused or unknown one is told once
   and tried again later; the command itself never sends a second stop while the first may still land. One
-  that was not sent is only logged.
+  that was not sent is only logged. Where `resizesOversizedStops` is set (KuCoin futures, TEAL-1543) the same round
+  asks for stops larger than their position instead. KuCoin does not fence its writes yet, so the resident
+  sends none there and the page does.
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
   `{symbol, side, reason}` (T1 the stop price) over the event link
   (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons

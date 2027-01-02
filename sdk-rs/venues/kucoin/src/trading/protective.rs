@@ -98,6 +98,14 @@ pub(crate) struct State {
     runs: HashMap<CommandId, Run>,
     references: HashMap<String, [Option<(f64, f64)>; 3]>,
 }
+impl State {
+    pub(super) fn busy(&self) -> bool {
+        !self.runs.is_empty()
+    }
+    pub(super) fn editing(&self, id: &str) -> bool {
+        self.runs.values().any(|run| run.original.id == id)
+    }
+}
 struct Run {
     preflight: Preflight,
     plan: Option<Plan>,
@@ -115,8 +123,10 @@ struct Run {
     stop: Option<Box<StopProtect>>,
     /// The new stop goes out before the old one is cancelled (TEAL-1543): both only close.
     first: bool,
-    /// The accepted new stop of a `first` edit.
+    /// The accepted new stop of a `first` edit; the old one once `kept`.
     placed: Option<String>,
+    /// The position changed, so the old stop stays and the smaller one is cancelled instead.
+    kept: bool,
     /// KuCoin accepted the cancel and named the old order in its answer.
     cancel_named: bool,
     /// KuCoin refused the cancel: the old order had ended, and not by this edit.
@@ -127,16 +137,49 @@ struct Run {
     restore_taken: bool,
     request_id: safe_cex_engine::RequestId,
     response_status: Option<u16>,
-    /// The in-flight band read, then whether the band admitted the replacement.
-    band: Option<Context>,
-    band_checked: bool,
+    /// The in-flight read before the plan, then whether it admitted the replacement.
+    ahead: Option<Context>,
+    ahead_checked: bool,
 }
-/// KuCoin's live limit-price band, read before a guarded limit amend's plan (TEAL-242).
-pub struct BandRead {
+/// What one edit reads before its plan.
+enum Ahead {
+    /// KuCoin's live limit-price band, for a guarded limit amend (TEAL-242).
+    Band(Band),
+    /// The coin's open stops, for a smaller stop: another device may just have placed one (TEAL-1543).
+    Stops { old: String, path: String },
+}
+impl Ahead {
+    fn path(&self) -> String {
+        match self {
+            Ahead::Band(band) => band.path(),
+            Ahead::Stops { path, .. } => path.clone(),
+        }
+    }
+    fn check(&self, store: &safe_cex_engine::Store, status: u16, body: &str) -> Result<(), String> {
+        match self {
+            Ahead::Band(band) => band.check(status, body),
+            Ahead::Stops { old, .. } => fit_stops::only_known(store, status, body, old),
+        }
+    }
+    fn unreadable(&self) -> String {
+        match self {
+            Ahead::Band(band) => band.unreadable(),
+            Ahead::Stops { .. } => fit_stops::UNREADABLE.into(),
+        }
+    }
+    /// The stop that gets a smaller size.
+    fn old(&self) -> Option<&str> {
+        match self {
+            Ahead::Band(_) => None,
+            Ahead::Stops { old, .. } => Some(old),
+        }
+    }
+}
+pub struct AheadRead {
     command: CommandId,
     preflight: Preflight,
     context: Context,
-    band: Band,
+    what: Ahead,
 }
 pub struct Request {
     command: CommandId,
@@ -167,6 +210,9 @@ impl State {
         guard: &StopGuard,
         now: f64,
     ) -> Result<(), VenueError> {
+        if guard.fitted {
+            return Ok(());
+        }
         let slot = match guard.reference {
             StopTriggerType::LastPrice => 0,
             StopTriggerType::MarkPrice => 1,
@@ -210,6 +256,10 @@ pub(super) fn guarded(store: &safe_cex_engine::Store, id: &str) -> bool {
                 .iter()
                 .any(|leg| leg.id.starts_with(&format!("{}__", o.id)))
     })
+}
+/// The edit only makes a stop smaller that is larger than its position (TEAL-1543).
+fn fits(run: &Run) -> bool {
+    matches!(run.input, Command::CoverFilledPart { .. })
 }
 pub(super) fn handles(store: &safe_cex_engine::Store, command: &Command) -> bool {
     matches!(command, Command::AmendOrder { id, .. } if guarded(store, id))
@@ -259,11 +309,19 @@ fn gone(run: &Run, message: impl Into<String>, restored: bool) -> VenueError {
     error.presents = true;
     error
 }
-/// The old order fired before its cancel: the new one rests beside what that left of the position.
-fn old_fired(store: &safe_cex_engine::Store, run: &Run, new: &str) -> VenueError {
+/// One order fired before its cancel: the other, `rests`, is beside what that left of the position.
+fn fired_first(store: &safe_cex_engine::Store, run: &Run, rests: &str) -> VenueError {
     let order = protection_order(run);
     let symbol = &order.symbol;
     let (side, kind) = protection_name(order);
+    if run.kept {
+        let mut error = VenueError::new(format!(
+            "The smaller stop for your {symbol} {side} position fired before it could be cancelled. The old, larger one may still be open. Check your position and open orders."
+        ))
+        .partial_ids(&[rests.to_string()]);
+        error.presents = true;
+        return error;
+    }
     let size = run
         .replacement
         .as_ref()
@@ -277,7 +335,7 @@ fn old_fired(store: &safe_cex_engine::Store, run: &Run, new: &str) -> VenueError
     let mut error = VenueError::new(format!(
         "Your old {kind} for your {symbol} {side} position fired before it could be cancelled. The new one{size} may still be open. Check your position and open orders."
     ))
-    .partial_ids(&[new.to_string()]);
+    .partial_ids(&[rests.to_string()]);
     error.presents = true;
     error
 }
@@ -307,6 +365,21 @@ fn words(run: &Run, at: At) -> String {
         } else {
             ""
         };
+        if fits(run) && !matches!(at, At::Others | At::Withdraw) {
+            return if run.kept {
+                format!(
+                    "Your {symbol} {side} position changed while its stop was being made smaller, so the old stop stays. Cancelling the smaller one wasn’t confirmed, so both may still be open.{both} Check your open orders."
+                )
+            } else if at == At::Place {
+                format!(
+                    "Your {symbol} stop is larger than your position. Making it smaller wasn’t confirmed, so the old one was kept. Both may still be open.{both} Check your open orders."
+                )
+            } else {
+                format!(
+                    "A smaller stop for your {symbol} {side} position is in place, but cancelling the old, larger one wasn’t confirmed, so it may still be open.{both} Check your open orders."
+                )
+            };
+        }
         return match at {
             At::Place => format!(
                 "The new {kind} for your {symbol} {side} position wasn’t confirmed, so the old one was kept. Both may still be open.{both} Check your open orders before editing again."
@@ -386,7 +459,7 @@ impl Kucoin {
             );
             return;
         }
-        let Command::AmendOrder { id, .. } = &input else {
+        let (Command::AmendOrder { id, .. } | Command::CoverFilledPart { id, .. }) = &input else {
             unreachable!()
         };
         let original = cx.store.order(id).unwrap().clone();
@@ -425,6 +498,7 @@ impl Kucoin {
                 stop: None,
                 first: false,
                 placed: None,
+                kept: false,
                 cancel_named: false,
                 still_shown: false,
                 cancel_refused: false,
@@ -432,8 +506,8 @@ impl Kucoin {
                 restore_taken: false,
                 request_id: safe_cex_engine::RequestId(0),
                 response_status: None,
-                band: None,
-                band_checked: false,
+                ahead: None,
+                ahead_checked: false,
             },
         );
         if !self.account_metadata_ready(cx, &symbol) {
@@ -523,13 +597,20 @@ impl Kucoin {
             {
                 return Err("KuCoin stop changed or filled before cancellation".to_string());
             }
-            let Command::AmendOrder {
-                id, price, amount, ..
-            } = &run.input
-            else {
-                unreachable!()
+            let (parent, opts) = match &run.input {
+                Command::AmendOrder {
+                    id, price, amount, ..
+                } => self.replacement(cx, id, *price, *amount)?,
+                Command::CoverFilledPart { id, .. } => {
+                    let size = self.fit_size(cx.store, cx.now, id)?;
+                    let (parent, mut opts) = self.replacement(cx, id, None, None)?;
+                    opts.amount = size;
+                    let id = safe_cex_crypto::uuid::uuid_with_entropy(|b| cx.fill_entropy(b))?;
+                    opts.client_order_id = Some(format!("{}{id}", fit_stops::FITTED));
+                    (parent, opts)
+                }
+                _ => unreachable!(),
             };
-            let (parent, opts) = self.replacement(cx, id, *price, *amount)?;
             let stop_limit = native_stop_limit(&parent);
             run.placement = Some(self.format_placement(cx, &opts, stop_limit)?);
             let leg = parent.id != run.original.id;
@@ -584,6 +665,9 @@ impl Kucoin {
                 && run.related.len() == 1
                 && advanced(run.original.kind)
                 && (opts.reduce_only == Some(true) || opts.close == Some(true));
+            if fits(&run) && !run.first {
+                return Err("KuCoin stop has other orders attached; it was not changed".into());
+            }
             let new = if run.first {
                 run.placement.take()
             } else {
@@ -591,7 +675,15 @@ impl Kucoin {
             };
             let step =
                 new.unwrap_or_else(|| cancel(&parent.id, &api_symbol(cx.store, &parent.symbol)));
-            let band = Band::of(cx, &opts);
+            let ahead = if fits(&run) {
+                let coin = api_symbol(cx.store, &parent.symbol);
+                Some(Ahead::Stops {
+                    old: parent.id.clone(),
+                    path: format!("/api/v1/stopOrders?status=active&symbol={coin}&pageSize=100"),
+                })
+            } else {
+                Band::of(cx, &opts).map(Ahead::Band)
+            };
             run.replacement = Some(Replacement {
                 amended: (run.original.side, run.original.kind),
                 id: parent.id,
@@ -602,17 +694,17 @@ impl Kucoin {
                 read_retries: 0,
             });
             run.stop = Some(stop);
-            Ok((step, band))
+            Ok((step, ahead))
         })();
-        let (step, band) = match result {
+        let (step, ahead) = match result {
             Ok(step) => step,
             Err(error) => {
                 let _ = cx.fail_preflight(preflight, not_sent(error));
                 return;
             }
         };
-        if let Some(band) = band.filter(|_| !run.band_checked) {
-            self.protective_band_start(cx, command, run, preflight, band);
+        if let Some(ahead) = ahead.filter(|_| !run.ahead_checked) {
+            self.protective_ahead_start(cx, command, run, preflight, ahead);
             return;
         }
         let (plan, slot) = match cx.admit_serial_plan(
@@ -636,76 +728,97 @@ impl Kucoin {
         self.trading.protective.runs.insert(command, run);
         self.protective_issue(cx, command, plan, slot, at, step);
     }
-    fn protective_band_start(
+    fn protective_ahead_start(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
         mut run: Run,
         preflight: &Preflight,
-        band: Band,
+        what: Ahead,
     ) {
-        let context = match cx.preflight_public_read_context(
-            preflight,
-            Policy {
-                operation: Operation::Read,
-                credential: None,
-                timeout_ms: READ.timeout_ms,
-                pacing: None,
-                retry: RetryPolicy::Never,
-            },
-            CallTerms {
-                wait_ms: 0,
-                timeout_ms: READ.timeout_ms,
-                attempts: 1,
-                retry_window: RetryWindow::FreshAttempt,
-            },
-        ) {
+        let signer = matches!(what, Ahead::Stops { .. }).then(|| run.read.clone());
+        let policy = Policy {
+            operation: Operation::Read,
+            credential: signer.as_ref().map(|(slot, key)| slot.authority(key)),
+            timeout_ms: READ.timeout_ms,
+            pacing: None,
+            retry: RetryPolicy::Never,
+        };
+        let terms = CallTerms {
+            wait_ms: 0,
+            timeout_ms: READ.timeout_ms,
+            attempts: 1,
+            retry_window: RetryWindow::FreshAttempt,
+        };
+        let context = match signer {
+            Some(_) => cx.preflight_read_context(preflight, policy, terms),
+            None => cx.preflight_public_read_context(preflight, policy, terms),
+        };
+        let context = match context {
             Ok(context) => context,
             Err(error) => {
+                self.stops_read(cx, what.old(), false);
                 let _ = cx.fail_preflight(preflight, error.venue_error().outcome(Outcome::NotSent));
                 return;
             }
         };
-        let path = band.path();
-        let unreadable = band.unreadable();
-        run.band = Some(context.clone());
+        let old = what.old().map(str::to_owned);
+        let path = what.path();
+        let unreadable = what.unreadable();
+        run.ahead = Some(context.clone());
         self.trading.protective.runs.insert(command, run);
-        let read = BandRead {
+        let pending = Pending::Ahead(AheadRead {
             command,
             preflight: preflight.clone(),
             context: context.clone(),
-            band,
-        };
-        if cx
-            .request_managed(
+            what,
+        });
+        let url = format!("{}{}", crate::REST, crate::encoded_path(&path));
+        let sent = if let Some((_, key)) = signer {
+            let broker = self.options.broker.as_ref();
+            let recipe = crate::sign::dispatch::Http::new(
+                key,
+                Method::Get,
+                crate::REST,
+                path,
+                None,
+                broker.map(crate::sign::BrokerOptions::descriptor),
+            );
+            cx.request_signed_managed(
                 context,
                 None,
                 Method::Get,
-                format!("{}{}", crate::REST, crate::encoded_path(&path)),
+                url,
                 None,
-                Pending::Band(read),
+                Box::new(recipe),
+                pending,
             )
-            .is_err()
-        {
+            .is_ok()
+        } else {
+            cx.request_managed(context, None, Method::Get, url, None, pending)
+                .is_ok()
+        };
+        if !sent {
             self.trading.protective.runs.remove(&command);
+            self.stops_read(cx, old.as_deref(), false);
             let _ = cx.fail_preflight(preflight, not_sent(unreadable));
         }
     }
-    /// The run still waiting on exactly this band read.
-    fn band_run(&mut self, read: &BandRead) -> Option<Run> {
+    /// The run still waiting on exactly this read.
+    fn ahead_run(&mut self, read: &AheadRead) -> Option<Run> {
         let runs = &mut self.trading.protective.runs;
         runs.get(&read.command)
             .filter(|run| {
                 run.preflight.owner() == read.preflight.owner()
-                    && run.band.as_ref() == Some(&read.context)
+                    && run.ahead.as_ref() == Some(&read.context)
             })
             .is_some()
             .then(|| runs.remove(&read.command).unwrap())
     }
-    pub(crate) fn protective_band_response(
+    pub(crate) fn protective_ahead_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: BandRead,
+        read: AheadRead,
         status: u16,
         body: &str,
     ) {
@@ -715,10 +828,13 @@ impl Kucoin {
         {
             return;
         }
-        let Some(mut run) = self.band_run(&read) else {
+        let Some(mut run) = self.ahead_run(&read) else {
             return;
         };
-        if let Err(message) = read.band.check(status, body) {
+        let checked = read.what.check(cx.store, status, body);
+        let readable = checked.as_ref().err().map(String::as_str) != Some(fit_stops::UNREADABLE);
+        self.stops_read(cx, read.what.old(), readable);
+        if let Err(message) = checked {
             let _ = cx.fail_preflight(&read.preflight, not_sent(message));
             return;
         }
@@ -726,24 +842,25 @@ impl Kucoin {
             let _ = cx.fail_preflight(&read.preflight, error.venue_error());
             return;
         }
-        run.band = None;
-        run.band_checked = true;
+        run.ahead = None;
+        run.ahead_checked = true;
         self.trading.protective.runs.insert(read.command, run);
         self.protective_ready(cx, &read.preflight);
     }
-    pub(crate) fn protective_band_failed(
+    pub(crate) fn protective_ahead_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: BandRead,
+        read: AheadRead,
         error: VenueError,
     ) {
-        if self.band_run(&read).is_some() {
+        if self.ahead_run(&read).is_some() {
+            self.stops_read(cx, read.what.old(), false);
             let error = if error.kind == Some(ErrorKind::RateLimited)
                 && error.outcome == Some(Outcome::NotSent)
             {
                 error
             } else {
-                not_sent(read.band.unreadable())
+                not_sent(read.what.unreadable())
             };
             let _ = cx.fail_preflight(&read.preflight, error);
         }
@@ -766,6 +883,7 @@ impl Kucoin {
             .next
             .take();
         let Some((at, step)) = next else { return };
+        let step = self.fit_rechecked(cx, command, plan, at).unwrap_or(step);
         match cx
             .plan_slots(plan)
             .and_then(|s| s.into_iter().next().ok_or(Error::State))
@@ -776,6 +894,35 @@ impl Kucoin {
             }
         }
     }
+    /// What to cancel instead of the old stop, when the position no longer fits the smaller one.
+    fn fit_rechecked(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        plan: &Plan,
+        at: At,
+    ) -> Option<Step> {
+        let run = self.trading.protective.runs.get(&command)?;
+        let new = run.replacement.as_ref()?;
+        if at != At::Cancel
+            || !fits(run)
+            || run.kept
+            || run.placed.is_none()
+            || self.fit_holds(cx.store, cx.now, &run.original, new.options.amount)
+        {
+            return None;
+        }
+        let run = self.trading.protective.runs.get_mut(&command)?;
+        run.kept = true;
+        let target = run.replacement.as_mut()?;
+        target.filled = 0.0;
+        let old = std::mem::replace(&mut target.id, run.placed.take()?);
+        run.placed = Some(old);
+        let leaving = target.id.clone();
+        let _ = cx.present_plan_failure(plan, words(run, At::Cancel));
+        let symbol = api_symbol(cx.store, &run.original.symbol);
+        Some(cancel(&leaving, &symbol))
+    }
     fn protective_issue(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -785,7 +932,13 @@ impl Kucoin {
         at: At,
         step: Step,
     ) {
+        // The engine counts this command as a cancel, so its new stop has to be declared.
+        let covers = self.trading.protective.runs.get(&command);
+        let covers = covers.filter(|run| at == At::Place && fits(run));
         let context = match at {
+            _ if let Some(run) = covers => {
+                cx.plan_cancel_cover_leg_context(&plan, &slot, [&run.original])
+            }
             At::Cancel | At::Withdraw => cx.plan_protection_cancel_leg_context(&plan, &slot),
             At::Proof | At::Others => cx.plan_leg_context(&plan, &slot),
             _ => cx.plan_leg_context_with_intent(&plan, &slot, Intent::Place),
@@ -836,7 +989,9 @@ impl Kucoin {
         if let Some(receipt) = &pending.step.receipt {
             cx.command_progress(pending.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(pending.step.side_stop.as_ref());
         let command = pending.command;
+        let places = pending.at == At::Place;
         match cx.request_signed_managed(
             pending.context.clone(),
             None,
@@ -850,6 +1005,10 @@ impl Kucoin {
                 if let Some(run) = self.trading.protective.runs.get_mut(&command) {
                     run.request_id = request;
                     run.response_status = None;
+                    if places && fits(run) {
+                        let state = &mut self.trading.fit_stops;
+                        state.smaller_sent(&run.original.id, Some(cx.now));
+                    }
                 }
             }
             Err((Pending::Protective(pending), error)) => {
@@ -1015,6 +1174,10 @@ impl Kucoin {
         };
         let mut error = error;
         if error.outcome == Some(Outcome::NotSent) {
+            if pending.at == At::Place && fits(&run) {
+                let state = &mut self.trading.fit_stops;
+                state.smaller_sent(&run.original.id, None);
+            }
             error.presents = true;
         }
         let _ = cx.fail_plan(&pending.plan, error);
@@ -1026,13 +1189,22 @@ impl Kucoin {
         error.presents = true;
         let _ = cx.fail_plan(&pending.plan, error);
     }
-    /// A place-first edit whose old order is gone: the new one is the answer.
-    fn protective_replaced(&self, cx: &mut Cx<'_, Pending>, pending: &Request, new: String) {
+    /// A place-first edit with one of its two orders gone: `rests`, the other, is the answer.
+    fn protective_replaced(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        pending: &Request,
+        run: &Run,
+        rests: String,
+    ) {
         let finished = cx
             .finish_plan_call(&pending.plan, &pending.slot, &pending.context)
-            .and_then(|_| cx.done_plan(&pending.plan, json(&[new])));
+            .and_then(|_| cx.done_plan(&pending.plan, json(&[rests])));
+        let new = run.replacement.as_ref().unwrap();
         if let Err(error) = finished {
             let _ = cx.fail_plan(&pending.plan, error.venue_error());
+        } else if fits(run) && !run.kept && new.filled == 0.0 {
+            fit_stops::made_smaller(cx, &run.original, new.options.amount);
         }
     }
     /// The old stop was cancelled, but not by this edit. If another edit moved it at the same
@@ -1065,9 +1237,16 @@ impl Kucoin {
         } else if !run.cancelled {
             self.protective_both_rest(cx, pending, &run, At::Cancel);
         } else if matches!(beside, Beside::Nothing) {
-            self.protective_replaced(cx, pending, new);
+            self.protective_replaced(cx, pending, &run, new);
         } else {
             self.protective_both_rest(cx, pending, &run, At::Others);
+        }
+    }
+    /// The smaller stop is gone again, so the old one that stays may need another.
+    fn fit_taken_back(&mut self, run: &Run) {
+        if run.kept {
+            let state = &mut self.trading.fit_stops;
+            state.smaller_sent(&run.original.id, None);
         }
     }
     fn protective_proof_error(
@@ -1113,10 +1292,11 @@ impl Kucoin {
                 && let Some(new) = run.placed.take()
             {
                 self.account_order_terminal(cx, &run.replacement.as_ref().unwrap().id);
-                self.protective_replaced(cx, pending, new);
+                self.fit_taken_back(&run);
+                self.protective_replaced(cx, pending, &run, new);
                 return;
             }
-            if run.cancel_refused && !run.still_shown && run.placed.is_some() {
+            if run.cancel_refused && !run.still_shown && run.placed.is_some() && !run.kept {
                 replacement.polls = 0;
                 let symbol = api_symbol(cx.store, &run.original.symbol);
                 let step = open_stops(replacement.clone(), &symbol);
@@ -1179,10 +1359,7 @@ impl Kucoin {
             (200..300).contains(&status) && envelope.as_ref().is_some_and(|e| e.code == "200000");
         if pending.at == At::Proof {
             // right after a cancel KuCoin may deny the order for a moment, then show it cancelled
-            if envelope
-                .as_ref()
-                .is_some_and(|e| e.code == "100001" && e.msg == "error.getOrder.orderNotExist")
-            {
+            if envelope.as_ref().is_some_and(Envelope::order_unknown) {
                 self.protective_proof_again(cx, &pending, run);
                 return;
             }
@@ -1355,6 +1532,7 @@ impl Kucoin {
             let id = run.replacement.as_ref().unwrap().id.clone();
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(&id)),
                 body: None,
@@ -1399,10 +1577,19 @@ impl Kucoin {
                 let order = protection_order(&run);
                 let (_, kind) = protection_name(order);
                 let mut error = error;
-                error.message = format!(
-                    "Your {} {kind} was not changed: {}",
-                    order.symbol, error.message
-                );
+                error.message = if fits(&run) {
+                    let state = &mut self.trading.fit_stops;
+                    state.smaller_sent(&run.original.id, None);
+                    format!(
+                        "Your {} stop is larger than your position, so KuCoin would cancel it without closing anything. Making it smaller failed: {}. Check your position and its stop.",
+                        order.symbol, error.message
+                    )
+                } else {
+                    format!(
+                        "Your {} {kind} was not changed: {}",
+                        order.symbol, error.message
+                    )
+                };
                 error.presents = true;
                 error
             } else if refused && run.cancelled {
@@ -1511,7 +1698,7 @@ impl Kucoin {
         }
         self.account_order_terminal(cx, &replacement.id);
         run.cancelled = true;
-        if run.placed.is_some() && run.cancel_refused && filled <= replacement.filled {
+        if run.placed.is_some() && !run.kept && run.cancel_refused && filled <= replacement.filled {
             replacement.polls = 0;
             let step = open_stops(
                 replacement.clone(),
@@ -1521,12 +1708,14 @@ impl Kucoin {
             return;
         }
         if let Some(id) = run.placed.take() {
-            if filled > replacement.filled {
-                let error = old_fired(cx.store, &run, &id);
+            let fired = filled > replacement.filled;
+            self.fit_taken_back(&run);
+            if fired {
+                let error = fired_first(cx.store, &run, &id);
                 let _ = cx.fail_plan(&pending.plan, error);
                 return;
             }
-            self.protective_replaced(cx, &pending, id);
+            self.protective_replaced(cx, &pending, &run, id);
             return;
         }
         if filled > replacement.filled {

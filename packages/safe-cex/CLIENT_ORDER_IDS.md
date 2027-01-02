@@ -28,7 +28,7 @@ caller IDs before any engine command.
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
 | Bitget (+inverse, USDC)      | `[.A-Z:/a-z0-9_-]{1,32}` | `ts` + 30 alnum     | header               | `info.clientOid`                                          |
-| KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`               | header               | `info.clientOid` † (WS)                                   |
+| KuCoin, KuCoin Spot          | `[A-Za-z0-9_-]{1,40}`    | `ts…`; futures sized stops and entries with a stop `ts-…` | header               | `info.clientOid` † (WS)                                   |
 | BingX                        | 1–40, no uppercase       | `ts…` (lowercase)   | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | Bitrue                       | `.{1,31}`                | `ts` + 29 alnum     | header               | `info.clientOrderId` (REST), `info.c` (WS)                |
 | WEEX                         | `[.A-Z:/a-z0-9_-]{1,36}` | `ts…`               | none                 | `info.clientOrderId` †                                    |
@@ -43,6 +43,8 @@ caller IDs before any engine command.
 | GRVT                         | decimal, < 2^63          | 9-digit number      | builder fee          | **`Order.id`**                                            |
 | Hyperliquid (+spot)          | `0x` + 32 lowercase hex  | random `0x…`        | builder fee          | **`Order.clientOrderId`** (WS and REST)                   |
 | TxFlow (testnet)             | 1–64 UTF-8 bytes, no `0x` prefix | `ts_…` | none configured | `Order.clientOrderId` (WS and REST) |
+
+KuCoin Futures refuses a caller's ID that starts with `ts-`: that start marks the stops this SDK may make smaller (TEAL-1543).
 
 OKX mints with the account's sub-broker code instead when `extra.okxBrokerId`
 is a valid OKX `tag` (1-16 alphanumerics); the engine sends the same code as

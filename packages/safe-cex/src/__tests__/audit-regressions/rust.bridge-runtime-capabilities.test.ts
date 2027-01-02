@@ -13,6 +13,7 @@ import {
   linkedSellExits,
   linksRestingExits,
   refusesRestingEntryLegs,
+  resizesOversizedStops,
 } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -232,6 +233,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     linkedSellExits: enabled,
     linksRestingExits: enabled,
     closingOrdersOnlyClose: enabled,
+    resizesOversizedStops: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -297,6 +299,15 @@ it('reads a refusal of legs on a resting entry as false until a record says othe
     expect(refusesRestingEntryLegs(make('paradex', { refusesRestingEntryLegs: refuses }).exchange.capabilities)).toBe(
       refuses,
     );
+});
+
+it('reads a venue as keeping oversized stops until a record says otherwise (TEAL-1543)', () => {
+  expect(resizesOversizedStops(undefined)).toBe(false);
+  expect(resizesOversizedStops({ orderReadCovers: true })).toBe(false);
+  for (const resizes of [false, true]) {
+    const { exchange } = make('phemex', { resizesOversizedStops: resizes });
+    expect(resizesOversizedStops(exchange.capabilities)).toBe(resizes);
+  }
 });
 
 it('reads a stop that starts late as false until a record says otherwise (TEAL-1267)', () => {

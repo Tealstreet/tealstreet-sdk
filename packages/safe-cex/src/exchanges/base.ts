@@ -358,6 +358,14 @@ export const attachedStopStartsWhenWhole = (capabilities: Partial<EngineCapabili
   capabilities?.attachedStopStartsWhenWhole === true;
 
 /**
+ * Whether the venue cancels a stop larger than the position instead of closing with it (TEAL-1543).
+ * `filledPartsDue` then names the stops to make smaller, for whoever holds the account's Auto SL
+ * lease to send with `coverFilledPart`. Unknown and older engines read false.
+ */
+export const resizesOversizedStops = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.resizesOversizedStops === true;
+
+/**
  * Whether one `conditional` sell with a `stopLoss` and a `takeProfit`, and no `price` or `triggerPrice`,
  * is placed as one linked pair: the venue cancels one side when the other triggers (TEAL-1285). Unknown
  * and older engines read false. The engine refuses the pair unsent there, so never send two orders instead.

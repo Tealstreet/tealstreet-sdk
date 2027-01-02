@@ -720,7 +720,8 @@ pub enum VenueAction {
         orders: Vec<crate::model::CancelOrderRef>,
     },
     /// The partly filled entries that `Command::CoverFilledPart` is due for (`cover_due`), on a
-    /// venue with `Capabilities::attached_stop_starts_when_whole`.
+    /// venue with `Capabilities::attached_stop_starts_when_whole`; the stops larger than their
+    /// position on one with `resizes_oversized_stops` (`Venue::oversized_stops_due`).
     FilledPartsDue,
     /// Reads one ticker into the store unless its price is already current
     /// (`Venue::ticker_stale`). Fails when the price could not be read.
@@ -6207,6 +6208,12 @@ pub trait Venue {
     /// Data source: re-read the settings a frame-fed engine changed, for
     /// `symbol` or (`None`) the account, through the venue's own config reads.
     fn refresh_settings(&mut self, _cx: &mut Cx<'_, Self::Pending>, _symbol: Option<&str>) {}
+    /// The stops of this app that are larger than their position, on a venue with
+    /// `Capabilities::resizes_oversized_stops`, as `FilledPartsDue` answers them (TEAL-1543).
+    #[cfg(feature = "command-cover-filled-part")]
+    fn oversized_stops_due(&mut self, _store: &Store, _now: f64) -> String {
+        r#"{"due":[],"next":null}"#.into()
+    }
     /// Cancel and amend route only through stored orders: hold one naming an
     /// acknowledged placement until the store has it (`placement_acks`).
     fn cancel_needs_stored_order(&self) -> bool {
@@ -6332,6 +6339,11 @@ pub trait Venue {
     /// that command's send authority. `None` for reads and shared prerequisites.
     fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
+    }
+    /// A write the engine sends by itself, for no command: a host that guards a command lets it pass (TEAL-1617).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, _pending: &Self::Pending) -> bool {
+        false
     }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
@@ -8912,8 +8924,13 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::Venue {
                 command,
                 action: VenueAction::FilledPartsDue,
-            }) if self.venue.capabilities().attached_stop_starts_when_whole => {
-                let due = cx.io.core.cover_due.answer(cx.store, now);
+            }) if self.venue.capabilities().attached_stop_starts_when_whole
+                || self.venue.capabilities().resizes_oversized_stops =>
+            {
+                let due = match self.venue.capabilities().resizes_oversized_stops {
+                    true => self.venue.oversized_stops_due(cx.store, now),
+                    false => cx.io.core.cover_due.answer(cx.store, now),
+                };
                 cx.done(command, due);
             }
             Event::Command(Command::Venue { command, action }) => {
@@ -9059,6 +9076,7 @@ impl<V: Venue> Engine<V> {
                 };
                 if let Command::CoverFilledPart { command, .. } = &command
                     && !self.venue.capabilities().attached_stop_starts_when_whole
+                    && !self.venue.capabilities().resizes_oversized_stops
                 {
                     cx.refuse_before_entry(
                         *command,
