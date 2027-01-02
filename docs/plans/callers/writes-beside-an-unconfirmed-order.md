@@ -2,7 +2,7 @@
 
 An order or edit whose answer was lost fences its symbol until a fresh order read. New orders that
 could open a position, and edits, are refused `notSent` with `ORDER_FENCED` meanwhile. Cancel-all
-and a stop's move go out anyway (TEAL-1409), and a close or a stop does after a fresh position read. Earlier plans that say otherwise describe the state before it.
+and a stop's move go out anyway, and a close or a stop does after a fresh position read. Earlier plans that say otherwise describe the state before it.
 
 ## Cancel-all always goes out
 
@@ -109,8 +109,13 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   command share that size; a stop keeps the whole of it. Nothing open: nothing is sent, and the answer says so.
 - **A stop or a limit close is never cut while an unconfirmed entry may still fill:** it would stay too small once the
   position grows. It is refused like an opening. One for no more than is open, or for the whole position, goes out.
+  A stop order that is not reduce-only is such an entry.
   Flat says nothing while an unconfirmed entry may still fill: the order is refused like an opening then, a stop too.
 - **Held means refused, not queued.** The caller gets `ORDER_FENCED` and nothing is sent later by itself.
+- A close is compared with what was listed at its press, whether or not a read was there then. Pressed while no position
+  was listed, a market or limit close is refused ("Your position wasn’t loaded yet") where one coin and side can hold a
+  cross and an isolated position at once (`Venue::holds_both_margin_modes`: OKX, BloFin, Crypto.com). Elsewhere it goes
+  out, and a stop goes out everywhere.
 - The engine remembers the margin mode of the position a held close was meant for. When the read names another one
   (`marginType`), that position took the first one's place, and the close is refused again. So are two closes on one
   side that were held while different positions were listed, until the next one is pressed.

@@ -10,6 +10,7 @@ use serde::Deserialize;
 /// How long a read speaks for what is open, from when it was asked for.
 pub(crate) const FRESH_MS: f64 = 2_000.;
 /// The unconfirmed order may be a close itself, so a second one could open the other side.
+pub(crate) const NOT_LISTED: &str = "Your position wasn’t loaded yet, so nothing was sent. Check the position, then close it again.";
 pub(crate) const EARLIER_CLOSE: &str =
     "Your earlier close isn’t confirmed yet. Check your open orders before closing again.";
 pub(crate) const NOTHING_OPEN: &str =
@@ -70,6 +71,8 @@ pub(crate) enum Beside {
     /// It only closes what is open, its size cut to that.
     Closes,
     EarlierClose,
+    /// The close was pressed before its position was listed, and it may mean one of two.
+    NotListed,
     NothingOpen,
 }
 
@@ -149,8 +152,32 @@ impl PositionsRead {
 pub(crate) struct Reads {
     pub last: Option<PositionsRead>,
     meant: Vec<Meant>,
+    /// `Venue::holds_both_margin_modes`.
+    pub both_modes: bool,
     /// What the closes of the command just let by have to say.
     pub told: Vec<Told>,
+}
+
+/// The positions listed on one side of a symbol.
+#[derive(Clone, PartialEq)]
+struct Listed {
+    any: bool,
+    /// Their margin modes; empty: not known.
+    modes: Vec<MarginType>,
+}
+
+impl Listed {
+    fn beside(store: &Store, order: &PlaceOrderOpts) -> Self {
+        let rows = || {
+            store.positions().iter().filter(|row| {
+                row.symbol == order.symbol && row.side == closes(order.side) && row.contracts != 0.
+            })
+        };
+        Self {
+            any: rows().next().is_some(),
+            modes: rows().filter_map(|row| row.margin_type).collect(),
+        }
+    }
 }
 
 /// The positions that closes held back on one side of a symbol were meant for. A venue that keeps a
@@ -158,8 +185,8 @@ pub(crate) struct Reads {
 struct Meant {
     symbol: String,
     side: OrderSide,
-    /// Their margin modes when the first of these closes was held; empty: not known.
-    modes: Vec<MarginType>,
+    /// What was listed when the first of these closes was held.
+    listed: Listed,
     /// A later one saw others, and the answer does not say which close it is for.
     mixed: bool,
     /// When the last of them was held. After `WAIT_MS`, or once a read has judged them, the next close
@@ -184,30 +211,26 @@ impl Reads {
     }
 
     /// `orders` are refused for now: the read that lets them out has to find the positions listed.
-    /// `judged`: a read was there and did not let them out.
+    /// `judged`: a read was there and did not let them out. One it could not judge, as it is older
+    /// than a write, is for the next read.
     fn hold(&mut self, store: &Store, orders: &[PlaceOrderOpts], judged: bool, now: f64) {
         for order in orders {
-            let at = self.meant(order);
-            if judged {
-                if let Some(at) = at {
-                    self.meant[at].judged = true;
-                }
-                continue;
-            }
-            let listed = store.positions().iter().filter(|row| {
-                row.symbol == order.symbol && row.side == closes(order.side) && row.contracts != 0.
-            });
-            let modes: Vec<_> = listed.filter_map(|row| row.margin_type).collect();
-            match at.map(|at| &mut self.meant[at]) {
-                Some(meant) if !meant.judged && now - meant.at <= WAIT_MS => {
-                    meant.mixed |= meant.modes != modes;
-                    meant.at = now;
+            let listed = Listed::beside(store, order);
+            let known = self.meant(order).map(|at| &mut self.meant[at]);
+            match known {
+                Some(meant) if now - meant.at <= WAIT_MS && (judged || !meant.judged) => {
+                    if judged {
+                        meant.judged = true;
+                    } else {
+                        meant.mixed |= meant.listed != listed;
+                        meant.at = now;
+                    }
                 }
                 known => {
                     let new = Meant {
                         symbol: order.symbol.clone(),
                         side: order.side,
-                        modes,
+                        listed,
                         mixed: false,
                         at: now,
                         judged: false,
@@ -230,14 +253,41 @@ impl Reads {
         }
     }
 
-    /// The read shows another position than `order` was meant for, or may.
-    fn replaced(&self, read: &PositionsRead, order: &PlaceOrderOpts) -> bool {
-        let Some(at) = self.meant(order) else {
-            return false;
-        };
-        let meant = &self.meant[at];
+    /// Whether `read` shows the position `order` was meant for: the one listed when it was held, or
+    /// now if it never was.
+    fn finds(
+        &self,
+        store: &Store,
+        read: &PositionsRead,
+        order: &PlaceOrderOpts,
+        now: f64,
+    ) -> Result<(), Beside> {
+        let held = self.meant(order).map(|at| &self.meant[at]);
+        let held = held.filter(|meant| now - meant.at <= WAIT_MS);
+        let listed = held.map_or_else(|| Listed::beside(store, order), |held| held.listed.clone());
         let mut found = read.rows(order).filter_map(|row| row.margin_type);
-        meant.mixed || !meant.modes.is_empty() && found.any(|mode| !meant.modes.contains(&mode))
+        if held.is_some_and(|held| held.mixed)
+            || !listed.modes.is_empty() && found.any(|mode| !listed.modes.contains(&mode))
+        {
+            return Err(Beside::Fenced);
+        }
+        // A stop has to get out, so only a close waits for its position to be listed.
+        let unknown = self.both_modes && !listed.any && trades_now(order);
+        if unknown && read.rows(order).next().is_some() {
+            return Err(Beside::NotListed);
+        }
+        Ok(())
+    }
+
+    /// A close pressed too early was refused and its trader told. The host may send that one again
+    /// once; after that, one is pressed for what is listed then.
+    fn not_listed(&mut self, store: &Store, orders: &[PlaceOrderOpts], now: f64) {
+        for order in orders {
+            match self.meant(order) {
+                Some(at) => drop(self.meant.swap_remove(at)),
+                None => self.hold(store, std::slice::from_ref(order), false, now),
+            }
+        }
     }
 }
 
@@ -301,6 +351,9 @@ pub(crate) fn beside(
                 let judged = reads.fresh(now).is_some();
                 reads.hold(store, orders, judged, now);
             }
+            if said == Beside::NotListed {
+                reads.not_listed(store, orders, now);
+            }
             said
         }
     }
@@ -329,7 +382,10 @@ fn sizes(
         let mut open = (read.open(locks, market, order)).ok_or(Beside::Fenced)?;
         let anyway = matches!(read.trust, Trust::Anyway(_));
         let trusted = match &read.trust {
-            Trust::Read => !reads.replaced(read, order),
+            Trust::Read => {
+                reads.finds(store, read, order, now)?;
+                true
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Trust::FirstStop => first_stop(store, order),
             Trust::Anyway(symbols) => symbols.contains(&order.symbol),

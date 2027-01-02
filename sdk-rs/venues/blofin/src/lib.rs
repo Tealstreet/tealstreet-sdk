@@ -599,6 +599,10 @@ impl Venue for Blofin {
     ) -> Result<(), safe_cex_engine::socket_lifecycle::SocketError> {
         self.encode_interests(feed, subscribe, interests, emit)
     }
+    /// BloFin takes `marginMode` with each order and keeps the two positions apart.
+    fn holds_both_margin_modes(&self) -> bool {
+        true
+    }
     fn fence_uncertain_placements(&self) -> bool {
         true
     }

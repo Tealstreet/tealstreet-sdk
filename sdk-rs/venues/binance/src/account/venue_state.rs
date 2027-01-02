@@ -13,16 +13,36 @@
 //!
 //! Version 2, little-endian: a version byte; the stop ids; then the PM owners,
 //! the strategy map and the spot map as rows of (client, symbol, kind, native
-//! u64), where an owner's kind is 0 regular or 1 strategy and a map's is 0. Each
-//! list is a u32 count and sorted rows; strings are a u32 length and UTF-8
-//! bytes. Version 1 carried only the stop ids.
-use super::{PmOrderOwner, PmOrderSource};
+//! u64), where an owner's kind is 0 regular or 1 strategy and the strategy
+//! map's is 0. On a Spot account the spot map's kind is the order's Binance
+//! order list: 0 not said, 1 in none, 2 to 254 a list numbered within this
+//! payload, 255 in a list past those numbers. Readers before TEAL-1561 ignore it
+//! and sources before it write 0, so the version stays. Each list is a u32 count
+//! and sorted rows; strings are a u32 length and UTF-8 bytes. Version 1 carried
+//! only the stop ids.
+use super::{OrderList, PmOrderOwner, PmOrderSource};
 use crate::BinanceFutures;
 use safe_cex_engine::Store;
 use safe_cex_engine::model::OrderStatus;
+use std::collections::BTreeSet;
 
 const VERSION: u8 = 2;
 const STOPS_ONLY: u8 = 1;
+
+const LIST_UNSAID: u8 = 0;
+const LIST_NONE: u8 = 1;
+const FIRST_LIST: u8 = 2;
+const LIST_UNNUMBERED: u8 = u8::MAX;
+
+/// A payload's list kind as this engine keeps it; `None`: the source did not say.
+fn read_list(kind: u8) -> Option<OrderList> {
+    match kind {
+        LIST_UNSAID => None,
+        LIST_NONE => Some(OrderList::Outside),
+        LIST_UNNUMBERED => Some(OrderList::Unnumbered),
+        number => Some(OrderList::In(-i64::from(number))),
+    }
+}
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u32).to_le_bytes());
@@ -57,7 +77,8 @@ impl<'a> Reader<'a> {
 }
 
 /// One routing row: (key, symbol, kind, native). PM owners key by client with
-/// kind 0 regular or 1 strategy; the client-to-native maps key by client, kind 0.
+/// kind 0 regular or 1 strategy; the client-to-native maps key by client, kind 0
+/// or the order's list.
 type Row<'a> = (&'a str, &'a str, u8, u64);
 
 fn put_rows(out: &mut Vec<u8>, mut rows: Vec<Row<'_>>) {
@@ -151,18 +172,46 @@ impl BinanceFutures {
                 })
                 .collect(),
         );
-        for map in [&account.strategy_client_native, &account.spot_client_native] {
+        let list = self.exported_lists(store);
+        for (map, listed) in [
+            (&account.strategy_client_native, false),
+            (&account.spot_client_native, self.is_spot()),
+        ] {
             put_rows(
                 &mut out,
                 map.iter()
                     .filter(|((symbol, client), _)| open(symbol, client))
                     .map(|((symbol, client), native)| {
-                        (client.as_str(), symbol.as_str(), 0, *native)
+                        let kind = if listed { list(client) } else { 0 };
+                        (client.as_str(), symbol.as_str(), kind, *native)
                     })
                     .collect(),
             );
         }
         out
+    }
+
+    /// The kind byte of a Spot row, its lists numbered in the order of their IDs.
+    fn exported_lists(&self, store: &Store) -> impl Fn(&str) -> u8 + '_ {
+        let lists = &self.account.lists;
+        let ids: BTreeSet<i64> = lists
+            .iter()
+            .filter(|(client, _)| live(store, None, client))
+            .filter_map(|(_, list)| match list {
+                OrderList::In(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        move |client| match lists.get(client) {
+            None => LIST_UNSAID,
+            Some(OrderList::Outside) => LIST_NONE,
+            Some(OrderList::Unnumbered) => LIST_UNNUMBERED,
+            Some(OrderList::In(id)) => ids
+                .iter()
+                .position(|known| known == id)
+                .and_then(|at| u8::try_from(at + usize::from(FIRST_LIST)).ok())
+                .unwrap_or(LIST_UNNUMBERED),
+        }
     }
 
     /// Apply a data source's state: its stop ids and routing rows join ours, so
@@ -189,8 +238,23 @@ impl BinanceFutures {
                 .strategy_client_native
                 .insert((symbol, client), native);
         }
-        for (client, symbol, _, native) in decoded.spot {
-            account.spot_client_native.insert((symbol, client), native);
+        // A list's number holds within one payload only.
+        account
+            .lists
+            .retain(|_, list| !matches!(list, OrderList::In(number) if *number < 0));
+        for (client, symbol, kind, native) in decoded.spot {
+            let key = (symbol, client);
+            let reused = account.spot_client_native.get(&key) != Some(&native);
+            match read_list(kind) {
+                Some(list) => {
+                    account.lists.insert(key.1.clone(), list);
+                }
+                None if reused => {
+                    account.lists.remove(&key.1);
+                }
+                None => {}
+            }
+            account.spot_client_native.insert(key, native);
         }
         true
     }
@@ -199,6 +263,7 @@ impl BinanceFutures {
     pub(crate) fn prune_venue_state(&mut self, store: &Store) {
         let account = &mut self.account;
         account.limit_stops.retain(|id| live(store, None, id));
+        account.lists.retain(|id, _| live(store, None, id));
         account
             .pm_order_owners
             .retain(|client, owner| live(store, Some(&owner.symbol), client));
