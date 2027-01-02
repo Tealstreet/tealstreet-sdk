@@ -1276,7 +1276,7 @@ impl ChaserBook {
                             back = "its price is current again";
                             ("no current price from the exchange", "there is one")
                         };
-                        let resting = if watched.current_order_ids().is_empty() {
+                        let resting = if watched.current().is_empty() {
                             ""
                         } else {
                             " Its order may still be open and can fill."

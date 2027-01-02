@@ -5204,7 +5204,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_coin_of_a_connection_that_stays_up_keeps_its_price_when_another_ends() {
-        let (one, two) = (SocketId(1), SocketId(2));
+        let (one, two) = (crate::SocketId(1), crate::SocketId(2));
         let mut store = Store::default();
         store.set_clock(1_000.);
         store.set_tickers(["A", "B", "READ"].map(|s| priced(s, 99., 100.)).to_vec());
@@ -5226,7 +5226,7 @@ mod tests {
         store.set_clock(1e9);
         let waits = |store: &Store| ["A", "B", "READ"].map(|symbol| store.awaits_quote(symbol));
         assert_eq!(waits(&store), [true, false, true]);
-        store.quotes_come_from(Some(SocketId(3)));
+        store.quotes_come_from(Some(crate::SocketId(3)));
         store.update_ticker("A", |ticker| ticker.last = 101.);
         store.quotes_ended(one);
         assert_eq!(
@@ -5262,7 +5262,7 @@ mod tests {
         );
         assert_eq!(store.quoted_at("BTC"), Some(1_000.));
 
-        store.quotes_ended(SocketId(1));
+        store.quotes_ended(crate::SocketId(1));
         store.set_clock(4_000.);
         store.take_pending();
         // None of these brings a price: a mark, a price kept as it was, a row that may be older.
