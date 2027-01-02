@@ -127,7 +127,7 @@ pub struct Notice {
 pub struct Told {
     /// Every account of the user here acts on the newest stored policy.
     pub applied: bool,
-    /// The newest revision named or read.
+    /// The newest revision read, 0 if none: never one that was only named.
     pub revision: u64,
     /// The user's DELEGATED accounts on this server.
     pub accounts: usize,
@@ -239,7 +239,7 @@ impl PolicyReads {
         self.ask(registry, &notice.user_id, notice.revision);
         let until = Instant::now() + ANSWER_WAIT;
         loop {
-            let told = self.told(registry, &notice.user_id, notice.revision.unwrap_or(0));
+            let told = self.told(registry, &notice.user_id);
             if told.applied || Instant::now() >= until {
                 return told;
             }
@@ -247,17 +247,16 @@ impl PolicyReads {
         }
     }
 
-    fn told(&self, registry: &Registry, user: &str, named: u64) -> Told {
+    fn told(&self, registry: &Registry, user: &str) -> Told {
         let accounts = registry.delegated_accounts(user);
         let users = self.users.lock().unwrap();
         let state = users.get(user);
-        let revision = state.map_or(named, |state| state.due.max(state.read).max(named));
         let read = state.is_some_and(|state| state.settled() && !state.running);
         let taken = |account: &Arc<Account>| !account.running.risk_policy_in_transit();
         Told {
             // Nobody here acts on any policy, or everybody on the one just read.
             applied: accounts.is_empty() || read && accounts.iter().all(taken),
-            revision,
+            revision: state.map_or(0, |state| state.read),
             accounts: accounts.len(),
         }
     }

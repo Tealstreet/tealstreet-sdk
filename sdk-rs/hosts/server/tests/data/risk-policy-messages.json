@@ -1,5 +1,5 @@
 {
-  "about": "The router's word that a user's risk policy changed, and the exchange server's answer. The router's code and this file change together.",
+  "about": "The router's word that a user's risk policy changed, and the exchange server's answer. The router's code and this file change together. `revision` in an answer is the newest one the server read, 0 if none.",
   "path": "/proof/risk-policy",
   "headerName": "X-Tealstreet-Risk-Revision",
   "headers": { "7": 7, "0": 0, "": null, "-1": null, "7.5": null, "abc": null },
@@ -26,7 +26,7 @@
       "stored": [6],
       "messages": [{ "userId": "A", "revision": 7 }],
       "reads": 4,
-      "answer": { "applied": false, "revision": 7, "accounts": 1 }
+      "answer": { "applied": false, "revision": 6, "accounts": 1 }
     },
     {
       "name": "two messages close together never share a read that began before the second",
@@ -42,7 +42,7 @@
       "stored": [7],
       "messages": [{ "userId": "A", "revision": 7 }],
       "reads": 0,
-      "answer": { "applied": true, "revision": 7, "accounts": 0 }
+      "answer": { "applied": true, "revision": 0, "accounts": 0 }
     }
   ]
 }
