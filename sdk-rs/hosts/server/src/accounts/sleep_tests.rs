@@ -135,6 +135,7 @@ async fn what_nobody_has_said_keeps_it_awake() {
     run(async || {
         let registry = Arc::new(box_with_sleep(true));
         let (account, _inbox) = resident_with_identity(&registry, "A", Some("synthetic-key"));
+        tokio::time::sleep(Duration::from_secs(1)).await; // its lists are in
         let jobs = registry.jobs(&account).await;
         assert!(jobs.contains(&Job::Unread), "no risk settings reported");
         assert!(jobs.contains(&Job::Automation), "the router has not spoken");

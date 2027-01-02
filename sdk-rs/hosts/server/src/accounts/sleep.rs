@@ -150,9 +150,15 @@ impl Registry {
     pub(super) async fn sleep_when_idle(registry: Weak<Self>, account: Weak<Account>, clock: u64) {
         let mut idle_since = Some(Instant::now());
         loop {
-            let now = Instant::now();
-            let ends = idle_since.map_or(now + LOOK_EVERY, |since| since + SLEEP_AFTER);
-            tokio::time::sleep_until(ends.min(now + LOOK_EVERY)).await;
+            // On time for the end of the ten minutes, and never without a pause once they are over.
+            let idle = idle_since.map_or(Duration::ZERO, |since| since.elapsed());
+            let left = SLEEP_AFTER.saturating_sub(idle);
+            let pause = if left.is_zero() {
+                LOOK_EVERY
+            } else {
+                left.min(LOOK_EVERY)
+            };
+            tokio::time::sleep(pause).await;
             let (Some(registry), Some(account)) = (registry.upgrade(), account.upgrade()) else {
                 return;
             };
