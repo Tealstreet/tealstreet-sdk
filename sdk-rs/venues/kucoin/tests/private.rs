@@ -2622,28 +2622,127 @@ fn an_own_whole_stop_whose_position_is_gone_is_cancelled_once() {
     }
 }
 
+const CANCELLED: &str = r#"{"code":"200000","data":{"cancelledOrderIds":["own-stop"]}}"#;
+
+/// A cancel by order ID can be repeated, so it is until KuCoin confirms it. The trader hears of it once.
 #[test]
-fn a_cancel_that_kucoin_does_not_confirm_is_told_and_not_sent_again() {
-    for status in [0, 500] {
+fn a_cancel_that_kucoin_does_not_confirm_is_told_once_and_sent_again() {
+    for status in [0, 400, 429, 500] {
         let (mut h, stops) = stop_for_a_position_that_went(NO_POSITION);
-        let cancel = h.http("own-stop");
-        if status == 0 {
-            h.event(Event::HttpFailed {
-                request: cancel.id,
-                error: "connection reset",
-            });
-        } else {
-            h.respond(&cancel, status, r#"{"code":"500000","msg":"busy"}"#);
+        for _ in 0..2 {
+            let cancel = h.http("own-stop");
+            if status == 0 {
+                h.event(Event::HttpFailed {
+                    request: cancel.id,
+                    error: "connection reset",
+                });
+            } else {
+                h.respond(&cancel, status, r#"{"code":"500000","msg":"busy"}"#);
+            }
+            let notices = side_stop_notices(&h);
+            assert_eq!(notices.len(), 1, "{status}: {notices:?}");
+            assert!(
+                notices[0].contains("It may still be open and could close a position you open"),
+                "{notices:?}"
+            );
+            assert!(h.engine.store().order("own-stop").is_some());
+            let after = cancelled_after(&mut h, &stops, NO_POSITION).expect("sent again");
+            assert!(after >= 2_000.0, "{status}: again after {after} ms");
         }
+        let cancel = h.http("own-stop");
+        h.respond(&cancel, 200, CANCELLED);
         let notices = side_stop_notices(&h);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(
-            notices[0].contains("It may still be open. Check"),
-            "{notices:?}"
-        );
-        assert!(h.engine.store().order("own-stop").is_some());
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[1].contains("was cancelled because"), "{notices:?}");
         assert_eq!(cancelled_after(&mut h, &stops, NO_POSITION), None);
     }
+}
+
+/// A list can still show a position that has just closed, and a stop that waited for its position
+/// outlives it too: both are watched for as long as they rest.
+#[test]
+fn a_whole_stop_stays_watched_while_its_position_is_listed() {
+    let held = positions(POSITION);
+    let (mut h, stops) = with_own_whole_stop(&held);
+    read_account(&mut h, &stops, &held);
+    let after = cancelled_after(&mut h, &stops, NO_POSITION).expect("cancelled");
+    assert!(after >= 2_000.0, "cancelled after {after} ms");
+
+    let mut h = Harness::new();
+    h.ready();
+    read_account(&mut h, EMPTY, NO_POSITION);
+    let typed = WHOLE_LONG_STOP.replace(r#""amount":10"#, r#""amount":0"#);
+    let body = place_stop(&mut h, 1, &typed);
+    let stops = both_stops(body["clientOid"].as_str().unwrap());
+    assert_eq!(cancelled_after(&mut h, &stops, NO_POSITION), None);
+    assert_eq!(cancelled_after(&mut h, &stops, &held), None);
+    assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
+}
+
+/// Stops that KuCoin refused are never listed, so they cannot crowd out one that rests.
+#[test]
+fn refused_stops_do_not_crowd_out_a_resting_one() {
+    let (mut h, stops) = with_own_whole_stop(&positions(POSITION));
+    for command in 2..72 {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![serde_json::from_str(WHOLE_LONG_STOP).unwrap()],
+        }));
+        let placement = h.http("/api/v1/orders");
+        let body: serde_json::Value =
+            serde_json::from_str(placement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["closeOrder"], true, "{body}");
+        assert!(!stops.contains(body["clientOid"].as_str().unwrap()));
+        h.respond(&placement, 200, r#"{"code":"300012","msg":"refused"}"#);
+        h.pace();
+    }
+    assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
+}
+
+/// Only an order that still is a whole-position stop is cancelled, whatever carries its client ID.
+#[test]
+fn another_order_with_the_client_id_of_a_whole_stop_is_not_cancelled() {
+    let mut h = Harness::new();
+    h.ready();
+    let body = place_stop(&mut h, 1, WHOLE_LONG_STOP);
+    let sized = WHOLE_STOP
+        .replace("whole-stop", "own-stop")
+        .replace(
+            r#""own""#,
+            &format!(r#""{}""#, body["clientOid"].as_str().unwrap()),
+        )
+        .replace(r#""closeOrder":true"#, r#""closeOrder":false"#)
+        .replace(r#""size":0"#, r#""size":10"#)
+        .replace(r#""status":"done""#, r#""status":"open""#);
+    let stops = Harness::page(&sized, 1);
+    assert_eq!(cancelled_after(&mut h, &stops, NO_POSITION), None);
+    assert!(h.engine.store().order("own-stop").is_some());
+}
+
+/// A stop is not judged while an order of the trader is still under way.
+#[test]
+fn a_whole_stop_waits_for_an_order_under_way() {
+    let (mut h, stops) = with_own_whole_stop(&positions(POSITION));
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 2,
+        orders: vec![
+            serde_json::from_str(&WHOLE_LONG_STOP.replace(r#""amount":10"#, r#""amount":1"#))
+                .unwrap(),
+        ],
+    }));
+    let placement = h.http("/api/v1/orders");
+    let start = h.now;
+    while h.now < start + 4_000.0 {
+        read_account(&mut h, &stops, NO_POSITION);
+        assert_eq!(requested(&h, "own-stop"), 0);
+    }
+    h.respond(
+        &placement,
+        200,
+        r#"{"code":"200000","data":{"orderId":"small"}}"#,
+    );
+    h.pace();
+    assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
 }
 
 #[test]
