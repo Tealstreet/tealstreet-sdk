@@ -351,3 +351,58 @@ async fn a_user_without_an_account_here_costs_no_read() {
     })
     .await;
 }
+
+/// The file the router's tests read too: its messages, sent 100 ms apart to a route that takes
+/// 200 ms, and the answer to the last one.
+#[tokio::test(start_paused = true)]
+async fn the_routers_messages_are_answered_as_agreed() {
+    run(async || {
+        let file = include_str!("../tests/data/risk-policy-messages.json");
+        let file: Value = serde_json::from_str(file).unwrap();
+        assert_eq!(file["headerName"], crate::risk_policy_read::REVISION_HEADER);
+        for (header, revision) in file["headers"].as_object().unwrap() {
+            assert_eq!(named_revision(header), revision.as_u64(), "{header}");
+        }
+        for case in file["cases"].as_array().unwrap() {
+            let name = &case["name"];
+            let stored: Vec<u64> = serde_json::from_value(case["stored"].clone()).unwrap();
+            let route = route_taking(Duration::from_millis(200), move |asked| {
+                policy(stored[asked.min(stored.len() - 1)], true)
+            });
+            let held = (case["delegated"] == true)
+                .then(|| resident_with_identity(&route.registry, "A", Some("key")));
+            let (_account, mut inbox) = held.unzip();
+            let reads = &route.registry.policy_reads;
+            let messages = case["messages"].as_array().unwrap();
+            let (last, before) = messages.split_last().unwrap();
+            for message in before {
+                let message: Notice = serde_json::from_value(message.clone()).unwrap();
+                reads.ask(&route.registry, &message.user_id, message.revision);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let last: Notice = serde_json::from_value(last.clone()).unwrap();
+            let told = match &mut inbox {
+                Some(inbox) => {
+                    let take = async {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            taken(inbox);
+                        }
+                    };
+                    tokio::select! {
+                        told = reads.notice(&route.registry, &last) => told,
+                        () = take => unreachable!(),
+                    }
+                }
+                None => reads.notice(&route.registry, &last).await,
+            };
+            assert_eq!(
+                serde_json::to_value(&told).unwrap(),
+                case["answer"],
+                "{name}"
+            );
+            assert_eq!(route.asked.lock().unwrap().len(), case["reads"], "{name}");
+        }
+    })
+    .await;
+}

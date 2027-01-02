@@ -1931,14 +1931,15 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
 - **Why it reads.** Never on a clock. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
   client that joins one, and a client whose report differs from the last read. One read at a time per user; a reason that
   comes up during one starts another after it.
-- **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. With a `revision` the
-  router has just given it out, before the save: the server reads again after 0.25, 0.5, 1, 2 … 10 s until the stored
-  revision is at least that, and never takes an older one for it. Without one, something changed that raises none
-  (an exclusion, a planned stop, the ownership record), after its save. The answer
-  `{applied, revision, accounts}` comes after at most 3 s. `applied` is true once every DELEGATED account of the user
-  here has taken what was read, or there is none; the router asks again until it is. 404: this server does not read.
+- **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. The router sends it
+  after each save, with the revision where the save raised one; an exclusion, a planned stop and the ownership record
+  raise none. Should the stored revision still be older, the server reads again after 0.25, 0.5, 1, 2 … 10 s, and never
+  takes the older one for it. The answer `{applied, revision, accounts}` comes after at most 3 s. `applied` is true once
+  every DELEGATED account of the user here has taken a policy whose read began after this message, or there is none; the
+  router asks again until it is. 404: this server does not read. The messages are in
+  `tests/data/risk-policy-messages.json`; the router's code and that file change together.
 - **`X-Tealstreet-Risk-Revision: <n>`** on an upgrade, believed only beside a valid Access JWT, names the newest revision
-  given out. A user who moves here while a save is on its way is then read until it shows, though the word went to the
+  saved. A user who moves here while a save is on its way is then read until it shows, though the word went to the
   server they left.
 - **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
   follows at once.
