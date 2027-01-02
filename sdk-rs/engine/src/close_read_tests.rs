@@ -439,7 +439,7 @@ fn an_inverse_close_is_sized_by_what_the_position_is_worth() {
 fn what_is_only_listed_lets_out_a_first_stop_alone() {
     let mut store = store();
     store.set_positions(vec![position(MarginType::Cross)]);
-    let listed = PositionsRead::for_first_stop(&store, 900.);
+    let listed = PositionsRead::for_first_stop(&store, 900., opening("XRP").writes);
     let locks = opening("XRP");
     let say = |store: &Store, order: PlaceOrderOpts| {
         let mut command = place(9, vec![order]);

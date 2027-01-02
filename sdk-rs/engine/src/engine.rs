@@ -7649,7 +7649,11 @@ impl<V: Venue> Engine<V> {
     pub fn positions_listed(&mut self, _now: f64) {
         #[cfg(feature = "order-locks")]
         {
-            let listed = close_read::PositionsRead::for_first_stop(&self.store, _now);
+            let listed = close_read::PositionsRead::for_first_stop(
+                &self.store,
+                _now,
+                self.io.core.order_locks.writes,
+            );
             self.io.core.close_reads.last = Some(listed);
         }
     }
