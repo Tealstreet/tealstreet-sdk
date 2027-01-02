@@ -64,6 +64,20 @@ describe('FrameStore.secondPositions', () => {
     expect(store.secondPositionsKnown).toBe(known);
   });
 
+  // The last fill's ID, then its two numbers: what `export_venue_state` of `sdk-rs/venues/blofin` ends with.
+  const blofin = (text: string) => [2, 1, ...new TextEncoder().encode(`order-1...${text}`), ...Array(16).fill(0)];
+  it.each([
+    ['one', blofin(`second-positions:${JSON.stringify([ROW])}`), [ROW], true],
+    ['none', blofin('second-positions:[]'), [], true],
+    ['an older server, which writes nothing', blofin(''), [], false],
+  ])('reads them behind the last fill of a BloFin stream: %s', (_what, state, rows, known) => {
+    const store = new FrameStore();
+    store.ingest(frame(state), { snapshot: true });
+    vi.spyOn(store, 'loaded', 'get').mockReturnValue({ ...store.loaded, positions: true, positionsComplete: true });
+    expect(store.secondPositions).toEqual(rows);
+    expect(store.secondPositionsKnown).toBe(known);
+  });
+
   it('is empty on another version', () => {
     const store = new FrameStore();
     store.ingest(frame([2, ...bytes([ROW]).slice(1)]), { snapshot: true });
@@ -74,6 +88,7 @@ describe('FrameStore.secondPositions', () => {
 it.each([
   ['okx', [ROW]],
   ['okxeu', [ROW]],
+  ['blofin', [ROW]],
   // Its bytes mean something else.
   ['bitget', []],
 ])('RustEngineExchange.secondPositions on %s', (name, rows) => {
@@ -84,7 +99,8 @@ it.each([
 it.each([
   ['okx', false, false],
   ['okx', true, true],
-  // Only OKX has them, so elsewhere "none" is always known.
+  ['blofin', false, false],
+  // Only those two have them, so elsewhere "none" is always known.
   ['bybit', false, true],
 ])('RustEngineExchange.secondPositionsKnown on %s with %s', (name, written, known) => {
   const store = { secondPositionsKnown: written };

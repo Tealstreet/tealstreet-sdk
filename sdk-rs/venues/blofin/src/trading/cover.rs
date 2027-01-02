@@ -58,6 +58,18 @@ impl CoverRead {
     }
 }
 
+/// An open stop as BloFin lists it, and the entry it came with.
+struct Stop {
+    row: Order,
+    from: String,
+    margin_mode: String,
+}
+
+/// BloFin holds cross and isolated apart (TEAL-1603). A row that names no mode could be either's.
+fn same_mode(one: &str, other: &str) -> bool {
+    one.is_empty() || other.is_empty() || one == other
+}
+
 pub(super) struct Cover {
     plan: engine_cover::Cover,
     /// The entries' native cancels, by order ID.
@@ -688,7 +700,11 @@ impl Blofin {
             let listed = listed.filter(|stop| {
                 stop.kind == OrderType::StopLoss && stop.status == OrderStatus::Open
             });
-            stops.extend(listed.map(|stop| (stop, row.source_order_id.to_string())));
+            stops.extend(listed.map(|stop| Stop {
+                row: stop,
+                from: row.source_order_id.to_string(),
+                margin_mode: row.margin_mode.to_string(),
+            }));
         }
         cover.reads.pop_front();
         cover.plan.list = Looked::list(cover.asked, read.len() >= PAGE);
@@ -750,7 +766,7 @@ impl Blofin {
         cover.plan.history(&stops, looked, known, cx.now);
         true
     }
-    fn judge_entries(&mut self, cover: &mut Cover, inst: &str, stops: Vec<(Order, String)>) {
+    fn judge_entries(&mut self, cover: &mut Cover, inst: &str, stops: Vec<Stop>) {
         let entries = std::mem::take(&mut cover.plan.entries);
         for entry in entries {
             if cover
@@ -768,14 +784,16 @@ impl Blofin {
             };
             let guards: Vec<_> = stops
                 .iter()
-                .filter(|(stop, _)| stop.symbol == live.symbol && stop.side != live.side)
-                .map(|(stop, from)| Guard {
-                    id: stop.id.clone(),
-                    tag: stop.client_order_id.clone(),
-                    price: Some(stop.price),
-                    size: stop.amount,
+                .filter(|stop| stop.row.symbol == live.symbol && stop.row.side != live.side)
+                // A stop in the other margin mode protects another position.
+                .filter(|stop| same_mode(&stop.margin_mode, &source.margin_mode))
+                .map(|stop| Guard {
+                    id: stop.row.id.clone(),
+                    tag: stop.row.client_order_id.clone(),
+                    price: Some(stop.row.price),
+                    size: stop.row.amount,
                     auto: true,
-                    from: Some(from.clone()),
+                    from: Some(stop.from.clone()),
                 })
                 .collect();
             if live.status != OrderStatus::Open {
@@ -818,17 +836,19 @@ impl Blofin {
             return true;
         };
         cover.reads.pop_front();
-        let positions: Vec<Position> = read
+        let positions: Vec<(Position, String)> = read
             .iter()
             .filter(|row| row.inst_id == inst)
-            .filter_map(|row| self.map_position(cx, row))
+            .filter_map(|row| Some((self.map_position(cx, row)?, row.margin_mode.to_string())))
             .collect();
         for part in std::mem::take(&mut cover.plan.judged) {
             let long = part.entry.side == OrderSide::Buy;
+            let source = cover.sources.get(&part.entry.id);
             let held = positions
                 .iter()
-                .filter(|position| (position.side == PositionSide::Long) == long)
-                .map(|position| position.contracts)
+                .filter(|(position, _)| (position.side == PositionSide::Long) == long)
+                .filter(|(_, mode)| source.is_none_or(|s| same_mode(mode, &s.margin_mode)))
+                .map(|(position, _)| position.contracts)
                 .sum();
             let step = self.lot(cx, &part.entry.symbol);
             let known = &mut self.trading.separate_stops;

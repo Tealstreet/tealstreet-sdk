@@ -11,6 +11,10 @@ export type SecondPosition = {
   readonly contracts: number;
 };
 
+/** Exchanges that hold a cross and an isolated position of one coin and side apart, under one ID of ours. */
+export const holdsSecondPositions = (exchangeName: string): boolean =>
+  exchangeName.startsWith('okx') || exchangeName === 'blofin';
+
 /** The position behind `listed`, if there is one. */
 export const secondPositionOf = (
   seconds: readonly SecondPosition[] | undefined,

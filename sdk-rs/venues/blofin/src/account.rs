@@ -24,6 +24,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 mod balance;
+mod second_position;
 mod venue_state;
 use balance::Margin;
 
@@ -210,6 +211,8 @@ pub(crate) struct Account {
     reporting_started_at: f64,
     startup_executions: VecDeque<Execution>,
     account_busy: bool,
+    /// Open positions whose ID the listed one in the other margin mode has.
+    second: HashMap<String, Position>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
     /// The latest read asked for before the stream was lost or renewed. What changed in
@@ -1421,7 +1424,13 @@ impl Blofin {
                 }
             )
         };
-        let existing = cx.store.position(&id);
+        let margin_type = Some(if p.margin_mode == "isolated" {
+            MarginType::Isolated
+        } else {
+            MarginType::Cross
+        });
+        // The other margin mode's position has the same ID.
+        let existing = (cx.store.position(&id)).filter(|held| held.margin_type == margin_type);
         let leverage = if p.leverage.0 > 0.0 {
             p.leverage.0
         } else {
@@ -1458,11 +1467,7 @@ impl Blofin {
             },
             notional: num::adjust((contracts * p.mark_price.0).abs(), m.precision.price),
             leverage,
-            margin_type: Some(if p.margin_mode == "isolated" {
-                MarginType::Isolated
-            } else {
-                MarginType::Cross
-            }),
+            margin_type,
             position_mode: Some(mode),
             unrealized_pnl: num::adjust(p.unrealized_pnl.0, m.precision.price),
             realized_pnl: None,
@@ -1955,6 +1960,7 @@ impl Blofin {
                     // A rejected row cannot prove its position flat; keep the stored copy.
                     let positions =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
+                    let positions = self.set_second_apart(cx, positions, true);
                     self.commit_positions(cx, positions);
                 } else {
                     self.read_lost_positions(cx);
@@ -2000,7 +2006,9 @@ impl Blofin {
                 if positions_revision == self.account.positions_revision {
                     self.account.positions_lost = false;
                     self.account.position_skips.clear();
-                    self.commit_positions(cx, positions.commit([], |p| p.id.clone()));
+                    let positions = positions.commit([], |p| p.id.clone());
+                    let positions = self.set_second_apart(cx, positions, false);
+                    self.commit_positions(cx, positions);
                     if read > self.account.positions_gap {
                         cx.store.reconcile_positions_except(true, &unlisted);
                         self.account
@@ -2333,7 +2341,11 @@ impl Blofin {
                                 self.account.source_written =
                                     next.keys().map(|id| (id.clone(), seq)).collect();
                                 self.account.sources = next;
+                                let first_orders = !cx.store.loaded().orders;
                                 cx.store.set_orders_loaded();
+                                if first_orders {
+                                    self.relist_by_orders(cx);
+                                }
                                 refused_symbols = refused;
                                 // A fence stands only while its row still reads as proven.
                                 let orders = cx.store.orders();
@@ -2821,6 +2833,7 @@ impl Blofin {
                     );
 
                     proven &= malformed.is_empty();
+                    let positions = self.set_second_apart(cx, positions, !malformed.is_empty());
                     let same = cx
                         .store
                         .positions()

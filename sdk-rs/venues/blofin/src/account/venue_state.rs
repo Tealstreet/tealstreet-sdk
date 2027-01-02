@@ -9,15 +9,20 @@
 //! in its eviction order. Strings are a u32 length and UTF-8 bytes; an absent
 //! value is NaN. Version 1, still read, lacks each source's reduce-only byte:
 //! without it, no one-way stop counts as one that only closes.
+//!
+//! The second positions ride as the last fill: its id is `SECOND_POSITIONS` and their JSON, its
+//! progress is empty. Version 2 readers refuse added bytes, but never look up a fill no order has.
+//! No such fill means the source can't tell, as with an older one.
 use super::{Account, ExecutionPrefix, Source};
 use safe_cex_engine::execution::Cursor;
-use safe_cex_engine::model::MarginType;
+use safe_cex_engine::model::{MarginType, SecondPosition};
 use std::collections::{HashMap, VecDeque};
 
 const VERSION: u8 = 2;
 const MODE_LOADED: u8 = 1;
 const MARGIN_KNOWN: u8 = 1 << 1;
 const MARGIN_ISOLATED: u8 = 1 << 2;
+const SECOND_POSITIONS: &str = "second-positions:";
 
 fn put_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u32).to_le_bytes());
@@ -56,7 +61,8 @@ fn optional(value: f64) -> Option<f64> {
 }
 
 impl Account {
-    pub(crate) fn export_venue_state(&self) -> Vec<u8> {
+    /// `whole`: the position list is whole and current, so no second position means none is open.
+    pub(crate) fn export_venue_state(&self, whole: bool) -> Vec<u8> {
         let mut out = vec![VERSION];
         let mut flags = 0;
         if self.mode_loaded {
@@ -108,20 +114,39 @@ impl Account {
             .iter()
             .filter_map(|id| Some((id, self.fills.get(id)?.baseline?)))
             .collect();
-        out.extend_from_slice(&(fills.len() as u32).to_le_bytes());
+        let second = self.second_rows();
+        let second = (whole || !second.is_empty())
+            .then(|| serde_json::to_string(&second).ok())
+            .flatten();
+        let count = fills.len() + usize::from(second.is_some());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
         for (id, progress) in fills {
             put_str(&mut out, id);
             put_f64(&mut out, progress.quantity());
             put_f64(&mut out, progress.value().unwrap_or(f64::NAN));
         }
+        if let Some(second) = second {
+            put_str(&mut out, &format!("{SECOND_POSITIONS}{second}"));
+            put_f64(&mut out, 0.0);
+            put_f64(&mut out, f64::NAN);
+        }
         out
     }
 
-    /// Replace the exported state with a data source's; `false` leaves it as it
-    /// was when the bytes are not a version this build reads.
-    pub(crate) fn apply_venue_state(&mut self, bytes: &[u8]) -> bool {
-        let Some((mode_loaded, margin, sources, fills)) = decode(bytes) else {
-            return false;
+    /// Replace the exported state with a data source's and return its second positions; `None`
+    /// leaves it as it was when the bytes are not a version this build reads.
+    pub(crate) fn apply_venue_state(&mut self, bytes: &[u8]) -> Option<Vec<SecondPosition>> {
+        let (mode_loaded, margin, sources, mut fills) = decode(bytes)?;
+        let second = match fills
+            .last()
+            .and_then(|(id, _)| id.strip_prefix(SECOND_POSITIONS))
+        {
+            Some(rows) => {
+                let rows = serde_json::from_str(rows).ok()?;
+                fills.pop();
+                rows
+            }
+            None => Vec::new(),
         };
         self.mode_loaded = mode_loaded;
         self.margin = margin;
@@ -152,7 +177,7 @@ impl Account {
                 self.fill_order.push_back(id);
             }
         }
-        true
+        Some(second)
     }
 }
 
@@ -215,6 +240,7 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use safe_cex_engine::model::{Position, PositionSide};
 
     #[test]
     fn venue_state_round_trips_and_refuses_other_versions_and_trailing_bytes() {
@@ -240,12 +266,12 @@ mod tests {
         account.store_execution_prefix("order-1", Cursor::seed(2., None).unwrap());
         account.fills.get_mut("order-1").unwrap().live = true;
         account.observe_live_order("unknown-prefix");
-        let bytes = account.export_venue_state();
+        let bytes = account.export_venue_state(false);
 
         let mut copy = Account::new();
         copy.store_execution_prefix("order-1", Cursor::seed(1., Some(60_000.)).unwrap());
         copy.fills.get_mut("order-1").unwrap().live = true;
-        assert!(copy.apply_venue_state(&bytes));
+        assert_eq!(copy.apply_venue_state(&bytes), Some(vec![]));
         assert!(copy.mode_loaded);
         assert_eq!(copy.margin, Some(MarginType::Isolated));
         let source = &copy.sources["algo-1"];
@@ -267,18 +293,18 @@ mod tests {
         assert!(!copy.execution_is_live("order-1"));
         assert!(!copy.fills.contains_key("unknown-prefix"));
         assert_eq!(
-            copy.export_venue_state(),
+            copy.export_venue_state(false),
             bytes,
             "re-export is byte-identical"
         );
 
         let mut other = bytes.clone();
         other[0] = 3;
-        assert!(!copy.apply_venue_state(&other));
+        assert!(copy.apply_venue_state(&other).is_none());
         let mut trailing = bytes.clone();
         trailing.push(0);
-        assert!(!copy.apply_venue_state(&trailing));
-        assert!(!copy.apply_venue_state(&bytes[..bytes.len() - 1]));
+        assert!(copy.apply_venue_state(&trailing).is_none());
+        assert!(copy.apply_venue_state(&bytes[..bytes.len() - 1]).is_none());
         assert!(copy.mode_loaded, "a refused state leaves the applied one");
     }
 
@@ -294,14 +320,63 @@ mod tests {
                 ..Source::default()
             },
         );
-        let mut bytes = account.export_venue_state();
+        let mut bytes = account.export_venue_state(false);
         bytes[0] = 1;
         // The one source's reduce-only byte sits before the empty fill list.
         bytes.remove(bytes.len() - 5);
 
         let mut copy = Account::new();
-        assert!(copy.apply_venue_state(&bytes));
+        assert_eq!(copy.apply_venue_state(&bytes), Some(vec![]));
         assert_eq!(copy.sources["stop"].tpsl_id, "stop");
         assert!(!copy.sources["stop"].reduce_only);
+    }
+
+    #[test]
+    fn second_positions_travel_as_the_last_fill_and_no_list_differs_from_an_empty_one() {
+        let mut account = Account::new();
+        account.store_execution_prefix("order-1", Cursor::seed(2., None).unwrap());
+        let mut copy = Account::new();
+        let untold = account.export_venue_state(false);
+        assert!(!String::from_utf8_lossy(&untold).contains(SECOND_POSITIONS));
+        assert_eq!(copy.apply_venue_state(&untold), Some(vec![]));
+
+        let none = account.export_venue_state(true);
+        // Where the page looks: the id of the last fill, before its two numbers.
+        assert!(none[..none.len() - 16].ends_with(b"second-positions:[]"));
+        assert_eq!(copy.apply_venue_state(&none), Some(vec![]));
+
+        let position = Position {
+            id: "BTCUSDT:long".into(),
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            margin_type: Some(MarginType::Isolated),
+            position_mode: None,
+            contracts: 0.5,
+            entry_price: 1.,
+            notional: 1.,
+            leverage: 1.,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        };
+        account.second.insert(position.id.clone(), position);
+        for whole in [false, true] {
+            let bytes = account.export_venue_state(whole);
+            assert_eq!(
+                copy.apply_venue_state(&bytes),
+                Some(vec![SecondPosition {
+                    id: "BTCUSDT:long".into(),
+                    symbol: "BTCUSDT".into(),
+                    side: PositionSide::Long,
+                    margin_type: MarginType::Isolated,
+                    contracts: 0.5,
+                }])
+            );
+            // An older reader decodes the same bytes; it only holds one more fill.
+            assert_eq!(decode(&bytes).unwrap().3.len(), 2);
+            assert_eq!(copy.fills.len(), 1, "it is no fill here");
+        }
     }
 }

@@ -676,6 +676,32 @@ fn a_whole_position_stop_needs_no_separate_one() {
     assert_eq!(run.posts(), 0);
 }
 
+/// TEAL-1603: BloFin holds a cross position of the same coin apart, with a stop of its own.
+#[test]
+fn the_other_margin_modes_stop_and_size_say_nothing_about_this_position() {
+    let mut run = resting();
+    keep(&mut run);
+    let row = entry("13", "4", "partially_filled");
+    run.read("orders-pending?", &list(&[row]));
+    let mut cross = stop("60", "-1", "50000", "");
+    cross["marginMode"] = "cross".into();
+    run.read("orders-tpsl-pending?", &list(&[cross]));
+    run.read("orders-tpsl-history?", &list(&[]));
+    let held = |mode: &str, size: &str| {
+        json!({"instId":"BTC-USDT","positionSide":"net","marginMode":mode,
+            "positions":size,"averagePrice":"60000","markPrice":"60000","leverage":"20"})
+    };
+    run.read(
+        "account/positions?",
+        &list(&[held("cross", "9"), held("isolated", "3")]),
+    );
+    let sent = run.placed("50");
+    assert_eq!(
+        (&sent["size"], &sent["marginMode"]),
+        (&json!("3"), &json!("isolated"))
+    );
+}
+
 #[test]
 fn a_whole_filled_entrys_own_stop_replaces_the_separate_ones() {
     let mut run = resting();
