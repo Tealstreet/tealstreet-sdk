@@ -8793,8 +8793,8 @@ mod tests {
         assert_eq!(reply["d"]["data"]["result"]["message"], "rejected");
     }
 
-    /// AGT-34: a Bybit partial-stop edit sent on unconfirmed evidence is a presented
-    /// CommandFailed (native `done` + `error`), so its "second stop may exist" text is in
+    /// AGT-34: a Bybit partial-stop edit that left both orders open is a presented
+    /// CommandFailed (native `done` + `error`), so its "both are open" text is in
     /// the action result a DELEGATED client shows, not only in a side `commandError`.
     #[test]
     fn a_partial_stop_edit_warning_reaches_the_action_result() {
@@ -8815,7 +8815,7 @@ mod tests {
                 legs: Default::default(),
             },
         );
-        let message = "Your BTCUSDT edit was sent before the old stop’s cancellation was confirmed ({}). Check your open orders for a second stop.";
+        let message = "Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop. Both are open now. Cancel the one you don’t want.";
         let notice =
             json!({"type":"done","command":4,"error":message,"detail":{"kind":"rejected"}});
         notice_to_msg(&out, "acct", &notice, &pending);

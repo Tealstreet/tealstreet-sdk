@@ -1912,9 +1912,18 @@ impl Resident {
             && !(self.held_live)().writing
     }
 
+    /// Why the resident can send no stop on this venue, whoever else writes. Pages stand down where it
+    /// claims the account, so it must not claim it there.
+    fn cannot_write_here(&self) -> Option<&'static str> {
+        if refuses_auto_stops(&self.port.store().venue) {
+            return Some("holds no position to protect");
+        }
+        (!self.port.fences_commands()).then_some("cannot fence its writes")
+    }
+
     /// Who may write now. Read before every send, so a client that attaches mid-round stops it.
     fn writer_now(&self) -> Writer {
-        if self.would_write() && !refuses_auto_stops(&self.port.store().venue) {
+        if self.would_write() && self.cannot_write_here().is_none() {
             Writer::Resident
         } else {
             Writer::Client
@@ -1926,14 +1935,14 @@ impl Resident {
         if self.venue_refusal_logged || !self.would_write() {
             return;
         }
-        let venue = self.port.store().venue.clone();
-        if !refuses_auto_stops(&venue) {
+        let Some(why) = self.cannot_write_here() else {
             return;
-        }
+        };
         self.venue_refusal_logged = true;
         crate::state::Log::warn(&format!(
-            "{}: resident auto stop: {venue} holds no position to protect, so the resident writes nothing",
-            self.account
+            "{}: resident auto stop: {} {why}, so the resident writes nothing",
+            self.account,
+            self.port.store().venue
         ));
     }
 
@@ -4623,18 +4632,21 @@ impl Resident {
                         .release_for(&key, ours[&key], executor::now_ms());
                 }
             }
-        } else if uncertain {
-            // an amend or cancel that may be in effect keeps its holds until the store shows it
-            report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
         } else if let Some((key, symbol, side, target)) = amended
             && let ids = replaced
                 .into_iter()
+                .chain(placed_ids.into_iter().flatten())
                 .filter(|id| *id != target)
                 .collect::<BTreeSet<String>>()
+            && !answers_with_entry
             && !ids.is_empty()
         {
             // #4464 review B1: the venue replaced the stop (a Bitget UTA whole stop): the new
-            // order is the resident's, held as a placement until the store shows it
+            // order is the resident's, held as a placement until the store shows it. That holds too
+            // where it was accepted and only the old one's cancel is unclear (KuCoin, TEAL-1543)
+            if uncertain {
+                report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
+            }
             let now = executor::now_ms();
             for id in &ids {
                 state.remember_own_auto_stop_on(id, &self.account, &symbol, guarded(side), now);
@@ -4642,9 +4654,17 @@ impl Resident {
             let side_name = side_name(guarded(side));
             let k = format!("{}\0{}\0{symbol}\0{side_name}", self.owner, self.account);
             self.maintainer
-                .note_stop_replaced(&k, &target, ids.iter().cloned());
+                .note_stop_replaced(&k, &target, ids.iter().cloned().collect(), now);
+            if uncertain {
+                let ids = ids.iter().cloned().collect();
+                self.maintainer
+                    .note_old_stop_unconfirmed(&k, &target, ids, now);
+            }
             let token = ours[&key];
             self.hold(key, token, Unresolved::new(&symbol, side, ids));
+        } else if uncertain {
+            // an amend or cancel that may be in effect keeps its holds until the store shows it
+            report_unresolved(&self.owner, &venue, CHANGE_UNRESOLVED);
         } else {
             // answered, or proven to have taken no effect: nothing of it is pending
             let (mut held, now) = (self.held(), executor::now_ms());

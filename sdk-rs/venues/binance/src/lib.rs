@@ -1510,7 +1510,11 @@ impl Venue for BinanceFutures {
         self.shared_cancel(order)
     }
     fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
-        self.bracket_stem(order)
+        // A linked Spot pair reaches the venue as one cancel, which then sees both named.
+        self.list_family(order).or_else(|| self.bracket_stem(order))
+    }
+    fn cancel_family_has_entry(&self, order: &safe_cex_engine::model::Order) -> bool {
+        self.list_family(order).is_none()
     }
 
     fn display_name(&self) -> Option<&str> {

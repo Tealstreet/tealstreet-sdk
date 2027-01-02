@@ -51,21 +51,16 @@ fn effects(leg: &Leg, wire: &MutationWire) -> Result<Vec<EffectTarget>, VenueErr
             .cloned()
             .map(|id| target(AppliedEffect::Cancel, id))
             .collect(),
-        Call::CancelPartialStop { id, .. } => vec![target(AppliedEffect::Cancel, id.clone())],
         Call::CancelAll { .. } => vec![scoped(AppliedEffect::Cancel)?],
-        Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. } => {
+        Call::Amend | Call::ClearAttachedLeg { .. } => {
             return amend();
         }
-        Call::TradingStop
-        | Call::KeepPaired { .. }
-        | Call::PartialStop { .. }
-        | Call::RestorePartialStop { .. } => {
+        Call::TradingStop | Call::KeepPaired { .. } | Call::AddBeforeCancel { .. } => {
             vec![scoped(AppliedEffect::TradingStop)?]
         }
         Call::Leverage { .. } | Call::MarginMode { .. } | Call::PositionMode { .. } => {
             vec![scoped(AppliedEffect::Settings)?]
         }
-        Call::PartialProof(_) => return Err(not_sent("Read-only proof is not a mutation")),
     })
 }
 
@@ -132,9 +127,6 @@ pub(super) fn record_failure(
 pub(super) fn build(legs: &mut VecDeque<Leg>) -> Result<Option<WritePlan>, VenueError> {
     let mut elements = Vec::new();
     for leg in legs {
-        if matches!(leg.planned.call, Call::PartialProof(_)) {
-            continue;
-        }
         let wire: MutationWire = serde_json::from_str(&leg.planned.body)
             .map_err(|_| not_sent("Malformed Bybit reporting payload"))?;
         leg.effects = effects(leg, &wire)?;
@@ -155,23 +147,4 @@ pub(super) fn build(legs: &mut VecDeque<Leg>) -> Result<Option<WritePlan>, Venue
         }
     }
     Ok((!elements.is_empty()).then(|| WritePlan::new(elements)))
-}
-
-pub(super) fn append_restore(journal: &mut WritePlan) -> Result<usize, String> {
-    let previous = journal.outcomes();
-    let index = previous.len();
-    let mut elements: Vec<_> = previous.iter().map(|row| row.element.clone()).collect();
-    elements.push(Element {
-        index,
-        client_order_id: None,
-        role: None,
-    });
-    let mut extended = WritePlan::new(elements);
-    for row in previous {
-        extended
-            .record(row.element.index, row.result)
-            .map_err(|error| error.to_string())?;
-    }
-    *journal = extended;
-    Ok(index)
 }

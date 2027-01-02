@@ -1055,6 +1055,9 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
         let target = placement_target(&command);
         self.tap_rejection(target, self.port.place(command))
     }
+    fn fences_commands(&self) -> bool {
+        self.port.fences_commands()
+    }
     fn command_with_authority(
         &self,
         command: Command,
