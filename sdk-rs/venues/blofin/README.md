@@ -49,6 +49,8 @@ Reads and documented definitive refusal codes on other statuses are unchanged.
 Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
 with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
 They come back with order ID `0` and were captured live, not taken from the docs table.
+`102126` ("SL trigger price should be lower than the mark price") is Rejected too. The docs list only
+its last-price siblings, 102037-102040. Left Unknown, it also held back the trader's next market close.
 
 A resting limit's price move or resize (an amount equal to the current total
 counts as no resize) is edited in place with one `POST /api/v1/trade/amend-order`

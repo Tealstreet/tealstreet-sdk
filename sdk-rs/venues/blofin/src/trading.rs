@@ -122,6 +122,11 @@ const ROWS: &[Row] = &[
     // Price band: min/max buy, min/max sell ("Order maximum sell price is
     // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
     refused(Key::Range(102122, 102125), ErrorKind::Rejected),
+    // Undocumented: "SL trigger price should be lower than the mark price", a stop's own refusal
+    // (live, TEAL-1221). 102037-102055 say the same of the last price.
+    refused(Key::Int(102126), ErrorKind::Rejected),
+    // Opening on this market is "temporarily restricted"; 102167 is the lasting form.
+    refused(Key::Int(102127), ErrorKind::Rejected),
     // 102060: post-only amend would match; the order stayed unchanged (capture 2026-12-01).
     // https://docs.blofin.com/index.html#amend-order
     Row {
@@ -6108,6 +6113,25 @@ mod tests {
             assert!(verdict(code, Intent::Place).is_refusal(), "{code}");
         }
         for code in ["152600", "152603", "152610", "152615"] {
+            assert_eq!(
+                verdict(code, Intent::Place),
+                Verdict::Unknown(None),
+                "{code}"
+            );
+        }
+    }
+
+    /// 102126 was seen live on a stop above the mark price, 102127 is documented. Their neighbours are neither.
+    #[test]
+    fn a_stop_past_the_mark_price_and_a_restricted_market_are_refused() {
+        for code in ["102126", "102127"] {
+            assert_eq!(
+                verdict(code, Intent::Place),
+                Verdict::Refused(ErrorKind::Rejected),
+                "{code}"
+            );
+        }
+        for code in ["102121", "102128"] {
             assert_eq!(
                 verdict(code, Intent::Place),
                 Verdict::Unknown(None),
