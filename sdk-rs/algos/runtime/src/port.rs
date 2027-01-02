@@ -68,6 +68,12 @@ pub trait AccountPort {
     fn manages(&self, command: &Command) {
         let _ = command;
     }
+    /// Whether [`Self::command_with_authority`] takes a command here at all: it refuses each one where
+    /// the venue's engine cannot fence its writes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fences_commands(&self) -> bool {
+        false
+    }
     /// `command` under a host send authority (TEAL-872): nothing it owns is signed or handed to
     /// the transport once `authority` is false. A port that cannot fence it refuses it
     /// `notSent` rather than send it unfenced.
