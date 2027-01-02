@@ -277,8 +277,8 @@ impl Kucoin {
         }
         if !entry.late.is_empty() && !request.retried {
             let message = format!(
-                "Your {symbol} order turns your position around. KuCoin gets its {} right after it \
-                 fills.",
+                "Your {symbol} order turns your position around. The stops and take profits of \
+                 your old position end with it. KuCoin gets the new {} right after the order fills.",
                 words(entry.late.iter().map(|leg| leg.kind))
             );
             cx.event(Level::Warn, code::ENTRY_STOP, message, fields(symbol));

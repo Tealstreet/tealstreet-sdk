@@ -384,8 +384,9 @@ fn turned() -> Harness {
     assert_eq!(
         notices(&h),
         [
-            "Your BTCUSDT order turns your position around. KuCoin gets its stop loss and take \
-             profit right after it fills."
+            "Your BTCUSDT order turns your position around. The stops and take profits of your \
+             old position end with it. KuCoin gets the new stop loss and take profit right after \
+             the order fills."
         ]
     );
     let (entry, body) = placement(&mut h);
