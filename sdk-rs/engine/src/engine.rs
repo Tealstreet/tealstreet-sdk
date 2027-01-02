@@ -7744,6 +7744,7 @@ impl<V: Venue> Engine<V> {
     pub fn start(&mut self, now: f64) {
         self.assert_live();
         self.io.core.dispatch_now = now;
+        self.store.set_clock(now);
         self.expire_read_roots(now);
         if std::mem::replace(&mut self.started, true) {
             return;

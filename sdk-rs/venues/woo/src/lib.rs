@@ -341,7 +341,8 @@ impl Woo {
                 Kind::Bbos => changed(row.bid, t.bid) || changed(row.ask, t.ask),
                 Kind::Marks => changed(row.price, t.mark),
             };
-            if !dirty {
+            // After a reconnect an unchanged price is news too (TEAL-1578).
+            if !dirty && !cx.store.awaits_quote(&t.symbol) {
                 continue;
             }
             cx.store.update_ticker_at(index, |t| match kind {

@@ -487,8 +487,8 @@ impl BitgetFutures {
         let Ok(context) = cx.admit_http_command(policy) else {
             return;
         };
-        // A host that knows the stream is down asks for a streamed symbol too (TEAL-1577).
-        if !price_is_old(cx.store, &symbol, cx.now) {
+        // The stream that brought a streamed symbol's price may have ended (TEAL-1577).
+        if !self.ticker_stale(cx.store, &symbol, cx.now) && !cx.store.awaits_quote(&symbol) {
             let _ = cx.done_context(&context, "null".into());
             return;
         }
@@ -524,7 +524,7 @@ impl BitgetFutures {
         response: Option<&Response<'_>>,
     ) {
         let Read { context, symbol } = read;
-        let stream_is_newer = !price_is_old(cx.store, &symbol, cx.now);
+        let stream_is_newer = !cx.store.awaits_quote(&symbol);
         if self.store_read_price(cx, &symbol, response, stream_is_newer) {
             let _ = cx.done_context(&context, "null".into());
         } else {

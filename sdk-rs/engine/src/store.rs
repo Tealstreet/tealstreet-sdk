@@ -280,6 +280,8 @@ pub struct Store {
     /// When a connection that brought prices last ended.
     #[cfg(not(target_arch = "wasm32"))]
     quotes_ended_at: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    quotes_heard_again: u64,
     #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
     quote_passes: u64,
     /// When `TICKER_REFERENCES` was last written, on the engine's host clock.
@@ -825,6 +827,21 @@ impl Store {
         self.quotes_ended_at = at;
     }
 
+    /// How many prices a connection repeated unchanged after another had ended. No frame tells of
+    /// one, so a host whose algos wait for it looks here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_heard_again(&self) -> u64 {
+        self.quotes_heard_again
+    }
+
+    /// Whether `symbol`'s price is from before a connection that brought prices ended.
+    pub fn awaits_quote(&self, _symbol: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return (self.ticker_index(_symbol)).is_some_and(|index| self.quote_unheard(index));
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// The row's price is none of a connection now up.
     #[cfg(not(target_arch = "wasm32"))]
     fn quote_unheard(&self, index: u32) -> bool {
@@ -850,6 +867,7 @@ impl Store {
             *at = self.clock;
         }
         if unchanged {
+            self.quotes_heard_again += 1;
             self.ticker_revision = self.ticker_revision.wrapping_add(1);
             self.ticker_row_revisions[index as usize] = self.ticker_revision;
         }

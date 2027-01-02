@@ -28,6 +28,8 @@ impl Transport for Quiet {
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let _ = events.send(HostEvent::WsOpened(socket));
+        // A connection that never brings anything would count as down.
+        let _ = events.send(HostEvent::WsMessage(socket, "pong".into()));
         mpsc::unbounded_channel().0
     }
     fn request(&self, _: HttpRequest, _: Events) {

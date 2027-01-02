@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Every recorded exchange but second recordings of one engine (`okx-inverse`, `okxeu-xperp`).
+/// Every recorded exchange a server runs (`hosted_exchanges_are_all_here`).
 const VENUES: &[&str] = &[
     "apexomni",
     "asterdex",
@@ -28,7 +28,6 @@ const VENUES: &[&str] = &[
     "binanceinverse",
     "binancespot",
     "bingx",
-    "bingxspot",
     "bitget",
     "bitgetusdc",
     "bitrue",
@@ -54,12 +53,8 @@ const VENUES: &[&str] = &[
     "mexc",
     "okx",
     "okxeu",
-    "orderly",
     "paradex",
     "phemex",
-    "polymarket",
-    "txflow",
-    "weex",
     "woo",
 ];
 /// How much of a long recording is played: its start, and its end.
@@ -67,6 +62,15 @@ const FIRST: usize = 300;
 const LAST: usize = 1_500;
 /// How many messages, from the last one back, may be tried for a price.
 const TRIED: usize = 300;
+
+/// What an exchange says before its prices on a new connection: a greeting and its answers to the
+/// subscriptions. Some adapters take nothing before it.
+const HANDSHAKE: &[&str] = &[
+    r#""type":"welcome""#,
+    r#""type":"ack""#,
+    r#""type":"connected""#,
+    r#""event":"subscribe""#,
+];
 
 struct Reply {
     url: String,
@@ -302,6 +306,11 @@ async fn check(venue: &str) -> Result<(), String> {
     recorded.lose_connections();
     tokio::time::sleep(Duration::from_millis(50)).await;
     recorded.connects().await?;
+    for message in &messages {
+        if HANDSHAKE.iter().any(|mark| message.1.contains(mark)) {
+            recorded.send(message);
+        }
+    }
     for message in messages.iter().rev().take(TRIED) {
         tokio::time::sleep(Duration::from_millis(12)).await;
         while page.outgoing.try_recv().is_ok() {}
@@ -328,6 +337,25 @@ async fn check(venue: &str) -> Result<(), String> {
     }
     let quoted = quotes(&handle).await.len();
     Err(format!("no repeated price counted; {quoted} tickers"))
+}
+
+/// A recording added for an exchange servers run belongs in `VENUES`.
+#[test]
+fn hosted_exchanges_are_all_here() {
+    let fixtures = format!("{}/../../harness/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let missing: Vec<String> = std::fs::read_dir(fixtures)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter_map(|name| Some(name.strip_suffix("-public.jsonl.gz")?.to_owned()))
+        // Second recordings are named after their engine and what they add, which is no venue.
+        .filter(|venue| {
+            safe_cex_venues::ConstructionContext::Hosted
+                .validate_venue(venue)
+                .is_ok()
+        })
+        .filter(|venue| !VENUES.contains(&venue.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 fn told_of_prices(page: &mut safe_cex_native::ClientLink) -> bool {
