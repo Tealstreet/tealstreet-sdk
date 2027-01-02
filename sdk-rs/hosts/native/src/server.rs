@@ -5516,11 +5516,12 @@ mod tests {
     impl Venue for StreamsPrices {
         type Pending = ();
         fn start(&mut self, cx: &mut Cx<'_, ()>) {
-            cx.store.set_markets(vec![safe_cex_engine::model::Market {
-                symbol: "BTCUSDT".into(),
-                active: true,
-                ..Default::default()
-            }]);
+            let market = serde_json::json!({
+                "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 0.001, "price": 0.1},
+                "limits": {"amount": {"min": 0.001, "max": 100.0}, "leverage": {"min": 1.0, "max": 50.0}},
+            });
+            (cx.store).set_markets(vec![serde_json::from_value(market).unwrap()]);
             cx.store.set_balance(Default::default());
             cx.store.set_orders(Vec::new());
             cx.store.set_positions(Vec::new());
