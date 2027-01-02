@@ -924,14 +924,111 @@ fn a_pair_with_both_legs_off_is_cancelled() {
 fn the_last_leg_that_is_on_goes_with_its_pair() {
     // Our list still showed both; WOO had switched the stop off already.
     let (status, refusal) = only_leg_left();
+    let alone = switched("NEW", false, true);
     let gone = switched("CANCELLED", false, true);
     let ran = run(
         &mut engine(&[SL, TP]),
         cancel(&["102"]),
-        &[(status, &refusal), SENT, (200, &gone)],
+        &[(status, &refusal), (200, &alone), SENT, (200, &gone)],
     );
-    assert_eq!(ran.calls(), [EDIT, CANCEL, PROOF]);
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
     assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn the_refusal_for_a_last_leg_cancels_nothing_while_the_other_reads_as_on() {
+    let (status, refusal) = only_leg_left();
+    let both = switched("NEW", true, true);
+    // Read as on, or never read at all.
+    for (script, reads) in [
+        (vec![(status, refusal.as_str()), (200, both.as_str())], 1),
+        (vec![(status, refusal.as_str()), (500, "")], 8),
+    ] {
+        let ran = run(&mut engine(&[SL, TP]), cancel(&["102"]), &script);
+        assert_eq!(ran.calls()[0], EDIT);
+        assert_eq!(ran.calls()[1..], vec![PROOF; reads]);
+        assert_eq!(ran.error().outcome, Some(Outcome::Rejected));
+        assert!(
+            (ran.error().message)
+                .starts_with("Your BTCUSDT take profit wasn’t cancelled, and nothing was changed")
+        );
+    }
+}
+
+#[test]
+fn an_algo_that_ended_with_the_kept_leg_says_so_and_places_nothing() {
+    for (id, stop, profit, text) in [
+        (
+            "102",
+            true,
+            false,
+            "Your BTCUSDT long position may be unprotected: its stop was cancelled together with its take profit.",
+        ),
+        (
+            "101",
+            false,
+            true,
+            "Your BTCUSDT long position may have no take profit: its take profit was cancelled together with its stop.",
+        ),
+    ] {
+        for answer in [EDITED, LOST] {
+            for status in ["CANCELLED", "REJECTED"] {
+                let ended = switched(status, stop, profit);
+                let ran = run(
+                    &mut engine(&[SL, TP]),
+                    cancel(&[id]),
+                    &[answer, (200, &ended)],
+                );
+                assert_eq!(ran.calls(), [EDIT, PROOF]);
+                assert_eq!(ran.error().protection, Some(Protection::Unprotected));
+                assert_eq!(ran.error().outcome, None);
+                assert!(carries_guidance(
+                    &ran.error().message,
+                    &format!("{text} Check your open orders before adding protection.")
+                ));
+            }
+        }
+    }
+    // The other leg was off already, so nothing was lost with it.
+    let empty = switched("CANCELLED", false, false);
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty)],
+    );
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn a_leg_listed_as_off_with_a_price_is_not_placed_again() {
+    let empty = switched("NEW", false, false);
+    let mut gone: serde_json::Value =
+        serde_json::from_str(&switched("CANCELLED", false, false)).unwrap();
+    gone["data"]["childOrders"][0]["triggerPrice"] = 58000.into();
+    let gone = gone.to_string();
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty), SENT, (200, &gone)],
+    );
+    assert_eq!(ran.calls(), [EDIT, PROOF, CANCEL, PROOF]);
+    assert_eq!(ran.result.unwrap(), "[]");
+}
+
+#[test]
+fn an_empty_pair_that_may_remain_is_named() {
+    let empty = switched("NEW", false, false);
+    let ran = run(
+        &mut engine(&[SL, TP]),
+        cancel(&["102"]),
+        &[EDITED, (200, &empty), SENT, (200, &empty)],
+    );
+    assert!(ran.posts().is_empty());
+    assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
+    assert!(carries_guidance(
+        &ran.error().message,
+        "Your BTCUSDT take profit’s cancellation wasn’t confirmed, and WOO may still hold the order that kept it. Check your open orders before trying again."
+    ));
 }
 
 #[test]

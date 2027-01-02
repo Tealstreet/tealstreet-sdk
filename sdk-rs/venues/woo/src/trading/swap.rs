@@ -43,6 +43,8 @@ pub(super) enum Phase {
     Off(String),
     /// Reads until the leg is off; an edit of unknown outcome brings its error.
     CheckOff(String, Option<String>, u8),
+    /// WOO refused to switch off the last leg that is on: reads that no other leg is.
+    Last(String, VenueError, u8),
     Cancel,
     Prove(u8),
     Place,
@@ -132,7 +134,9 @@ fn leg_row<'r, 'a>(row: &'r OrderRow<'a>, kind: OrderType) -> Option<&'r OrderRo
 /// The legs as WOO holds them; `None` when any is unreadable.
 fn held(row: &OrderRow<'_>) -> Option<Vec<Leg>> {
     let mut legs = Vec::new();
-    for child in row.children.iter().flatten().filter(|leg| !leg.inactive()) {
+    // A cancelled algo still lists which legs were on.
+    let on = |leg: &&OrderRow<'_>| leg.is_activated != Some(false);
+    for child in row.children.iter().flatten().filter(on) {
         legs.push(Leg {
             kind: leg_kind(child)?,
             price: child.trigger_price.filter(|p| positive(*p))?,
@@ -213,6 +217,27 @@ impl Swap {
             .and_then(|leg| leg.is_activated)
             .map(|on| !on)
     }
+    /// Whether WOO lists the other leg, and as off.
+    fn other_off(row: &OrderRow<'_>, id: &str) -> bool {
+        let mut others = (row.children.iter().flatten())
+            .filter(|leg| leg.algo_order_id != id)
+            .peekable();
+        others.peek().is_some() && others.all(|leg| leg.is_activated == Some(false))
+    }
+    /// The algo ended while one leg was being switched off: the other went with it, unless it was off.
+    /// It is not placed again, since another device may have cancelled both on purpose.
+    fn ended_whole(&self, row: &OrderRow<'_>, id: &str) -> Next {
+        let kept = self.old.iter().find(|leg| leg.kind != self.target());
+        match kept {
+            Some(kept) if !Swap::other_off(row, id) => {
+                let (kept, dropped) = (kept.kind, name(self.target()));
+                let why = format!("{} was cancelled together with its {dropped}", name(kept));
+                let text = self.at_risk(kept, &why);
+                Next::Fail(ended(text, VenueError::new(""), Protection::Unprotected))
+            }
+            _ => Next::Done,
+        }
+    }
     /// No other leg is on, so nothing is placed again unless the cancel's read shows one.
     fn alone(&mut self) -> Phase {
         let target = self.target();
@@ -266,7 +291,12 @@ impl Swap {
     }
     fn unproven(&self) -> VenueError {
         if self.wanted().is_empty() {
-            return self.unconfirmed_cancel(None);
+            return VenueError::new(format!(
+                "Your {} {}’s cancellation wasn’t confirmed, and WOO may still hold the order that kept it. Check your open orders before trying again.",
+                self.symbol,
+                name(self.target())
+            ))
+            .outcome(Outcome::Unknown);
         }
         let what = name(self.guard());
         let why = format!("{what}’s cancellation wasn’t confirmed, so nothing was placed");
@@ -379,9 +409,11 @@ impl Swap {
         let algo = |root: &str| format!("/v3/algo/order/{root}");
         Ok(match &self.phase {
             Phase::Cancel => (Method::Delete, algo(&self.root), None),
-            Phase::Find(_) | Phase::Check(..) | Phase::CheckOff(..) | Phase::Prove(_) => {
-                (Method::Get, algo(&self.root), None)
-            }
+            Phase::Find(_)
+            | Phase::Check(..)
+            | Phase::CheckOff(..)
+            | Phase::Last(..)
+            | Phase::Prove(_) => (Method::Get, algo(&self.root), None),
             Phase::Edit(id) => {
                 let Change::Add(leg) = &self.change else {
                     return Err("WOO edits only an added leg".into());
@@ -431,7 +463,10 @@ impl Woo {
             Answer::Unsent(error) => Err(error.outcome(Outcome::NotSent)),
         };
         let written = swap.write() && payload.is_ok();
-        let checking = matches!(swap.phase, Phase::Check(..) | Phase::CheckOff(..));
+        let checking = matches!(
+            swap.phase,
+            Phase::Check(..) | Phase::CheckOff(..) | Phase::Last(..)
+        );
         let next = self.swap_decide(&mut swap, payload, only);
         if written || checking && !matches!(next, Next::Reread(_)) {
             cx.store.invalidate_order_snapshots();
@@ -509,7 +544,11 @@ impl Woo {
                     _ => Next::Fail(swap.unconfirmed_edit(kept, lost.as_deref())),
                 }
             }
-            Phase::Off(_) if only => Next::Go(swap.alone()),
+            Phase::Off(id) if only => {
+                let refusal = payload.err();
+                let refusal = refusal.unwrap_or_else(|| swap.unconfirmed_cancel(None));
+                Next::Go(Phase::Last(id, refusal, 0))
+            }
             Phase::Off(id) => match payload {
                 Err(error) if refused(&error) => Next::Fail(swap.kept(error)),
                 answer => Next::Go(Phase::CheckOff(id, answer.err().map(|e| e.message), 0)),
@@ -517,12 +556,14 @@ impl Woo {
             Phase::CheckOff(id, lost, read) => {
                 match payload.ok().and_then(|reply| reply.row(&swap.root)) {
                     Some(row) if fired(&row) => Next::Fail(swap.triggered(&row)),
-                    // Cancelled meanwhile with both legs: the one to drop is gone too.
-                    Some(row) if terminal(&row.algo_status).is_some() => Next::Done,
+                    Some(row) if terminal(&row.algo_status).is_some() => {
+                        self.swap_dropped();
+                        swap.ended_whole(&row, &id)
+                    }
                     Some(row) if Swap::off(&row, &id) == Some(true) => {
+                        self.swap_dropped();
                         // Cancelled at the same moment, both legs are off and the empty algo stays.
-                        let mut others = row.children.iter().flatten();
-                        if others.all(|leg| leg.is_activated == Some(false)) {
+                        if Swap::other_off(&row, &id) {
                             Next::Go(swap.alone())
                         } else {
                             Next::Done
@@ -530,6 +571,18 @@ impl Woo {
                     }
                     _ if read + 1 < READS => Next::Reread(Phase::CheckOff(id, lost, read + 1)),
                     _ => Next::Fail(swap.unconfirmed_cancel(lost.as_deref())),
+                }
+            }
+            Phase::Last(id, refusal, read) => {
+                match payload.ok().and_then(|reply| reply.row(&swap.root)) {
+                    Some(row) if fired(&row) => Next::Fail(swap.triggered(&row)),
+                    Some(row) if terminal(&row.algo_status).is_some() => {
+                        swap.ended_whole(&row, &id)
+                    }
+                    Some(row) if Swap::other_off(&row, &id) => Next::Go(swap.alone()),
+                    None if read + 1 < READS => Next::Reread(Phase::Last(id, refusal, read + 1)),
+                    // Another leg is on, or no read says: the refusal changed nothing.
+                    _ => Next::Fail(swap.kept(refusal)),
                 }
             }
             Phase::Cancel => match payload {
@@ -617,6 +670,12 @@ impl Woo {
                 report.placed(&ids);
             }
             job.ids.extend(ids);
+        }
+    }
+    /// The leg is off, so a later failure cannot mean nothing happened. The algo itself still rests.
+    fn swap_dropped(&mut self) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.effective = true;
         }
     }
     /// The cancel is proven, so a later failure cannot mean nothing happened.

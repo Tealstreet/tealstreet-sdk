@@ -128,7 +128,10 @@ snapshots and the stream leave it out without a skipped-row warning. So (`src/tr
   - Edit unknown: settled by reading, never resent. Still on after the last read: `Unknown`.
   - Both legs off: WOO keeps the empty algo (two cancels at the same moment), so the root is cancelled.
   - `-1005` with `errorCode` 317123: the other leg is off already, and WOO refuses to switch off the last
-    one. The root is cancelled. If its last read shows a leg switched on again, that leg is placed again.
+    one. One read has to show that before the root is cancelled; otherwise the refusal stands and nothing is
+    sent. If the cancelled root shows a leg switched on again, that leg is placed again.
+  - The algo ended meanwhile, by another device or by WOO: the other leg went with it. The error says so, and
+    nothing is placed, since both may have been cancelled on purpose.
 - **Cancel and place again** only where no edit is known to do it: a resting leg changes its trigger
   source (untried live). The algo is
   cancelled, `GET /v3/algo/order/{root}` must say `CANCELLED` with nothing triggered, then the
