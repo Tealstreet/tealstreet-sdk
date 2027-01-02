@@ -356,7 +356,7 @@ async fn a_client_that_left_hears_later_why_its_order_was_not_sent() {
         "{message}"
     );
     // the engine's own reason, not that something changed
-    assert!(message.contains("hasn’t been confirmed"), "{message}");
+    assert!(message.contains("is still being confirmed"), "{message}");
     assert!(rig.rejoin().is_empty(), "told once");
 }
 
@@ -411,6 +411,6 @@ async fn of_two_held_stops_one_goes_out_after_two_failed_reads() {
             );
             refused[0]["error"].as_str().unwrap().to_owned()
         };
-        assert!(refusal.contains("hasn’t been confirmed"), "{refusal}");
+        assert!(refusal.contains("is still being confirmed"), "{refusal}");
     }
 }
