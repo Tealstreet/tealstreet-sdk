@@ -114,6 +114,11 @@ impl H {
     fn complete(&self) -> bool {
         self.e.store().positions_complete()
     }
+    /// What a page is told of second positions; "" is "can't tell".
+    fn told(&self) -> String {
+        let state = safe_cex_engine::Venue::export_venue_state_for(self.e.venue(), self.e.store());
+        String::from_utf8(state.unwrap()[2..].to_vec()).unwrap()
+    }
     fn open(&self) -> Vec<(String, f64)> {
         self.e
             .store()
@@ -146,6 +151,9 @@ impl H {
 
 /// Logged in, every read answered with `rows`.
 fn started(mode: &str, rows: &[String]) -> H {
+    started_at(mode, "2", rows)
+}
+fn started_at(mode: &str, level: &str, rows: &[String]) -> H {
     let mut h = H {
         e: support::engine(FixtureOptions {
             key: Some("test-key".into()),
@@ -171,7 +179,7 @@ fn started(mode: &str, rows: &[String]) -> H {
         } else if url.contains("tickers?instType=SWAP") {
             envelope(TICKER)
         } else if url.contains("/account/config") {
-            envelope(&format!(r#"{{"posMode":"{mode}","acctLv":"2"}}"#))
+            envelope(&format!(r#"{{"posMode":"{mode}","acctLv":"{level}"}}"#))
         } else if url.contains(RISK_PATH) {
             envelope(RISK)
         } else if url.contains(POSITIONS) {
@@ -373,4 +381,58 @@ fn a_reconnect_ends_the_proof_until_a_later_read_finishes() {
     assert!(!h.complete(), "a push alone never proves it");
     h.settle(&[leg("long", "5")]);
     assert!(h.complete());
+}
+
+/// TEAL-1317: a page that hears "none" cancels the stops of that side, so a list with a hole never says it.
+#[test]
+fn no_second_position_is_said_again_only_after_a_reconnect_is_read() {
+    let cross = leg("net", "5");
+    let isolated = cross.replace(r#""cross""#, r#""isolated""#);
+    let both = [cross.clone(), isolated];
+    let mut h = started(NET, std::slice::from_ref(&cross));
+    assert_eq!(h.told(), "[]");
+    let drop_stream = |h: &mut H| {
+        h.sockets.clear();
+        let socket = h.private;
+        h.e.handle(h.now, Event::WsClosed { socket, code: 1006 });
+        h.pump();
+    };
+    drop_stream(&mut h);
+    assert_eq!(h.told(), "", "the stream is down");
+    h.advance(1_500.0);
+    h.http.clear();
+    h.login();
+    assert_eq!(h.told(), "", "logged in again, nothing read yet");
+    h.settle(&both);
+    assert!(
+        h.complete() && h.told().contains("isolated"),
+        "{}",
+        h.told()
+    );
+    drop_stream(&mut h);
+    assert!(!h.complete(), "not confirmed any more");
+    assert!(h.told().contains("isolated"), "but still told");
+}
+
+#[test]
+fn no_second_position_is_said_only_after_the_last_page() {
+    let cross = leg("net", "5");
+    let isolated = cross.replace(r#""cross""#, r#""isolated""#);
+    let mut h = started(NET, std::slice::from_ref(&cross));
+    h.ws(&page(1, false, std::slice::from_ref(&cross)));
+    assert!(h.complete());
+    assert_eq!(h.told(), "", "the other may be on the next page");
+    h.ws(&page(2, true, &[]));
+    assert_eq!(h.told(), "[]");
+    h.ws(&page(1, false, &[cross]));
+    h.ws(&page(2, true, &[isolated]));
+    assert!(h.told().contains("isolated"), "{}", h.told());
+}
+
+#[test]
+fn second_positions_are_told_without_the_account_level() {
+    let cross = leg("net", "5");
+    let isolated = cross.replace(r#""cross""#, r#""isolated""#);
+    let h = started_at(NET, "", &[cross, isolated]);
+    assert!(h.told().contains("isolated"), "{}", h.told());
 }

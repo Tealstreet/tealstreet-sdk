@@ -1477,13 +1477,15 @@ impl Venue for Hyperliquid {
     fn halves_unsent_cancels() -> bool {
         true
     }
-    /// One signed action cancels any number of orders and answers for each.
+    /// One signed action cancels any number of orders and answers for each. It names them all by
+    /// client ID or all by order ID.
     fn cancel_group(
         &self,
-        _order: &safe_cex_engine::model::Order,
+        order: &safe_cex_engine::model::Order,
     ) -> safe_cex_engine::cancel_split::CancelGroup {
+        let named = (order.client_order_id.as_deref()).is_some_and(account::valid_cloid);
         safe_cex_engine::cancel_split::CancelGroup {
-            key: 1,
+            key: if named { 1 } else { 2 },
             max: usize::MAX,
             one_symbol: false,
         }
@@ -1701,6 +1703,7 @@ impl Venue for Hyperliquid {
                         request,
                         account::Request::Builder { .. }
                             | account::Request::CancelCheck { .. }
+                            | account::Request::CancelList { .. }
                             | account::Request::ChangeSetting { .. }
                             | account::Request::ChangeRole { .. }
                     )
