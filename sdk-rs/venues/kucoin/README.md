@@ -142,8 +142,10 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
 - An edit of a stop or take profit that can only close places the new one first and then cancels the old one by its ID,
   so the position is never without one. If KuCoin refuses the new one, the old one stays. If the new one is not
   confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, the error names the new
-  order and says that the old one may still be open. Two `closeOrder` stops, and a `closeOrder` stop beside a sized one,
-  were measured to rest beside each other, and so were two sized ones. A leg of an entry, one of a pair, and a stop that is
+  order and says that the old one may still be open. Right after a cancel KuCoin may answer `orderNotExist` for the
+  cancelled order for up to about 0.7 s, so that answer is read again like an order that still rests (30 reads, 100 ms
+  apart), and only other failed reads give up after three. Two `closeOrder` stops, and a `closeOrder` stop beside a sized
+  one, were measured to rest beside each other, and so were two sized ones. A leg of an entry, one of a pair, and a stop that is
   not reduce-only are still cancelled before they are replaced.
 - A stop placed while the position list is marked outdated keeps its size (`mark_whole`). One sent with size 0 has no
   size to keep and still goes out as `closeOrder`: refusing it could leave an open position without a stop.

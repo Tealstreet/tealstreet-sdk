@@ -2401,12 +2401,19 @@ impl Resident {
         if asks.is_empty() && !counts {
             return;
         }
+        let read = self.read_positions();
+        self.side_reads
+            .push(Box::pin(async move { (asks, asked_at, read.await) }));
+    }
+
+    /// The exchange's own answer to where its positions stand now; `None` when it gives none in time.
+    fn read_positions(&self) -> impl Future<Output = Option<FreshRead>> + use<> {
         let answer = self.port.command(Command::Venue {
             command: self.port.next_command_id(),
             action: VenueAction::ReadPositions,
         });
         let account = self.account.clone();
-        self.side_reads.push(Box::pin(async move {
+        async move {
             let read = match tokio::time::timeout(READ_ANSWER, answer).await {
                 Ok(Ok(reply)) => serde_json::from_str(&reply)
                     .ok()
@@ -2420,8 +2427,8 @@ impl Resident {
                     "{account}: resident auto stop: positions read failed: {cause}"
                 ));
             }
-            (asks, asked_at, read.ok())
-        }));
+            read.ok()
+        }
     }
 
     fn note_side_answers(&mut self, asked: &[SideAsk], read: Option<&FreshRead>) -> bool {
@@ -3993,13 +4000,35 @@ impl Resident {
                     fields: FailureFields::default(),
                 };
             }
+            Action::ReadPosition { symbol, side } => {
+                let read = match self.may_ask_exchange() {
+                    true => {
+                        let read = self.read_positions();
+                        self.while_taking_inputs(state, read).await.ok().flatten()
+                    }
+                    false => None,
+                };
+                let flat = read.is_some_and(|read| {
+                    matches!(side_position(&read, symbol, *side), SidePosition::Flat)
+                });
+                return match flat {
+                    true => SendResult::Done { ids: Vec::new() },
+                    false => SendResult::Failed {
+                        message: "nothing proves the side flat".into(),
+                        may_have_taken_effect: false,
+                        fields: FailureFields::default(),
+                    },
+                };
+            }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
         }
         let written: Vec<&str> = match &action {
             Action::Amend { order, .. } => vec![order.symbol.as_str()],
             Action::Cancel { orders } => orders.iter().map(|o| o.symbol.as_str()).collect(),
             Action::PlaceStop { symbol, .. } => vec![symbol.as_str()],
-            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                Vec::new()
+            }
         };
         let beside_page = |own: &Self| own.cancels_orphans_alone(state, &action);
         let Some(maintaining) = self.may_send(&written, beside_page) else {
@@ -4012,7 +4041,9 @@ impl Resident {
                 .map(|order| side_key(&order.symbol, engine_side(order.side)))
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
-            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                Vec::new()
+            }
         };
         let Some(settled) = self.settle_confirmed(state).await else {
             return SendResult::AccountChanged;
@@ -4068,7 +4099,10 @@ impl Resident {
                         .insert(order.id.clone());
                 }
             }
-            Action::PlaceStop { .. } | Action::Pause { .. } | Action::ReadOrders { .. } => {}
+            Action::PlaceStop { .. }
+            | Action::Pause { .. }
+            | Action::ReadOrders { .. }
+            | Action::ReadPosition { .. } => {}
         }
         // a write that may be in effect unseen holds its side: nothing there is moved or
         // cancelled, since a stop it cannot tell from its own may be the trader's (Codex r3 2)
@@ -4205,7 +4239,7 @@ impl Resident {
                         .collect(),
                 ),
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => {
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
                 unreachable!("answered above, before any write")
             }
         };

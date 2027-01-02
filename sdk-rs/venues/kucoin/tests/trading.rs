@@ -4593,6 +4593,87 @@ fn an_unconfirmed_cancel_names_the_new_stop_and_says_the_old_one_may_rest() {
     }
 }
 
+/// KuCoin's answer for an order it has just cancelled, seen live for up to 0.7 s.
+const NOT_LISTED_YET: &str = r#"{"msg":"error.getOrder.orderNotExist","code":"100001"}"#;
+fn old_is_denied(h: &mut Harness, status: u16) {
+    let read = h.take("/api/v1/orders/old");
+    assert_eq!(read.method, Method::Get);
+    h.response(&read, status, NOT_LISTED_YET);
+}
+
+#[test]
+fn a_cancelled_stop_kucoin_denies_for_a_moment_is_read_again_until_it_shows() {
+    for status in [200, 400] {
+        // one that can only close: the new stop rests already
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        let cancel = then_cancel(&mut h);
+        h.response(
+            &cancel,
+            200,
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+        );
+        h.pace();
+        for _ in 0..8 {
+            old_is_denied(&mut h, status);
+            h.advance(100.0);
+        }
+        old_reads(&mut h, OLD_CANCELLED);
+        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()));
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+
+        // one that is cancelled first: its replacement still goes out
+        let mut h = Harness::new();
+        resting_stop(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        h.metadata(false, "CROSS");
+        h.reply(
+            "/api/v1/orders/old",
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+        );
+        h.pace();
+        for _ in 0..8 {
+            old_is_denied(&mut h, status);
+            assert!(writes(&h).is_empty(), "nothing before the cancel shows");
+            h.advance(100.0);
+        }
+        h.confirm_cancel("old", 6.0, 0.0);
+        let replacement = h.take("/api/v1/orders");
+        assert_eq!(replacement.method, Method::Post);
+        assert_eq!(json_body(&replacement)["stopPrice"], "120");
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+    }
+}
+
+#[test]
+fn a_stop_kucoin_keeps_denying_ends_unknown_after_thirty_more_reads() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    h.metadata(false, "CROSS");
+    h.reply(
+        "/api/v1/orders/old",
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    for _ in 0..30 {
+        old_is_denied(&mut h, 200);
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        h.advance(100.0);
+    }
+    old_is_denied(&mut h, 200);
+    let error = failure(&h);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(
+        error.message.contains("no replacement was sent"),
+        "{}",
+        error.message
+    );
+    assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    assert!(!h.has("/api/v1/orders/old"), "no further reads");
+}
+
 #[test]
 fn a_new_stop_is_checked_again_at_its_release() {
     for case in ["live", "equal", "stale", "filled", "flat", "new_sibling"] {
