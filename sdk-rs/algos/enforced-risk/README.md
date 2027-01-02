@@ -281,7 +281,7 @@ whose executor proves no read, then still waits for its own read before a first 
 recorded as unprotected.
 
 **On BloFin, as on Bitget, a stop and take profit from one order share one size** (`pairs_share_one_size`, TEAL-1571). While the
-position is open, such a stop is never resized or cancelled; what it leaves open gets a stop of its own. BloFin may leave own stops resting
+position is open, such a stop is never resized or cancelled; what it leaves open gets a stop of its own. BloFin and KuCoin (TEAL-1537) may leave own stops resting
 after a close (`may_leave_stops_after_close`), and one would close the next position at the old price. So one that still rests 3 s on a
 flat side is cancelled, but only after `Action::ReadPosition`: a host answers `Done` only where the exchange itself, asked after this,
 shows the side flat, because the position list may not show one that just opened. Nothing is remembered for it, so a restart changes nothing.
