@@ -361,6 +361,14 @@ fn sizes(
                 Beside::Fenced
             });
         }
+        // One that rests would stay too small if the unconfirmed order still adds to the position.
+        if order.kind != OrderType::Market
+            && order.amount > open
+            && matches!(read.trust, Trust::Read)
+            && !locks.never_trades(&order.symbol, other(order.side))
+        {
+            return Err(Beside::Fenced);
+        }
         // Zero is a whole-position stop's own size.
         sizes.push(if order.amount <= open {
             order.amount
