@@ -10,10 +10,10 @@ import { Tape, expectedCheckpointPlan } from './tape.mjs';
 import { venueOf } from './venues.mjs';
 import { signHyperliquidFrame } from './hyperliquid-test-utils.mjs';
 
-// Re-pinned by PR #4501, which adds the Rust-only `referral` read to the generated tape.
+// Re-pinned by PR #5161: Rust cancels by client ID, so each cancel is taped once per side.
 const originalHashes = [
-  '013e111f658d23a6268219bb889449dfd07d9f0d1b46f5a021fa62a65c0eb110',
-  '190914a956e7c6a01327f62d5922d480c114a0bde2169c0c9a17a33fc7c085e4',
+  '52fd11e3a1c8c1f4680a05e674de09fdb143cc776b2ec52f0eef7f3736aa960d',
+  'a461df9959cbf66ee3c81ddf003f37246050cc502100ec3579ff75ae6ec897d3',
 ];
 const generate = (spot) => {
   const directory = mkdtempSync(join(tmpdir(), 'hyperliquid-clock-'));
@@ -49,7 +49,8 @@ for (const spot of [false, true]) {
     assert.deepEqual(ids(core), [], 'command1 before ACK must not read future order3002');
     // Even a clock beyond every snapshot cannot bypass command/ACK causality.
     tape.replayClock.time = 1e6;
-    const writes = records.filter((record) => record.type === 'http' && new URL(record.url).pathname === '/exchange');
+    const writes = records.filter((record) => record.type === 'http' && record.impl !== 'ts' &&
+      new URL(record.url).pathname === '/exchange');
     const stages = [
       [[], []], [[3001], []], [[], []], [[3002], []], [[], []],
       [[], [3003]], [[], []], [[], []], ...(spot ? [[[3005], []], [[], []]] : []),
