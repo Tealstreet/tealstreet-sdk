@@ -20,8 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
         Log::info(&format!("Flowstack tokens accepted: {flowstack_limits:?}"));
     }
+    let delegated_sleep = safe_cex_exchange_server::config::delegated_sleep_from_env()?;
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;
     let event_link = safe_cex_exchange_server::event_link::Config::from_env(host_notify.as_ref())?;
+    let policy_reads = safe_cex_exchange_server::risk_policy_read::PolicyReads::from_env();
     // A malformed proxy or tunnel override refuses here, not on the first account.
     let bases = safe_cex_native::resolve::route_bases()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -38,10 +40,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Registry::new(threads, config.account_flush, config.resume_grace)
                 .with_resident_limits(resident_limits)
                 .with_flowstack_limits(flowstack_limits)
+                .with_sleep(delegated_sleep)
                 .with_hyperliquid_streams(hyperliquid_streams)
                 .with_shared_feeds(safe_cex_exchange_server::shared_feeds::SharedFeeds::from_env())
                 .with_router_lease(config.router_lease.clone())
                 .with_partner_accounts(PartnerAccounts::new(hyperliquid_roles()?))
+                .with_policy_reads(policy_reads)
                 .with_events(outbox.clone()),
         );
         let _event_link = event_link.zip(outbox).map(|(event_link, outbox)| {

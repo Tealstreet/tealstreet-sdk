@@ -14,6 +14,8 @@ mod control_frame;
 pub mod cover;
 #[cfg(feature = "command-cover-filled-part")]
 mod cover_due;
+#[cfg(all(feature = "command-cover-filled-part", not(target_arch = "wasm32")))]
+pub use cover_due::may_need_cover;
 pub mod coverage;
 pub mod credential_selection;
 pub mod credentials;

@@ -23,6 +23,7 @@ mod label_state;
 use label_state::LabelState;
 mod settings;
 mod signing;
+pub mod sleep;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
@@ -271,6 +272,8 @@ pub enum Disposal {
     NoBrowser,
     /// No admitted client returned during DELEGATED retention.
     NoClient48h,
+    /// Nobody connected and no job for it: ended quietly (`sleep`).
+    Asleep,
     /// Interim #3424: retained proxy authority expired; erase and stop.
     ProxyTokenExpired,
     /// The page disposed it: the user removed or deactivated it, or the page dropped it.
@@ -296,6 +299,7 @@ impl Disposal {
             Self::SignerFailures => "signer_failures",
             Self::NoBrowser => "no_browser",
             Self::NoClient48h => "no_client_48h",
+            Self::Asleep => "asleep",
             Self::ProxyTokenExpired => "proxy_token_expired",
             Self::PageDisposed => "page_disposed",
             Self::Orphaned => "orphaned",
@@ -1088,6 +1092,8 @@ impl Account {
             let _holders = self.holders.lock();
             self.running
                 .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true);
+            self.running
+                .report_auto_stop(delivery.revision, &delivery.mode);
             delivery.transit = Some(self.running.risk_transit());
         }
         self.algos.as_ref().is_some_and(|algos| {
@@ -1095,6 +1101,13 @@ impl Account {
                 .send(crate::algos::AlgoInput::RiskPolicy(Box::new(delivery)))
                 .is_ok()
         })
+    }
+
+    /// The stored policy may have changed and cannot be read, or could again (`risk_policy_read`).
+    pub(crate) fn risk_policy_unread(&self, unread: bool) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::RiskPolicyUnread(unread));
+        }
     }
 
     /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
@@ -1607,10 +1620,14 @@ impl Drop for InitAttempt<'_> {
 }
 
 pub struct Registry {
+    pub user_automations: crate::user_automations::UserAutomations,
+    sleeping: sleep::Sleeping,
+    pub(crate) fill_notices: Arc<sleep::FillNotices>,
     pub public_topics: Arc<crate::public_topics::PublicTopics>,
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
     pub interruptions: Arc<crate::interruption::Notices>,
+    pub policy_reads: crate::risk_policy_read::PolicyReads,
     accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
@@ -2322,10 +2339,14 @@ impl Drop for Forcing {
 impl Registry {
     pub fn new(threads: EngineThreads, account_flush: Duration, resume_grace: Duration) -> Self {
         Self {
+            user_automations: Default::default(),
+            sleeping: Default::default(),
+            fill_notices: Default::default(),
             public_topics: Arc::default(),
             user_drains: crate::user_drain::Users::default(),
             router_leases: Arc::new(crate::router_lease::Users::new(Default::default())),
             interruptions: Default::default(),
+            policy_reads: Default::default(),
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
@@ -2377,6 +2398,12 @@ impl Registry {
 
     pub fn with_resident_limits(mut self, limits: crate::config::ResidentLimits) -> Self {
         self.resident_budget = resident_budget::Budget::new(limits);
+        self
+    }
+
+    /// Whether unattended accounts without a job fall asleep; off, they are only counted.
+    pub fn with_sleep(mut self, on: bool) -> Self {
+        self.sleeping = sleep::Sleeping::new(on);
         self
     }
 
@@ -2471,7 +2498,24 @@ impl Registry {
         self
     }
 
+    pub fn with_policy_reads(mut self, reads: crate::risk_policy_read::PolicyReads) -> Self {
+        self.policy_reads = reads;
+        self
+    }
+
+    /// The user's accounts here whose key this server holds.
+    pub(crate) fn delegated_accounts(&self, user: &str) -> Vec<Arc<Account>> {
+        let accounts = self.accounts.lock().unwrap();
+        (accounts.values())
+            .filter(|account| account.user == user && account.delegated().is_some())
+            .cloned()
+            .collect()
+    }
+
     pub fn with_events(mut self, outbox: Option<Arc<crate::event_link::Outbox>>) -> Self {
+        if let Some(outbox) = &outbox {
+            self.fill_notices = outbox.fills.clone();
+        }
         self.events = outbox;
         self
     }
@@ -4566,6 +4610,7 @@ impl Registry {
             Disposal::Moving if self.planned_move(&account.user) => DisposalCause::Moving,
             Disposal::Moving
             | Disposal::NoClient48h
+            | Disposal::Asleep
             | Disposal::ProxyTokenExpired
             | Disposal::JoinFailed
             | Disposal::SocketClosed => DisposalCause::Stopped,
@@ -7567,13 +7612,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn registry() -> Arc<Registry> {
+        Arc::new(registry_value())
+    }
+
+    pub(crate) fn registry_value() -> Registry {
         let mut registry = Registry::new(
             EngineThreads::start(1).unwrap(),
             Duration::from_millis(1),
             Duration::from_secs(60),
         );
         testing::set_join_admission(&mut registry, false);
-        Arc::new(registry)
+        registry
     }
 
     #[tokio::test]
@@ -9445,6 +9494,10 @@ mod delegated_construction_tests;
 #[cfg(test)]
 #[path = "delegated_retention_tests.rs"]
 mod delegated_retention_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "risk_policy_read_tests.rs"]
+mod risk_policy_read_tests;
 
 #[cfg(test)]
 #[path = "delegated_return_tests.rs"]

@@ -895,6 +895,10 @@ fn receive(text: &str, received: Instant, leases: &mut Leases, outbox: &Outbox) 
         HubFrame::Ack { ids, refused } => outbox.ack(&ids, &refused),
         HubFrame::Pages { pages } => outbox.hear_pages(pages, received),
         HubFrame::Replay(replay) => outbox.replays.request(replay),
+        HubFrame::Fills(fills) => {
+            let lease = Duration::from_millis(fills.lease_ms);
+            outbox.fills.heard(&fills.owner, fills.wanted, lease);
+        }
         HubFrame::Unknown => {}
     }
     Change::default()

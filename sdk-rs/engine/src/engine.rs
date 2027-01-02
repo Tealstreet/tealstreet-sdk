@@ -1123,7 +1123,7 @@ pub enum Command {
 impl Command {
     /// The logical intent a write under this command serves. Venue actions
     /// classify conservatively as placements.
-    pub(crate) fn write_intent(&self) -> crate::classify::Intent {
+    pub fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
             Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,
@@ -1169,6 +1169,18 @@ impl Command {
             | Self::FetchMaxLeverage { .. }
             | Self::Query { .. }
             | Self::FetchCandles { .. } => Intent::Read,
+        }
+    }
+
+    /// The coin whose price this command asks for, as an algo does before it prices an order.
+    pub fn reads_price_of(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "command-ticker-interest")]
+            Self::Venue {
+                action: VenueAction::ReadTicker { symbol },
+                ..
+            } => Some(symbol),
+            _ => None,
         }
     }
 
@@ -7618,6 +7630,15 @@ impl<V: Venue> Engine<V> {
             return held_symbols(symbols).map(|(_, named)| named);
         }
         None
+    }
+
+    /// Whether a filled part's separate stop is still the host's to look after (`cover_due`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watches_filled_parts(&self, _now: f64) -> bool {
+        #[cfg(feature = "command-cover-filled-part")]
+        return self.io.core.cover_due.watches(&self.store, _now);
+        #[cfg(not(feature = "command-cover-filled-part"))]
+        false
     }
 
     /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose

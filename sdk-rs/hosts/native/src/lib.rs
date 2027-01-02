@@ -38,7 +38,7 @@ pub use server::UnconfirmedCoins;
 pub use server::spawn_venue_account;
 pub use server::{
     AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
-    OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
+    OpenWrites, OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,

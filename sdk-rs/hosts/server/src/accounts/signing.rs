@@ -124,6 +124,11 @@ impl AccountSigner {
             .and_then(|resident| resident.clone())
             .is_some_and(|resident| resident.available())
     }
+    /// Whether the key signs something now, or is held for a write of the resident Auto SL that is
+    /// not settled (`hold_resident`). A read of a private list counts too.
+    pub(super) fn busy(&self) -> bool {
+        self.state.lock().map_or(true, |state| state.active > 0)
+    }
     /// TEAL-835: holds the resident key for one resident Auto SL write, from before it is queued
     /// until it settles. `return_to_browser` refuses Busy meanwhile, as for a signature in flight,
     /// so the browser never signs it. None once the resident key cannot sign.
