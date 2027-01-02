@@ -4982,6 +4982,30 @@ fn blofin_names_a_stop_left_on_a_flat_side_while_it_does_not_answer() {
     assert_eq!(cancelled, ["7__stop_loss", "9"]);
 }
 
+// TS: "moves one that is farther away than the max loss allows once the side opens again"
+#[test]
+fn blofin_moves_a_left_stop_that_is_too_far_once_the_side_opens_again() {
+    let mut orders = pair(0.001, 55_000.0);
+    orders.push(sized("9", 0.002, 55_000.0));
+    let mut world = world_on("blofin", 0.0, orders);
+    world.positions = Vec::new();
+    world.venue = Box::new(|action, orders| match action {
+        Action::ReadPosition { .. } => fail("no answer"),
+        _ => ok_venue(action, orders),
+    });
+    for _ in 0..7 {
+        world.pass();
+        world.advance(60_000.0);
+    }
+    assert_eq!(world.warnings().len(), 1, "{:?}", world.warnings());
+    assert!(world.amends().is_empty());
+    world.positions = vec![long(0.003)];
+    world.pass();
+    let moved = |id: &str| (id.to_owned(), Some(58_000.0), None);
+    assert_eq!(world.amends(), [moved("7__stop_loss"), moved("9")]);
+    assert!(world.cancelled().is_empty());
+}
+
 #[test]
 fn blofin_cancels_nothing_after_a_close_it_need_not() {
     // BloFin removed them itself
