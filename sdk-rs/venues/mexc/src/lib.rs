@@ -968,7 +968,7 @@ impl Venue for MexcFutures {
                         ],
                     );
                     let ticker = Self::ticker(raw, market);
-                    cx.store.update_ticker(&symbol, |t| *t = ticker);
+                    cx.store.update_ticker(&symbol, |t| t.clone_from(&ticker));
                 }
             }
             "push.depth" => match serde_json::from_str(data.get()) {

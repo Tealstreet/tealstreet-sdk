@@ -7,6 +7,8 @@ use safe_cex_engine::model::{
     UpdateIds,
 };
 use safe_cex_engine::order_minimum::OrderMinimums;
+#[cfg(not(target_arch = "wasm32"))]
+use safe_cex_engine::price_state::PriceState;
 use safe_cex_engine::store::positions_cover;
 
 use crate::projection::EngineRead;
@@ -36,6 +38,11 @@ pub struct AlgoStore {
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_except: Vec<Box<str>>,
     pub tickers: HashMap<String, Ticker>,
+    /// The engine's `Store::quoted_at` per ticker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub quoted_at: HashMap<String, f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub price_link: PriceLink,
     pub markets: HashMap<String, Market>,
     pub update_ids: UpdateIds,
     /// `None` until the account's first balance frame.
@@ -102,6 +109,26 @@ pub struct PrivateSocketHealth {
     pub reconnect_paused: bool,
 }
 
+/// Asked at the moment of use: a connection drops without any change that would reach this store.
+/// None: nobody watches them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct PriceLink(Option<std::sync::Arc<dyn Fn() -> PriceState + Send + Sync>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PriceLink {
+    pub fn new(state: impl Fn() -> PriceState + Send + Sync + 'static) -> Self {
+        Self(Some(std::sync::Arc::new(state)))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PriceLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PriceLink")
+    }
+}
+
 impl AlgoStore {
     pub fn order(&self, id: &str) -> Option<&Order> {
         self.orders.iter().find(|order| order.id == id)
@@ -120,8 +147,34 @@ impl AlgoStore {
     pub fn opens_without_updates(&self, symbol: &str, sells: bool) -> bool {
         let stale = self.orders_stale_everywhere()
             || self.loaded.is_some_and(|loaded| loaded.positions_stale);
+        stale && self.can_open(symbol, sells)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn can_open(&self, symbol: &str, sells: bool) -> bool {
         let spot = |market: &Market| market.is_spot == Some(true);
-        stale && !(sells && self.markets.get(symbol).is_some_and(spot))
+        !(sells && self.markets.get(symbol).is_some_and(spot))
+    }
+
+    /// `symbol` has no current price (TEAL-1577): it never had one, the connection that brought it
+    /// ended, or one of them is silent and the price was not reported lately. While its connection
+    /// is up, a price that stands still is a quiet market, not an old price.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn price_is_old(&self, symbol: &str) -> bool {
+        let Some(state) = &self.price_link.0 else {
+            return false;
+        };
+        let quoted = self.quoted_at.get(symbol).copied();
+        !state().current(quoted, crate::executor::now_ms())
+    }
+
+    /// An order on `symbol` priced from the stored quote could open something at an old price.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn opens_on_old_price(&self, symbol: &str, sells: bool) -> bool {
+        // An unlisted market is refused by name, not waited for.
+        self.markets.contains_key(symbol)
+            && self.can_open(symbol, sells)
+            && self.price_is_old(symbol)
     }
 
     /// Whether the order list may miss an order on `symbol`.

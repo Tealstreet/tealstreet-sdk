@@ -131,6 +131,12 @@ impl PositionsRead {
         open.map(|open| order_minimum::per_contract(market, open))
     }
 
+    /// The margin modes it names, for the test that reads an engine's own answer.
+    #[cfg(test)]
+    pub(crate) fn margin_types(&self) -> Vec<Option<MarginType>> {
+        self.answer.open.iter().map(|row| row.margin_type).collect()
+    }
+
     /// The positions `order` closes.
     fn rows(&self, order: &PlaceOrderOpts) -> impl Iterator<Item = &Open> {
         (self.answer.open.iter())
@@ -142,33 +148,96 @@ impl PositionsRead {
 #[derive(Default)]
 pub(crate) struct Reads {
     pub last: Option<PositionsRead>,
-    /// Per held close, its symbol, its side and the margin mode of the position listed then. A venue
-    /// that keeps a cross and an isolated position on one side lists one of them at a time.
-    meant: Vec<(String, OrderSide, Option<MarginType>)>,
+    meant: Vec<Meant>,
     /// What the closes of the command just let by have to say.
     pub told: Vec<Told>,
 }
 
+/// The positions that closes held back on one side of a symbol were meant for. A venue that keeps a
+/// cross and an isolated position on one side may list one of them at a time.
+struct Meant {
+    symbol: String,
+    side: OrderSide,
+    /// Their margin modes when the first of these closes was held; empty: not known.
+    modes: Vec<MarginType>,
+    /// A later one saw others, and the answer does not say which close it is for.
+    mixed: bool,
+    /// When the last of them was held. After `WAIT_MS`, or once a read has judged them, the next close
+    /// held without a read starts anew.
+    at: f64,
+    judged: bool,
+}
+
+/// No held close waits longer for its reads.
+const WAIT_MS: f64 = 5_000.;
+
 impl Reads {
-    /// `orders` are held back: a read has to find the positions listed now.
-    fn hold(&mut self, store: &Store, orders: &[PlaceOrderOpts]) {
+    /// The last read, while it speaks for what is open.
+    fn fresh(&self, now: f64) -> Option<&PositionsRead> {
+        let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
+        self.last.as_ref().filter(fresh)
+    }
+
+    fn meant(&self, order: &PlaceOrderOpts) -> Option<usize> {
+        (self.meant.iter())
+            .position(|meant| meant.symbol == order.symbol && meant.side == order.side)
+    }
+
+    /// `orders` are refused for now: the read that lets them out has to find the positions listed.
+    /// `judged`: a read was there and did not let them out.
+    fn hold(&mut self, store: &Store, orders: &[PlaceOrderOpts], judged: bool, now: f64) {
         for order in orders {
-            let mode = (store.positions().iter())
-                .find(|row| row.symbol == order.symbol && row.side == closes(order.side))
-                .and_then(|row| row.margin_type);
-            self.meant
-                .retain(|(symbol, side, _)| *symbol != order.symbol || *side != order.side);
-            self.meant.push((order.symbol.clone(), order.side, mode));
+            let at = self.meant(order);
+            if judged {
+                if let Some(at) = at {
+                    self.meant[at].judged = true;
+                }
+                continue;
+            }
+            let listed = store.positions().iter().filter(|row| {
+                row.symbol == order.symbol && row.side == closes(order.side) && row.contracts != 0.
+            });
+            let modes: Vec<_> = listed.filter_map(|row| row.margin_type).collect();
+            match at.map(|at| &mut self.meant[at]) {
+                Some(meant) if !meant.judged && now - meant.at <= WAIT_MS => {
+                    meant.mixed |= meant.modes != modes;
+                    meant.at = now;
+                }
+                known => {
+                    let new = Meant {
+                        symbol: order.symbol.clone(),
+                        side: order.side,
+                        modes,
+                        mixed: false,
+                        at: now,
+                        judged: false,
+                    };
+                    match known {
+                        Some(meant) => *meant = new,
+                        None => self.meant.push(new),
+                    }
+                }
+            }
         }
     }
 
-    /// The read shows another position than `order` was meant for.
+    /// `orders` went out: what comes next is meant for what is listed then.
+    fn sent(&mut self, orders: &[PlaceOrderOpts]) {
+        for order in orders {
+            if let Some(at) = self.meant(order) {
+                self.meant.swap_remove(at);
+            }
+        }
+    }
+
+    /// The read shows another position than `order` was meant for, or may.
     fn replaced(&self, read: &PositionsRead, order: &PlaceOrderOpts) -> bool {
-        let meant = (self.meant.iter())
-            .find(|(symbol, side, _)| *symbol == order.symbol && *side == order.side)
-            .and_then(|(.., mode)| *mode);
-        let found = read.rows(order).find_map(|row| row.margin_type);
-        matches!((meant, found), (Some(meant), Some(found)) if meant != found)
+        let Some(at) = self.meant(order) else {
+            return false;
+        };
+        let meant = &self.meant[at];
+        let mut found = read.rows(order).filter_map(|row| row.margin_type);
+        meant.mixed || !meant.modes.is_empty() && found.any(|mode| !meant.modes.contains(&mode))
     }
 }
 
@@ -224,11 +293,13 @@ pub(crate) fn beside(
                 }
                 order.amount = size;
             }
+            reads.sent(orders);
             Beside::Closes
         }
         Err(said) => {
             if said == Beside::Fenced {
-                reads.hold(store, orders);
+                let judged = reads.fresh(now).is_some();
+                reads.hold(store, orders, judged, now);
             }
             said
         }
@@ -250,8 +321,7 @@ fn sizes(
     reads: &Reads,
     now: f64,
 ) -> Result<Vec<f64>, Beside> {
-    let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
-    let read = reads.last.as_ref().filter(fresh).ok_or(Beside::Fenced)?;
+    let read = reads.fresh(now).ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
     for order in orders {
         let market = (store.market(&order.symbol)).filter(|market| market.is_spot != Some(true));
