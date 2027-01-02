@@ -1997,6 +1997,7 @@ impl ApexOmni {
         {
             return;
         }
+        self.note_moving(raw);
         self.trading_order_progress(
             &raw.id,
             raw.cum_success_fill_size.unwrap_or(0.0),
