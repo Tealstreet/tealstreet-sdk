@@ -61,6 +61,8 @@ struct Replacement {
     filled: f64,
     polls: u8,
     read_retries: u8,
+    /// A read after the cancel said something else than that KuCoin doesn't know the order.
+    not_only_denied: bool,
 }
 /// An amended stop's final pre-cancel check, and what puts it back.
 #[derive(Clone)]
@@ -917,6 +919,7 @@ impl Kucoin {
                         filled,
                         polls: 0,
                         read_retries: 0,
+                        not_only_denied: false,
                     },
                     &api_symbol(cx.store, &parent.symbol),
                 ));
@@ -1500,6 +1503,7 @@ impl Kucoin {
                             }
                             replacement.polls += 1;
                             replacement.read_retries = 0;
+                            replacement.not_only_denied = true;
                             let symbol = api_symbol(cx.store, &replacement.options.symbol);
                             self.trading
                                 .jobs
@@ -1612,6 +1616,7 @@ impl Kucoin {
                 serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|row| row.order_unknown());
             let mut gone = None;
             if let Call::ConfirmCancel(mut replacement) = request.step.call {
+                replacement.not_only_denied |= !denied;
                 let (tries, most) = if denied {
                     (&mut replacement.polls, 30)
                 } else {
@@ -1631,7 +1636,8 @@ impl Kucoin {
                     self.trading.timer = Some(cx.set_timer(100.0));
                     return;
                 }
-                gone = denied.then_some(replacement.options.symbol);
+                // An order last seen resting may still rest, so one denial doesn't prove it gone.
+                gone = (!replacement.not_only_denied).then_some(replacement.options.symbol);
             }
             let mut error = if read {
                 write_failure(status, body, error)

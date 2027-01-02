@@ -506,6 +506,7 @@ impl Kucoin {
                 filled,
                 polls: 0,
                 read_retries: 0,
+                not_only_denied: false,
             });
             run.stop = Some(stop);
             Ok((step, band))
