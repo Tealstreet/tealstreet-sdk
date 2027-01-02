@@ -5747,6 +5747,46 @@ fn a_whole_stop_known_to_be_gone_is_replaced_at_once() {
     }
 }
 
+// only a stop KuCoin accepted with its ID starts that wait: after a refusal or no answer the usual rules decide
+#[test]
+fn a_refused_or_unanswered_whole_stop_starts_no_wait_for_a_lost_one() {
+    let answered = |answer: fn() -> SendResult| {
+        let mut world = World::new();
+        world.exchange = "kucoin".into();
+        world.maintainer = MaintainerState::arriving_by_id();
+        world.state.mark_auto_stop_ownership_fresh();
+        world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+        world.set_orders(Vec::new());
+        world.venue = Box::new(move |action, orders| match action {
+            Action::PlaceStop { .. } => answer(),
+            other => ok_venue(other, orders),
+        });
+        round_and_pass(&mut world);
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world
+    };
+    let accepted = || SendResult::Done {
+        ids: vec!["stop".into()],
+    };
+    assert_eq!(answered(accepted).maintainer.sent_whole.len(), 1);
+
+    let unanswered = || SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: Default::default(),
+    };
+    assert!(answered(unanswered).maintainer.sent_whole.is_empty());
+
+    let mut refused = answered(|| fail("refused"));
+    assert!(refused.maintainer.sent_whole.is_empty());
+    refused.venue = Box::new(ok_venue);
+    for _ in 0..11 {
+        refused.advance(1_000.0);
+        round_and_pass(&mut refused);
+    }
+    assert_eq!(refused.placed().len(), 2);
+}
+
 /// BloFin's own part-filled entry `e1` and its stop, whose move the venue answers with entry `e2`.
 fn replaced_blofin_entry(own: bool) -> World {
     let mut world = World::new();
