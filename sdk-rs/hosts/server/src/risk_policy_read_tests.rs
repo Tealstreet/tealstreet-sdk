@@ -181,11 +181,20 @@ async fn reads_that_fail_for_a_minute_are_told_until_one_works() {
             tokio::time::sleep(Duration::from_secs(15)).await;
             assert!(taken(&mut inbox).1.contains(&true));
             assert!(route.asked.lock().unwrap().len() < 20, "it backs off");
+            let shows = |line: &str| {
+                let text = reads.metrics(&route.registry);
+                assert!(text.lines().any(|shown| shown == line), "{line}: {text}");
+            };
+            shows("exchange_server_risk_policy_read_state{state=\"on\"} 1");
+            shows("exchange_server_risk_policy_reads_total{result=\"ok\"} 0");
+            shows("exchange_server_risk_policy_unread_accounts 1");
             working.store(true, Ordering::Relaxed);
             tokio::time::sleep(MINUTE).await;
             let (policies, unread) = taken(&mut inbox);
             assert_eq!(unread.last(), Some(&false));
             assert_eq!(revisions(&policies), [(6, true)]);
+            shows("exchange_server_risk_policy_reads_total{result=\"ok\"} 1");
+            shows("exchange_server_risk_policy_unread_accounts 0");
         }
     })
     .await;

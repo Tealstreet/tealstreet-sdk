@@ -69,8 +69,9 @@ admitted under those locks too and holds the signer until it has settled, so one
 client, a dispatched order or such a write comes either wholly before, and keeps the account, or after, and finds none.
 
 **A Live Activity of a position is no job, by decision.** Once the account sleeps, `POST /proof/live-activity/position`
-answers `unavailable` for it, as for any account that is not here, and the card on the Lock Screen may go out of date
-until the user opens the app. The position and its orders at the exchange are not touched.
+answers `unavailable` for it, as for any account that is not here. The gateway then shows the price alone at its next
+read, without size or PnL, so the card never keeps an old one; they come back once the user opens the app. The position
+and its orders at the exchange are not touched.
 
 `Registry::end_retained` ends an unattended account for any given reason. Whoever calls it for an account
 that may have work must first let that work settle; a new reason belongs in a caller, never in `jobs`.

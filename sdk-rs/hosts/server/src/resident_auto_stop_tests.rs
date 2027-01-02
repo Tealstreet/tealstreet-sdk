@@ -2016,8 +2016,33 @@ async fn an_unread_policy_still_has_the_stops_follow_the_size_of_the_position() 
     assert!(!world.writes().contains(&"cancel"));
 }
 
-// A policy that may have changed and cannot be read moves no stop and adds none beside one; a side without any
-// still gets its stop by the last policy known, and the trader is told once.
+// A policy that became unread while a client wrote is told once the resident writes: its stops stay from then on.
+#[tokio::test]
+async fn an_unread_policy_is_told_when_the_resident_becomes_the_writer() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.round(true).await;
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert!(world.venue.warned.borrow().is_empty(), "the client writes");
+    world.held.set(false);
+    world.resident.take_input(Input::Left);
+    world.round(true).await;
+    world.round(true).await;
+    assert_eq!(world.venue.warned.borrow().len(), 1);
+    // Read again and lost again: told again.
+    world.resident.take_input(Input::PolicyUnread(false));
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert_eq!(world.venue.warned.borrow().len(), 2);
+}
+
+// A policy that may have changed and cannot be read moves no stop and adds one only for a part no stop covers; a side
+// without any still gets its stop by the last policy known, and the trader is told once.
 #[tokio::test]
 async fn an_unread_policy_keeps_the_stops_and_covers_only_a_bare_side() {
     let _clock = ClockGuard::at(1_000_000.0);

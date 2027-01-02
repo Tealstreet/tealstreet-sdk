@@ -177,6 +177,7 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
                 .with_state(proof)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/metrics", get(metrics))
         .route(
             "/admin/public-topics",
             post(public_topics).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -270,6 +271,20 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Prometheus text for the agent on this box alone: counts, never an identity.
+async fn metrics(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_peer(&headers, peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let text = app.registry.policy_reads.metrics(&app.registry);
+    let kind = [(header::CONTENT_TYPE, "text/plain; version=0.0.4")];
+    (kind, text).into_response()
 }
 
 /// Headers an edge or proxy adds. cloudflared dials this port from loopback, so a

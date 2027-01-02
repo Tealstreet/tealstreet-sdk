@@ -10,6 +10,7 @@ use crate::state::Log;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -195,6 +196,9 @@ pub struct PolicyReads {
     /// moved to this server may have saved it while nothing of theirs ran here.
     named: Mutex<HashMap<String, u64>>,
     users: Mutex<HashMap<String, User>>,
+    /// Reads that were answered, and those that were not, since the server started.
+    done: AtomicU64,
+    failed: AtomicU64,
 }
 
 impl PolicyReads {
@@ -205,7 +209,7 @@ impl PolicyReads {
         let reads = Self::parse(var(URL_ENV).as_deref(), var(TOKEN_ENV).as_deref());
         if reads.misconfigured {
             Log::error_line(&format!(
-                "{URL_ENV} is set, but it is no https URL or {TOKEN_ENV} is missing: risk settings are not read, and a change reaches an account only through a connected client"
+                "{URL_ENV} is set, but it is not https (or loopback http) or {TOKEN_ENV} is missing: risk settings are not read, and a change reaches an account only through a connected client"
             ));
         }
         reads
@@ -223,6 +227,49 @@ impl PolicyReads {
                 ..Self::default()
             },
             Self::new,
+        )
+    }
+
+    fn count(&self, failed: Option<&'static str>) {
+        let count = if failed.is_some() {
+            &self.failed
+        } else {
+            &self.done
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// For `GET /metrics`, so that somebody hears of a read that goes on failing. Counts only.
+    pub fn metrics(&self, registry: &Registry) -> String {
+        // The accounts are looked up without the lock: others take the two in the other order.
+        let unread: Vec<(String, HashSet<String>)> = (self.users.lock().unwrap().iter())
+            .filter(|(_, state)| !state.unread.is_empty())
+            .map(|(user, state)| (user.clone(), state.unread.clone()))
+            .collect();
+        let here = |(user, names): &(String, HashSet<String>)| {
+            let accounts = registry.delegated_accounts(user);
+            (accounts.iter())
+                .filter(|account| names.contains(account.registry_name()))
+                .count()
+        };
+        let unread: usize = unread.iter().map(here).sum();
+        let (done, failed) = (&self.done, &self.failed);
+        let [done, failed] = [done, failed].map(|count| count.load(Ordering::Relaxed));
+        let states = ["on", "off", "misconfigured"].map(|state| {
+            let is = u8::from(state == self.state());
+            format!("exchange_server_risk_policy_read_state{{state=\"{state}\"}} {is}\n")
+        });
+        format!(
+            "# HELP exchange_server_risk_policy_read_state Whether this server reads risk settings itself.\n\
+             # TYPE exchange_server_risk_policy_read_state gauge\n{}\
+             # HELP exchange_server_risk_policy_reads_total Reads of a user's risk settings, by whether they were answered.\n\
+             # TYPE exchange_server_risk_policy_reads_total counter\n\
+             exchange_server_risk_policy_reads_total{{result=\"ok\"}} {done}\n\
+             exchange_server_risk_policy_reads_total{{result=\"failed\"}} {failed}\n\
+             # HELP exchange_server_risk_policy_unread_accounts Accounts here whose settings could not be read for a minute.\n\
+             # TYPE exchange_server_risk_policy_unread_accounts gauge\n\
+             exchange_server_risk_policy_unread_accounts {unread}\n",
+            states.concat()
         )
     }
 
@@ -420,9 +467,7 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
             .as_ref()
             .map(|held| held.policy_reads.users.lock().unwrap());
         let state = users.as_mut().and_then(|users| users.get_mut(&user));
-        state
-            .map(|state| std::mem::take(&mut state.unread))
-            .unwrap_or_default()
+        state.map(|state| state.unread.clone()).unwrap_or_default()
     };
     let mut retry = FIRST_RETRY;
     // Since when reads work and do not show the revision that is due, and which one that is.
@@ -454,6 +499,7 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
         };
         let names: BTreeSet<String> = accounts.iter().map(|(_, label)| label.clone()).collect();
         let answer = reads.read(&user, names.into_iter().collect()).await;
+        reads.count(answer.as_ref().err().copied());
         let now = Instant::now();
         let pause = {
             let mut users = reads.users.lock().unwrap();
@@ -492,11 +538,11 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
                     account.risk_policy_unread(true);
                 }
             }
+            state.unread.clone_from(&unread);
             if !failed.is_empty() {
                 // Bad records stay bad until somebody saves, and that is told. An outage ends by itself.
                 let told = failed.iter().all(|name| unread.contains(name));
                 if told && answer.is_ok() {
-                    state.unread = unread;
                     state.running = false;
                     return;
                 }

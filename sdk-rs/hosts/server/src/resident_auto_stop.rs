@@ -1011,6 +1011,8 @@ pub(crate) struct Resident {
     unpriced: BTreeSet<String>,
     /// The stored policy may differ from `policy` and cannot be read.
     policy_unread: bool,
+    /// The trader was told so. Only the resident tells it, while it is the one that writes.
+    policy_unread_told: bool,
     /// When each symbol's old price was last read again for a first stop.
     price_reads: BTreeMap<String, f64>,
     /// Since when, and until when last seen, each side's stop waits for a current price to move.
@@ -1839,6 +1841,7 @@ impl Resident {
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
             policy_unread: false,
+            policy_unread_told: false,
             price_reads: BTreeMap::new(),
             price_waits: BTreeMap::new(),
             balances: BalanceReads {
@@ -2516,11 +2519,10 @@ impl Resident {
                 true
             }
             Input::PolicyUnread(unread) => {
+                self.policy_unread_told &= unread;
                 let news = std::mem::replace(&mut self.policy_unread, unread) != unread;
-                let on = (self.policy.as_ref())
-                    .is_some_and(|policy| policy.state.auto_stop_setting_on(&self.account));
-                if news && unread && on && self.writer_now() == Writer::Resident {
-                    self.port.emit("warning", json!(POLICY_UNREAD).to_string());
+                if self.writer_now() == Writer::Resident {
+                    self.tell_policy_unread();
                 }
                 news
             }
@@ -2568,6 +2570,15 @@ impl Resident {
                 }
                 false
             }
+        }
+    }
+
+    fn tell_policy_unread(&mut self) {
+        let on = (self.policy.as_ref())
+            .is_some_and(|policy| policy.state.auto_stop_setting_on(&self.account));
+        if on && self.policy_unread && !self.policy_unread_told {
+            self.policy_unread_told = true;
+            self.port.emit("warning", json!(POLICY_UNREAD).to_string());
         }
     }
 
@@ -2795,6 +2806,10 @@ impl Resident {
             self.tell_unseen(&policy.state);
             self.tell_both_rest(&policy.state);
             self.policy = Some(policy);
+        }
+        // also when a client wrote until now: no stop moves from here on, and only this says so
+        if writer == Writer::Resident {
+            self.tell_policy_unread();
         }
         let yielded = self.yielding;
         if writer == Writer::Resident && self.yields_to_page() {
