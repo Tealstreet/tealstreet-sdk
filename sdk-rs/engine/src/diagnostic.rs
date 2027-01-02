@@ -228,14 +228,26 @@ pub fn scrub_text(text: &str) -> String {
     out
 }
 
+const HTML_PAGE: &str = "an HTML page";
+
+fn is_page(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.trim_start().starts_with('<') || lower.contains("<html") || lower.contains("<!doctype")
+}
+
+/// A failed reply's body as a message may quote it: unchanged, unless a gateway
+/// answered with a page of HTML.
+pub fn reply_text(body: &str) -> &str {
+    if is_page(body) { HTML_PAGE } else { body }
+}
+
 /// A venue's own words for a refusal, as one short line. A gateway can answer
 /// with a page of HTML, which is never quoted.
 pub fn venue_reason(text: &str) -> String {
     const MAX_CHARS: usize = 200;
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lower = line.to_ascii_lowercase();
-    if line.starts_with('<') || lower.contains("<html") || lower.contains("<!doctype") {
-        return "an HTML page".into();
+    if is_page(&line) {
+        return HTML_PAGE.into();
     }
     scrub_text(&line).chars().take(MAX_CHARS).collect()
 }

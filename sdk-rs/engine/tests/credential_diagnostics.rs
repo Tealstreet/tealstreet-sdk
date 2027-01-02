@@ -70,6 +70,17 @@ fn a_venue_reason_is_one_short_clean_line() {
 }
 
 #[test]
+fn a_quoted_reply_body_changes_only_when_it_is_a_page() {
+    use safe_cex_engine::diagnostic::reply_text;
+    for body in ["busy", "", r#"{"code":"50011","msg":"Too  Many"}"#] {
+        assert_eq!(reply_text(body), body);
+    }
+    for page in ["\r\n<!DOCTYPE html>\n<title>520</title>", "<HTML></HTML>"] {
+        assert_eq!(reply_text(page), "an HTML page");
+    }
+}
+
+#[test]
 fn credential_fields_with_quotes_or_nested_values_are_redacted() {
     let secret = concat!("fixture-", "quoted afterspace");
     for message in [

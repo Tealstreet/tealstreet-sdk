@@ -1030,6 +1030,9 @@ needs a decision about representing position-scoped protective orders, not just 
 
 ## Error Handling
 
+**A gateway's HTML page is never quoted (FRH):** a failed reply that is a page reads
+"OKX HTTP 520: an HTML page" (`diagnostic::reply_text`); any other body is unchanged.
+
 ### General Pattern
 
 Most methods follow the same error handling pattern:

@@ -373,6 +373,12 @@ fn a_refused_read_always_has_a_reason() {
         ),
         (403, "", "BloFin HTTP 403: code 403"),
         (502, "Bad Gateway", "BloFin HTTP 502: Bad Gateway"),
+        // A gateway's page is named, never quoted (FRH).
+        (
+            520,
+            "<!DOCTYPE html>\n<html><title>520</title></html>",
+            "BloFin HTTP 520: an HTML page",
+        ),
         (
             400,
             r#"{"code":"152002","msg":""}"#,

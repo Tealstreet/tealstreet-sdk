@@ -553,6 +553,11 @@ fn failed_candle_reads_keep_the_native_soft_empty_result() {
         ),
         (500, "busy", "OKX HTTP 500: busy"),
         (
+            520,
+            "<!DOCTYPE html>\n<html><title>520</title></html>",
+            "OKX HTTP 520: an HTML page",
+        ),
+        (
             200,
             r#"{"code":"0","msg":"","data":[["bad"]]}"#,
             "malformed OKX list item",

@@ -267,7 +267,7 @@ impl Blofin {
                 );
                 return;
             }
-            self.public_failure(cx, context, pending, VenueError::new(error));
+            self.public_failure(cx, context, pending, read_error(&response, error));
             return;
         }
         match pending {

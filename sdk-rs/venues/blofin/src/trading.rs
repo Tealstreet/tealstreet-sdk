@@ -5838,10 +5838,10 @@ fn setting_failure(
 }
 
 /// A non-2xx answer's native text, for reads and writes. A write's outcome and kind are
-/// the journal's, from the recorded fact (`CODES`). A body without BloFin's envelope is its own text.
+/// the journal's, from the recorded fact (`CODES`). A body without BloFin's envelope is its own text, or named when it is a page (FRH).
 pub(crate) fn http_failure_text(status: u16, detail: Option<(&str, &str)>, body: &str) -> String {
     let http = status.to_string();
-    let (code, message) = detail.unwrap_or((&http, body));
+    let (code, message) = detail.unwrap_or((&http, safe_cex_engine::diagnostic::reply_text(body)));
     format!("BloFin HTTP {status}: {}", venue_reason(message, code))
 }
 
