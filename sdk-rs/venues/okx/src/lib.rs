@@ -1176,6 +1176,15 @@ impl Venue for Okx {
         }
         Some(state)
     }
+    /// An empty list says "none", so it goes out only while the position list is whole and current.
+    /// Otherwise nothing follows the level, as from an older server: the page can't tell.
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = self.export_venue_state()?;
+        if state.len() == 2 && self.account.lists_every_position(store) {
+            state.extend_from_slice(b"[]");
+        }
+        Some(state)
+    }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
         let [1, level, second @ ..] = state else {
             return cx.venue_state_unreadable("Unreadable OKX venue state from the data source");

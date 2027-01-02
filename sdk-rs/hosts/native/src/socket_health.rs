@@ -1,5 +1,7 @@
 //! Per-channel socket state, as the WASM host's `socketHealth()` keeps it, so a
 //! native server can report `store.socketHealth` like the browser engine does.
+use crate::price_sockets::PriceSockets;
+use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{SocketChannel, SocketId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -122,6 +124,7 @@ struct Record {
 pub(crate) struct SocketTracker {
     records: HashMap<SocketId, Record>,
     shared: Arc<Mutex<SocketHealth>>,
+    prices: Arc<Mutex<PriceSockets>>,
 }
 
 fn wall_ms() -> u64 {
@@ -131,6 +134,16 @@ fn wall_ms() -> u64 {
 impl SocketTracker {
     pub(crate) fn cell(&self) -> Arc<Mutex<SocketHealth>> {
         self.shared.clone()
+    }
+
+    pub(crate) fn prices(&self) -> Arc<Mutex<PriceSockets>> {
+        self.prices.clone()
+    }
+
+    /// False for a socket that brings no prices.
+    fn with_prices(&self, record: &Record, update: impl FnOnce(&mut PriceSockets) -> bool) -> bool {
+        (record.public_topics || record.channel == SocketChannel::Public)
+            && update(&mut (self.prices.lock()).unwrap_or_else(|error| error.into_inner()))
     }
 
     fn with(&self, record: &Record, mut update: impl FnMut(&mut SocketStats)) {
@@ -155,15 +168,17 @@ impl SocketTracker {
         public_topics: bool,
     ) {
         self.closed(socket, None);
-        self.records.insert(
-            socket,
-            Record {
-                channel: channel.unwrap_or(SocketChannel::Public),
-                public_topics,
-                open: false,
-                initialized: false,
-            },
-        );
+        let record = Record {
+            channel: channel.unwrap_or(SocketChannel::Public),
+            public_topics,
+            open: false,
+            initialized: false,
+        };
+        self.with_prices(&record, |prices| {
+            prices.connecting(socket, wall_ms());
+            false
+        });
+        self.records.insert(socket, record);
     }
 
     pub(crate) fn opened(&mut self, socket: SocketId) {
@@ -175,15 +190,33 @@ impl SocketTracker {
         self.with(&record, |stats| stats.open += 1);
     }
 
-    /// One write per frame; the first frame after open marks the socket initialized.
-    pub(crate) fn received(&mut self, socket: SocketId) {
+    /// A frame can still wait in the host's queue when its socket is closed from our side.
+    pub(crate) fn quote_source(&self, socket: SocketId) -> QuoteSource {
+        if self.records.contains_key(&socket) {
+            QuoteSource::Socket(socket)
+        } else {
+            QuoteSource::Ended
+        }
+    }
+
+    /// Price sockets that went silent since the last call; their prices end like a closed one's.
+    pub(crate) fn gone_silent(&self) -> Vec<SocketId> {
+        (self.prices.lock())
+            .unwrap_or_else(|error| error.into_inner())
+            .gone_silent(wall_ms())
+    }
+
+    /// One write per frame; the first frame after open marks the socket initialized. True when
+    /// the prices read before it are too old (`PriceSockets::received`).
+    pub(crate) fn received(&mut self, socket: SocketId) -> bool {
         let Some(record) = self.records.get_mut(&socket) else {
-            return;
+            return false;
         };
         let first = record.open && !record.initialized;
         record.initialized |= first;
         let record = record.clone();
         let now = wall_ms();
+        let late = self.with_prices(&record, |prices| prices.received(socket, now));
         self.with(&record, |stats| {
             stats.last_received = now;
             if first {
@@ -191,14 +224,17 @@ impl SocketTracker {
                 stats.close_streak = 0;
             }
         });
+        late
     }
 
-    /// `code` is `None` for a socket the host closed without a venue close code.
-    pub(crate) fn closed(&mut self, socket: SocketId, code: Option<u16>) {
+    /// `code` is `None` for a socket the host closed without a venue close code. True when it had
+    /// brought prices, which end with it.
+    pub(crate) fn closed(&mut self, socket: SocketId, code: Option<u16>) -> bool {
         let Some(record) = self.records.remove(&socket) else {
-            return;
+            return false;
         };
         let now = wall_ms();
+        let ended = self.with_prices(&record, |prices| prices.closed(socket));
         self.with(&record, |stats| {
             stats.open -= u32::from(record.open);
             stats.initialized -= u32::from(record.initialized);
@@ -210,6 +246,7 @@ impl SocketTracker {
                 stats.close_streak += 1;
             }
         });
+        ended
     }
 
     pub(crate) fn clear(&mut self) {
@@ -247,6 +284,19 @@ mod tests {
         assert_eq!((closed.open, closed.initialized, closed.closes), (0, 0, 1));
         assert_eq!(closed.last_close_code, Some(1006));
         assert!(!summary().private_initialized);
+    }
+
+    #[test]
+    fn a_frame_of_a_closed_socket_brings_no_current_price() {
+        let mut tracker = SocketTracker::default();
+        let socket = SocketId(1);
+        tracker.connecting(socket, Some(SocketChannel::Public), false);
+        tracker.opened(socket);
+        tracker.received(socket);
+        assert_eq!(tracker.quote_source(socket), QuoteSource::Socket(socket));
+        assert!(tracker.closed(socket, None), "our side closed it");
+        tracker.received(socket);
+        assert_eq!(tracker.quote_source(socket), QuoteSource::Ended);
     }
 
     #[test]

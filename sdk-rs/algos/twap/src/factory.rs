@@ -1039,6 +1039,11 @@ impl TwapMarketView for CxView<'_> {
         (self.cx.port.store()).opens_without_updates(symbol, side == OrderSide::Sell)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_on_old_price(&self, symbol: &str, side: OrderSide) -> bool {
+        (self.cx.port.store()).opens_on_old_price(symbol, side == OrderSide::Sell)
+    }
+
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {
         self.chasers.progress(chaser_id)
     }

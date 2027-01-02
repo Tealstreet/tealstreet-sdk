@@ -33,6 +33,9 @@ pub struct Snapshot {
     /// The rows changed or added since the last read; the others stand, unless
     /// `all_tickers` says these are the whole table.
     pub tickers: Vec<Ticker>,
+    /// `Store::quoted_at` of each of `tickers`, in their order.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub quoted_at: Vec<f64>,
     pub all_tickers: bool,
     /// `None` when unchanged since the last read.
     pub catalogue: Option<Catalogue>,
@@ -96,6 +99,10 @@ pub fn project(
         positions_undated: store.positions_undated(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_except: store.positions_complete_except().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        quoted_at: (tickers.iter())
+            .map(|ticker| store.quoted_at(&ticker.symbol).unwrap_or(f64::NEG_INFINITY))
+            .collect(),
         tickers,
         all_tickers,
         catalogue: since
@@ -165,6 +172,8 @@ pub fn apply(
     let positions = store.positions != snapshot.positions;
     #[cfg(not(target_arch = "wasm32"))]
     let balance = balance_changed(store, &snapshot);
+    #[cfg(not(target_arch = "wasm32"))]
+    note_quotes(store, &snapshot);
     let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
     let mut tickers = apply_tickers(
@@ -253,6 +262,21 @@ fn balance_changed(store: &AlgoStore, snapshot: &Snapshot) -> bool {
     !same_rows
         || store.loaded.is_some_and(|held| held.balance) != loaded
         || (loaded && store.balance.as_ref().map(bits) != Some(bits(&snapshot.balance)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_quotes(store: &mut AlgoStore, snapshot: &Snapshot) {
+    if snapshot.all_tickers {
+        store.quoted_at.clear();
+    }
+    for (ticker, at) in snapshot.tickers.iter().zip(&snapshot.quoted_at) {
+        match store.quoted_at.get_mut(&ticker.symbol) {
+            Some(held) => *held = *at,
+            None => {
+                store.quoted_at.insert(ticker.symbol.clone(), *at);
+            }
+        }
+    }
 }
 
 /// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
@@ -482,6 +506,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             positions_except: Vec::new(),
             tickers: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            quoted_at: Vec::new(),
             all_tickers: true,
             balance: Balance::default(),
             loaded: Loaded {
@@ -595,6 +621,45 @@ mod tests {
         assert_eq!(covers(false, true, &["ETHUSDT"]), [true, false, false]);
         assert_eq!(covers(false, true, &[]), [false; 3], "misses it can't name");
         assert_eq!(covers(true, false, &[]), [false; 3], "not loaded");
+    }
+
+    /// TEAL-1577: judged by the engine's own time and by the connection, never by when it was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_price_is_current_only_from_the_connection_that_is_up() {
+        use crate::PriceState::{Down, Up};
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(Down));
+        let link = state.clone();
+        let mut store = AlgoStore {
+            price_link: crate::PriceLink::new(move || *link.lock().unwrap()),
+            ..AlgoStore::default()
+        };
+        let now = crate::executor::now_ms();
+        let row = |symbol: &str| Ticker {
+            symbol: symbol.into(),
+            last: 1.0,
+            ..Ticker::default()
+        };
+        let read = Snapshot {
+            tickers: vec![row("MOVES"), row("QUIET"), row("EMPTY")],
+            quoted_at: vec![now, now - 60_000.0, f64::NEG_INFINITY],
+            ..snapshot(false, false)
+        };
+        apply(&mut store, read, Vec::new(), false);
+        for (link, old) in [
+            (Down, ["QUIET", "EMPTY", "UNKNOWN"].as_slice()),
+            (Up, &["EMPTY", "UNKNOWN"]),
+        ] {
+            *state.lock().unwrap() = link;
+            for symbol in ["MOVES", "QUIET", "EMPTY", "UNKNOWN"] {
+                assert_eq!(
+                    store.price_is_old(symbol),
+                    old.contains(&symbol),
+                    "{symbol} {link:?}"
+                );
+            }
+        }
     }
 
     /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.
