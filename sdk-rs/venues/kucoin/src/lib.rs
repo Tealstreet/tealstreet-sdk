@@ -1329,6 +1329,31 @@ impl Venue for Kucoin {
             _ => {}
         }
     }
+    /// An account list KuCoin refuses is its own answer, with its code, not a lost connection.
+    /// A success without the list stays a failed read: it must never count as an empty list.
+    fn on_stream_error(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        response: Response<'_>,
+    ) {
+        let account = match &pending {
+            Pending::Read(read) => matches!(read.pending, Pending::Account(_)),
+            other => matches!(other, Pending::Account(_)),
+        };
+        if account
+            && serde_json::from_str::<wire::Envelope>(response.body)
+                .is_ok_and(|e| e.code != "200000")
+        {
+            self.on_response(cx, pending, response);
+            return;
+        }
+        let error = format!(
+            "response did not contain the expected list: {}",
+            response.body
+        );
+        self.on_request_failed(cx, pending, &error);
+    }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         if let Pending::Read(read) = pending {
             match clock::respond(cx, read, &response, Pending::Read) {

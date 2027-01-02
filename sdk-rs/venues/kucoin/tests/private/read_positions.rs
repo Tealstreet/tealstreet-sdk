@@ -105,7 +105,7 @@ fn a_failed_read_fails_the_command_and_proves_nothing() {
         let error = failure(&h, 43);
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{body}");
         if let Some(code) = code {
-            assert!(error.message.contains(code), "{error:?}");
+            assert_eq!(error.venue_code.as_deref(), Some(code), "{}", error.message);
         }
         assert_eq!(h.engine.store().positions().len(), 1, "{body}");
         assert!(!h.engine.store().positions_complete(), "{body}");
