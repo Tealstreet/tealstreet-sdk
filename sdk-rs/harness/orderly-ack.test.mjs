@@ -73,13 +73,13 @@ const snapshots = [
   [[plain(11, 50000), plain(21, 2000)], [algo(100, 102)]],
   [[plain(11, 50000), plain(30, 49900)], [algo(100, 102)]],
   [[plain(11, 50100), plain(30, 49900)], [algo(100, 102)]],
-  [[plain(11, 50100), plain(30, 49900)], [algo(200, 201, 202)]],
-  [[plain(11, 50100), plain(30, 49900)], [algo(300, 302)]],
-  [[plain(11, 50100), plain(30, 49900), plain(40, 0)], [algo(300, 302), algo(400, 401, 402)]],
+  [[plain(11, 50100), plain(30, 49900)], [algo(200, 201, 302)]],
+  [[plain(11, 50100), plain(30, 49900)], [algo(300, 303)]],
+  [[plain(11, 50100), plain(30, 49900), plain(40, 0)], [algo(300, 303), algo(400, 401, 402)]],
   [[plain(40, 0)], [algo(400, 401, 402)]],
 ];
 // TEAL-1546: Rust switches one leg of pair 200 off in place, where TS places 300.
-const kept = (rows) => rows.map((row) => row.id === 300 ? algo(200, 201, 202) : row);
+const kept = (rows) => rows.map((row) => row.id === 300 ? algo(200, 201, 302) : row);
 const expected = (stage, impl) => {
   const [orders, algos] = snapshots[Math.min(stage, 6)];
   return [orders, impl === 'rust' ? kept(algos) : algos];
@@ -118,8 +118,8 @@ for (const name of Object.keys(originalHashes)) for (const testnet of [false, tr
     assert.equal(tape.invalidSignatures, 0);
     assert.equal(tape.pendingStageWrites.size, 0);
   });
-  // TEAL-1546 added Rust-only records for one cancelled leg. They are left out here, and the TS
-  // records beside them lose only their tag, so the original SHA still pins every other byte.
+  // TEAL-1546 added Rust-only records for one cancelled leg and renamed two leg IDs, so both sides list
+  // the leg that stays in the same place. Undoing exactly that, the original SHA still pins every other byte.
   test(`${label} stripping only new mutation stages and Rust's own records preserves original bytes and SHA`, () => {
     const records = fixture(name, testnet).records.filter((record) => record.impl !== 'rust')
       .map(({ impl: _, ...record }) => record);
@@ -131,7 +131,8 @@ for (const name of Object.keys(originalHashes)) for (const testnet of [false, tr
       assert(Number.isSafeInteger(record.afterCommand) && record.afterCommand > 0);
       const copy = { ...record }; delete copy.afterCommand; return copy;
     });
-    const bytes = stripped.map((record) => JSON.stringify(record)).join('\n') + '\n';
+    const bytes = (stripped.map((record) => JSON.stringify(record)).join('\n') + '\n')
+      .replace(/\b30[23]\b/g, (id) => id === '303' ? '302' : '202');
     assert.equal(createHash('sha256').update(bytes).digest('hex'), originalHashes[name][Number(testnet)]);
   });
 }

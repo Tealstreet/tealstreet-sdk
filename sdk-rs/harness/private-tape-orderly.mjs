@@ -147,15 +147,16 @@ const positionalBody = (symbol, stop, take, marginMode = 'CROSS') => ({
 const replacementCommand = command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDC', type: 'stop_market',
   side: 'sell', amount: 1, price: 48000, reduceOnly: true }] });
 http('DELETE', `/v1/algo/order?order_id=100&symbol=${BTC}`, { status: 'CANCELLED' });
-http('POST', '/v1/algo/order', { order_id: 200, rows: [{ orderId: 201 }, { orderId: 202 }] },
+http('POST', '/v1/algo/order', { order_id: 200, rows: [{ orderId: 201 }, { orderId: 302 }] },
   positionalBody(BTC, 48000, 55000));
-const replacement = pair(200, [child(201, 200, 'STOP_LOSS', 48000), child(202, 200, 'TAKE_PROFIT', 55000)]);
+const replacement = pair(200, [child(201, 200, 'STOP_LOSS', 48000), child(302, 200, 'TAKE_PROFIT', 55000)]);
 openOrders([replacement], replacementCommand, true);
 push('algoexecutionreportv2', pair(100, [], BTC, { algo_status: 'CANCELLED' }));
 push('algoexecutionreportv2', replacement);
 
-// TEAL-1546: TS cancels the pair and places the take profit again as 302; Rust switches the stop off
-// in place, as Orderly's web SDK does, and 202 stays. Every command checkpoint keeps its record.
+// TEAL-1546: TS cancels the pair and places the take profit again as 303; Rust switches the stop off
+// in place, as Orderly's web SDK does, and 302 stays. Both sides get the same number of records, so
+// every command checkpoint keeps its place: Rust's list is taped once more and its frame comes twice.
 const ts = { impl: 'ts' };
 const rust = { impl: 'rust' };
 // At the time of the TS frame before it, so the TS view of this tape stays byte for byte what it was.
@@ -165,17 +166,19 @@ const pushRust = (topic, data) => {
 };
 const childCancel = command({ op: 'cancelOrders', ids: ['201'] });
 http('DELETE', `/v1/algo/order?order_id=200&symbol=${BTC}`, { status: 'CANCELLED' }, undefined, ts);
-http('POST', '/v1/algo/order', { order_id: 300, rows: [{ orderId: 302 }] }, positionalBody(BTC, undefined, 55000), ts);
+http('POST', '/v1/algo/order', { order_id: 300, rows: [{ orderId: 303 }] }, positionalBody(BTC, undefined, 55000), ts);
 http('PUT', '/v1/algo/order', { status: 'EDIT_SENT' },
   { order_id: 200, child_orders: [{ order_id: '201', is_activated: false }] }, rust);
 const surviving = {
-  ts: pair(300, [child(302, 300, 'TAKE_PROFIT', 55000)]),
+  ts: pair(300, [child(303, 300, 'TAKE_PROFIT', 55000)]),
   rust: pair(200, [child(201, 200, 'STOP_LOSS', 48000, BTC, { is_activated: false }),
-    child(202, 200, 'TAKE_PROFIT', 55000, BTC, { is_activated: true })]),
+    child(302, 200, 'TAKE_PROFIT', 55000, BTC, { is_activated: true })]),
 };
 openOrders([surviving.ts], childCancel, true, ts);
 openOrders([surviving.rust], childCancel, true, rust);
+stage('/v1/algo/orders?status=INCOMPLETE&page=1&size=500', [surviving.rust], childCancel, rust);
 push('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }), ts);
+pushRust('algoexecutionreportv2', surviving.rust);
 push('algoexecutionreportv2', surviving.ts, ts);
 pushRust('algoexecutionreportv2', surviving.rust);
 
