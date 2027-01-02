@@ -4872,6 +4872,21 @@ fn blofin_never_resizes_a_stop_that_shares_its_order_with_a_take_profit() {
     assert!(world.sent.is_empty(), "{:?}", world.sent);
 }
 
+/// As our engine lists BTC and DOGE on OKX: a minimum of 0.01 contract, in coins (TEAL-1572).
+#[test]
+fn the_minimum_counts_contracts_where_it_is_listed_in_coins() {
+    for venue in ["blofin", "okx", "okxdemo", "okxeu", "okxeudemo"] {
+        for (listed, contract) in [(0.0001, 0.01), (10.0, 1_000.0)] {
+            let minimum = native_minimum_of(venue, listed, Some(contract));
+            assert!((minimum - 0.01).abs() < 1e-12, "{venue}: {minimum}");
+        }
+        assert_eq!(native_minimum_of(venue, 10.0, None), 0.0);
+    }
+    for venue in ["okxspot", "woo", "kucoin"] {
+        assert_eq!(native_minimum_of(venue, 10.0, Some(1_000.0)), 10.0);
+    }
+}
+
 /// XRP-USDT as BloFin lists it: a contract is 100 coins, the step 0.01 contract, the minimum 1 coin.
 #[test]
 fn blofin_counts_the_missing_part_in_contracts() {

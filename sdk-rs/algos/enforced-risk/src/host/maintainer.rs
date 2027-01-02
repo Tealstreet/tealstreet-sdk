@@ -3858,6 +3858,18 @@ struct PartsPlan {
     shrink: Option<(Rc<Order>, f64)>,
 }
 
+/// TS: nativeMinimumOf. BloFin and OKX list their minimum in coins, their step, maximum and order sizes in
+/// contracts (TEAL-1571, TEAL-1572). OKX spot has no contracts.
+fn native_minimum_of(exchange_name: &str, listed: f64, contract_size: Option<f64>) -> f64 {
+    match exchange_name {
+        "blofin" | "okx" | "okxdemo" | "okxeu" | "okxeudemo" => match contract_size {
+            Some(size) if size > 0.0 => listed / size,
+            _ => 0.0,
+        },
+        _ => listed,
+    }
+}
+
 /// Whole lots, rounded so the parts never cover less than the position nor leave WOO's limits.
 #[derive(Clone, Copy, Debug)]
 struct Lots {
@@ -3874,12 +3886,7 @@ impl Lots {
             max: 0.0,
         };
         let limits = view.amount_limits;
-        // TS: nativeMinimumOf. BloFin lists its minimum in coins, its step, maximum and order sizes in contracts
-        let min = match (view.exchange_name, market.contract_size) {
-            ("blofin", Some(size)) if size > 0.0 => limits.min / size,
-            ("blofin", _) => 0.0,
-            _ => limits.min,
-        };
+        let min = native_minimum_of(view.exchange_name, limits.min, market.contract_size);
         lots.min = lots.up(math_max(min, lots.step));
         lots.max = if lots.step > 0.0 {
             (limits.max / lots.step + 1e-9).floor() * lots.step
