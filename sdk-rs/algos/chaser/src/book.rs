@@ -37,6 +37,9 @@ const NO_MARKET_DATA_MS: u64 = 30_000;
 /// How long live updates may be missing before a chase that opens says it waits (TEAL-1517).
 #[cfg(not(target_arch = "wasm32"))]
 const NO_ACCOUNT_UPDATES_S: u32 = 30;
+/// A venue drops a post-only order this soon after it lands. What goes later, somebody cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+const DROPPED_ON_LANDING_MS: u128 = 3_000;
 /// How often a chase with no order out asks whether the price is current again.
 #[cfg(not(target_arch = "wasm32"))]
 const PRICE_POLL_MS: u64 = 250;
@@ -1458,11 +1461,14 @@ impl ChaserBook {
         let all_canceled = orders
             .iter()
             .all(|order| order.status == OrderStatus::Canceled);
-        // A new order the venue dropped is replaced, and one dropped later ends the chase. So while
-        // nothing can be placed it stays a new one.
+        // An order the venue dropped as it landed is replaced, now or once a price is back. During
+        // the wait nothing else looks at an order, so one cancelled later would still pass for new.
         #[cfg(not(target_arch = "wasm32"))]
         if all_canceled && !done && chase.has_fresh_order() && self.holds_back(chase) {
-            return Ok(());
+            if chase.dropped_on_landing(DROPPED_ON_LANDING_MS) {
+                return Ok(());
+            }
+            chase.set_fresh_order(false);
         }
         if chase.take_fresh_order() {
             if all_canceled {
@@ -1885,6 +1891,8 @@ impl ChaserBook {
         if let [id] = ids.as_slice() {
             chase.note_placed(id, sent.get());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        chase.landed.set(Some((Instant::now(), false)));
         chase.set_placing(false);
         ids
     }

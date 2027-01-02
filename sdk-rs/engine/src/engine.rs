@@ -7712,16 +7712,16 @@ impl<V: Venue> Engine<V> {
         self.venue.ticker_stale(&self.store, symbol, now)
     }
 
-    /// A connection that brought prices ended (`Store::quotes_ended`).
+    /// A connection that brought prices ended or went silent (`Store::quotes_ended`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn quotes_ended(&mut self, socket: SocketId) {
         self.store.quotes_ended(socket);
     }
 
-    /// The events until the next call are this connection's messages; `None`: anything else.
+    /// Where the prices in the events until the next call come from.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn quotes_come_from(&mut self, socket: Option<SocketId>) {
-        self.store.quotes_come_from(socket);
+    pub fn quotes_come_from(&mut self, source: crate::store::QuoteSource) {
+        self.store.quotes_come_from(source);
     }
 
     /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.

@@ -697,7 +697,7 @@ impl AccountHandle {
         self.price_sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .state(crate::now_ms() as u64)
+            .state()
     }
 
     /// `client` must be unique among this account's live clients.
@@ -2007,6 +2007,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.startup_failure = None;
         }
+        self.host.end_silent_prices();
         let frame = self.host.turn(|host| {
             let now = (host.clock)();
             host.engine

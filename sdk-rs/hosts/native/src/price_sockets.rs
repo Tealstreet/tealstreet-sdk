@@ -13,16 +13,23 @@ const SILENT_MS: u64 = 45_000;
 const LATE_START_MS: u64 = 30_000;
 
 #[derive(Debug, Default)]
+struct Heard {
+    /// When it last brought anything.
+    at: Option<u64>,
+    /// Its silence was told (`gone_silent`), and it has brought nothing since.
+    silent: bool,
+}
+
+#[derive(Debug, Default)]
 pub struct PriceSockets {
-    /// Each socket, with when it last brought anything.
-    sockets: HashMap<SocketId, Option<u64>>,
+    sockets: HashMap<SocketId, Heard>,
     first_try: Option<u64>,
     any_heard: bool,
 }
 
 impl PriceSockets {
     pub(crate) fn connecting(&mut self, socket: SocketId, now: u64) {
-        self.sockets.insert(socket, None);
+        self.sockets.insert(socket, Heard::default());
         self.first_try.get_or_insert(now);
     }
 
@@ -31,21 +38,36 @@ impl PriceSockets {
         let Some(heard) = self.sockets.get_mut(&socket) else {
             return false;
         };
-        *heard = Some(now);
+        *heard = Heard {
+            at: Some(now),
+            silent: false,
+        };
         !std::mem::replace(&mut self.any_heard, true)
             && (self.first_try).is_some_and(|at| now.saturating_sub(at) >= LATE_START_MS)
     }
 
     /// True when the socket had brought something, so its prices end with it.
     pub(crate) fn closed(&mut self, socket: SocketId) -> bool {
-        self.sockets.remove(&socket).flatten().is_some()
+        (self.sockets.remove(&socket)).is_some_and(|heard| heard.at.is_some())
     }
 
-    pub fn state(&self, now: u64) -> PriceState {
-        let silent =
-            (self.sockets.values().flatten()).any(|heard| now.saturating_sub(*heard) >= SILENT_MS);
-        let unheard = !self.any_heard && !self.sockets.is_empty();
-        if silent || unheard {
+    /// The sockets that fell silent since the last call, each told once per silence. Only their own
+    /// coins are affected: one on a connection that still brings something is a quiet market.
+    pub(crate) fn gone_silent(&mut self, now: u64) -> Vec<SocketId> {
+        let over = |heard: &Heard| {
+            !heard.silent && (heard.at).is_some_and(|at| now.saturating_sub(at) >= SILENT_MS)
+        };
+        (self.sockets.iter_mut())
+            .filter(|(_, heard)| over(heard))
+            .map(|(socket, heard)| {
+                heard.silent = true;
+                *socket
+            })
+            .collect()
+    }
+
+    pub fn state(&self) -> PriceState {
+        if !self.any_heard && !self.sockets.is_empty() {
             PriceState::Down
         } else {
             PriceState::Up
@@ -63,13 +85,13 @@ mod tests {
     #[test]
     fn only_a_socket_that_was_heard_takes_prices_with_it() {
         let mut sockets = PriceSockets::default();
-        assert_eq!(sockets.state(0), Up, "prices read without a socket");
+        assert_eq!(sockets.state(), Up, "prices read without a socket");
         sockets.connecting(A, 0);
-        assert_eq!(sockets.state(1), Down, "nothing has come yet");
+        assert_eq!(sockets.state(), Down, "nothing has come yet");
         assert!(!sockets.closed(A), "a try that failed");
         sockets.connecting(B, 2_000);
         assert!(!sockets.received(B, 3_000));
-        assert_eq!(sockets.state(3_000), Up);
+        assert_eq!(sockets.state(), Up);
         assert!(sockets.closed(B));
         assert!(!sockets.closed(B), "once");
     }
@@ -85,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heartbeat_keeps_a_quiet_socket_up_and_a_healthy_one_hides_no_silent_one() {
+    fn a_silent_socket_is_told_once_and_only_itself() {
         let mut sockets = PriceSockets::default();
         for socket in [A, B] {
             sockets.connecting(socket, 0);
@@ -93,11 +115,18 @@ mod tests {
         }
         for beat in 1..10 {
             let now = beat * 31_000;
-            assert_eq!(sockets.state(now), Up, "a beat every 31 s");
+            assert!(sockets.gone_silent(now).is_empty(), "a beat every 31 s");
             sockets.received(A, now);
             sockets.received(B, now);
         }
-        sockets.received(A, 9 * 31_000 + SILENT_MS);
-        assert_eq!(sockets.state(9 * 31_000 + SILENT_MS), Down, "B is silent");
+        let last = 9 * 31_000;
+        sockets.received(A, last + SILENT_MS);
+        assert!(sockets.gone_silent(last + SILENT_MS - 1).is_empty());
+        assert_eq!(sockets.gone_silent(last + SILENT_MS), [B]);
+        assert!(sockets.gone_silent(last + SILENT_MS + 1).is_empty(), "once");
+        assert_eq!(sockets.state(), Up, "the others' prices stand");
+        sockets.received(B, last + 2 * SILENT_MS);
+        sockets.received(A, last + 3 * SILENT_MS);
+        assert_eq!(sockets.gone_silent(last + 3 * SILENT_MS), [B], "again");
     }
 }

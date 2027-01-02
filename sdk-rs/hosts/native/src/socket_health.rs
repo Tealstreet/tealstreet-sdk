@@ -1,6 +1,7 @@
 //! Per-channel socket state, as the WASM host's `socketHealth()` keeps it, so a
 //! native server can report `store.socketHealth` like the browser engine does.
 use crate::price_sockets::PriceSockets;
+use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{SocketChannel, SocketId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,22 @@ impl SocketTracker {
         self.with(&record, |stats| stats.open += 1);
     }
 
+    /// A frame can still wait in the host's queue when its socket is closed from our side.
+    pub(crate) fn quote_source(&self, socket: SocketId) -> QuoteSource {
+        if self.records.contains_key(&socket) {
+            QuoteSource::Socket(socket)
+        } else {
+            QuoteSource::Ended
+        }
+    }
+
+    /// Price sockets that went silent since the last call; their prices end like a closed one's.
+    pub(crate) fn gone_silent(&self) -> Vec<SocketId> {
+        (self.prices.lock())
+            .unwrap_or_else(|error| error.into_inner())
+            .gone_silent(wall_ms())
+    }
+
     /// One write per frame; the first frame after open marks the socket initialized. True when
     /// the prices read before it are too old (`PriceSockets::received`).
     pub(crate) fn received(&mut self, socket: SocketId) -> bool {
@@ -267,6 +284,19 @@ mod tests {
         assert_eq!((closed.open, closed.initialized, closed.closes), (0, 0, 1));
         assert_eq!(closed.last_close_code, Some(1006));
         assert!(!summary().private_initialized);
+    }
+
+    #[test]
+    fn a_frame_of_a_closed_socket_brings_no_current_price() {
+        let mut tracker = SocketTracker::default();
+        let socket = SocketId(1);
+        tracker.connecting(socket, Some(SocketChannel::Public), false);
+        tracker.opened(socket);
+        tracker.received(socket);
+        assert_eq!(tracker.quote_source(socket), QuoteSource::Socket(socket));
+        assert!(tracker.closed(socket, None), "our side closed it");
+        tracker.received(socket);
+        assert_eq!(tracker.quote_source(socket), QuoteSource::Ended);
     }
 
     #[test]

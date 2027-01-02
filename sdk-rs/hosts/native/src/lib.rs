@@ -50,6 +50,7 @@ pub use transport::{
 pub use transport::{DrainFuture, Drained};
 
 use safe_cex_engine::socket_lifecycle::{InterestObservation, InterestObserver};
+use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{
     Action, Command, Engine, Event, Notice, RequestId, SocketId, TimerId, Venue, VenueError,
 };
@@ -467,6 +468,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
     }
 
+    /// A silent connection looks like a quiet market, so its coins' prices end with it.
+    fn end_silent_prices(&mut self) {
+        for socket in self.socket_health.gone_silent() {
+            self.engine.quotes_ended(socket);
+        }
+    }
+
     fn dispatch(&mut self, event: HostEvent) {
         self.turn(|host| host.dispatch_inner(event));
     }
@@ -500,7 +508,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 if self.socket_health.received(socket) {
                     engine.quotes_ended(socket);
                 }
-                engine.quotes_come_from(Some(socket));
+                engine.quotes_come_from(self.socket_health.quote_source(socket));
                 engine.handle(
                     now,
                     Event::WsBinary {
@@ -508,13 +516,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
                         data: &data,
                     },
                 );
-                engine.quotes_come_from(None);
+                engine.quotes_come_from(QuoteSource::Read);
             }
             HostEvent::WsMessage(socket, text) => {
                 if self.socket_health.received(socket) {
                     engine.quotes_ended(socket);
                 }
-                engine.quotes_come_from(Some(socket));
+                engine.quotes_come_from(self.socket_health.quote_source(socket));
                 engine.handle(
                     now,
                     Event::WsMessage {
@@ -522,7 +530,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                         text: &text,
                     },
                 );
-                engine.quotes_come_from(None);
+                engine.quotes_come_from(QuoteSource::Read);
             }
             HostEvent::WsClosed(socket, code) => {
                 if let Some(writer) = self.socket_writers.remove(&socket) {

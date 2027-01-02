@@ -858,18 +858,7 @@ async fn a_new_order_dropped_during_a_wait_is_replaced_with_what_is_left() {
         *link.lock().unwrap() = PriceState::Down;
         port.update_order("o1", |order| order.status = OrderStatus::Canceled);
         settle(5_000).await;
-        let fill = Fill {
-            id: None,
-            order_id: "o1".into(),
-            symbol: "BTCUSDT".into(),
-            side: OrderSide::Buy,
-            price: 100.0,
-            amount: 0.4,
-        };
-        port.publish(Change {
-            fills: vec![fill],
-            ..Change::default()
-        });
+        port.update_order("o1", |order| (order.filled, order.remaining) = (0.4, 0.6));
         settle(5_000).await;
         assert_eq!(port.placements().len(), 1);
         *link.lock().unwrap() = PriceState::Up;
@@ -892,29 +881,42 @@ async fn a_new_order_dropped_during_a_wait_is_replaced_with_what_is_left() {
     .await;
 }
 
-/// An order cancelled from outside after it rested ends the chase at once, price or no price.
+/// The trader, or another device, cancels the chase's order while the price is old: the chase ends
+/// then, and nothing more goes out when the price is back. Also where no price moved since the
+/// order was placed, so that the chase never looked at it before.
 #[tokio::test(start_paused = true)]
-async fn a_resting_order_cancelled_from_outside_ends_a_waiting_chase_at_once() {
-    local(async {
-        let port = FakePort::new("bybit");
-        port.accept_placements();
-        let link = price_link(&port, PriceState::Up);
-        let (_factory, _cx) = start(&port, BUY_ONE);
-        settle(1_100).await;
-        port.set_ticker(99.0, 101.0);
-        settle(1_500).await; // it rested through a look
-        *link.lock().unwrap() = PriceState::Down;
-        port.update_order("o1", |order| order.status = OrderStatus::Canceled);
-        settle(2_000).await; // the price is still old
-        assert_eq!(
-            port.completes()[0]["stopReason"],
-            "Its order was cancelled outside the chase"
-        );
-        *link.lock().unwrap() = PriceState::Up;
-        settle(5_000).await;
-        assert_eq!(port.placements().len(), 1);
-    })
-    .await;
+async fn an_order_the_trader_cancels_during_a_wait_ends_the_chase() {
+    for (looked_at, filled) in [(true, 0.0), (false, 0.0), (false, 0.4)] {
+        local(async {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            let link = price_link(&port, PriceState::Up);
+            let (_factory, _cx) = start(&port, BUY_ONE);
+            settle(1_100).await;
+            if looked_at {
+                port.set_ticker(99.0, 101.0);
+                settle(1_500).await;
+            }
+            *link.lock().unwrap() = PriceState::Down;
+            settle(10_000).await;
+            assert!(port.completes().is_empty());
+            port.update_order("o1", |order| {
+                order.status = OrderStatus::Canceled;
+                (order.filled, order.remaining) = (filled, 1.0 - filled);
+            });
+            settle(2_000).await;
+            assert_eq!(
+                port.completes()[0]["stopReason"],
+                "Its order was cancelled outside the chase",
+                "the price is still old"
+            );
+            *link.lock().unwrap() = PriceState::Up;
+            port.set_ticker(98.0, 99.0);
+            settle(60_000).await;
+            assert_eq!(port.placements().len(), 1, "{looked_at} {filled}");
+        })
+        .await;
+    }
 }
 
 /// TEAL-1577: a new connection counts for a symbol only once it has brought that symbol's price.

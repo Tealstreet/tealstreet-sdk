@@ -1161,8 +1161,11 @@ decides. A symbol has no current price when:
   never another message of the new connection. A coin that another connection brought stays current. A
   price that only a read brought ends with any price connection, as which one carries the coin is not
   known;
-- a connection is silent for 45 s, or none has brought anything yet, and the price is over 5 s old
-  (`hosts/native/src/price_sockets.rs`).
+- that connection is silent for 45 s (`hosts/native/src/price_sockets.rs`). It ends the prices of its own
+  coins only, just as a closed one does, so a silent connection never pauses a coin of another;
+- no connection has brought anything yet and the price is over 5 s old.
+
+A price of zero is none, and a frame of a connection that our side has closed makes nothing current.
 
 Never judge by age alone: on a connection that stays up, a quiet coin does not have an old price, and a
 heartbeat is enough to show that it is up. What each exchange sends when nothing trades, at most every:

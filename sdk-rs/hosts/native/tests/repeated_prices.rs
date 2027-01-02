@@ -140,6 +140,13 @@ fn session(venue: &str) -> Session {
     session
 }
 
+fn heard(socket: SocketId, said: &Said) -> HostEvent {
+    match said {
+        Said::Text(text) => HostEvent::WsMessage(socket, text.clone()),
+        Said::Binary(bytes) => HostEvent::WsBinary(socket, bytes.clone()),
+    }
+}
+
 /// Answers from the recording and keeps each socket the engine opens.
 #[derive(Clone)]
 struct Recorded {
@@ -194,10 +201,7 @@ impl Recorded {
         let sockets = self.sockets.lock().unwrap();
         let same = sockets.iter().rev().find(|(open, ..)| bare(open) == *url);
         if let Some((_, socket, events)) = same.or(sockets.last()) {
-            let _ = events.send(match said {
-                Said::Text(text) => HostEvent::WsMessage(*socket, text.clone()),
-                Said::Binary(bytes) => HostEvent::WsBinary(*socket, bytes.clone()),
-            });
+            let _ = events.send(heard(*socket, said));
         }
     }
 }
@@ -328,8 +332,20 @@ async fn check(venue: &str) -> Result<(), String> {
         }
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
+    let ended = recorded.sockets.lock().unwrap().clone();
     recorded.lose_connections();
     tokio::time::sleep(Duration::from_millis(50)).await;
+    let before = quotes(&handle).await;
+    for (url, said) in messages.iter().rev().take(20) {
+        let same = ended.iter().rev().find(|(open, ..)| bare(open) == *url);
+        if let Some((_, socket, events)) = same {
+            let _ = events.send(heard(*socket, said));
+        }
+    }
+    let late = quotes(&handle).await;
+    if let Some(symbol) = repeated(&before, &late) {
+        return Err(format!("{symbol} was heard from a connection that ended"));
+    }
     recorded.connects().await?;
     for message in &messages {
         let greets = |text: &String| HANDSHAKE.iter().any(|mark| text.contains(mark));

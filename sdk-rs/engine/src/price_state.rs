@@ -5,9 +5,9 @@ use crate::protective_amend::FRESH_TICKER_MS;
 /// What the connections say about the prices an account holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PriceState {
-    /// None is silent. A connection that ended took its prices with it (`Store::quotes_ended`).
+    /// One that ended or went silent took its prices with it (`Store::quotes_ended`).
     Up,
-    /// One is silent, or none has brought anything yet.
+    /// None has brought anything yet.
     Down,
 }
 
@@ -19,7 +19,7 @@ impl PriceState {
             return false;
         };
         match self {
-            // On a connection that stays up a price that stands still is a quiet market.
+            // On a connection that is up a price that stands still is a quiet market.
             Self::Up => true,
             // A price from the future proves nothing recent.
             Self::Down => (0.0..=FRESH_TICKER_MS).contains(&(now - quoted)),
