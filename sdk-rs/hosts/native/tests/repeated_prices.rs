@@ -6,8 +6,9 @@
 #[path = "support/prepared.rs"]
 mod prepared;
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use safe_cex_engine::wire::{section, sections};
-use safe_cex_engine::{HttpRequest, SocketId};
+use safe_cex_engine::{HttpRequest, SocketChannel, SocketContext, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareFuture, Outgoing, ServerConfig, Transport,
     spawn_venue_account,
@@ -37,7 +38,6 @@ const VENUES: &[&str] = &[
     "bybitdemo",
     "bybitinverse",
     "bybitspot",
-    "coinbase",
     "cryptocom",
     "derive",
     "grvt",
@@ -57,6 +57,8 @@ const VENUES: &[&str] = &[
     "phemex",
     "woo",
 ];
+/// Its recording holds order books and no price message, so there is none to repeat.
+const NO_PRICES_RECORDED: &[&str] = &["coinbase"];
 /// How much of a long recording is played: its start, and its end.
 const FIRST: usize = 300;
 const LAST: usize = 1_500;
@@ -79,16 +81,24 @@ struct Reply {
     body: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+enum Said {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 #[derive(Default)]
 struct Session {
     options: Value,
     replies: Vec<Reply>,
     /// The socket's address and the message.
-    messages: Vec<(String, String)>,
+    messages: Vec<(String, Said)>,
 }
 
-fn bare(url: &str) -> &str {
-    url.split('?').next().unwrap()
+/// The host and path: an engine may leave out the port its recording names.
+fn bare(url: &str) -> String {
+    let url = url.split('?').next().unwrap();
+    url.replace(":8443", "")
 }
 
 fn session(venue: &str) -> Session {
@@ -117,11 +127,11 @@ fn session(venue: &str) -> Session {
                 body: text_of(&row, "body").into_bytes(),
             }),
             Some("ws") => {
-                let message = (
-                    bare(&text_of(&row, "url")).to_owned(),
-                    text_of(&row, "text"),
-                );
-                session.messages.push(message);
+                let said = match row["binary"].as_str() {
+                    Some(packed) => Said::Binary(BASE64_STANDARD.decode(packed).unwrap()),
+                    None => Said::Text(text_of(&row, "text")),
+                };
+                session.messages.push((bare(&text_of(&row, "url")), said));
             }
             _ => {}
         }
@@ -180,11 +190,14 @@ impl Recorded {
     }
 
     /// Sends `message` on the socket it was recorded on.
-    fn send(&self, (url, text): &(String, String)) {
+    fn send(&self, (url, said): &(String, Said)) {
         let sockets = self.sockets.lock().unwrap();
-        let same = sockets.iter().rev().find(|(open, ..)| bare(open) == url);
+        let same = sockets.iter().rev().find(|(open, ..)| bare(open) == *url);
         if let Some((_, socket, events)) = same.or(sockets.last()) {
-            let _ = events.send(HostEvent::WsMessage(*socket, text.clone()));
+            let _ = events.send(match said {
+                Said::Text(text) => HostEvent::WsMessage(*socket, text.clone()),
+                Said::Binary(bytes) => HostEvent::WsBinary(*socket, bytes.clone()),
+            });
         }
     }
 }
@@ -211,6 +224,18 @@ impl Transport for Recorded {
         let (outgoing, mut sent) = mpsc::unbounded_channel();
         tokio::spawn(async move { while sent.recv().await.is_some() {} });
         outgoing
+    }
+    fn connect_encoding(
+        &self,
+        _: bool,
+        socket: SocketId,
+        url: String,
+        _: Vec<(&'static str, String)>,
+        _: Option<SocketChannel>,
+        _: Option<SocketContext>,
+        events: Events,
+    ) -> mpsc::UnboundedSender<String> {
+        self.connect(socket, url, events)
     }
     fn request(&self, request: HttpRequest, events: Events) {
         let id = request.id;
@@ -307,7 +332,8 @@ async fn check(venue: &str) -> Result<(), String> {
     tokio::time::sleep(Duration::from_millis(50)).await;
     recorded.connects().await?;
     for message in &messages {
-        if HANDSHAKE.iter().any(|mark| message.1.contains(mark)) {
+        let greets = |text: &String| HANDSHAKE.iter().any(|mark| text.contains(mark));
+        if matches!(&message.1, Said::Text(text) if greets(text)) {
             recorded.send(message);
         }
     }
@@ -330,7 +356,7 @@ async fn check(venue: &str) -> Result<(), String> {
         recorded.send(message);
         let again = quotes(&handle).await;
         if again[&symbol] != heard[&symbol] {
-            return Err(format!("{symbol}'s price counted twice: {}", message.1));
+            return Err(format!("{symbol}'s price counted twice: {:?}", message.1));
         }
         handle.dispose();
         return Ok(());
@@ -353,7 +379,11 @@ fn hosted_exchanges_are_all_here() {
                 .validate_venue(venue)
                 .is_ok()
         })
-        .filter(|venue| !VENUES.contains(&venue.as_str()))
+        .filter(|venue| {
+            ![VENUES, NO_PRICES_RECORDED]
+                .concat()
+                .contains(&venue.as_str())
+        })
         .collect();
     assert!(missing.is_empty(), "{missing:?}");
 }
