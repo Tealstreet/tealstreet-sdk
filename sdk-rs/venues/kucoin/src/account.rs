@@ -108,7 +108,7 @@ pub(crate) struct Account {
     order_fills: HashMap<String, f64>,
     order_books: HashMap<String, bool>,
     initial_order_books: u8,
-    terminal: HashSet<String>,
+    pub(crate) terminal: HashSet<String>,
     order_absences: HashMap<String, u64>,
     incomplete_orders: HashSet<String>,
     // REST rows may omit submitted brackets; retain them until terminal proof.
@@ -744,18 +744,7 @@ impl Kucoin {
         {
             return;
         }
-        let closes = if order.side == OrderSide::Sell {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        let open: f64 = cx
-            .store
-            .positions()
-            .iter()
-            .filter(|position| position.symbol == order.symbol && position.side == closes)
-            .map(|position| position.contracts)
-            .sum();
+        let open = crate::trading::entry_stops::open_for(cx.store, &order.symbol, order.side);
         if open <= 0.0 {
             return;
         }
@@ -1233,6 +1222,7 @@ impl Kucoin {
                     &request.missing,
                 );
                 self.side_stops_check(cx);
+                self.entry_stops_check(cx);
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1572,6 +1562,7 @@ impl Kucoin {
                 }
             }
             self.account.revision += 1;
+            self.entry_order_seen(cx, row.event, row.client_oid, &orders[0]);
             self.account_order_decided(cx, &row, &orders[0]);
             if matches!(
                 orders[0].status,

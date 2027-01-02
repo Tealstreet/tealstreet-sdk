@@ -231,6 +231,7 @@ const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
   'order.without_stop',
   'order.stop_without_position',
   'order.stop_cancelled_on_firing',
+  'order.entry_stop',
   'account.updates_missing',
 ]);
 

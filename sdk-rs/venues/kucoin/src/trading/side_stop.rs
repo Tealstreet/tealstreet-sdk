@@ -28,6 +28,8 @@ pub struct Request {
     kind: OrderType,
     /// KuCoin knew no such order, so the stop book is asked too.
     fallback: bool,
+    /// It came with an entry that never filled.
+    unfilled_entry: bool,
 }
 
 /// Whether the open position is the one an order of this side closes; None without one.
@@ -99,13 +101,36 @@ impl Kucoin {
                 symbol: stop.symbol.clone(),
                 kind: order.kind,
                 fallback: false,
+                unfilled_entry: false,
             });
             false
         });
-        for request in wrong {
-            let path = cancel(&request.id, &api_symbol(cx.store, &request.symbol)).path;
-            self.signed(cx, Method::Delete, &path, None, Pending::SideStop(request));
+        for stop in wrong {
+            self.side_stop_cancel(cx, stop);
         }
+    }
+
+    fn side_stop_cancel(&mut self, cx: &mut Cx<'_, Pending>, stop: Request) {
+        let path = cancel(&stop.id, &api_symbol(cx.store, &stop.symbol)).path;
+        self.signed(cx, Method::Delete, &path, None, Pending::SideStop(stop));
+    }
+
+    /// Cancels the stop or take profit of an entry that never filled.
+    pub(super) fn entry_leg_cancel(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        kind: OrderType,
+        id: &str,
+    ) {
+        let stop = Request {
+            id: id.into(),
+            symbol: symbol.into(),
+            kind,
+            fallback: false,
+            unfilled_entry: true,
+        };
+        self.side_stop_cancel(cx, stop);
     }
 
     pub(crate) fn side_stop_response(
@@ -123,6 +148,9 @@ impl Kucoin {
         let symbol = &asked.symbol;
         let message = if crate::success(status, body).is_ok() {
             self.account_order_terminal(cx, &asked.id);
+            if asked.unfilled_entry {
+                return;
+            }
             format!(
                 "Your {symbol} {word} was cancelled because the position it was for is no longer open."
             )
@@ -137,6 +165,11 @@ impl Kucoin {
                 self.signed(cx, Method::Delete, &path, None, Pending::SideStop(asked));
             }
             return;
+        } else if asked.unfilled_entry {
+            format!(
+                "Your {symbol} order did not go through, but KuCoin didn’t confirm cancelling its \
+                 {word}. The {word} may still be open. Check your open orders."
+            )
         } else {
             format!(
                 "The position your {symbol} {word} was for is no longer open, but KuCoin didn’t \
@@ -148,6 +181,11 @@ impl Kucoin {
             ("orderId", asked.id.into()),
             ("orderType", asked.kind.as_str().into()),
         ];
-        cx.event(Level::Warn, code::STOP_WITHOUT_POSITION, message, fields);
+        let code = if asked.unfilled_entry {
+            code::ENTRY_STOP
+        } else {
+            code::STOP_WITHOUT_POSITION
+        };
+        cx.event(Level::Warn, code, message, fields);
     }
 }

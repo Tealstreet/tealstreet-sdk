@@ -143,7 +143,7 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   so the position is never without one. If KuCoin refuses the new one, the old one stays. If the new one is not
   confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, the error names the new
   order and says that the old one may still be open. Two `closeOrder` stops, and a `closeOrder` stop beside a sized one,
-  were measured to rest beside each other; two sized ones were not. A leg of an entry, one of a pair, and a stop that is
+  were measured to rest beside each other, and so were two sized ones. A leg of an entry, one of a pair, and a stop that is
   not reduce-only are still cancelled before they are replaced.
 - A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
 - KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
@@ -158,7 +158,28 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   with the size still open when the list is complete and up to date. A stop cancelled before it fires is called
   `cancel`, on `advancedOrders`, and stays silent.
 - The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
-  cancelled the same way; the message covers it.
+  cancelled the same way; the message covers it. One smaller than a position that has grown closes only its own size,
+  and KuCoin cancels its sibling; `src/trading/entry_stops.rs` then reports `ENTRY_STOP` if no stop is left.
+
+## Stops and take profits of a market entry (TEAL-1543)
+
+A market entry that opens a position does not use `st-orders` (`src/trading/entry_stops.rs`). Its stop and take profit
+are `closeOrder` orders of their own, so they close whatever is open when they fire.
+
+- With no position open, both go out before the entry; KuCoin lets them rest without a position. If one is refused or not
+  confirmed, the entry is not sent. If the entry is refused, or cancelled without a fill, the two just placed are
+  cancelled by ID. If the entry is not confirmed, they stay.
+- A trigger the price has already passed would be accepted and then cancelled without a position, so it is refused
+  against a price at most 5 s old before anything is sent.
+- In one-way mode, an entry that turns the position around gets them right after it has filled, because KuCoin cancels
+  a `closeOrder` stop on the old side at the turn. A notice says so first, and a stop that could not be placed fails the
+  command with "went through, but its stop loss was not placed".
+- The entry keeps `st-orders` when it adds to a position, when it rests (limit), when it asks for a stop of its own size
+  (`attachedStopScope: 'order'`), when it is one of several orders for the coin, and when the mode, the position list or
+  the price is not known or not current. A stop for everything would loosen or double what a position already has.
+- KuCoin shows neither leg of a resting `st-orders` entry; it only marks the entry with a `stopPriceType` and no `stop`
+  (TEAL-1560). An edit replaces the order, so an entry this engine did not place itself is refused `NotSent` when it
+  carries the mark. One it placed is replaced together with its legs.
 
 ## Futures account reads refusing the key
 
