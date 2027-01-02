@@ -234,6 +234,8 @@ pub struct Chase {
     /// It opens, and the account's live updates are missing: its order stays, and is not moved.
     #[cfg(not(target_arch = "wasm32"))]
     pub waits_for_updates: Cell<bool>,
+    /// A re-quote was due while the chase waited for a price or updates: looked at again after.
+    pub held_back: Cell<bool>,
     /// A placement is on the wire: its order may land, so nothing finishes the chase yet.
     placing: Cell<bool>,
     placing_ended: Notify,
@@ -286,6 +288,7 @@ impl Chase {
             tickers_seen: Cell::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             waits_for_updates: Cell::new(false),
+            held_back: Cell::new(false),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]

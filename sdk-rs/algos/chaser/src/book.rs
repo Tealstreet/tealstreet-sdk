@@ -1291,6 +1291,10 @@ impl ChaserBook {
                 if watched.waits_for_updates.replace(false) {
                     book.warn(&format!("Chase on {symbol} goes on: {back}."));
                     watched.verify_fills.set(true);
+                    watched.held_back.set(true);
+                }
+                // The price may come back unchanged, and then no ticker change wakes it.
+                if watched.held_back.replace(false) {
                     watched.mark_dirty(Dirty {
                         orders: true,
                         positions: true,
@@ -1491,6 +1495,7 @@ impl ChaserBook {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if chase.waits_for_updates.get() || self.waits_for_price(chase) {
+            chase.held_back.set(true);
             return Ok(());
         }
         chase.increment_attempts();
