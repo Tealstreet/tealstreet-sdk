@@ -1365,6 +1365,12 @@ impl Kucoin {
                     }
                     self.account.order_books.insert(row.id.clone(), stop);
                     self.account.incomplete_orders.remove(&row.id);
+                    // KuCoin took it: the stream's first event can come before we subscribe.
+                    if let Some(id) = &row.client_order_id {
+                        self.account
+                            .undecided
+                            .retain(|own| own.client_order_id != *id);
+                    }
                     if row.status == OrderStatus::Open && !orders.iter().any(|o| o.id == row.id) {
                         orders.push(row);
                     }

@@ -2522,10 +2522,10 @@ fn requested(h: &Harness, path: &str) -> usize {
         .count()
 }
 
-/// Lets time pass until the account is read again, and answers with these positions last.
-fn read_account(h: &mut Harness, stops: &str, positions: &str) {
+/// Lets time pass until the engine asks for this path.
+fn wait_for_request(h: &mut Harness, path: &str) {
     let start = h.now;
-    while requested(h, "/positions") == 0 {
+    while requested(h, path) == 0 {
         assert!(h.now - start < 10_000.0, "the account is no longer read");
         let next = h
             .actions
@@ -2543,6 +2543,11 @@ fn read_account(h: &mut Harness, stops: &str, positions: &str) {
         h.now = h.now.max(at_ms);
         h.event(Event::TimerFired { timer });
     }
+}
+
+/// Lets time pass until the account is read again, and answers with these positions last.
+fn read_account(h: &mut Harness, stops: &str, positions: &str) {
+    wait_for_request(h, "/positions");
     if requested(h, "/account-overview") > 0 {
         h.reply("/account-overview",r#"{"code":"200000","data":{"availableBalance":"950","orderMargin":"50","accountEquity":"1010","unrealisedPNL":"10"}}"#);
     }
@@ -2562,6 +2567,47 @@ fn place_stop(h: &mut Harness, command: u32, order: &str) -> serde_json::Value {
     h.respond(&placement, 200, STOP_PLACED);
     h.pace();
     body
+}
+
+/// An order can go out before the private stream is subscribed, which then never shows it opening.
+#[test]
+fn a_listed_order_cancelled_later_is_not_reported_as_refused() {
+    for listed in [false, true] {
+        let mut h = Harness::new();
+        h.ready();
+        h.event(Event::Command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![serde_json::from_str(r#"{"symbol":"BTCUSDT","type":"limit","price":80,"side":"buy","amount":6,"clientOrderId":"caller-id"}"#).unwrap()],
+        }));
+        let placement = h.http("/api/v1/orders");
+        h.respond(
+            &placement,
+            200,
+            r#"{"code":"200000","data":{"orderId":"own"}}"#,
+        );
+        h.pace();
+        if listed {
+            wait_for_request(&mut h, "/orders?");
+            h.reply("/stopOrders?", EMPTY);
+            let own = ORDER.replace("5cdfc138b21023a909e5ad55", "own").replace(
+                r#""filledSize":2"#,
+                r#""filledSize":0,"clientOid":"caller-id""#,
+            );
+            h.reply("/orders?", &Harness::page(&own, 1));
+            assert!(h.engine.store().order("own").is_some());
+        }
+        let event = market_order_event("canceled", 0)
+            .replace(r#""side":"sell""#, r#""side":"buy""#)
+            .replace(r#""orderType":"market""#, r#""orderType":"limit""#);
+        h.ws("/contractMarket/tradeOrders", &event);
+        assert!(h.engine.store().order("own").is_none());
+        assert_eq!(
+            order_rejections(&h.actions).is_empty(),
+            listed,
+            "{:?}",
+            order_rejections(&h.actions)
+        );
+    }
 }
 
 /// An account with a stop this engine placed for all of its position, and the stops as listed.

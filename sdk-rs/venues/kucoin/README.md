@@ -105,7 +105,9 @@ A reduce-only limit larger than the position and a post-only order that would tr
 `open` or `match`.
 
 So the engine remembers the client order ID of each placement until its first event. An unfilled
-cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. Later
+cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. So is the
+order list showing it open: an order placed before the private stream is subscribed never gets its `open`
+event, and a later cancel of it is not a refusal. Later
 cancels and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
 position, which the engine's copy may trail. A cancel missed while the private socket is down is
 not reported. A repeated client order ID or a replayed event does not repeat the message. The web
