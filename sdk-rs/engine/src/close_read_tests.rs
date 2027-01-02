@@ -1,5 +1,6 @@
 use super::*;
 use crate::CommandId;
+use crate::model::OrderStatus;
 use crate::order_locks::Admission;
 
 fn store() -> Store {

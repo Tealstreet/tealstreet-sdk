@@ -2,9 +2,7 @@
 //! symbol until a complete order read, which may take long or never come. An order that can only
 //! close needs no order read: a fresh position read says how much is open, so it goes out with no
 //! more than that. The host reads, hands the answer to `Engine::positions_read` and sends again.
-use crate::model::{
-    MarginType, Market, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide,
-};
+use crate::model::{MarginType, Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_locks::OrderLocks;
 use crate::{Command, Store, num, order_minimum};
 use serde::Deserialize;
@@ -310,7 +308,7 @@ fn first_stop(store: &Store, order: &PlaceOrderOpts) -> bool {
     order.kind == OrderType::StopLoss
         && !(store.orders().iter()).any(|own| {
             own.kind == OrderType::StopLoss
-                && own.status == OrderStatus::Open
+                && own.status == crate::model::OrderStatus::Open
                 && own.symbol == order.symbol
                 && own.side == order.side
         })
