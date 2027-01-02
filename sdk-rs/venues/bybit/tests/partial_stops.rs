@@ -1237,9 +1237,9 @@ fn free_conditional_virtual_full_trailing_and_limit_paths_do_not_cancel_recreate
     }
 }
 
-/// ADAUSD: a stop amended to 1880, a price from another symbol, is refused before its cancel.
+/// A stop amended to a price over 10x away is refused before its cancel.
 #[test]
-fn a_partial_stop_moved_to_another_symbols_price_is_refused_before_its_cancel() {
+fn a_partial_stop_moved_over_10x_away_is_refused_before_its_cancel() {
     for profile in PROFILES {
         let mut h = ready(profile);
         seed(&mut h, profile, "Buy", "StopLoss", "MarkPrice", false, true);
@@ -1247,7 +1247,46 @@ fn a_partial_stop_moved_to_another_symbols_price_is_refused_before_its_cancel() 
         assert!(!h.has_request(profile.cancel_path()), "{profile:?}");
         assert!(!h.has_request("/v5/position/trading-stop"));
         let error = h.result(91).unwrap().as_ref().unwrap_err();
-        assert!(error.contains("another symbol"), "{error}");
+        assert!(error.contains("x away from the"), "{error}");
+    }
+}
+
+/// Price 100: a short's take profit may wait far below it, a long's far above (TEAL-1509).
+#[test]
+fn a_partial_take_profit_moved_over_10x_away_is_sent() {
+    for profile in PROFILES {
+        for (side, price) in [("Buy", 5.0), ("Sell", 1_880.0)] {
+            let mut h = ready(profile);
+            seed(
+                &mut h,
+                profile,
+                side,
+                "TakeProfit",
+                "LastPrice",
+                false,
+                true,
+            );
+            h.command(Command::AmendOrder {
+                command: 91,
+                id: "partial".into(),
+                price: Some(price),
+                amount: None,
+            });
+            assert!(
+                h.result(91).is_none(),
+                "{profile:?} {side}: {:?}",
+                h.result(91)
+            );
+            // Where there is no native amend, the take profit is canceled and placed anew.
+            let (request, field) = if h.has_request("/v5/order/amend") {
+                (h.take("/v5/order/amend"), "triggerPrice")
+            } else {
+                accept_cancel(&mut h, profile);
+                (h.take("/v5/position/trading-stop"), "takeProfit")
+            };
+            let sent: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+            assert_eq!(sent[field], price.to_string(), "{profile:?} {side}: {sent}");
+        }
     }
 }
 

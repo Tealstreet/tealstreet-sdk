@@ -6,8 +6,9 @@ use crate::store::Store;
 
 /// A ticker older than this does not count as the price the venue will check.
 pub const FRESH_TICKER_MS: f64 = 5_000.0;
-/// A trigger this many times above or below the symbol's own price is a price meant
-/// for another symbol. Far but real stops (30-90% away on an alt) stay allowed.
+/// A stop this many times above or below the symbol's own price protects nothing. Far but real
+/// stops (30-90% away on an alt) stay allowed, and so does any take profit still waiting for its
+/// price: for a short it may lie 90% below (TEAL-1509).
 const IMPLAUSIBLE_RATIO: f64 = 10.0;
 
 /// A leg named after the order it belongs to (`{id}__tp`, `{id}_sl`, as in
@@ -139,7 +140,7 @@ fn source_label(source: StopTriggerType) -> &'static str {
 
 /// Why an amend of order `id` to `price` must not be sent, if it must not.
 /// Where the venue judges the trigger itself (`Venue::judges_protective_amend`),
-/// only the implausible-price guard applies here.
+/// only the distance guard applies here.
 pub fn refusal(
     store: &Store,
     id: &str,
@@ -176,13 +177,16 @@ pub fn replacement_refusal(
     // Only a freshly observed price stands for the venue's; a stale one refuses nothing.
     let fresh = |reference| fresh_reference(store, &order.symbol, reference, now);
     let unchanged = format!("your {} {name} is unchanged", order.symbol);
-    if let Some(own) = fresh(StopTriggerType::MarkPrice).or(fresh(StopTriggerType::LastPrice))
-        && (trigger / own > IMPLAUSIBLE_RATIO || own / trigger > IMPLAUSIBLE_RATIO)
-    {
-        return Some(format!(
-            "A {name} at {trigger} is over {IMPLAUSIBLE_RATIO}x away from the {} price {own}, a price for another symbol; {unchanged}",
-            order.symbol,
-        ));
+    if let Some(own) = fresh(StopTriggerType::MarkPrice).or(fresh(StopTriggerType::LastPrice)) {
+        let distance = (trigger / own).max(own / trigger);
+        let waits =
+            order.kind == OrderType::TakeProfit && !fires(order.side, order.kind, trigger, own);
+        if distance > IMPLAUSIBLE_RATIO && !waits {
+            return Some(format!(
+                "A {name} at {trigger} is {distance:.1}x away from the {} price {own}; {unchanged}",
+                order.symbol,
+            ));
+        }
     }
     if reclassifies(store, order) {
         return None;
@@ -374,11 +378,7 @@ mod tests {
             });
             let refused = |price| refusal(&store, "o", Some(price), 1_000.0, |_, _| false);
             assert_eq!(refused(100.0).is_some(), checked, "at the mark, {scope:?}");
-            assert_eq!(
-                refused(9.0).is_some(),
-                checked,
-                "another symbol's, {scope:?}"
-            );
+            assert_eq!(refused(9.0).is_some(), checked, "over 10x away, {scope:?}");
             assert!(refused(99.0).is_none(), "{scope:?}");
         }
     }
@@ -416,27 +416,62 @@ mod tests {
         assert!(refusal(&store, "o", Some(18_800.0), later, |_, _| false).is_none());
     }
 
+    /// Mark 100: moved or placed over an old order, only a stop is refused for its distance, and a
+    /// take profit only on the side where it would fire.
     #[test]
-    fn a_far_but_real_stop_stands_and_another_symbols_price_does_not() {
-        let store = fixture(
-            OrderType::StopLoss,
-            OrderSide::Sell,
-            Some(StopTriggerType::MarkPrice),
-        );
-        // 60% below a volatile alt's price is a real stop.
-        assert!(refusal(&store, "o", Some(40.0), 1_000.0, |_, _| false).is_none());
-        assert!(refusal(&store, "o", Some(9.0), 1_000.0, |_, _| false).is_some());
-        let store = fixture(
-            OrderType::TakeProfit,
-            OrderSide::Sell,
-            Some(StopTriggerType::LastPrice),
-        );
-        assert!(refusal(&store, "o", Some(250.0), 1_000.0, |_, _| false).is_none());
-        assert!(refusal(&store, "o", Some(1_880.0), 1_000.0, |_, _| false).is_some());
+    fn a_take_profit_may_wait_at_any_distance_and_a_stop_may_not() {
+        use OrderSide::*;
+        use OrderType::*;
+        // (position, kind, closing side, trigger, refused)
+        let cases = [
+            ("long", StopLoss, Sell, 40.0, false),
+            ("long", StopLoss, Sell, 9.0, true),
+            ("long", StopLoss, Sell, 1_880.0, true),
+            ("long", TakeProfit, Sell, 250.0, false),
+            ("long", TakeProfit, Sell, 1_880.0, false),
+            ("long", TakeProfit, Sell, 9.0, true),
+            ("short", StopLoss, Buy, 250.0, false),
+            ("short", StopLoss, Buy, 1_880.0, true),
+            ("short", StopLoss, Buy, 9.0, true),
+            ("short", TakeProfit, Buy, 40.0, false),
+            ("short", TakeProfit, Buy, 9.0, false),
+            ("short", TakeProfit, Buy, 0.01, false),
+            ("short", TakeProfit, Buy, 1_880.0, true),
+        ];
+        for (position, kind, side, trigger, refused) in cases {
+            for source in [
+                None,
+                Some(StopTriggerType::MarkPrice),
+                Some(StopTriggerType::LastPrice),
+            ] {
+                // A venue that turns one kind into the other keeps the distance guard too.
+                for reclassifies in [false, true] {
+                    let store = fixture(kind, side, source);
+                    let case = format!("{position} {kind:?} {trigger} {source:?} {reclassifies}");
+                    let moved = refusal(&store, "o", Some(trigger), 1_000.0, |_, _| reclassifies);
+                    let order = store.order("o").unwrap();
+                    let placed =
+                        replacement_refusal(&store, order, Some(trigger), 1_000.0, |_, _| {
+                            reclassifies
+                        });
+                    assert_eq!(moved, placed, "{case}");
+                    assert_eq!(moved.is_some(), refused, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn a_reclassifying_venue_keeps_only_the_implausible_guard() {
+    fn a_far_stop_refusal_names_the_distance_and_no_other_symbol() {
+        let store = fixture(OrderType::StopLoss, OrderSide::Sell, None);
+        assert_eq!(
+            refusal(&store, "o", Some(5.0), 1_000.0, |_, _| false).as_deref(),
+            Some("A stop at 5 is 20.0x away from the X price 100; your X stop is unchanged")
+        );
+    }
+
+    #[test]
+    fn a_reclassifying_venue_keeps_only_the_distance_guard() {
         let store = fixture(
             OrderType::StopLoss,
             OrderSide::Sell,
