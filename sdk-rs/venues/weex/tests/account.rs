@@ -1305,6 +1305,23 @@ fn malformed_order_rows_are_skipped_and_their_known_copies_retained() {
         "{warnings:?}"
     );
 }
+/// The server places a lost stop again only on lists asked for after the move that lost it (TEAL-1617): the date is the
+/// request's, and a list with an unreadable row gets none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_order_list_is_dated_by_its_request_and_only_when_whole() {
+    for (normal, dated) in [
+        ("[]", NOW + 2000.0),
+        (r#"[{"symbol":"BTCUSDT","side":"BUY"}]"#, NOW),
+    ] {
+        let (mut e, actions) = started(false);
+        complete(&mut e, &actions, NORMAL, ALGO);
+        assert_eq!(e.store().account_orders_listed_at(), Some(NOW));
+        let actions = next_cycle(&mut e);
+        complete(&mut e, &actions, normal, "[]");
+        assert_eq!(e.store().account_orders_listed_at(), Some(dated));
+    }
+}
 #[test]
 fn malformed_row_without_identity_preserves_the_whole_order_snapshot() {
     let (mut e, actions) = started(false);

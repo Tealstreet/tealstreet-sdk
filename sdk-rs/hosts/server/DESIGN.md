@@ -2251,7 +2251,17 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     meanwhile, so an unknown amend or cancel is never resent. An amend's hold ends once an
     authoritative read shows a working row of it at the amended trigger or amount, or no row of it
     live with the side proven flat; a row at the old values proves nothing, since the amend may
-    still land. A cancel's ends once no row of it is live. **No placement while a stop may settle
+    still land. A cancel's ends once no row of it is live. **A move that left no stop (TEAL-1617):** a venue that
+    moves a stop by cancelling it first can take the cancel and never see the new one. An amend's hold also ends,
+    and the stop is placed again, once two order lists in a row show no stop on that side under any id: the first
+    asked for after the move ended, the second at least 2 s after the first, each with the position open in
+    positions asked for as late. A list that is out of date, partial or has an unreadable row proves nothing. The
+    resident asks for the symbol's orders with a token where the engine proves such a read, else for a list the
+    venue dates (`Store::set_account_orders_listed_at`: KuCoin, Weex, Bitunix, HyroTrader), every 2 s and after
+    30 s ever less often, down to once a minute. `risk.autoStop.failed` goes out once: as soon as the rows show
+    none, or 15 s after the move while no list is up to date.
+    No lookup by our own id: a new stop that rests is on the list. One that turns up later is a second stop, which
+    the surplus clean-up takes away. The page reads the orders again after such a move and needs none of this. **No placement while a stop may settle
     (TEAL-898 2):** no stop is placed while the orders read is not authoritative, or while a
     protective stop on that side is creating, updating or cancelling. **Held sides are checked again
     under the locks (Claude r5):** admission refuses a write whose side another resident on the
@@ -2298,6 +2308,13 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     rejoin), so no id stays marked for another algo's later command; other algos' answers are
     unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
     reduce-only orders.
+- **An unknown stop past the max loss holds no placement up (TEAL-1643).** A stop with no record may be Auto SL's own
+  from another device, so nothing is placed beside it at first. The resident has no record to read and would wait the
+  whole 30 s (`OWNERSHIP_GIVE_UP_MS`). Where two closing stops rest side by side it places the nearer stop at once when
+  the unknown one is farther than the auto price by more than 5 bps (`placement_ownership_wait`; the page has the same
+  rule). Nothing is cancelled for it: only one recorded as Auto SL's own goes, as a surplus stop. The wait stays for one
+  within the max loss, and for every one where the side holds one whole stop (`holds_one_whole_stop`), since a second
+  there could replace the trader's.
 - **A first stop waits on an orders read (TEAL-1002, TEAL-1006).** A store shows a cancel at once
   but can show the stop that replaced it only after the next orders read (Hyperliquid answers a
   whole stop with no order id), so another device's place-before-cancel read as a side with no stop

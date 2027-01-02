@@ -2700,6 +2700,16 @@ impl MaintainerState {
         }
     }
 
+    /// The host proved that no stop of side `k` rests, so its next one waits for none sent before (TEAL-1617).
+    pub fn note_none_rests(&mut self, k: &str) {
+        self.whole_pending_until.remove(k);
+        self.unseen_stops.remove(k);
+        self.moving_stops.remove(k);
+        self.stop_awaiting_frame.remove(k);
+        self.awaiting_frame.remove(k);
+        self.sent_whole.remove(k);
+    }
+
     /// TS: endClosedWaits (TEAL-1011). What a side waits for goes with the position it was sent for: once that is proven
     /// closed, the next one's first stop waits neither for a stop never listed nor for BloFin's refusal, as its slot
     /// went with the position.
@@ -3793,7 +3803,8 @@ fn side_late_ownership_read(
     wait
 }
 
-/// TS: sideOwnershipPending. Ms until the side's undetermined stops are worth a look again.
+/// TS: placementOwnershipWait, its part for a side that holds one whole stop. Ms until the side's undetermined stops
+/// are worth a look again.
 pub fn side_ownership_pending(
     state: &mut AutoStopState,
     account: &str,
@@ -3814,6 +3825,46 @@ pub fn side_ownership_pending(
         }
     }
     wait
+}
+
+/// TS: placementOwnershipWait. The wait before a stop goes out at `price`. One nobody knows, and past the max loss, is
+/// not waited for where two stops rest side by side: the position risks more than allowed meanwhile (TEAL-1643).
+/// Nothing is cancelled for it: if the record names it auto stop loss's own later, it goes as a surplus one.
+fn placement_ownership_wait(
+    state: &mut AutoStopState,
+    account: &str,
+    view: &StoreView<'_>,
+    symbol: &str,
+    side: PositionSide,
+    price: f64,
+    now: f64,
+) -> Option<f64> {
+    if holds_one_whole_stop(view.exchange_name) {
+        return side_ownership_pending(state, account, view, symbol, side, now);
+    }
+    let mut wait: Option<f64> = None;
+    for o in view.orders {
+        if !is_working(o) || !is_loss_stop_for(o, symbol, side) {
+            continue;
+        }
+        // asked for every one: that also has its owner looked up
+        let pending = state.auto_stop_ownership_pending(o, account, view.exchange_name, now);
+        if let Some(pending) =
+            pending.filter(|_| !rests_past_max_loss(side, stop_trigger_of(o), price))
+        {
+            wait = Some(math_min(wait.unwrap_or(pending), pending));
+        }
+    }
+    wait
+}
+
+/// TS: restsPastMaxLoss. Farther than `price` by more than another device's own stop for the same target may be.
+fn rests_past_max_loss(side: PositionSide, at: Option<f64>, price: f64) -> bool {
+    let near = price.abs() * ADOPT_STANDING_STOP_BPS / 10_000.0 + 1e-12;
+    at.is_some_and(|at| match side {
+        PositionSide::Long => at < price - near,
+        PositionSide::Short => at > price + near,
+    })
 }
 
 /// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
@@ -7899,12 +7950,13 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, refused_for);
             return self.done(ctx);
         }
-        if let Some(wait) = side_ownership_pending(
+        if let Some(wait) = placement_ownership_wait(
             ctx.state,
             &self.account,
             &view,
             &self.symbol,
             self.side,
+            price,
             now,
         ) {
             ctx.maintainer.recheck_after(&k, wait);
@@ -8458,8 +8510,11 @@ impl SidePass {
             ctx.maintainer.recheck_after(&k, rebuild_left);
             return self.done(ctx);
         }
-        // a stop another session may have placed and not yet recorded: none is placed beside it
-        if let Some(wait) = side_ownership_pending(ctx.state, &account, &view, &symbol, side, now) {
+        // a stop another session may have placed and not yet recorded: none is placed beside it, unless it is past
+        // the max loss
+        if let Some(wait) =
+            placement_ownership_wait(ctx.state, &account, &view, &symbol, side, price, now)
+        {
             ctx.maintainer.first_stop_reads.remove(&m);
             ctx.maintainer.recheck_after(&k, wait);
             return self.done(ctx);
