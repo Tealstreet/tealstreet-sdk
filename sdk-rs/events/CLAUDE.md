@@ -84,7 +84,9 @@ implementations, so nothing restates these types by hand.
   true `jobCount`. `writers` (TEAL-1248) names the accounts whose stops the
   box places, by owner and the opaque `lease` key their pages use, with the `covers` it
   places: repeated every `WRITERS_REPEAT_MS`, never acked, at most `MAX_WRITERS` a frame, and
-  an empty `covers` ends it at once. An entry with `asks` is a box that cannot place its stops
+  an empty `covers` ends it at once. A kind this build does not know parses as `StopCover::Unknown` and still
+  counts as placed by the box: pass it on, never drop it, or a page places that stop beside the server.
+  An entry with `asks` is a box that cannot place its stops
   now; the hub answers it in `pages` with what the page holding that lease places and
   `expiresInMs`, at most `MAX_PAGE_HOLD_MS`. Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this

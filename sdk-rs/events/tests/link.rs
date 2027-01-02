@@ -119,6 +119,29 @@ fn writers_name_the_stops_a_box_places_by_owner_and_key() {
     }
 }
 
+/// A box newer than its hub: the kinds both know still count, the new one is passed on as unknown
+/// and never reads as an account whose cover ended.
+#[test]
+fn a_kind_of_stop_newer_than_this_build_costs_neither_its_frame_nor_itself() {
+    let wire = json!({"type":"writers","writers":[
+        {"owner":"auth0|one","lease":"asl:1","covers":["autoStop","trailingStop"]},
+        {"owner":"auth0|two","lease":"asl:2","covers":["trailingStop"]},
+    ]});
+    let frame = serde_json::from_value::<BoxFrame>(wire).unwrap();
+    frame.validate().unwrap();
+    let BoxFrame::Writers { writers } = &frame else {
+        panic!("a writers frame")
+    };
+    assert_eq!(writers[0].covers, [StopCover::AutoStop, StopCover::Unknown]);
+    assert_eq!(writers[1].covers, [StopCover::Unknown]);
+    let passed_on = serde_json::to_value(&frame).unwrap();
+    assert_eq!(
+        passed_on["writers"][0]["covers"],
+        json!(["autoStop", "unknown"])
+    );
+    assert!(serde_json::from_value::<BoxFrame>(passed_on).unwrap() == frame);
+}
+
 #[test]
 fn a_box_that_asks_is_answered_with_what_the_page_places() {
     let asks = json!({"type":"writers","writers":[

@@ -1965,6 +1965,11 @@ pub enum StopCover {
     AutoStop,
     /// The stop for the filled part of an entry that is still open.
     FilledPart,
+    /// A kind newer than this build. The box does place it: a hub passes it on as `unknown` rather
+    /// than leaving it out, and a page that reads it leaves to the server every kind it knows and
+    /// that hub does not. Without this one new kind would cost the whole `writers` frame.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
