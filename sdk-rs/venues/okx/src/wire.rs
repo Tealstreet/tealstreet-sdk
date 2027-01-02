@@ -283,6 +283,8 @@ pub struct OrderRow<'a> {
     pub ord_type: &'a str,
     pub state: &'a str,
     pub fail_code: &'a str,
+    /// Algo rows: which leg triggered, `tp` or `sl`; empty until one does.
+    pub actual_side: &'a str,
     pub side: &'a str,
     pub sz: &'a str,
     pub acc_fill_sz: &'a str,

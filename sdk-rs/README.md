@@ -769,6 +769,9 @@ calls `Cx::trigger_refused` (`engine/src/refused_trigger.rs`) where it would rep
 pages get the same notice, with `fired`, `refusal` (`belowMinimum`, `insufficientMargin` or `other`),
 `reduceOnly` and, if published, `minimumValue` added; a server reads them with `RefusedTrigger::read`.
 
+- Pass both legs of a stop and target in one order, and as `fired` the one the venue says triggered
+  (`actualSide` on OKX and BloFin). Pass `None` if it does not say: the alert then names neither.
+  Naming the stop would tell the trader that the price had reached it.
 - Pass `closes: false` for a trigger that opens a position. In hedge mode the position side decides.
 - Never leave one out because the venue says there was nothing to close: OKX answers `51169` beside an
   open position too. The server checks the position.
