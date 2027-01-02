@@ -981,16 +981,24 @@ fn a_native_stop_amend_refusal_never_prepares_a_replacement() {
 }
 
 #[test]
-fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
-    // TEAL-488: OKX's published capability does not say the venue enforces
-    // reduce-only (one-way trigger orders refuse the flag), so a reduce-only order
-    // of any kind waits behind the uncertain-placement fence like any other. A
-    // one-way reduce-only trigger never reaches it: it is refused unsent (TEAL-1232).
-    for (kind, extra) in [
-        ("market", ""),
-        ("limit", r#","price":30000"#),
-        ("stop_market", r#","price":30000"#),
-        ("take_profit_market", r#","price":50000"#),
+fn a_lost_create_lets_a_plain_close_pass_and_holds_every_other_order() {
+    // TEAL-1409: at this account level OKX promises that a plain reduce-only order only
+    // closes, so it passes the uncertain-placement fence. A trailing stop is not promised.
+    for (kind, extra, passes) in [
+        ("market", r#","reduceOnly":true"#, true),
+        ("limit", r#","price":30000,"reduceOnly":true"#, true),
+        ("stop_market", r#","price":30000,"reduceOnly":true"#, true),
+        (
+            "take_profit_market",
+            r#","price":50000,"reduceOnly":true"#,
+            true,
+        ),
+        (
+            "trailing_stop_market",
+            r#","distance":100,"reduceOnly":true"#,
+            false,
+        ),
+        ("market", "", false),
     ] {
         let mut engine = trading_engine();
         place(&mut engine, vec![order(1)]);
@@ -1012,7 +1020,7 @@ fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
             Some(safe_cex_engine::Outcome::Unknown)
         );
         let close: PlaceOrderOpts = serde_json::from_str(&format!(
-            r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":1,"reduceOnly":true{extra}}}"#
+            r#"{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":1{extra}}}"#
         ))
         .unwrap();
         engine.handle(
@@ -1024,6 +1032,13 @@ fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
         );
         let (output, _) = release(&mut engine, 7.);
         let errors = failed(&output, 50);
+        let written = (output.iter())
+            .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Post));
+        assert_eq!(written, passes, "{kind}{extra}: {output:?}");
+        if passes {
+            assert!(errors.is_empty(), "{kind}: {}", errors[0].message);
+            continue;
+        }
         assert_eq!(errors.len(), 1, "{kind}: {output:?}");
         assert_eq!(
             errors[0].outcome,
@@ -1036,12 +1051,6 @@ fn a_lost_create_fences_a_reduce_only_close_of_every_kind() {
                 .starts_with("An earlier order hasn’t been confirmed."),
             "{kind}: {}",
             errors[0].message
-        );
-        assert!(
-            !output
-                .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Post)),
-            "{kind}: nothing is written"
         );
     }
 }

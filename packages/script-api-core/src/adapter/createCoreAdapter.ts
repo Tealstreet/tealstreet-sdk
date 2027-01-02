@@ -46,7 +46,7 @@ import { demoNamesOutsideTotal } from '@tealstreet/safe-cex/src/accounts/demoTot
 import { serializeCommandError } from '@tealstreet/safe-cex/src/commandOutcome';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 
-import { cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
+import { BatchOrderLeftOutError, cutText, type ReduceOrderLock } from '../order/downSizeReduceOrder';
 import { clampReduceOnlyOrder, prepareOrder } from '../order/prepareOrder';
 import {
   assertCloseLikeOrderAmount,
@@ -59,7 +59,7 @@ import {
   sendableOrderSize,
 } from '../order/orderPricing';
 import { nativePositionSize } from '../order/positionSizing';
-import { attachedStopLegOf } from '../order/attachedLegs';
+import { attachedStopLegOf, namesOrder } from '../order/attachedLegs';
 import { marketsNotLoadedMessage } from '../order/marketsNotLoaded';
 import { ScriptValidationError } from '../order/ScriptValidationError';
 import { bySymbol } from './HostBindings';
@@ -87,6 +87,11 @@ import { ScriptBatchOrderError } from './ScriptBatchOrderError';
  */
 
 const EMPTY: readonly never[] = Object.freeze([]);
+
+interface Batch {
+  readonly sized: PlaceOrderOpts[];
+  readonly resting: readonly Order[];
+}
 
 const lower = (name: string | undefined, fallback: ExchangeName): ExchangeName =>
   (name ?? fallback).toLowerCase() as ExchangeName;
@@ -154,11 +159,21 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       exchangeName: host.getExchange(account)?.name,
     });
 
+  const restingOrdersOf = (account: string): readonly Order[] =>
+    // A binding because web holds OPTIMISTIC in-progress rows that exist
+    // nowhere else. A host without it clamps against the store, which is
+    // correct — just less current.
+    host.readRestingOrders?.(account) ?? host.getStore(account)?.orders ?? EMPTY;
+
+  /** One call's orders. The resting list is read once: an order sent on the way may already be in the next one. */
+  const startBatch = (account: string): Batch => ({ sized: [], resting: restingOrdersOf(account) });
+
   const clampReduceOnly = (
     order: PlaceOrderOpts,
     account: string,
     market: Market,
     cuts: ReducedOrderCut[],
+    batch?: Batch,
   ): PlaceOrderOpts => {
     const exchange = host.getExchange(account);
     let cut: ReduceOrderLock | undefined;
@@ -172,10 +187,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       exchangeName: exchange?.name,
       positions: listed?.positions ?? EMPTY,
       loaded: listed?.loaded,
-      // A binding because web holds OPTIMISTIC in-progress rows that exist
-      // nowhere else. A host without it clamps against the store, which is
-      // correct — just less current.
-      restingOrders: host.readRestingOrders?.(account) ?? host.getStore(account)?.orders ?? EMPTY,
+      restingOrders: batch?.resting ?? restingOrdersOf(account),
+      batch: batch?.sized,
       ticker: findTicker(order.symbol, account),
       bitgetAccountMode: exchange?.bitgetAccountMode,
       onCut: (lock) => {
@@ -210,6 +223,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     batchAdmission?: HostOpeningAdmission,
   ) => {
     const cutOf = new Map<number, ReducedOrderCut>();
+    const batch = startBatch(account);
     const sent = await dispatchAcknowledgedOrders({
       orders,
       policy: policy ?? {
@@ -229,7 +243,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       prepare: (order, index) => {
         const own: ReducedOrderCut[] = [];
         const market = requireMarket(order.symbol, account);
-        const clamped = clampReduceOnly(toSafeCexPlaceOrder(order, account), account, market, own);
+        const clamped = clampReduceOnly(toSafeCexPlaceOrder(order, account), account, market, own, batch);
         if (own[0]) cutOf.set(index, own[0]);
         return clamped;
       },
@@ -393,7 +407,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const updateOrder = requireMethod(exchange, 'updateOrder', account);
     const summary = `updateOrder ${orderId}`;
     try {
-      const order = (host.getStore(account)?.orders ?? []).find((candidate) => candidate.id === orderId);
+      const order = (host.getStore(account)?.orders ?? []).find((candidate) => namesOrder(orderId, candidate));
       if (!order) throw new Error(`updateOrder: no order with id '${orderId}' on account '${account}'`);
       const market = requireMarket(order.symbol, account);
       // A new size follows the placement rule (TEAL-1400): on an opening order it rounds
@@ -621,14 +635,26 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         }
         const cache = new Map<string, Market>();
         const rounded = orders.map((order) => toSafeCexPlaceOrder(order, account, cache));
-        const payload = rounded.map((order) =>
-          clampReduceOnly(order, account, requireMarket(order.symbol, account, cache), cuts),
-        );
+        const batch = startBatch(account);
+        const payload: PlaceOrderOpts[] = [];
+        const kept: number[] = [];
+        const leftOut: { index: number; error: BatchOrderLeftOutError }[] = [];
+        for (const [index, order] of rounded.entries()) {
+          try {
+            payload.push(clampReduceOnly(order, account, requireMarket(order.symbol, account, cache), cuts, batch));
+            kept.push(index);
+          } catch (error) {
+            if (!(error instanceof BatchOrderLeftOutError)) throw error;
+            leftOut.push({ index, error });
+            cuts.push({ symbol: order.symbol, requestedSize: order.amount, sentSize: 0, reason: error.message });
+          }
+        }
         const { admitted, refusal } = readAdmission(account, payload);
         if (admitted?.beforeSend || refusal) {
           cuts.length = 0; // As in placeOrder.
-          const { result, failure } = await acknowledged(
-            rounded,
+          // The admission answered for the orders kept, so those go in, and the answer gets every order back.
+          const { result: sent, failure } = await acknowledged(
+            kept.map((index) => rounded[index]),
             account,
             exchange,
             cuts,
@@ -636,8 +662,26 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
             refusal ? refusalPolicy(refusal.error, exchange, account) : undefined,
             admitted,
           );
-          if (refusal && !result.results.some((row) => row.parts.some((part) => part.kind === 'closing')))
+          if (refusal && !sent.results.some((row) => row.parts.some((part) => part.kind === 'closing')))
             throw refusal.error;
+          const result = {
+            ...sent,
+            results: [
+              ...sent.results.map((row) => ({ ...row, index: kept[row.index] })),
+              ...leftOut.map(({ index, error }) => ({
+                index,
+                parts: [
+                  {
+                    kind: 'closing' as const,
+                    amount: rounded[index].amount,
+                    outcome: 'notSent' as const,
+                    orderIds: EMPTY,
+                    error: error.message,
+                  },
+                ],
+              })),
+            ].sort((a, b) => a.index - b.index),
+          };
           observe(
             'placeOrders',
             account,
@@ -688,7 +732,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         // snapshot, and several venues cancel-and-replace from the object they
         // are handed.
         const order = (host.getStore(account)?.orders ?? []).find(
-          (candidate) => candidate.id === orderId && (symbol === undefined || candidate.symbol === symbol),
+          (candidate) => namesOrder(orderId, candidate) && (symbol === undefined || candidate.symbol === symbol),
         );
         if (!order) throw new Error(`cancelOrder: no order with id '${orderId}' on account '${account}'`);
         await cancelOrders([order]);
@@ -707,8 +751,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       // REPLACES them — a caller that enumerated 25 of 40 resting orders must
       // not have symbol/side widen that back to 40.
       if (filter.ids !== undefined) {
-        const wanted = new Set(filter.ids);
-        candidates = candidates.filter((order) => wanted.has(order.id));
+        const wanted = filter.ids;
+        candidates = candidates.filter((order) => wanted.some((id) => namesOrder(id, order)));
       } else {
         if (filter.symbol !== undefined) candidates = candidates.filter((o) => o.symbol === filter.symbol);
         if (filter.side !== undefined) candidates = candidates.filter((o) => o.side === filter.side);

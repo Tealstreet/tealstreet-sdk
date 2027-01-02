@@ -174,12 +174,12 @@ enum Evaluation {
     },
     Place(VecDeque<placement::Placement>),
     Swarm {
-        orders: Vec<Value>,
+        batch: placement::Batch,
         symbol: String,
         side: String,
     },
     Batch {
-        orders: Vec<Value>,
+        batch: placement::Batch,
         success: String,
     },
     Sequence {
@@ -194,6 +194,8 @@ enum Evaluation {
     },
 }
 
+/// A call, its arguments, and what resting orders cut from its order.
+type Prepared = (&'static str, Value, Option<String>);
 enum Action {
     Buy(placement::Placement),
     Order(Value),
@@ -210,19 +212,18 @@ pub(crate) const READS: bool = cfg!(feature = "ticker-interest");
 /// be read stays stale, and whatever needs it then refuses (`priced`).
 pub(crate) const READ_PRICES: &str = "readPrices";
 impl Action {
-    fn prepare(self, store: &Value) -> Result<(&'static str, Value), String> {
-        match self {
-            Self::Buy(spec) => Ok(("placeOrder", json!([spec.prepare(store)?]))),
-            Self::Order(order) => Ok((
-                "placeOrder",
-                json!([placement::prepare_order(order, store)?]),
-            )),
-            Self::Call(method, args) => Ok((method, args)),
-            Self::Amend { order, price } => Ok((
-                "updateOrder",
-                json!([{"update":{"price":protection::amend_price(&order,price,store)?},"order":order}]),
-            )),
-        }
+    fn prepare(self, store: &Value) -> Result<Prepared, String> {
+        let (order, cut) = match self {
+            Self::Buy(spec) => spec.prepare(store)?,
+            Self::Order(order) => placement::prepare_order_and_cut(order, store)?,
+            Self::Call(method, args) => return Ok((method, args, None)),
+            Self::Amend { order, price } => {
+                let price = protection::amend_price(&order, price, store)?;
+                let args = json!([{"update":{"price":price},"order":order}]);
+                return Ok(("updateOrder", args, None));
+            }
+        };
+        Ok(("placeOrder", json!([order]), cut))
     }
 }
 
@@ -391,8 +392,8 @@ impl Exec {
             }
             while let Some(action) = pending.actions.pop_front() {
                 match action.prepare(&host.snapshot()) {
-                    Ok((method, args)) => {
-                        self.issue(pending, method, args, host);
+                    Ok(prepared) => {
+                        self.send(pending, prepared, host);
                         return;
                     }
                     Err(message) => {
@@ -483,6 +484,12 @@ impl Exec {
             }
             self.drive(id, host);
         }
+    }
+
+    /// Says what resting orders cut before the smaller order goes, as the TypeScript CLI does.
+    fn send(&mut self, pending: Pending, (method, args, cut): Prepared, host: &mut impl Host) {
+        log_cuts(host, &pending.req_id, cut);
+        self.issue(pending, method, args, host);
     }
 
     fn issue(&mut self, mut pending: Pending, method: &str, args: Value, host: &mut impl Host) {
@@ -722,7 +729,9 @@ impl Exec {
                     };
                     self.chains.insert(id, chain);
                     match order {
-                        Ok(order) => self.issue(pending, "placeOrder", json!([order]), host),
+                        Ok((order, cut)) => {
+                            self.send(pending, ("placeOrder", json!([order]), cut), host);
+                        }
                         Err(message) => {
                             let token = self.id();
                             self.pending.insert(token, pending);
@@ -738,11 +747,11 @@ impl Exec {
                     }
                 }
                 Evaluation::Swarm {
-                    orders,
+                    batch,
                     symbol,
                     side,
                 } => {
-                    let count = orders.len();
+                    let count = batch.orders.len();
                     if count + self.pending.len().max(host.parallel_in_flight()) > MAX_PARALLEL {
                         if !parallel {
                             chain.finish_step(refusal(
@@ -759,6 +768,15 @@ impl Exec {
                         self.chains.insert(id, chain);
                         continue;
                     }
+                    log_cuts(host, &chain.req_id, batch.cuts);
+                    log_cuts(host, &chain.req_id, batch.left_out.iter().cloned());
+                    // An order not sent has its answer already, so the summary counts it.
+                    let mut results = vec![None; count];
+                    results.extend(
+                        batch.left_out.into_iter().map(|message| {
+                            Some(Err(json!({"message":message,"outcome":"notSent"})))
+                        }),
+                    );
                     let group = self.id();
                     let req_id = chain.req_id.clone();
                     self.swarms.insert(
@@ -770,11 +788,11 @@ impl Exec {
                             req_id: req_id.clone(),
                             symbol,
                             side,
-                            results: vec![None; count],
+                            results,
                         },
                     );
                     self.chains.insert(id, chain);
-                    for (index, order) in orders.into_iter().enumerate() {
+                    for (index, order) in batch.orders.into_iter().enumerate() {
                         let pending = Pending {
                             #[cfg(not(target_arch = "wasm32"))]
                             activity: (id, step),
@@ -800,7 +818,10 @@ impl Exec {
                         return;
                     }
                 }
-                Evaluation::Batch { orders, success } => {
+                Evaluation::Batch { batch, success } => {
+                    log_cuts(host, &chain.req_id, batch.cuts);
+                    log_cuts(host, &chain.req_id, batch.left_out);
+                    let orders = batch.orders;
                     let pending = Pending {
                         #[cfg(not(target_arch = "wasm32"))]
                         activity: (id, step),
@@ -863,7 +884,7 @@ impl Exec {
                     };
                     self.chains.insert(id, chain);
                     match first.prepare(&host.snapshot()) {
-                        Ok((method, args)) => self.issue(pending, method, args, host),
+                        Ok(prepared) => self.send(pending, prepared, host),
                         Err(message) => {
                             let token = self.id();
                             self.pending.insert(token, pending);
@@ -951,6 +972,11 @@ fn log(host: &mut impl Host, req_id: &Option<Value>, message: &str) {
         data["reqId"] = id.clone();
     }
     host.emit("exec-log", data);
+}
+fn log_cuts(host: &mut impl Host, req_id: &Option<Value>, cuts: impl IntoIterator<Item = String>) {
+    for cut in cuts {
+        log(host, req_id, &cut);
+    }
 }
 fn done() -> Evaluation {
     Evaluation::Done(json!({"handled":true,"success":true}))
@@ -1147,8 +1173,8 @@ fn evaluate(
             algo_commands::evaluate(symbol, &args, store, req_id, host)
         }
         "swarm" => match swarm::prepare(symbol, &args, store, host) {
-            Ok((orders, symbol, side)) => Evaluation::Swarm {
-                orders,
+            Ok((batch, symbol, side)) => Evaluation::Swarm {
+                batch,
                 symbol,
                 side,
             },

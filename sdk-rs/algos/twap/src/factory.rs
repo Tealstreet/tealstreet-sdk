@@ -630,6 +630,8 @@ impl Inner {
                     slices,
                 } => Self::cancel_slices(inner, cx, &twap_id, &symbol, side, slices),
                 TwapEffect::Log { message } => report(cx, &message),
+                #[cfg(not(target_arch = "wasm32"))]
+                TwapEffect::Warn { message } => cx.port.emit("warning", json!(message).to_string()),
                 TwapEffect::StateUpdate { data } => {
                     cx.port.emit("twap:stateUpdate", data.to_string())
                 }
@@ -1030,6 +1032,11 @@ impl TwapMarketView for CxView<'_> {
     #[cfg(feature = "ticker-interest")]
     fn is_stale(&self, symbol: &str) -> bool {
         self.cx.port.store().is_stale(symbol)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_without_updates(&self, symbol: &str, side: OrderSide) -> bool {
+        (self.cx.port.store()).opens_without_updates(symbol, side == OrderSide::Sell)
     }
 
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress> {

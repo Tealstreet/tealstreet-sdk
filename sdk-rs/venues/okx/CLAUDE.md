@@ -90,3 +90,7 @@ Reads are ordered against position pushes by `positions_heard`, never `revision`
 clean push during a read keeps a list that was already proven. Clearing the mark on every push left it off for up to the
 30 s config poll, so a flat account's first entry counted twice in the web app. Spot is left out of the stream-gap rule:
 its empty table is proven once and never read again. Pinned by `tests/positions_complete.rs`.
+
+OKX declares `closing_orders_only_close` (TEAL-1409) only at account level 2 or 3, where its docs promise `reduceOnly` in
+net mode; in hedge mode a closing order is reduce-only by itself. An unread level, 1 and 4 (portfolio margin) read false, so
+a host that reads capabilities once at construction sees false.

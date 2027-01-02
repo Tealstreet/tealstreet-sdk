@@ -450,6 +450,30 @@ pub fn splits_sized_stops(exchange_name: &str) -> bool {
     exchange_name == "woo"
 }
 
+/// TS: resizesRestingStops. A stop of auto stop loss's own can rest there with a fixed size although the
+/// venue has whole-position ones, and may be resized where it rests: Bitget, whose unified accounts get
+/// one with the size held when it is sent (TEAL-1535). Its row says which kind rests, never the account
+/// type. Proven 2027-01-01: a new size keeps the stop's id, and one larger than the position cannot be
+/// moved (25157).
+pub fn resizes_resting_stops(exchange_name: &str) -> bool {
+    matches!(exchange_name, "bitget" | "bitgetusdc" | "bitgetinverse")
+}
+
+/// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order with one
+/// size (`<order>__stop_loss` beside `<order>__take_profit`), as an entry on Bitget can bring them. The
+/// take profit is the trader's, and a new size for the stop is its too, while a cancel of the stop
+/// removes both (TEAL-1535, proven 2027-01-01).
+pub fn shares_size_with_target(stop: &Order, orders: &[Rc<Order>]) -> bool {
+    let Some(native) = stop.id.strip_suffix("__stop_loss") else {
+        return false;
+    };
+    orders.iter().any(|o| {
+        o.id.strip_suffix("__take_profit") == Some(native)
+            && o.symbol == stop.symbol
+            && !matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed)
+    })
+}
+
 /// TS: replacesSizedStop. A whole stop takes the place of a sized one of ours there: it is placed
 /// first, then consolidation cancels the sized one (TEAL-939).
 pub fn replaces_sized_stop(exchange_name: &str) -> bool {

@@ -43,6 +43,15 @@ export const attachedLegEntry = <T extends Order>(order: Order, orders: readonly
 export const attachedStopLegOf = <T extends Order>(entry: Order, orders: readonly T[]): T | undefined =>
   orders.find((row) => row.type === OrderType.StopLoss && attachedLegEntry(row, orders)?.id === entry.id);
 
+/**
+ * Whether `id` names `row`, also as it was listed before: Bitget lists a stop that shares its order with a take profit as
+ * `<order>__stop_loss`, and as `<order>` once that take profit is gone (TEAL-1540); a take profit likewise.
+ */
+export const namesOrder = (id: string, row: Pick<Order, 'id' | 'type'>): boolean =>
+  row.id === id ||
+  (row.type === OrderType.StopLoss && id === `${row.id}__stop_loss`) ||
+  (row.type === OrderType.TakeProfit && id === `${row.id}__take_profit`);
+
 const RESTING_ENTRY_STATUSES = new Set<string>([OrderStatus.Open, OrderStatus.Creating, OrderStatus.Updating]);
 const WAITING_ENTRY_STATUSES = new Set<string>([...RESTING_ENTRY_STATUSES, OrderStatus.Canceling]);
 

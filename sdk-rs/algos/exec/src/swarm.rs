@@ -2,7 +2,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::message_of;
 use crate::outcome::Settled;
-use crate::placement::{Placement, n, prepare_order};
+use crate::placement::{Batch, Placement, n};
 use crate::{Host, priced, resolve, rows};
 use safe_cex_engine::error::UNCONFIRMED_ORDER;
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ pub(crate) fn prepare(
     args: &[String],
     store: &Value,
     host: &mut impl Host,
-) -> Result<(Vec<Value>, String, String), String> {
+) -> Result<(Batch, String, String), String> {
     let side = args
         .get(1)
         .filter(|s| matches!(s.as_str(), "buy" | "sell"))
@@ -104,8 +104,14 @@ pub(crate) fn prepare(
             "swarm: total size too small to split into {count} (precision {lot})"
         ));
     }
-    let orders=slices.into_iter().map(|amount|prepare_order(json!({"symbol":target,"side":side,"type":"market","amount":amount,"reduceOnly":reduce,"timeInForce":"GoodTillCancel"}),store)).collect::<Result<Vec<_>,_>>()?;
-    Ok((orders, target, side.into()))
+    let mut batch = Batch::default();
+    for amount in slices {
+        batch.add(
+            json!({"symbol":target,"side":side,"type":"market","amount":amount,"reduceOnly":reduce,"timeInForce":"GoodTillCancel"}),
+            store,
+        )?;
+    }
+    Ok((batch, target, side.into()))
 }
 
 #[inline(never)]

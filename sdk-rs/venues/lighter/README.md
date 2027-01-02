@@ -151,9 +151,27 @@ A row missing beside a resting entry is decided the same way. A stop ended as `c
 entry rested and then ended with no fill: Lighter also cancels the stops when the trader
 cancels a partly filled entry, and that position has none. A leg with no decision by the
 bound is Unknown, and nothing is resent. Until then a cancel or edit of a leg by its
-client index is refused, and cancel-all on the market is held: it runs once the group is
-proven, and is refused (with the source's next frame) if the group ends Unknown. Each group in a ladder is proven before the
+client index is refused. Each group in a ladder is proven before the
 next is sent; a refused leg ends the ladder.
+
+## A cancel beside an unconfirmed order (TEAL-1284)
+
+One transaction goes out at a time, but a job that only waits for Lighter's word on what it sent
+(a placement, a plain edit, or a cancel's own proof) does not hold that place. It is parked
+(`Trading::parked`) as soon as a cancel waits, and its reads and bound run on. The cancels go first, then a
+ladder whose next order may go; any other command waits until nothing is parked, as before. A cancel
+overtakes only placements that open a position. A close, a stop or an edit queued before it goes first,
+and so does the rest of a placement whose unsent orders close or protect.
+
+Cancel-all sends the cancels of the resting orders at once. It also ends a ladder (`OrderLimit::UNSPACED`
+makes the engine say so): orders not sent yet are never sent, unless they only close. What the placement
+did send is cancelled by the engine once it is confirmed; if it never is, the cancel-all ends Unknown.
+
+**Nonces.** Every transaction takes the next one of a single counter, so a cancel has a later nonce than
+the placement it overtook. `nextNonce` may not count that placement yet: a read never sets the counter
+below the nonce after the last accepted, unconfirmed transaction, except after a `21104` refusal. A
+placement that stays unproven resets the counter only when no later transaction was accepted, as that
+proves its nonce was used, and not while one is on its way, as a read could then hand its nonce out again.
 
 ## Plain limit amends
 

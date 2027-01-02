@@ -169,6 +169,76 @@ fn classic_stop(h: &mut Harness, plan: &str) {
     );
 }
 
+/// A page engine fed `frame` by its data source.
+fn page(frame: &[u8]) -> Harness {
+    let mut h = Harness::started_configure(
+        FixtureOptions {
+            key: Some("key".into()),
+            secret: Some("secret".into()),
+            passphrase: Some("pass".into()),
+            ..FixtureOptions::default()
+        },
+        false,
+        |engine| engine.set_frame_fed().unwrap(),
+    );
+    h.respond("/contracts", 200, CONTRACTS);
+    h.engine.apply_frame(h.now, frame, true).unwrap();
+    h.collect();
+    h
+}
+
+/// TEAL-1409: while another order is unconfirmed, a page moves only a stop Bitget itself says closes.
+fn assert_held_page_moves(source: &mut Harness, moves: bool, path: &str, case: &str) {
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(&frame);
+    let ends_at = h.now + 600_000.0;
+    h.engine
+        .hold_orders(h.now, "BTCUSDT", h.now, ends_at, "stop");
+    amend(&mut h, "stop", Some(85.0), None);
+    let sent: Vec<_> = (h.requests.iter())
+        .filter(|r| r.method == Method::Post)
+        .map(|r| r.url.contains(path))
+        .collect();
+    assert_eq!(sent, vec![true; usize::from(moves)], "{case}");
+    assert_eq!(h.failures.is_empty(), moves, "{case}: {:?}", h.failures);
+}
+
+#[test]
+fn a_held_symbol_moves_a_classic_close_plan_and_no_trigger_entry() {
+    for (plan, moves) in [
+        ("loss_plan", true),
+        ("pos_loss", true),
+        ("normal_plan", false),
+    ] {
+        let mut source = Harness::classic();
+        classic_stop(&mut source, plan);
+        assert_held_page_moves(&mut source, moves, "/modify-tpsl-order", plan);
+    }
+}
+
+#[test]
+fn a_held_symbol_moves_a_uta_stop_only_when_its_row_says_it_closes() {
+    for (mode, pos_side, reduce_only, moves) in [
+        ("hedge_mode", "long", "no", true),
+        ("hedge_mode", "short", "yes", false),
+        ("one_way_mode", "long", "yes", true),
+        ("one_way_mode", "long", "no", false),
+    ] {
+        let mut source = uta();
+        source.private_message(
+            &json!({"arg":{"topic":"strategy-order"},"data":[{
+                "category":"USDT-FUTURES","orderId":"stop","symbol":"BTCUSDT","qty":"0.5",
+                "tpslMode":"partial","stopLoss":"80","side":"sell","posSide":pos_side,
+                "holdMode":mode,"reduceOnly":reduce_only,"status":"pending",
+                "slTriggerBy":"market","slOrderType":"market"
+            }]})
+            .to_string(),
+        );
+        let case = format!("{mode} {pos_side}, reduceOnly {reduce_only}");
+        assert_held_page_moves(&mut source, moves, "/modify-strategy-order", &case);
+    }
+}
+
 #[test]
 fn classic_amount_only_modify_keeps_required_trigger_and_limit_execution() {
     let mut h = Harness::classic();
@@ -187,19 +257,7 @@ fn classic_price_modify_keeps_limit_execution_through_a_source_frame() {
     let mut source = Harness::classic();
     classic_stop(&mut source, "loss_plan");
     let frame = source.engine.snapshot_frame(source.now).to_vec();
-    let mut h = Harness::started_configure(
-        FixtureOptions {
-            key: Some("key".into()),
-            secret: Some("secret".into()),
-            passphrase: Some("pass".into()),
-            ..FixtureOptions::default()
-        },
-        false,
-        |engine| engine.set_frame_fed().unwrap(),
-    );
-    h.respond("/contracts", 200, CONTRACTS);
-    h.engine.apply_frame(h.now, &frame, true).unwrap();
-    h.collect();
+    let mut h = page(&frame);
     amend(&mut h, "stop", Some(85.0), None);
     let (_, p) = body(&mut h, "/modify-tpsl-order");
     assert_eq!(p["triggerPrice"], "85");
@@ -355,19 +413,7 @@ fn mixed_build_v1_frame_keeps_account_writes_but_refuses_unknown_execution() {
         }
         at += 8 + length;
     }
-    let mut h = Harness::started_configure(
-        FixtureOptions {
-            key: Some("key".into()),
-            secret: Some("secret".into()),
-            passphrase: Some("pass".into()),
-            ..FixtureOptions::default()
-        },
-        false,
-        |engine| engine.set_frame_fed().unwrap(),
-    );
-    h.respond("/contracts", 200, CONTRACTS);
-    h.engine.apply_frame(h.now, &frame, true).unwrap();
-    h.collect();
+    let mut h = page(&frame);
     assert!(h.engine.store().loaded().orders);
     amend(&mut h, "stop", Some(85.0), None);
     // The stop's own plan row is read once; a row no longer listed proves nothing.

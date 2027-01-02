@@ -361,7 +361,7 @@ pub fn startup_body(url: &str, orders: &str) -> String {
     } else if url.ends_with("/position") {
         r#"[{"symbol":"SOL_USDC_PERP","netQuantity":"5","entryPrice":"140","netExposureNotional":"700","pnlUnrealized":"0","estLiquidationPrice":"100"}]"#.into()
     } else if url.ends_with("/collateral") {
-        r#"{"netEquity":"1005","netEquityAvailable":"905","netEquityLocked":"100"}"#.into()
+        r#"{"netEquity":"1005","netEquityAvailable":"905","netEquityLocked":"100","pnlUnrealized":"0"}"#.into()
     } else if url.ends_with("/orders") {
         orders.into()
     } else {

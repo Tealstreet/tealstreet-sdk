@@ -743,6 +743,48 @@ async fn a_chase_with_no_market_data_says_so_once_and_a_ticking_one_does_not() {
     .await;
 }
 
+const CLOSE_ONE: &str =
+    r#"{"symbol":"BTCUSDT","size":1,"side":"buy","maxAttempts":10,"delay":0,"reduceOnly":true}"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_opens_waits_for_live_updates_and_one_that_closes_goes_on() {
+    local(async {
+        for (payload, moves) in [(BUY_ONE, false), (CLOSE_ONE, true)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.store.borrow_mut().positions.push(Position {
+                side: PositionSide::Short,
+                ..long(5.0)
+            });
+            let (_factory, _cx) = start(&port, payload);
+            settle(1_100).await;
+            let missing = |stale| {
+                port.store.borrow_mut().loaded = Some(safe_cex_engine::model::Loaded {
+                    orders: true,
+                    orders_stale: stale,
+                    ..Default::default()
+                });
+            };
+            missing(true);
+            settle(31_000).await;
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 1 + usize::from(moves), "{payload}");
+            let paused = |port: &FakePort| {
+                (warnings(port).iter())
+                    .filter(|text| text.contains("is paused"))
+                    .count()
+            };
+            assert_eq!(paused(&port), usize::from(!moves));
+            missing(false);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 2, "it follows the price again");
+            assert_eq!(paused(&port), usize::from(!moves));
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_chase_keeps_its_row_until_its_completion_is_out() {
     local(async {
