@@ -20,3 +20,6 @@ Futures 24h volume comes only from the snapshot channel: `volume` in coins, `tur
 
 KuCoin Futures declares `closing_orders_only_close` (TEAL-1409): its docs reject or cancel a reduce-only order that would
 grow a position. It does not declare `enforces_reduce_only`, since a bracket's legs carry no flag of their own.
+
+`readPositions` (TEAL-1537) never answers "flat" from a failed, partial or overtaken list. At most one positions read is
+out at a time, which is why `Account::positions_read` alone tells which read landed. See the README's "A fresh positions list".

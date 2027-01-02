@@ -1117,6 +1117,7 @@ impl Venue for Kucoin {
             // `placement` sends `reduceOnly` on every shape and mode: "If the order would result in an
             // increased position, it will be rejected" (KuCoin, Add Order). Attached legs carry none.
             closing_orders_only_close: true,
+            fresh_positions: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1327,6 +1328,31 @@ impl Venue for Kucoin {
             }
             _ => {}
         }
+    }
+    /// An account list KuCoin refuses is its own answer, with its code, not a lost connection.
+    /// A success without the list stays a failed read: it must never count as an empty list.
+    fn on_stream_error(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        pending: Pending,
+        response: Response<'_>,
+    ) {
+        let account = match &pending {
+            Pending::Read(read) => matches!(read.pending, Pending::Account(_)),
+            other => matches!(other, Pending::Account(_)),
+        };
+        if account
+            && serde_json::from_str::<wire::Envelope>(response.body)
+                .is_ok_and(|e| e.code != "200000")
+        {
+            self.on_response(cx, pending, response);
+            return;
+        }
+        let error = format!(
+            "response did not contain the expected list: {}",
+            response.body
+        );
+        self.on_request_failed(cx, pending, &error);
     }
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         if let Pending::Read(read) = pending {
@@ -1698,6 +1724,24 @@ impl Venue for Kucoin {
                 }
                 return;
             }
+        }
+    }
+    fn read_root_retired(
+        &mut self,
+        owner: safe_cex_engine::request_context::Owner,
+        _pending: Vec<Pending>,
+    ) {
+        self.account.fresh_positions.retired(owner);
+    }
+    fn on_venue_action(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: safe_cex_engine::CommandId,
+        action: safe_cex_engine::VenueAction,
+    ) {
+        match action {
+            safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
+            _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {

@@ -2892,6 +2892,7 @@ mod tests {
                         "cryptocom",
                         "hyperliquid",
                         "kraken",
+                        "kucoin",
                         "lighter",
                         "lighter-robinhood",
                         "okx",
