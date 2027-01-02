@@ -875,6 +875,8 @@ caller history keeps its partial rows and the `history.incomplete` notice.
 ten builder exchanges costs 220 weight, 13 s of the allowance, and an account that kept filling
 asked for it about once a second. `schedule_dex_orders` reads one exchange and owes one read of
 every exchange within 60 s (`CENSUS_AFTER_MS`), which corrects an update missed elsewhere.
+The same goes for an order on the stream that says too little of itself, as after a move: only its own exchange can
+list it (TEAL-1600).
 A reconnect and an unconfirmed write still re-read every exchange at once.
 
 The SDK has no active-account signal. Active-account-first scheduling would need

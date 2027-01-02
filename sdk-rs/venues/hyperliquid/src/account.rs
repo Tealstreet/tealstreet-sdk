@@ -4447,7 +4447,9 @@ impl Hyperliquid {
                 order.price = old.price;
                 order.time_in_force = order.time_in_force.or(old.time_in_force);
             } else if row.reduce_only == Some(true) && !row.is_trigger && !row.coin.contains(':') {
-                self.schedule_orders(cx);
+                // Only its own exchange can list it. Every one cost 200 of the 1,000 a minute, and a
+                // trader moving an order a few times had no reads left (TEAL-1600).
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
                 return;
             } else if let Some(record) = self.match_preplacement(
                 &symbol,
@@ -4462,14 +4464,14 @@ impl Hyperliquid {
                 order.time_in_force = record.order.time_in_force;
             } else if row.coin.contains(':') {
                 order.status = OrderStatus::Creating;
-                self.schedule_orders(cx);
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
             }
         }
         order.time_in_force = order
             .time_in_force
             .or_else(|| cx.store.order(&id).and_then(|o| o.time_in_force));
         if order.kind == OrderType::Limit && order.time_in_force.is_none() {
-            self.schedule_orders(cx);
+            self.schedule_dex_orders(cx, coin_dex(&row.coin));
         }
         cx.store.upsert_order(order);
     }

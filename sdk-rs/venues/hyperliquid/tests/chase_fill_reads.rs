@@ -276,6 +276,36 @@ fn a_fill_re_reads_only_its_own_exchange_and_an_update_missed_elsewhere_is_still
     assert_eq!(venue.order_reads.len(), reads);
 }
 
+/// Moving an order ends it and rests it under a new ID, which the stream can tell before the answer
+/// does. Each used to cost a read of all eleven exchanges, so after a dozen moves none was left for the
+/// next one (live 2027-01-02, TEAL-1600).
+#[test]
+fn an_order_the_stream_does_not_explain_re_reads_only_its_own_exchange() {
+    let mut venue = Venue::new();
+    venue.run(9000.);
+    // A limit without its time in force, and a reduce-only row that could be a stop.
+    for (at, oid, reduce_only) in [(9000., 50, false), (15_000., 51, true)] {
+        let row = format!(
+            r#"{{"coin":"BTC","oid":{oid},"side":"A","limitPx":"140","origSz":"1","sz":"1","timestamp":900,"reduceOnly":{reduce_only}}}"#
+        );
+        let frame =
+            format!(r#"{{"channel":"orderUpdates","data":[{{"order":{row},"status":"open"}}]}}"#);
+        message(&mut venue.engine, venue.socket, at, &frame);
+        venue.run(at + 5000.);
+        assert_eq!(
+            venue.exchanges_read_since(at),
+            BTreeSet::from([""]),
+            "reduce-only: {reduce_only}"
+        );
+    }
+    venue.run(80_000.);
+    assert_eq!(
+        venue.exchanges_read_since(20_000.).len(),
+        BUILDERS.len() + 1,
+        "every exchange still follows"
+    );
+}
+
 #[test]
 fn thirty_orders_are_answered_by_one_read() {
     let mut venue = Venue::new();
