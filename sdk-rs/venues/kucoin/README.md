@@ -179,9 +179,9 @@ and its replacement was declined", never Unknown, and nothing is resent.
 may answer `100001 error.getOrder.orderNotExist` for it, on and off (8 cancelled limits, 2027-01-02).
 That answer is read again like an order that still rests: 30 reads, 100 ms apart. Any other failed
 read is repeated twice. Without that proof no replacement is sent and the edit ends as unknown. When
-every read was such a denial, the error says that the order was cancelled and its replacement was not
-placed. After any other answer, such as the order still resting, it says that whether the order still
-stands is unknown. Neither the cancel nor the replacement is sent again.
+KuCoin named the order as cancelled and every read was such a denial, the error says that the order was
+cancelled and its replacement was not placed. After any other answer, such as the order still resting,
+it says that whether the order still stands is unknown. Neither the cancel nor the replacement is sent again.
 
 ## Hosted signing for Spot
 
