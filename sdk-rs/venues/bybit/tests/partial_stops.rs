@@ -33,6 +33,9 @@ mod not_open;
 #[path = "partial_stops/part_filled_entry.rs"]
 mod part_filled_entry;
 
+#[path = "partial_stops/unanswered_write.rs"]
+mod unanswered_write;
+
 #[path = "partial_stops/paired.rs"]
 mod paired;
 

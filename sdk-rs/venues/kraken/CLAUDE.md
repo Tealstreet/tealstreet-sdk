@@ -29,8 +29,8 @@ new orders are paused", never Unknown. Only these two documented refusals are ma
 
 Kraken Spot counts orders per pair and drains the count: 60 at 1/s (Starter), 125 at 2.34/s, 180 at
 3.75/s. The API does not say which tier an account has, so `order_limit` uses the lowest (TEAL-1219).
-Spot runs one job at a time, so a long placement steps aside (`paused`) between two orders for any
-other job. A symbol cancel also names the last long placement's ids, whose rows may not have streamed,
+Spot has up to four jobs under way (`engine/src/beside.rs`, TEAL-1372); a long placement goes on only when
+no other job waits. A nonce refusal is signed again once, except for an opening. A symbol cancel also names the last long placement's ids, whose rows may not have streamed,
 and goes on past `EOrder:Unknown order`.
 
 `editStatus.orderId` is nullable in Kraken's docs. An edit answered with a documented refusal status
@@ -39,6 +39,9 @@ the resting order (`postWouldExecute`, `iocWouldNotExecute`) or another order's 
 
 Kraken names the index trigger differently by direction: `sendorder` takes `index`, order rows answer
 `spot`. Both are `IndexPrice`; `mark` and `last` are the same each way.
+
+Futures sends several commands at a time where `engine/src/beside.rs` allows it (TEAL-1372): every answer is matched
+by `request.command`, never by "the active job". Futures requests are signed without a nonce, so their order is free.
 
 Futures book sizes are Kraken's plain contracts, never multiplied by `contractSize` (TEAL-1400). Every contract
 listed on 2026-12-30 had size 1, so the old scaling changed nothing then.

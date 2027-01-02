@@ -92,6 +92,7 @@ fence lets a reduce-only order through (`enforcesReduceOnly` or `closingOrdersOn
 A new reduce-only order passes the fence where the venue keeps it from opening. `enforcesReduceOnly` says so
 of every order shape. `closingOrdersOnlyClose` says so of a plain market, limit, stop-loss or take-profit
 order only: KuCoin Futures, Backpack, OKX swaps and futures once the account level is read as futures or
-multi-currency margin, Binance Portfolio Margin, and AsterDEX on API V3. A trailing stop, a `conditional` order
+multi-currency margin, Binance Portfolio Margin, AsterDEX on API V3, and BloFin while the account is known to
+be in hedge mode (one-way mode was not checked). A trailing stop, a `conditional` order
 and an entry with legs stay held there. Each `true` cites the exchange's documentation or a live check in every
 position mode beside it. Binance USD-M and COIN-M and AsterDEX V1 were not checked, so they keep the hold.

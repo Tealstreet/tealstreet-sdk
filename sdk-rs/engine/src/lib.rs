@@ -1,5 +1,6 @@
 //! Sans-I/O exchange engine core. See docs/plans/RUST_REWRITE.md.
 pub mod backoff;
+pub mod beside;
 pub mod book;
 pub mod book_output;
 pub mod bracket_link;

@@ -2,7 +2,7 @@ use super::*;
 use crate::model::*;
 
 /// A position of 30 coins on a market whose contract is ten of them: 3 contracts.
-fn store(contract_size: Option<f64>, held: &[(PositionSide, f64)]) -> Store {
+pub(crate) fn store(contract_size: Option<f64>, held: &[(PositionSide, f64)]) -> Store {
     let mut store = Store::default();
     store.set_markets(vec![Market {
         id: "native".into(),
@@ -54,17 +54,17 @@ fn store(contract_size: Option<f64>, held: &[(PositionSide, f64)]) -> Store {
     store
 }
 
-fn order(json: &str) -> PlaceOrderOpts {
+pub(crate) fn order(json: &str) -> PlaceOrderOpts {
     serde_json::from_str(json).unwrap()
 }
 
-fn stop(amount: f64) -> PlaceOrderOpts {
+pub(crate) fn stop(amount: f64) -> PlaceOrderOpts {
     order(&format!(
         r#"{{"symbol":"XRPUSDT","type":"stop_market","side":"sell","amount":{amount},"price":0.9,"reduceOnly":true}}"#
     ))
 }
 
-fn market(side: &str, amount: f64, reduce_only: bool) -> PlaceOrderOpts {
+pub(crate) fn market(side: &str, amount: f64, reduce_only: bool) -> PlaceOrderOpts {
     order(&format!(
         r#"{{"symbol":"XRPUSDT","type":"market","side":"{side}","amount":{amount},"reduceOnly":{reduce_only}}}"#
     ))

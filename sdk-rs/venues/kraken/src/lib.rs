@@ -690,7 +690,7 @@ impl Venue for Kraken {
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Signing(pending, _) => self.http_write_command(pending),
-            Pending::Trade(request) if request.budget_write_owned() => self.trading.command(),
+            Pending::Trade(request) if request.budget_write_owned() => Some(request.command),
             _ => None,
         }
     }

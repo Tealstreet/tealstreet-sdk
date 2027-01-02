@@ -101,4 +101,4 @@ pub fn closable(
 
 #[cfg(test)]
 #[path = "whole_stop_tests.rs"]
-mod tests;
+pub(crate) mod tests;

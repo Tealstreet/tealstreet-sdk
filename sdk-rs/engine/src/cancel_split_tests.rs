@@ -47,6 +47,7 @@ fn begin(
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        again: false,
     };
     match splits.begin(command, store, shape, |_, _| None, group, family, |_| true) {
         Begun::Part(first) => Some(first),
@@ -843,6 +844,7 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             names_accepted: false,
             passes_cancelled,
             needs_row: false,
+            again: false,
         };
         let first = splits.begin_all(&all, &store, &locks, true, &shape, misses);
         assert!(matches!(first, Begun::Part(Command::CancelOrders { ids, .. }) if ids == ["2"]));
@@ -858,6 +860,72 @@ fn the_last_request_of_a_cancel_all_never_asks_again_through_a_late_row() {
             Command::CancelSymbolOrders { .. } => assert!(!by_id),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+/// Where nothing on the symbol is locked, the cancel-all goes first as it came. It goes out once more
+/// only for an opening order beside it that had no clear answer, or that is still open (TEAL-1372).
+#[test]
+fn a_cancel_all_beside_an_opening_goes_first_and_again_only_when_unclear() {
+    let place = Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_str(
+                r#"{"symbol":"A","type":"limit","side":"buy","price":1,"amount":1}"#,
+            )
+            .unwrap(),
+        ],
+    };
+    let all = Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "A".into(),
+    };
+    let lost = || Err(VenueError::new("no answer").outcome(Outcome::Unknown));
+    for (answer, again, sends, done) in [
+        (lost(), true, true, false),
+        (Ok(r#"["9"]"#.to_owned()), true, true, true),
+        (Ok("{}".to_owned()), true, true, true),
+        (Err(refusal()), true, false, true),
+        (lost(), false, false, false),
+    ] {
+        let case = format!("{:?}, again {again}", answer.as_ref().map_err(|_| "error"));
+        let (mut splits, mut store) = (Splits::default(), Store::default());
+        store.set_orders(vec![row("1", "A", OrderType::Limit)]);
+        let locks = OrderLocks::default();
+        let shape = Shape {
+            fenced: false,
+            halts_unclear: false,
+            halves: false,
+            parts: true,
+            names_accepted: false,
+            passes_cancelled: true,
+            needs_row: true,
+            again,
+        };
+        splits.admitted(&place, &store);
+        let first = splits.begin_all(&all, &store, &locks, false, &shape, false);
+        assert!(matches!(first, Begun::Whole), "{case}");
+        splits.sent(2);
+        let held = splits.terminal(2, Ok("[]".into()), &store, &locks);
+        assert!(matches!(held, Terminal::Held), "{case}");
+        assert!(splits.next(&store, &locks).is_none(), "{case}");
+        splits.ended(1, &[], &answer, &store, &locks);
+        let end = match splits.next(&store, &locks) {
+            Some(Next::Ends(2, end)) => {
+                assert!(!sends, "{case}");
+                end
+            }
+            Some(Next::Send(Command::CancelSymbolOrders { command: 2, symbol })) => {
+                assert!(sends && symbol == "A", "{case}");
+                splits.dispatched();
+                match splits.terminal(2, Ok("[]".into()), &store, &locks) {
+                    Terminal::Ends(end) => end,
+                    Terminal::Held => panic!("a third request: {case}"),
+                }
+            }
+            _ => panic!("neither sent nor ended: {case}"),
+        };
+        assert_eq!(end.is_ok(), done, "{case}");
     }
 }
 
@@ -899,6 +967,7 @@ fn a_cancel_all_asks_once_more_for_what_a_cancel_that_stopped_did_not_reach() {
             names_accepted: false,
             passes_cancelled: false,
             needs_row: false,
+            again: false,
         };
         let first = splits.begin_all(&all, &store, &locks, true, &shape, false);
         assert!(
@@ -955,6 +1024,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        again: false,
     };
     let edit = |id: &str, _: &str| {
         (id == "a").then_some(Busy {
@@ -1003,6 +1073,7 @@ fn a_cancel_all_leaves_an_edit_on_another_symbol_alone() {
         names_accepted: false,
         passes_cancelled: true,
         needs_row: false,
+        again: false,
     };
     let begun = splits.begin_all(&all, &store, &locks, true, &shape, false);
     assert!(matches!(begun, Begun::Whole));

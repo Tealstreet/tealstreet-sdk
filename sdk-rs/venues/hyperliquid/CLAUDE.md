@@ -30,7 +30,7 @@ that `na` action as row-attributed execution observers; each is sealed with only
 own declared rows, and nothing waits for later arrivals. See
 `sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
 
-**More than one trade can be under way (TEAL-1370, `trading/beside.rs`).** Protection passes a write
+**More than one trade can be under way (TEAL-1370, `trading/beside.rs`; shared rule `engine/src/beside.rs`).** Protection passes a write
 without an answer, so `trading.active` is not the only sent job. A callback brings its own job to the
 active place first; ask `jobs()`, `under_way()` or `sent_job` about the others, never `active` alone.
 What may pass, and the limit of four, is in the README under "A write without an answer".

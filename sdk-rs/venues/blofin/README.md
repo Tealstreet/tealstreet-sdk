@@ -444,6 +444,25 @@ BloFin cannot make that edit in place, so the entry is cancelled and placed agai
 covers only the rest. The filled part first gets a stop at the edited price, listed before anything is cancelled;
 a separate stop it already has moves there instead. If that fails, the edit is not sent and the error says so.
 
+## A write without an answer (TEAL-1372)
+
+An account's commands go out one after the other, but a close, a stop, a target or a cancel passes one
+that nobody has answered. The rule is shared: `sdk-rs/README.md` "What may pass a write without an
+answer". What is BloFin's own:
+
+- `Trading::jobs` holds the commands under way, each found by its command ID or its Plan. A callback
+  takes its own job out and puts it back; none may ask for "the" active one.
+- **The two legs of a whole-position order never cross**, nor do a move or a cancel of one of them, since
+  BloFin keeps both in one order. `Blofin::work` gives them one shared name per side.
+- A cancel that first gives a filled part its own stop holds its coin until it has ended: a close beside
+  it would change the position that stop is sized by. The cancel itself still passes an opening.
+- At most four commands are under way at once. BloFin allows 30 trading requests in 10 seconds per user.
+
+`closing_orders_only_close` (TEAL-1409) is `true` only while the account is known to be in hedge mode.
+Measured there on 2027-01-01: a close without a position is accepted and cancelled at once, a stop without
+one is cancelled when its price is reached, and a stop twice the size of the position closed only the
+position. One-way mode was not measured, so a new stop beside an unconfirmed order is still refused there.
+
 ## A cancel that finds its order already gone (TEAL-1279)
 
 "Already gone" (1000, 102068, or 500 with BloFin's "does not exist" text) can mean the order

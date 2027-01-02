@@ -577,9 +577,10 @@ impl Kraken {
             let selected = self.select_http(ids, method, path)?;
             let selection = *selected.selection();
             let context = self.signing_context(cx, &pending, method, selected.credential())?;
-            let trading = matches!(&pending, Pending::Trade(_));
+            let mut trading = None;
             if let Pending::Trade(request) = &mut pending {
                 request.context = Some(context.clone());
+                trading = Some(request.command);
             }
             let recipe = selected
                 .futures_http(method, path, &form, self.options.testnet, 5000.)
@@ -596,16 +597,19 @@ impl Kraken {
                     Pending::Signing(Box::new(pending), context),
                 )
                 .map_err(|(_, reason)| reason.to_string())?;
-            if trading {
-                self.note_trading_request(request, true);
+            if let Some(command) = trading {
+                self.note_trading_request(command, request, true);
             }
             return Ok(());
         }
         let SignedParts { url, headers, body } = self.signed_parts(cx, method, path, form)?;
-        let trading = matches!(&pending, Pending::Trade(_));
+        let trading = match &pending {
+            Pending::Trade(request) => Some(request.command),
+            _ => None,
+        };
         let request = cx.request(method, url, headers, body, pending);
-        if trading {
-            self.note_trading_request(request, false);
+        if let Some(command) = trading {
+            self.note_trading_request(command, request, false);
         }
         Ok(())
     }
@@ -747,10 +751,7 @@ impl Kraken {
         use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy, Scope};
         let scope = match pending {
             Pending::History(request) => Scope::Command(request.command()),
-            Pending::Trade(_) => Scope::Command(
-                self.active_trading_command()
-                    .ok_or("Missing Kraken command")?,
-            ),
+            Pending::Trade(request) => Scope::Command(request.command),
             _ => Scope::Background,
         };
         let policy = Policy {
@@ -772,9 +773,8 @@ impl Kraken {
                 .http_leg_context(root, policy)
                 .map_err(|reason| reason.to_string());
         }
-        if let Some(root) = self
-            .trading_root()
-            .filter(|_| matches!(pending, Pending::Trade(_)))
+        if let Pending::Trade(request) = pending
+            && let Some(root) = self.trading_root(request.command)
         {
             cx.http_leg_context(root, policy)
         } else {

@@ -30,11 +30,17 @@ pub enum Kind {
     Token {
         epoch: safe_cex_engine::socket_lifecycle::Epoch,
     },
-    Trade(super::trading::Step),
+    Trade(super::trading::Write),
 }
 impl Kind {
     pub(super) fn is_trade(&self) -> bool {
         matches!(self, Self::Trade(_))
+    }
+    pub(super) fn command(&self) -> Option<safe_cex_engine::CommandId> {
+        match self {
+            Self::Trade(write) => Some(write.command),
+            _ => None,
+        }
     }
 }
 #[derive(Clone)]
@@ -291,7 +297,7 @@ impl KrakenSpot {
         })();
         match signed {
             Ok((key, body, signature)) => {
-                let trade = request.kind.is_trade();
+                let trade = request.kind.command();
                 let id = cx.request(
                     Method::Post,
                     format!("https://api.kraken.com{}", request.path),
@@ -305,8 +311,8 @@ impl KrakenSpot {
                     Pending::Private(request),
                 );
                 cx.request_timeout(id, 20_000);
-                if trade {
-                    self.note_trade_request(id);
+                if let Some(command) = trade {
+                    self.note_trade_request(command, id);
                 }
             }
             Err(e) => {
@@ -741,8 +747,8 @@ impl KrakenSpot {
         if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
-        if let Kind::Trade(_) = &request.kind {
-            self.note_trade_status(response.status);
+        if let Some(command) = request.kind.command() {
+            self.note_trade_status(command, response.status);
         }
         let text = match result(response) {
             Ok(t) => t,
@@ -785,12 +791,18 @@ impl KrakenSpot {
                     } else {
                         e.contains("EAPI:Invalid signature")
                     };
-                if signature_refused && request.signature_retries < 1 {
+                let signs_again = match request.kind.command() {
+                    Some(command) => {
+                        definitive && self.signs_again(cx, command, error.venue_code.as_deref())
+                    }
+                    None => signature_refused,
+                };
+                if signs_again && request.signature_retries < 1 {
                     let mut r = request;
                     r.signature_retries += 1;
                     // The retry is a new send: compare against the row as resent.
-                    if let Kind::Trade(super::trading::Step::Amend { id, observed, .. }) =
-                        &mut r.kind
+                    if let Kind::Trade(write) = &mut r.kind
+                        && let super::trading::Step::Amend { id, observed, .. } = &mut write.step
                         && let Some(row) = cx.store.order(id)
                     {
                         *observed = (row.price, row.amount);
@@ -816,9 +828,9 @@ impl KrakenSpot {
                 // A documented code in a 200 proves nothing rested; other refusals still read.
                 if response.status < 300
                     && error.outcome == Some(safe_cex_engine::Outcome::Rejected)
-                    && let Kind::Trade(_) = &request.kind
+                    && let Some(command) = request.kind.command()
                 {
-                    self.trade_refused(cx);
+                    self.trade_refused(cx, command);
                 }
                 self.private_failed(cx, request, error);
                 return;
@@ -901,8 +913,8 @@ impl KrakenSpot {
                     _ => Err("Kraken Spot missing WS token".into()),
                 }
             }
-            Kind::Trade(step) => {
-                self.trade_response(cx, step.clone(), text);
+            Kind::Trade(write) => {
+                self.trade_response(cx, write.clone(), text);
                 Ok(())
             }
         };
@@ -919,7 +931,7 @@ impl KrakenSpot {
         if !self.current_private_read(&request) || !self.current_token(cx, &request.kind) {
             return;
         }
-        let Kind::Trade(_) = request.kind else {
+        let Some(command) = request.kind.command() else {
             match request.kind {
                 Kind::Balance { revision } => {
                     self.account.balance_flight.remove(&revision);
@@ -941,11 +953,11 @@ impl KrakenSpot {
             cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
             return;
         };
-        if self.sweep_goes_on(cx, &error) {
+        if self.sweep_goes_on(cx, command, &error) {
             return;
         }
         cx.notice(Level::Warn, code::ORDER_REJECTED, &error.message);
-        self.trade_failed(cx, error);
+        self.trade_failed(cx, command, error);
     }
     pub(super) fn private_network_failed(
         &mut self,

@@ -301,11 +301,19 @@ These responses cannot authorize a resend or terminal credential rejection;
 uncertain placements trigger an `OpenOrders` read before another placement.
 An unknown result also refuses already-queued placements and amendments as
 `Outcome::NotSent`; they were admitted before the uncertainty was known.
-Queued cancellations remain available. Reconciliation never replays refused
-writes: the caller checks Open Orders before explicitly retrying.
+Queued cancellations and orders that only close remain available. Reconciliation
+never replays refused writes: the caller checks Open Orders before explicitly
+retrying.
 
-Definitive signature refusals retain the single re-sign attempt. Private reads
-also retain their existing bounded signature and transport retry policies.
+A Spot sale of coins the account holds, a stop or a cancel does not wait for a
+buy that nobody answered (TEAL-1372; rule in `engine/src/beside.rs`). Two sales
+go out together only when the account holds enough for both.
+
+Definitive signature refusals retain the single re-sign attempt. Requests sent
+close together can reach Kraken in another order than their nonces, so a cancel,
+close or stop refused with `EAPI:Invalid nonce` is signed again once; an opening
+is refused and not sent again. Private reads also retain their existing bounded
+signature and transport retry policies.
 
 Futures writes likewise keep HTTP 408, 429, 5xx, and native `apiLimitExceeded`
 responses unknown, including a bracket leg after an accepted entry. Their user
@@ -317,6 +325,13 @@ As on Spot, an unknown Futures result refuses already-queued placements and
 edits as `NotSent`, including after partial acceptance. Queued cancellations,
 account settings and leverage reads remain available; refused writes never
 resume automatically after reconciliation.
+
+A Futures close, stop, target or cancel does not wait for an opening order that
+nobody answered (TEAL-1372; rule in `engine/src/beside.rs`, described in
+`sdk-rs/README.md`). Up to four commands are under way, each with its own
+request, so a late answer goes to the order that asked. A queued order that only
+closes, and that the rule lets past the unknown write, is sent instead of
+refused; openings and other edits behind it are still refused.
 
 All Futures Unknown trading failures include reconciliation guidance, including
 HTTP 200 native server errors and unproven cancellation statuses. Batch errors

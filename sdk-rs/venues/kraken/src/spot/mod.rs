@@ -513,7 +513,7 @@ impl Venue for KrakenSpot {
     type Pending = Pending;
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
-            Pending::Private(request) if request.kind.is_trade() => self.trading.command(),
+            Pending::Private(request) => request.kind.command(),
             _ => None,
         }
     }
