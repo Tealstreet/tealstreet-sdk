@@ -11,6 +11,8 @@ pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attac
 pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
 /// Stays an untyped NotSent: NX groups its exact prefixed text as its own expected refusal (F1W).
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
+/// Starts a refusal that is a whole sentence of its own.
+pub(super) const NOT_MOVED: &str = "Your";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
 /// A mark that would not stay fresh this long past sizing (or until the amend bound,
@@ -37,7 +39,11 @@ impl Hyperliquid {
         id: &str,
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
-        self.observe_order_links(row);
+        // Once it or its TP/SL was moved, HL's status lists none or the old ones; only the open
+        // orders list stays right (live 2027-01-02). So the status is believed only the first time.
+        if !self.account.native_linked_parents.contains(id) {
+            self.observe_order_links(row);
+        }
         let old = cx.store.order(id).ok_or(crate::trading::SOURCE_ENDED)?;
         if row.oid.to_string() != id
             || self.coin(cx, &old.symbol) != Some(row.coin.as_ref())
@@ -46,7 +52,16 @@ impl Hyperliquid {
         {
             return Err("Hyperliquid sizing response does not identify the amended order".into());
         }
-        if self.account.native_linked_orders.contains(id) || self.amend_entry_link() == Some(true) {
+        // `may_wait` skips the list read for a leg it knows, so what it knows must count here too:
+        // otherwise a second move would cancel a waiting leg and place a working stop.
+        if self.account.native_linked_orders.contains(id)
+            || self.account.entry_of_leg.contains_key(id)
+            || self.amend_entry_link() == Some(true)
+        {
+            if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
+                let old = old.clone();
+                return self.admit_waiting_leg(cx, old, row);
+            }
             self.admit_linked_entry(row)?;
         }
         if !matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit) {
@@ -186,11 +201,94 @@ impl Hyperliquid {
         job.protection = Some(Box::new(captured));
         Ok(())
     }
+    /// Whether the amend now under way moves a waiting TP or SL in place.
+    pub(super) fn moving_leg(&self) -> bool {
+        (self.trading.active.as_ref()).is_some_and(|job| job.linked_leg)
+    }
+    /// The entry this TP or SL waits for, while nothing of it has filled.
+    fn waiting_entry<'a>(&self, store: &'a Store, leg: &str) -> Option<&'a Order> {
+        let entry = store.order(self.account.entry_of_leg.get(leg)?)?;
+        (entry.status == OrderStatus::Open && entry.filled <= 0.).then_some(entry)
+    }
+    /// Whether an edit asks only for a new price of a TP or SL whose entry still waits whole.
+    pub(super) fn moves_waiting_leg(
+        &self,
+        cx: &Cx<'_, Pending>,
+        old: &Order,
+        amount: Option<f64>,
+    ) -> bool {
+        matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            && amount.is_none_or(|amount| amount == old.amount)
+            && self.waiting_entry(cx.store, &old.id).is_some()
+    }
+    /// HL moves a waiting TP or SL in place: the new order ID stays tied to its entry, goes with
+    /// it, and works once it has filled (live 2027-01-02, TEAL-1600).
+    fn admit_waiting_leg(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        old: Order,
+        row: &OrderRow<'_>,
+    ) -> Result<(), String> {
+        let market = matches!(
+            row.order_type.as_ref(),
+            "Stop Market" | "Take Profit Market"
+        );
+        let total = self.trading.active.as_ref().and_then(|job| job.amend_total);
+        if !market
+            || row.reduce_only != Some(true)
+            || row.sz <= 0.
+            || row.sz != row.orig_sz
+            || total.is_some_and(|total| total != row.orig_sz)
+        {
+            return Err(LINKED_LEG.into());
+        }
+        let entry = (self.waiting_entry(cx.store, &old.id)).ok_or(LINKED_LEG)?;
+        let (entry_side, entry_price) = (entry.side, entry.price);
+        let job = self
+            .trading
+            .active
+            .as_mut()
+            .ok_or("Hyperliquid amendment owner is unavailable")?;
+        let Some(mut opts) = job.steps.iter().find_map(|step| match step {
+            Step::Place(opts) => Some(opts.clone()),
+            Step::Modify { opts, .. } => Some((**opts).clone()),
+            _ => None,
+        }) else {
+            return Err("Hyperliquid replacement is unavailable".into());
+        };
+        let price = opts.price.unwrap_or(0.);
+        let above = (entry_side == OrderSide::Buy) == (old.kind == OrderType::TakeProfit);
+        if (above && price <= entry_price) || (!above && price >= entry_price) {
+            let (name, where_to) = (
+                if old.kind == OrderType::TakeProfit {
+                    "take-profit"
+                } else {
+                    "stop-loss"
+                },
+                if above { "above" } else { "below" },
+            );
+            return Err(format!(
+                "{NOT_MOVED} {} {name} was not moved: it must stay {where_to} your order’s price of {entry_price}.",
+                old.symbol
+            ));
+        }
+        opts.kind = old.kind;
+        opts.client_order_id = old.client_order_id.clone().filter(|c| valid_cloid(c));
+        job.replacement = opts.client_order_id.clone();
+        job.steps = VecDeque::from([Step::Modify {
+            source: Box::new(old),
+            opts: Box::new(opts),
+        }]);
+        job.journal = write_plan::Journal::new(&job.steps);
+        job.linked_entry = true;
+        job.linked_leg = true;
+        Ok(())
+    }
     /// A price-only native modify of an unfilled entry keeps its TP/SL children: HL
     /// rests the new oid with the same children (live 2026-12-09). Anything else refuses.
     fn admit_linked_entry(&mut self, row: &OrderRow<'_>) -> Result<(), String> {
-        let parent = row.children.as_ref().is_some_and(|c| !c.is_empty());
-        if !parent {
+        let known = |id| self.account.native_linked_parents.contains(&id);
+        if row.children.as_ref().is_none_or(Vec::is_empty) && !known(row.oid.to_string()) {
             return Err(LINKED_LEG.into());
         }
         let job = self
@@ -205,6 +303,24 @@ impl Hyperliquid {
         }
         job.linked_entry = true;
         Ok(())
+    }
+    /// The open orders list shows TP/SL under a limit whose own status named none.
+    pub(crate) fn admit_listed_entry(
+        &mut self,
+        rows: &[OrderRow<'_>],
+        id: &str,
+    ) -> Result<(), String> {
+        let listed = rows.iter().find(|row| row.oid.to_string() == id);
+        let Some(row) = listed.filter(|row| row.children.iter().flatten().next().is_some()) else {
+            return Ok(());
+        };
+        self.observe_order_links(row);
+        let limit = (self.trading.active.as_ref())
+            .is_some_and(|job| job.fills.is_some() && !job.linked_entry);
+        match limit {
+            true => self.admit_linked_entry(row),
+            false => Ok(()),
+        }
     }
     /// The protected symbol, when its mark must be re-read before the cancel.
     pub(super) fn protective_mark_unfresh(
@@ -322,7 +438,18 @@ impl Hyperliquid {
         let Pending::Trade(trade) = pending else {
             return Ok(());
         };
-        if let Effect::Modify { record, source, .. } = &trade.effect {
+        let leg = self.sent_job(trade).is_some_and(|job| job.linked_leg);
+        if let Effect::Modify { source, .. } = &trade.effect
+            && leg
+            && self.waiting_entry(store, &source.id).is_none()
+        {
+            return Err(not_sent(
+                "The order of this stop or target changed or filled meanwhile, so it was not moved. Try again.",
+            ));
+        }
+        if let Effect::Modify { record, source, .. } = &trade.effect
+            && !leg
+        {
             self.modify_quote_check(
                 &record.order.symbol,
                 record.order.side,

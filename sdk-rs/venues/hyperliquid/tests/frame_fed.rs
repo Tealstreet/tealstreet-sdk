@@ -1413,9 +1413,10 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
         };
         source.handle(1600., Event::Command(command()));
         let control = prepared_now(&mut source);
-        assert!(control.iter().any(|a| matches!(a,
-            Action::Notice(Notice::CommandFailed {command:90,error}) if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
-        )), "the source already knows the parent-child link: {control:?}");
+        assert!(
+            read_for(&control, "orderStatus") && !read_for(&control, "frontendOpenOrders"),
+            "the source already knows the parent-child link: {control:?}"
+        );
         if !positions_loaded {
             let child_order = page.store().order("10").unwrap().clone();
             page.store_mut().reset_account();
@@ -1443,12 +1444,21 @@ fn a_frame_fed_child_cannot_use_its_own_empty_children_as_unlinked_proof() {
             .to_string(),
         );
         let actions = prepared_now(&mut page);
-        assert!(
-            !actions
-                .iter()
-                .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
-            "{native_type}: a linked child's cancellation is never sent: {actions:?}"
-        );
+        let writes: Vec<_> = (actions.iter())
+            .filter_map(|a| match a {
+                Action::Http(r) if r.url.ends_with("/exchange") => r.body.as_deref(),
+                _ => None,
+            })
+            .collect();
+        // Moved in place where the entry is known to wait, never cancelled (TEAL-1600).
+        if positions_loaded && native_type.ends_with("Market") {
+            assert!(
+                writes.len() == 1 && writes[0].contains("batchModify"),
+                "{native_type}: {actions:?}"
+            );
+            continue;
+        }
+        assert!(writes.is_empty(), "{native_type}: {actions:?}");
         assert!(actions.iter().any(|a| matches!(a,
             Action::Notice(Notice::CommandFailed {command:90,error})
                 if error.outcome==Some(safe_cex_engine::Outcome::NotSent)
@@ -1575,6 +1585,10 @@ fn frame_fed_pair(rows: &[&Value]) -> (Engine<Hyperliquid>, Engine<Hyperliquid>)
     (source, page)
 }
 
+fn read_for(actions: &[Action], expected: &str) -> bool {
+    (actions.iter())
+        .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/info") && kind(r) == expected))
+}
 fn only_read(actions: &[Action], expected: &str) -> HttpRequest {
     let reads: Vec<_> = actions
         .iter()

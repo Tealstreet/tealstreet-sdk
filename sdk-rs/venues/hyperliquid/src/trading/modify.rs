@@ -1,7 +1,7 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
 use super::custody::{
-    MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message, without_asset,
+    LEG_MODIFY, MODIFY, MODIFY_PLACEMENT, NOT_MODIFIABLE, POST_ONLY, table_message, without_asset,
 };
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
@@ -185,7 +185,10 @@ impl Hyperliquid {
         let Some(Step::Modify { opts, .. }) = job.steps.front() else {
             return false;
         };
-        if job.amend_quote_read || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE) {
+        if job.linked_leg
+            || job.amend_quote_read
+            || self.amend_quote_check(cx, opts) != Err(QUOTE_UNAVAILABLE)
+        {
             return false;
         }
         let symbol = opts.symbol.clone();
@@ -303,8 +306,12 @@ impl Hyperliquid {
         } else {
             self.acknowledge_order_write(cx, &source.symbol);
         }
+        let leg = self.moving_leg();
         let mut order = record.order.clone();
         order.id = id.clone();
+        if leg {
+            order.parent_id = self.account.entry_of_leg.get(&source.id).cloned();
+        }
         if let Some(cloid) = &order.client_order_id {
             self.account.records.insert(
                 cloid.clone(),
@@ -321,7 +328,9 @@ impl Hyperliquid {
                     .intended_tif
                     .retain(|id, _| cx.store.order(id).is_some());
             }
-            self.trading.intended_tif.insert(id.clone(), intent);
+            if !leg {
+                self.trading.intended_tif.insert(id.clone(), intent);
+            }
             order.status = OrderStatus::Open;
             // A stream row can precede the ACK; it keeps its own fills and status.
             if cx.store.order(&id).is_some() {
@@ -329,6 +338,7 @@ impl Hyperliquid {
                     live.price = order.price;
                     live.client_order_id = order.client_order_id.clone();
                     live.time_in_force = order.time_in_force;
+                    live.parent_id = order.parent_id.clone().or(live.parent_id.take());
                 });
             } else if !self.account.suppressed.contains_key(&id) {
                 cx.store.upsert_order(order);
@@ -339,7 +349,9 @@ impl Hyperliquid {
             }
             self.schedule_orders(cx);
         }
-        if self
+        if leg {
+            self.account.leg_moved(&source.id, &id, record.order.price);
+        } else if self
             .trading
             .active
             .as_ref()
@@ -350,7 +362,9 @@ impl Hyperliquid {
         if let Some(job) = self.trading.active.as_mut() {
             if job.linked_entry {
                 self.account.native_linked_orders.insert(id.clone());
-                self.account.native_linked_parents.insert(id.clone());
+                if !leg {
+                    self.account.native_linked_parents.insert(id.clone());
+                }
             }
             job.ids.push(id);
             job.effective = true;
@@ -416,7 +430,8 @@ impl Hyperliquid {
             // `finish_trade` notes the lost order and keeps the outcome Unknown, as cancel-replace does.
             job.effective = true;
             // The crossed text already says the order is gone and not replaced.
-            job.replacing_order = (!crossed).then(|| source.symbol.clone());
+            // A lost TP or SL is told as that (`replacing_stop`), never as an order.
+            job.replacing_order = (!crossed && !job.linked_leg).then(|| source.symbol.clone());
         }
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
@@ -454,7 +469,12 @@ impl Hyperliquid {
             code: NativeCode::None,
             message: table_message(text),
         };
-        let fact = match cx.classify_write(&request.context, &MODIFY, Some(&native), text) {
+        let table = if self.moving_leg() {
+            &LEG_MODIFY
+        } else {
+            &MODIFY
+        };
+        let fact = match cx.classify_write(&request.context, table, Some(&native), text) {
             Ok(fact) => fact,
             Err(_) => {
                 self.schedule_orders(cx);
@@ -470,7 +490,7 @@ impl Hyperliquid {
         let fact = match refused {
             true => cx.classify_write(
                 &request.context,
-                &MODIFY,
+                table,
                 Some(&native),
                 unchanged(&source.symbol, text),
             ),

@@ -176,6 +176,13 @@ impl AmendRead {
     }
 }
 
+/// The reads an amend of a TP/SL that may wait for an entry needs before anything is sent.
+#[derive(Default)]
+struct LegReads {
+    status_out: bool,
+    list_out: bool,
+    status: Option<String>,
+}
 struct Job {
     custody: Option<custody::Custody>,
     command: CommandId,
@@ -223,9 +230,12 @@ struct Job {
     /// The sizing read admitted a price-only native modify of an unfilled linked
     /// entry, whose TP/SL children HL carries to the new oid.
     linked_entry: bool,
+    /// With `linked_entry`: the source is the waiting TP or SL itself, moved in place.
+    linked_leg: bool,
     /// Frame-fed: whether a fresh open-orders read listed the source as an entry's child.
     /// Frames carry no linkage, so a sized TP/SL needs this before it can be edited (F5Z).
     entry_link: Option<bool>,
+    leg_reads: Option<LegReads>,
     /// A whole stop that moves by placing the new one first.
     stop_move: Option<stop_move::StopMove>,
     /// A cancel that first gives the filled part of an entry a stop of its own (TEAL-1267).
@@ -869,7 +879,8 @@ impl Hyperliquid {
                 let linked = self.account.native_linked_orders.contains(&id);
                 let linked_refusal =
                     |text: &str| safe_cex_engine::protective_amend::refused(Some(text.to_owned()));
-                if linked && !self.account.native_linked_parents.contains(&id) {
+                let leg = linked && !self.account.native_linked_parents.contains(&id);
+                if leg && !self.moves_waiting_leg(cx, &old, amount) {
                     cx.refuse_command(
                         Operation::Mutation,
                         linked_refusal(protective::LINKED_LEG).amend_target(target),
@@ -950,7 +961,7 @@ impl Hyperliquid {
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
                 // Cancel-then-replace would drop the entry's attached children.
-                if linked && !native {
+                if linked && !leg && !native {
                     cx.refuse_command(
                         Operation::Mutation,
                         linked_refusal(protective::LINKED_ENTRY).amend_target(target),
@@ -1078,7 +1089,9 @@ impl Hyperliquid {
                 stop_note: None,
                 protection: None,
                 linked_entry: false,
+                linked_leg: false,
                 entry_link: None,
+                leg_reads: None,
                 stop_move: None,
                 cover,
                 fills,
@@ -1820,6 +1833,35 @@ impl Hyperliquid {
                 ))
             }
             Step::Restore => self.prepare_protective_restore(cx),
+            Step::Modify { source, opts } if self.moving_leg() => {
+                let (mut wires, grouping) = self.wires(cx, &opts)?;
+                if grouping != "na" || wires.len() != 1 {
+                    return Err("Hyperliquid amendment is not a plain TP/SL".into());
+                }
+                if opts.client_order_id.is_none() {
+                    wires[0].c.clear();
+                }
+                let oid = (source.id.parse()).map_err(|_| "Invalid Hyperliquid order ID")?;
+                let mut record = placement_records(cx, &opts.symbol, &wires)
+                    .pop()
+                    .ok_or("Hyperliquid amendment has no order")?;
+                record.with_legs = false;
+                let order = wires.pop().ok_or("Hyperliquid amendment has no order")?;
+                let previous = (source.client_order_id.as_ref())
+                    .and_then(|c| self.account.records.get(c))
+                    .cloned()
+                    .map(Box::new);
+                Ok((
+                    Action::BatchModify {
+                        modifies: vec![ModifyWire { oid, order }],
+                    },
+                    Effect::Modify {
+                        previous,
+                        source,
+                        record: Box::new(record),
+                    },
+                ))
+            }
             Step::Modify { source, opts } => {
                 self.amend_quote_check(cx, &opts).map_err(|detail| {
                     if self
@@ -2806,9 +2848,12 @@ impl Hyperliquid {
         };
         self.finish_trade(cx, Err(not_sent(message).kind(ErrorKind::Timeout)));
     }
-    /// The frame-fed entry-link proof `id`'s amend still needs: a sized TP/SL, unread.
+    /// The entry-link proof `id`'s amend still needs: a sized TP/SL, unread. Frames never carry it;
+    /// elsewhere only an entry that waits in the same coin could hold it.
     pub(crate) fn amend_entry_link_unread(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
-        cx.frame_fed()
+        // Once its reads are out they are waited for, whatever the entry does meanwhile.
+        let asked = (self.trading.active.as_ref()).is_some_and(|job| job.leg_reads.is_some());
+        (cx.frame_fed() || asked || self.may_wait(cx, id))
             && self
                 .trading
                 .active
@@ -2817,6 +2862,58 @@ impl Hyperliquid {
             && cx.store.order(id).is_some_and(|order| {
                 matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && order.amount > 0.
+            })
+    }
+    /// Which of the two reads of a TP/SL that may wait for an entry must go out now: its own status and
+    /// the open orders. Together, so a stop's move waits no longer than for one; a retry sends only
+    /// the one that failed.
+    pub(crate) fn ask_leg_reads(&mut self) -> (bool, bool) {
+        let Some(job) = self.trading.active.as_mut() else {
+            return (false, false);
+        };
+        let reads = job.leg_reads.get_or_insert_default();
+        let status = reads.status.is_none() && !std::mem::replace(&mut reads.status_out, true);
+        let list = !std::mem::replace(&mut reads.list_out, true);
+        (status, list)
+    }
+    /// Keeps the status until the open orders say whether the TP/SL waits: on the status alone a waiting
+    /// stop would be cancelled and a working one placed. `false` when nothing is waited for.
+    pub(crate) fn hold_leg_status(&mut self, raw: &str) -> bool {
+        let Some(job) = self.trading.active.as_mut() else {
+            return false;
+        };
+        let (Some(reads), None) = (job.leg_reads.as_mut(), job.entry_link) else {
+            return false;
+        };
+        reads.status_out = false;
+        reads.status = Some(raw.to_owned());
+        true
+    }
+    /// The open orders are in: the status held for them, or `Some(None)` while it is still to come.
+    pub(crate) fn take_leg_status(&mut self) -> Option<Option<String>> {
+        let reads = self.trading.active.as_mut()?.leg_reads.as_mut()?;
+        Some(reads.status.take())
+    }
+    pub(crate) fn leg_read_failed(&mut self, list: bool) {
+        let job = self.trading.active.as_mut();
+        if let Some(reads) = job.and_then(|job| job.leg_reads.as_mut()) {
+            match list {
+                true => reads.list_out = false,
+                false => reads.status_out = false,
+            }
+        }
+    }
+    fn may_wait(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        let known = self.account.entry_of_leg.contains_key(id);
+        !known
+            && cx.store.order(id).is_some_and(|leg| {
+                cx.store.orders().iter().any(|order| {
+                    order.symbol == leg.symbol
+                        && order.side != leg.side
+                        && order.kind == OrderType::Limit
+                        && !order.reduce_only
+                        && order.status == OrderStatus::Open
+                })
             })
     }
     pub(crate) fn set_amend_entry_link(&mut self, linked: bool) {
@@ -3095,7 +3192,10 @@ impl Hyperliquid {
             }
             Err(error) => {
                 let ended = error == SOURCE_ENDED;
-                let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                let mut error = match error.starts_with(protective::NOT_MOVED) {
+                    true => not_sent(error),
+                    false => not_sent(format!("Hyperliquid amendment not sent: {error}")),
+                };
                 if ended {
                     error = error.kind(ErrorKind::Rejected);
                 }

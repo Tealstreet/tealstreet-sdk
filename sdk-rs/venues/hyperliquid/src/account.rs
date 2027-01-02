@@ -371,6 +371,21 @@ impl Account {
     pub(crate) fn forget_minted_stop(&mut self, entry: &str) {
         self.minted_stops.retain(|(kept, _)| kept != entry);
     }
+    /// A waiting TP or SL rests under a new order ID at a new trigger, with the same entry.
+    pub(crate) fn leg_moved(&mut self, from: &str, to: &str, price: f64) {
+        let Some(entry) = self.entry_of_leg.remove(from) else {
+            return;
+        };
+        let own = entry
+            .parse()
+            .ok()
+            .and_then(|oid: u64| self.attached.get_mut(&oid));
+        if let Some(leg) = own.and_then(|legs| legs.iter_mut().find(|leg| leg.id == from)) {
+            leg.id = to.to_owned();
+            leg.price = price;
+        }
+        self.entry_of_leg.insert(to.to_owned(), entry);
+    }
     pub(crate) fn minted_stop(&mut self, entry: &str, stop: &str) {
         self.minted_stops.push_back((entry.into(), stop.into()));
         if self.minted_stops.len() > KEPT_ATTACHED_ENTRIES {
@@ -1343,6 +1358,44 @@ impl Hyperliquid {
         );
         true
     }
+    /// The amended order's own status, once everything it is judged with is in.
+    fn amend_source_answered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        amend: crate::trading::AmendRead,
+        raw: &str,
+    ) {
+        #[derive(serde::Deserialize)]
+        struct Lookup<'a> {
+            #[serde(borrow)]
+            status: &'a str,
+            #[serde(default, borrow)]
+            order: Option<crate::wire::OrderUpdate<'a>>,
+        }
+        let lookup = serde_json::from_str::<Lookup>(raw).ok();
+        // Hyperliquid's clear "no such order" answer, as `history.rs` reads it.
+        if lookup.as_ref().is_some_and(|l| l.status == "unknownOid") {
+            self.amend_source_unknown(cx, id, amend);
+            return;
+        }
+        let read = lookup
+            .filter(|lookup| lookup.status == "order")
+            .and_then(|lookup| lookup.order)
+            .ok_or_else(|| "the order read was unreadable".to_owned());
+        match read {
+            Ok(row) => {
+                let captured = self.capture_protective_source(cx, id, &row.order);
+                self.amend_source_read(
+                    cx,
+                    id,
+                    amend,
+                    captured.map(|()| (row.status.as_ref(), row.order.orig_sz, row.order.sz)),
+                );
+            }
+            Err(error) => self.amend_source_read(cx, id, amend, Err(error)),
+        }
+    }
     pub(crate) fn read_amend_source(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1388,24 +1441,32 @@ impl Hyperliquid {
             self.account.fence_read = false;
             return;
         };
+        let body = order_status_body(user, oid);
         // The listing also says what is left of a plain limit, which its status does not.
-        if self.amend_entry_link_unread(cx, id) || self.amend_fills_unread() {
+        let (status, list) = match self.amend_entry_link_unread(cx, id) {
+            true if !cx.frame_fed() => self.ask_leg_reads(),
+            unread => {
+                let list = unread || self.amend_fills_unread();
+                (!list, list)
+            }
+        };
+        if status {
+            self.account.fence_read = true;
+            self.read_body(
+                cx,
+                body,
+                Request::AmendSource {
+                    id: id.to_owned(),
+                    amend,
+                },
+            );
+            self.account.fence_read = false;
+        }
+        if list {
             let symbol = cx.store.order(id).map(|order| order.symbol.clone());
             let id = id.to_owned();
             self.read_amend_orders(cx, symbol.as_deref(), Request::AmendLinks { id, amend });
-            return;
         }
-        let body = order_status_body(user, oid);
-        self.account.fence_read = true;
-        self.read_body(
-            cx,
-            body,
-            Request::AmendSource {
-                id: id.to_owned(),
-                amend,
-            },
-        );
-        self.account.fence_read = false;
     }
     pub(crate) fn issue_cover_read(
         &mut self,
@@ -2179,18 +2240,33 @@ impl Hyperliquid {
                 let rows = serde_json::from_str::<Vec<Row>>(raw);
                 match (rows, id.parse::<u64>()) {
                     (Ok(rows), Ok(oid)) => {
-                        let linked = rows
+                        let entry = rows
                             .iter()
-                            .flat_map(|row| row.children.iter().flatten())
-                            .any(|child| child.oid == oid);
+                            .find(|row| row.children.iter().flatten().any(|child| child.oid == oid))
+                            .map(|row| row.oid);
                         if self.amend_entry_link_unread(cx, &id) {
-                            self.set_amend_entry_link(linked);
+                            if let Some(Some(entry)) = entry {
+                                let entry = entry.to_string();
+                                self.account.entry_of_leg.insert(id.clone(), entry);
+                            }
+                            self.set_amend_entry_link(entry.is_some());
                         }
                         let listed = rows
                             .iter()
                             .find(|row| row.oid == Some(oid))
                             .and_then(|row| Some((row.orig_sz?, row.sz?)));
                         self.set_amend_fills(listed);
+                        let rows = serde_json::from_str::<Vec<OrderRow>>(raw).unwrap_or_default();
+                        if let Err(error) = self.admit_listed_entry(&rows, &id) {
+                            self.amend_source_read(cx, &id, amend, Err(error));
+                            return;
+                        }
+                        if let Some(held) = self.take_leg_status() {
+                            if let Some(status) = held {
+                                self.amend_source_answered(cx, &id, amend, &status);
+                            }
+                            return;
+                        }
                         match self.amend_status_held() {
                             Some((total, left)) => {
                                 self.amend_source_read(cx, &id, amend, Ok(("open", total, left)))
@@ -2221,38 +2297,8 @@ impl Hyperliquid {
                 }
             }
             Request::AmendSource { id, amend } => {
-                if !self.amend_read_pending(cx, &id, amend) {
-                    return;
-                }
-                #[derive(serde::Deserialize)]
-                struct Lookup<'a> {
-                    #[serde(borrow)]
-                    status: &'a str,
-                    #[serde(default, borrow)]
-                    order: Option<crate::wire::OrderUpdate<'a>>,
-                }
-                let lookup = serde_json::from_str::<Lookup>(raw).ok();
-                // Hyperliquid's clear "no such order" answer, as `history.rs` reads it.
-                if lookup.as_ref().is_some_and(|l| l.status == "unknownOid") {
-                    self.amend_source_unknown(cx, &id, amend);
-                    return;
-                }
-                let read = lookup
-                    .filter(|lookup| lookup.status == "order")
-                    .and_then(|lookup| lookup.order)
-                    .ok_or_else(|| "the order read was unreadable".to_owned());
-                match read {
-                    Ok(row) => {
-                        let captured = self.capture_protective_source(cx, &id, &row.order);
-                        self.amend_source_read(
-                            cx,
-                            &id,
-                            amend,
-                            captured
-                                .map(|()| (row.status.as_ref(), row.order.orig_sz, row.order.sz)),
-                        );
-                    }
-                    Err(error) => self.amend_source_read(cx, &id, amend, Err(error)),
+                if self.amend_read_pending(cx, &id, amend) && !self.hold_leg_status(raw) {
+                    self.amend_source_answered(cx, &id, amend, raw);
                 }
             }
             Request::AmendFinal { id, amend } => {
@@ -2760,6 +2806,11 @@ impl Hyperliquid {
             | Request::AmendOpen { id, amend } => {
                 if !self.amend_read_current(&id, amend) {
                     return;
+                }
+                match read_kind {
+                    "amendSource" => self.leg_read_failed(false),
+                    "amendLinks" => self.leg_read_failed(true),
+                    _ => {}
                 }
                 self.amend_source_read(cx, &id, amend, Err(error.to_owned()));
             }

@@ -362,7 +362,7 @@ later omissions cannot erase the relationship. Dispatch and final transport rele
 Frame-fed writers cannot infer an absent entry parent from a child's own empty
 `children` list or `isPositionTpsl: false`, and frames carry no linkage. So a sized
 TP/SL's amend first reads `frontendOpenOrders` (its market's dex) under the amend's
-bound: an entry listing it among `children` refuses as an attached leg, none lets the
+bound: none lets the
 edit proceed, and a failed or unreadable read refuses NotSent before any write
 (TEALSTREET-NEXT-F5Z). The read is per amend, never cached. Without that proof the
 edit still refuses with an instruction to edit TP/SL on Hyperliquid; a fresh,
@@ -377,7 +377,22 @@ orders and protection. A definite replacement refusal retains its native reason
 alongside this warning; lost or unreadable replies retain the uncertainty warning. Known native write outcomes remain applied in the journal;
 it cannot claim native attachments were preserved. Known linked
 contracts must be edited on Hyperliquid until reconstruction can preserve them,
-with one exception. A price-only native modify of an unfilled entry keeps its
+with two exceptions.
+
+**A TP or SL whose entry still waits whole moves in place** (TEAL-1600, `admit_waiting_leg`). Live 2027-01-02 on HYPE:
+`batchModify` of the leg rests it under a new order ID with the same entry; cancelling the entry takes it
+along; once the entry fills, the moved leg works; a refused price ("Order has invalid price.") leaves it as it
+was. Only a new trigger price, with the client ID kept, and only on its own side of the entry's price, since past it
+the position would close as it opens. The stream does not say which entry a leg belongs to, so a sized TP/SL in
+a coin where an entry waits also reads the open orders, once, beside its own status (`LegReads`: status first, both
+critical, and nothing is sent before both are in); `entry_of_leg` then keeps the link. Without that read
+a waiting leg beside an open position would be replaced by a stop of that position. A resized leg, a limit leg, and
+one whose entry has filled in part still refuse with `LINKED_LEG`.
+After an entry or its leg was moved, `orderStatus` of the entry lists no children, or the leg from before, while
+`frontendOpenOrders` lists the right ones (live 2027-01-02). So the status is believed only until a parent is known, and
+the list a limit edit reads anyway decides for an entry moved elsewhere. Before, such an entry could be moved once only.
+
+The other: A price-only native modify of an unfilled entry keeps its
 children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the
 same child oids and triggers under it. HL does not resize the children, so a size
 change, a partly filled entry (checked again by the sizing read), a leg, and a price
