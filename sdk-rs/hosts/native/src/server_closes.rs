@@ -4,7 +4,7 @@
 use super::*;
 use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::log::code as log_code;
-use safe_cex_engine::model::{OrderSide, OrderType};
+use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::{CommandAuthority, VenueAction};
 
 /// How long one read may take.
@@ -22,6 +22,9 @@ pub(super) struct HeldClose {
     fence: Option<CommandFence>,
 }
 
+/// Notices nobody was there for yet.
+pub(super) type Untold = Arc<std::sync::Mutex<Vec<String>>>;
+
 #[derive(Default)]
 pub(super) struct HeldCloses {
     /// The internal ids of the commands that wait.
@@ -30,8 +33,11 @@ pub(super) struct HeldCloses {
     read: Option<(u32, f64)>,
     /// Reads that failed while the same stop waited.
     failed: u8,
-    /// Refusals of orders whose client left, told to the next one.
-    untold: Vec<Arc<str>>,
+    /// First stops sent without a read, by coin and whether they buy, each with its internal id. No other
+    /// one goes out that way until it is listed, refused, or the hold on its coin ends.
+    first: HashMap<(String, bool), u32>,
+    /// What became of orders whose client left, for the next one; the host takes it if the account ends.
+    pub(super) untold: Untold,
 }
 
 impl<V: Venue, T: Transport> Account<V, T> {
@@ -121,20 +127,52 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.closes.waiting = stops;
             return self.read_for_closes();
         }
-        // A position gets one first stop. Another one held beside it, as after a second press, goes its
-        // usual way and is refused with the reason: nobody knows yet whether the first one rests.
-        let mut taken = HashSet::new();
-        let (firsts, others) = (stops.into_iter()).partition::<Vec<_>, _>(|id| {
-            let sides = self.sides_of(*id);
-            let is_free = sides.iter().all(|side| !taken.contains(side));
-            taken.extend(sides);
-            is_free
-        });
-        let now = (self.host.clock)();
-        self.host.engine.positions_listed(now);
-        self.send_closes(firsts);
+        // A position gets one first stop. Another one, held beside it or pressed later, goes its usual way
+        // and is refused with the reason: nobody knows yet whether the first one rests.
+        self.forget_settled_first_stops();
+        let mut others = Vec::new();
+        for id in stops {
+            let sides = self.sides_of(id);
+            if sides
+                .iter()
+                .any(|side| self.closes.first.contains_key(side))
+            {
+                others.push(id);
+                continue;
+            }
+            // Listed anew for each, as the one before it is a write on the same coin.
+            let now = (self.host.clock)();
+            self.host.engine.positions_listed(now);
+            self.send_closes(vec![id]);
+            let sent = self.next_command;
+            if self.pending.contains_key(&sent) {
+                (self.closes.first).extend(sides.into_iter().map(|side| (side, sent)));
+            }
+        }
         self.host.engine.forget_positions_read();
         self.send_closes(others);
+    }
+
+    /// Once one is listed, the list says whether a position has its stop, also after it is cancelled.
+    pub(super) fn forget_settled_first_stops(&mut self) {
+        if self.closes.first.is_empty() {
+            return;
+        }
+        let engine = &self.host.engine;
+        self.closes.first.retain(|(symbol, buys), _| {
+            let is_listed = engine.store().orders().iter().any(|order| {
+                order.kind == OrderType::StopLoss
+                    && order.status == OrderStatus::Open
+                    && order.symbol == *symbol
+                    && (order.side == OrderSide::Buy) == *buys
+            });
+            !is_listed && engine.holds_orders_on(symbol)
+        });
+    }
+
+    /// `command` certainly did not go out, so its position may get another first stop.
+    pub(super) fn first_stop_refused(&mut self, command: u32) {
+        self.closes.first.retain(|_, sent| *sent != command);
     }
 
     /// The coins and sides a held command closes.
@@ -218,31 +256,54 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     /// What became of an order whose client left while it was held, if it did not go out: for the
-    /// account's clients, or for the next one that joins. Lost if the account ends before that.
+    /// account's clients, or for the next one that joins. An algo is a client too, with nobody behind it.
     pub(super) fn tell_left(&mut self, symbols: &str, reason: &str) {
         let message = format!("Your {symbols} order from before you disconnected: {reason}");
         let message = safe_cex_engine::diagnostic::scrub(&message);
-        let text = encode_notice(ServerNotice::Event {
-            level: Level::Warn.as_str(),
-            code: log_code::CLOSE_AFTER_LEAVE,
-            message: message.as_str(),
-            fields: NoticeFields(&[]),
-        });
-        if self.peers.is_empty() {
+        let listeners: HashSet<u64> = (self.peers.keys().copied())
+            .filter(|client| self.hearing_of(*client) != Hearing::Never)
+            .collect();
+        if listeners.is_empty() {
+            let mut untold = untold_of(&self.closes.untold);
             // The latest ones count.
-            if self.closes.untold.len() == MAX_UNTOLD {
-                self.closes.untold.remove(0);
+            if untold.len() == MAX_UNTOLD {
+                untold.remove(0);
             }
-            self.closes.untold.push(text);
-        } else {
-            self.broadcast(Outgoing::Text(text));
+            untold.push(message.as_str().to_owned());
+            return;
+        }
+        let text = untold_notice(message.as_str());
+        for client in listeners {
+            self.send(client, Outgoing::Text(text.clone()));
         }
     }
 
-    /// Notices of that kind nobody was there for.
-    pub(super) fn untold_closes(&mut self) -> Vec<Arc<str>> {
-        std::mem::take(&mut self.closes.untold)
+    /// Notices of that kind nobody was there for, if somebody is behind `client`.
+    pub(super) fn untold_closes(&mut self, client: u64) -> Vec<Arc<str>> {
+        if self.hearing_of(client) == Hearing::Never {
+            return Vec::new();
+        }
+        let untold = std::mem::take(&mut *untold_of(&self.closes.untold));
+        (untold.iter())
+            .map(|message| untold_notice(message))
+            .collect()
     }
+}
+
+/// Poison-safe: it only holds notices.
+pub(super) fn untold_of(untold: &Untold) -> std::sync::MutexGuard<'_, Vec<String>> {
+    untold
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn untold_notice(message: &str) -> Arc<str> {
+    encode_notice(ServerNotice::Event {
+        level: Level::Warn.as_str(),
+        code: log_code::CLOSE_AFTER_LEAVE,
+        message,
+        fields: NoticeFields(&[]),
+    })
 }
 
 fn symbols_of(command: &Command) -> String {

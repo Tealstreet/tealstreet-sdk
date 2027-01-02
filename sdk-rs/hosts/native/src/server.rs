@@ -450,6 +450,7 @@ pub struct AccountHandle {
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     price_sockets: Arc<std::sync::Mutex<crate::price_sockets::PriceSockets>>,
+    untold: closes::Untold,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
@@ -519,6 +520,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let disposal = actor.disposal.clone();
     let store_inputs = actor.store_inputs.clone();
     let placements = actor.placements.clone();
+    let untold = actor.closes.untold.clone();
     let managed_orders = actor.managed_orders.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
@@ -541,6 +543,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         events,
         sockets,
         price_sockets,
+        untold,
         store_inputs,
         placements,
         managed_orders,
@@ -693,6 +696,12 @@ impl AccountHandle {
             .sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// What became of orders sent before their client left, if nobody was there to hear it: for a host
+    /// that ends the account, so the next one can tell.
+    pub fn take_untold(&self) -> Vec<String> {
+        std::mem::take(&mut *closes::untold_of(&self.untold))
     }
 
     /// What the connections that bring this account's prices say about the ones it holds.
@@ -1426,7 +1435,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let _ = outgoing.try_send(Outgoing::Text(text));
         }
         self.replay_standing(client, &outgoing);
-        for text in self.untold_closes() {
+        for text in self.untold_closes(client) {
             let _ = outgoing.try_send(Outgoing::Text(text));
         }
         self.peers.insert(
@@ -1498,6 +1507,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .report_terminal(&mut |notice| notices.push(notice));
         // Before this turn's completions settle the commands in flight.
         self.observe_legs(false);
+        self.forget_settled_first_stops();
         let mut completed = false;
         let mut sent_again = false;
         for notice in notices {
@@ -1551,6 +1561,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     if self.closes_read(command, None) || self.hold_close(command, &error) {
                         sent_again = true;
                         continue;
+                    }
+                    if definitively_refused(&error) {
+                        self.first_stop_refused(command);
                     }
                     self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);

@@ -7638,6 +7638,15 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// Whether an order without an answer still holds new ones on `symbol` back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn holds_orders_on(&self, _symbol: &str) -> bool {
+        #[cfg(feature = "order-locks")]
+        return self.io.core.order_locks.holds(_symbol);
+        #[cfg(not(feature = "order-locks"))]
+        false
+    }
+
     /// Like `positions_read` when no read came: what is listed now, for a position's first stop
     /// alone. A stop of the wrong size beats a position with none.
     #[cfg(not(target_arch = "wasm32"))]

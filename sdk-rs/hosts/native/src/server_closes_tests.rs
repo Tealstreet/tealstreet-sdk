@@ -22,6 +22,8 @@ struct Script {
     ends_with_read: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Orders that only reduce get no answer yet.
     is_slow: Rc<std::cell::Cell<bool>>,
+    /// The exchange refuses orders that only reduce.
+    refuses: Rc<std::cell::Cell<bool>>,
 }
 
 impl Venue for Script {
@@ -53,6 +55,11 @@ impl Venue for Script {
         self.sent.borrow_mut().extend(orders);
         if opens {
             cx.fail(command, VenueError::new("lost").outcome(Outcome::Unknown));
+        } else if self.refuses.get() {
+            cx.fail(
+                command,
+                VenueError::new("margin").outcome(Outcome::Rejected),
+            );
         } else if !self.is_slow.get() {
             cx.done(command, r#"["1"]"#.into());
         }
@@ -387,4 +394,97 @@ async fn of_two_held_stops_one_goes_out_after_two_failed_reads() {
         };
         assert!(refusal.contains("hasn’t been confirmed"), "{refusal}");
     }
+}
+
+impl Rig {
+    fn hold_stop(&mut self, id: u32, side: &str) {
+        let order = serde_json::json!({
+            "symbol": "XRP", "type": "stop_market", "side": side, "amount": 8, "price": 1,
+            "triggerPrice": 1, "reduceOnly": true
+        });
+        let command = Command::PlaceOrders {
+            command: id,
+            orders: vec![serde_json::from_value(order).unwrap()],
+        };
+        self.actor.command_guarded(CLIENT, command, None, None);
+    }
+}
+
+/// The second press comes when the first stop is out already, with an answer or without.
+#[tokio::test]
+async fn a_stop_pressed_after_the_first_one_went_out_is_refused() {
+    for slow in [false, true] {
+        let mut rig = rig(&[None, None, None, None]);
+        rig.script.is_slow.set(slow);
+        rig.hold_stop(2, "sell");
+        rig.actor.execute();
+        assert_eq!(rig.sent(), [8.]);
+        rig.answers();
+        rig.hold_stop(3, "sell");
+        rig.actor.execute();
+        assert_eq!(*rig.script.reads.borrow(), 4, "it waited for its own reads");
+        assert_eq!(rig.sent(), [8.], "slow {slow}");
+        let told = rig.answers();
+        assert_eq!(
+            (told.len(), &told[0]["command"]),
+            (1, &3.into()),
+            "{told:?}"
+        );
+        let reason = told[0]["error"].as_str().unwrap();
+        assert!(reason.contains("hasn’t been confirmed"), "{reason}");
+    }
+}
+
+/// One the exchange refused leaves the position without a stop, so the next one may go.
+#[tokio::test]
+async fn a_first_stop_the_exchange_refused_makes_room_for_another() {
+    let mut rig = rig(&[None, None, None, None]);
+    rig.script.refuses.set(true);
+    rig.hold_stop(2, "sell");
+    rig.actor.execute();
+    rig.script.refuses.set(false);
+    rig.hold_stop(3, "sell");
+    rig.actor.execute();
+    assert_eq!(rig.sent(), [8., 8.]);
+}
+
+/// Long and short of one coin are two positions: each gets its stop.
+#[tokio::test]
+async fn both_sides_of_a_coin_get_their_first_stop() {
+    for slow in [false, true] {
+        let mut rig = rig(&[None, None]);
+        rig.script.is_slow.set(slow);
+        let store = rig.actor.host.engine.store_mut();
+        let long = store.positions()[0].clone();
+        let short = Position {
+            id: "XRP-short".into(),
+            side: PositionSide::Short,
+            ..long.clone()
+        };
+        store.set_positions(vec![long, short]);
+        rig.hold_stop(2, "sell");
+        rig.hold_stop(3, "buy");
+        rig.actor.execute();
+        assert_eq!(rig.sent(), [8., 8.], "slow {slow}");
+    }
+}
+
+/// On a server an algo is connected nearly always. Nobody reads what it is told.
+#[tokio::test]
+async fn an_algo_does_not_hear_for_the_trader() {
+    const ALGO: u64 = 9;
+    let mut rig = rig(&[Some(FLAT)]);
+    let (outgoing, _algo) = mpsc::channel(64);
+    rig.actor.hearing.insert(ALGO, Hearing::Never);
+    let joined = (rig.actor).join(ALGO, outgoing, watch::channel(false).0, false);
+    assert!(joined.is_ok());
+    rig.leave_after_sending("stop_market", None);
+    let (outgoing, _algo) = mpsc::channel(64);
+    rig.actor.hearing.insert(ALGO + 1, Hearing::Never);
+    assert!(
+        (rig.actor
+            .join(ALGO + 1, outgoing, watch::channel(false).0, false))
+        .is_ok()
+    );
+    assert_eq!(rig.rejoin().len(), 1);
 }

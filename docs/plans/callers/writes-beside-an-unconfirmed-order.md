@@ -113,10 +113,11 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   Flat says nothing while an unconfirmed entry may still fill: the order is refused like an opening then, a stop too.
 - The engine numbers reads and writes, so a page clock that stands still cannot make an old read look new.
 - **On a server** the account reads and sends again by itself. A held order goes out even if its client has left; its right to trade
-  is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does, as
-  long as the server still runs the account: an account that ends first takes the notice with it.
+  is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does. An
+  account that ends first hands the notice to its next init, like the notice of a stopped algo; only a server restart loses it.
   After two failed reads a position's first stop goes out with the size the trader gave it, never cut to what was last listed.
-  One per coin and side: another stop held beside it is refused with its reason.
+  One per coin and side while the hold stands: another one, held beside it or pressed later, is refused with its reason until the
+  first is listed or the exchange refused it. Once the hold ends, stops go out as usual.
 - **Held means refused, not queued.** The caller gets `ORDER_FENCED` and nothing is sent later by itself.
 - A close is compared with what was listed at its press, whether or not a read was there then. Pressed while no position
   was listed, a market or limit close is refused ("Your position wasn’t loaded yet") where one coin and side can hold a
