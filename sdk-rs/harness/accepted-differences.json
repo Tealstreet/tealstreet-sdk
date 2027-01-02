@@ -11730,6 +11730,21 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The binanceinverse TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/binanceinverse-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "account orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 0 account.orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 1 account.orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 1 account.orders[1].remaining: ts=9 rust=0.03214286",
+            "checkpoint 2 account.orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 3 account.orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 4 account.orders[0].remaining: ts=5 rust=0.00555556",
+            "checkpoint 5 account.orders[0].remaining: ts=5 rust=0.00555556"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-1640: an order's remaining size is published in coins on every inverse market, as Bybit, Bitget and OKX already publish it. The binanceinverse TypeScript reference publishes the contract count there. Rust keeps that exact count in remainingNative, which both sides agree on.",
+          "evidence": "Contracts of 100 dollars: 5 at the order's price of 90,000 are 0.00555556 coins, and 9 at 28,000 are 0.03214286. engine/src/order_output.rs tests the conversion and the markets that are left alone."
         }
       ]
     },
