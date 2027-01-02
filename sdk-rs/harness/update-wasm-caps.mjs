@@ -1,5 +1,5 @@
 // Rewrites wasm-caps.json from one CI run's sealed family artifacts (and its combined
-// package) to rule 17: cap = max(current, ceil((measured + 128 KiB) / 1 KiB) KiB).
+// package) to rule 17: a cap with under 32 KiB left becomes ceil((measured + 128 KiB) / 1 KiB) KiB.
 // A cap is never lowered. Run by .github/workflows/wasm-caps.yml after master CI.
 //   node sdk-rs/harness/update-wasm-caps.mjs --artifacts DIR --root MEASURED_CHECKOUT \
 //     --source-head SHA --run-id ID [--caps FILE] [--merge FILE] [--report FILE]
@@ -121,5 +121,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   console.log(table);
   if (values.report) writeFileSync(values.report, table);
   if (plan.changed) writeFileSync(capsPath, serializeWasmCaps(plan.caps));
-  console.log(plan.changed ? `Raised caps written to ${capsPath}` : 'Every measured module already keeps its rule-17 reserve');
+  console.log(plan.changed ? `Raised caps written to ${capsPath}` : 'Every measured module has at least its rule-17 floor left');
 }

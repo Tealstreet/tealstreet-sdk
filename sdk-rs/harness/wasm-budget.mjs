@@ -12,6 +12,8 @@ export const WASM_CAPS_PATH = fileURLToPath(new URL('./wasm-caps.json', import.m
 const caps = readWasmCaps(readFileSync(WASM_CAPS_PATH, 'utf8'));
 
 export const WASM_RESERVE_BYTES = caps.reserveBytes;
+// The bot raises a cap, and a PR gets the warning, only below this much room.
+export const WASM_RESERVE_FLOOR_BYTES = 32 * 1024;
 export const WASM_FAMILY_CAPS = Object.freeze({ ...caps.families });
 // `venue` is only the fallback for a name outside the family map; it is not generated.
 export const WASM_BUDGETS = Object.freeze({ venue: 1_343_488, combined: caps.combined });
@@ -30,22 +32,22 @@ export const wasmBudgetError = (bytes, profile, venue) => {
   return bytes > budget ? `${profile} wasm ${bytes} exceeds ${budget} bytes` : undefined;
 };
 
-// Rule 17: a cap keeps WASM_RESERVE_BYTES above the measured module, rounded up to KiB.
+// Rule 17: a raised cap is WASM_RESERVE_BYTES above the measured module, rounded up to KiB.
 export const reserveTargetCap = (measured, reserve = WASM_RESERVE_BYTES) => {
   if (!Number.isSafeInteger(measured) || measured <= 0) throw new Error(`invalid measured wasm size: ${measured}`);
   return Math.ceil((measured + reserve) / 1024) * 1024;
 };
 export const nextWasmCap = (currentCap, measured, reserve = WASM_RESERVE_BYTES) =>
-  Math.max(currentCap, reserveTargetCap(measured, reserve));
+  currentCap - measured >= WASM_RESERVE_FLOOR_BYTES ? currentCap : Math.max(currentCap, reserveTargetCap(measured, reserve));
 
 // Advisory only: a shortfall never fails a PR; the master cap bot restores the reserve.
 export const wasmReserveWarning = (bytes, profile, venue) => {
   if (wasmBudgetError(bytes, profile, venue)) return undefined;
   const budget = wasmBudgetBytes(profile, venue);
-  if (budget - bytes >= WASM_RESERVE_BYTES) return undefined;
+  if (budget - bytes >= WASM_RESERVE_FLOOR_BYTES) return undefined;
   const label = profile === 'venue' ? `${venue} family` : profile;
-  return `${label} wasm ${bytes} B leaves ${budget - bytes} B under its ${budget} B cap, short of the ` +
-    `${WASM_RESERVE_BYTES} B rule-17 reserve; the WASM caps bot raises it after merge (not a failure)`;
+  return `${label} wasm ${bytes} B leaves ${budget - bytes} B under its ${budget} B cap, below the ` +
+    `${WASM_RESERVE_FLOOR_BYTES} B rule-17 floor; the WASM caps bot raises it after merge (not a failure)`;
 };
 export const reportReserveWarning = (message, env = process.env) => {
   if (!message) return;

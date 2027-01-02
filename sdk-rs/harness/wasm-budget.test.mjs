@@ -5,7 +5,7 @@ import { venueFamily, venueFamilies } from '../hosts/wasm/js/venues.mjs';
 import { readWasmCaps } from './artifact-census.mjs';
 import { serializeWasmCaps } from './update-wasm-caps.mjs';
 import {
-  nextWasmCap, reserveTargetCap, WASM_BUDGETS, WASM_CAPS_PATH, WASM_FAMILY_CAPS, WASM_RESERVE_BYTES,
+  nextWasmCap, reserveTargetCap, WASM_BUDGETS, WASM_CAPS_PATH, WASM_FAMILY_CAPS, WASM_RESERVE_BYTES, WASM_RESERVE_FLOOR_BYTES,
   wasmBudgetBytes, wasmBudgetError, wasmReserveWarning,
 } from './wasm-budget.mjs';
 
@@ -42,6 +42,7 @@ test('the generated cap file is canonical, schema 1, and keeps the 128 KiB reser
   assert.equal(serializeWasmCaps(caps), source, 'wasm-caps.json is only ever written by serializeWasmCaps');
   assert.equal(caps.schema, 1);
   assert.equal(WASM_RESERVE_BYTES, 128 * KiB);
+  assert.equal(WASM_RESERVE_FLOOR_BYTES, 32 * KiB);
   assert.deepEqual(WASM_FAMILY_CAPS, caps.families);
   assert.equal(WASM_BUDGETS.combined, caps.combined);
 });
@@ -81,20 +82,20 @@ test('rule 17 math: measured + 128 KiB, rounded up to the KiB', () => {
   for (const invalid of [0, -1, 1.5, NaN, Infinity]) assert.throws(() => reserveTargetCap(invalid), /invalid measured/);
 });
 
-test('a generated cap is never lowered', () => {
+test('a generated cap is never lowered, and is raised only below the floor', () => {
   assert.equal(nextWasmCap(2_929_664, 1_000_000), 2_929_664);
-  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 128 * KiB), 2_048 * KiB);
-  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 128 * KiB + 1), 2_049 * KiB);
-  for (const [family, cap] of Object.entries(WASM_FAMILY_CAPS)) assert.equal(nextWasmCap(cap, cap - 128 * KiB), cap, family);
+  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 32 * KiB), 2_048 * KiB);
+  assert.equal(nextWasmCap(2_048 * KiB, 2_048 * KiB - 32 * KiB + 1), 2_145 * KiB);
+  for (const [family, cap] of Object.entries(WASM_FAMILY_CAPS)) assert.equal(nextWasmCap(cap, cap - 32 * KiB), cap, family);
 });
 
-test('the PR gate enforces only the byte ceiling; a reserve shortfall is advisory', () => {
+test('the PR gate enforces only the byte ceiling; little room left is advisory', () => {
   for (const [family, cap] of Object.entries(WASM_FAMILY_CAPS)) {
     assert.equal(wasmBudgetError(cap, 'venue', family), undefined, 'inclusive cap');
     assert.equal(wasmBudgetError(cap - 1, 'venue', family), undefined, 'shortfall does not fail');
     assert.match(wasmBudgetError(cap + 1, 'venue', family), /exceeds/);
-    assert.match(wasmReserveWarning(cap - 1, 'venue', family), new RegExp(`${family} family wasm .* short of the 131072 B rule-17 reserve`));
-    assert.equal(wasmReserveWarning(cap - 128 * KiB, 'venue', family), undefined, 'exact reserve');
+    assert.match(wasmReserveWarning(cap - 1, 'venue', family), new RegExp(`${family} family wasm .* below the 32768 B rule-17 floor`));
+    assert.equal(wasmReserveWarning(cap - 32 * KiB, 'venue', family), undefined, 'exact floor');
     assert.equal(wasmReserveWarning(cap + 1, 'venue', family), undefined, 'over cap is an error, not a warning');
   }
   assert.match(wasmReserveWarning(WASM_BUDGETS.combined, 'combined'), /^combined wasm/);
