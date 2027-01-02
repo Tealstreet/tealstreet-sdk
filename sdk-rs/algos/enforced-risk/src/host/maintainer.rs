@@ -4982,6 +4982,7 @@ impl SidePass {
             seen,
             unread_since: unread.then_some(now),
             said: (!gone).then_some(said),
+            unlisted_until: last.and_then(|last| last.unlisted_until),
         };
         maintainer.set_unneeded(&key, next);
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
