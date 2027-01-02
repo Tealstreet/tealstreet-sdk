@@ -1775,7 +1775,8 @@ sessionStorage + BroadcastChannel, which the server cannot see; its
 another client. Frames with a cloid but no record still get `clientOrderId`
 stamped, so the web's exact match works for them once REST/WS delivers.
 
-**Cancel** still goes by oid; `cancelByCloid` exists but nothing needs it yet.
+**Cancel** goes by `cancelByCloid` whenever the order has a client ID of its own, because an edit
+changes the oid and keeps the cloid (TEAL-1596, `sdk-rs/venues/hyperliquid/README.md`).
 
 Rust unified/portfolio startup caches a native spot collateral snapshot when a
 nonstable conversion quote or the initial core exposure baseline is unavailable.

@@ -367,8 +367,9 @@ algo state or replays writes, and no server deployment is performed by this PR.
 closes their sockets and answers `{stopped:boolean}`. It is the forced user drain under a latch of its own, which
 is removed once their sockets have left, so the user can connect again. The answer does not wait for that. A drain
 started meanwhile takes the latch over and keeps it. Resting orders and positions follow the
-forced drain's rules. `stopped:false` means something still ran at the deadline, 409 that another latch is installed;
-ask again in both cases, and a repeat with nothing left answers true. A caller that disconnects does not abort it.
+forced drain's rules. `stopped:false` means something still ran at the deadline: new starts stay refused while their
+sockets are open, and a repeat goes on with the same stop. 409 means that the stop is still running or that another
+latch is installed. Ask again in both cases; a repeat with nothing left answers true. A caller that disconnects does not abort it.
 It uses the same Access verifier, request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public
 router must return 404 for it.
 
@@ -2377,7 +2378,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
-  resident writes nothing there. The algo
+  resident never claims the account there (`cannot_write_here`): a page that offered to stand down
+  hears `client` and keeps placing the stops. With no page open nobody places them. The algo
   port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
   `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
   earlier command still in flight and settles nothing.

@@ -28,6 +28,8 @@ struct Venue {
     after_send: RefCell<Option<Box<dyn Fn()>>>,
     /// Never answers: a command whose answer is lost.
     silent: Cell<bool>,
+    /// The venue's engine cannot fence its writes, so it refuses each of the resident's.
+    unfenced: Cell<bool>,
     /// Runs on each ask for Coinbase's orders list, which is no write and is not in `sent`.
     on_refresh: RefCell<Option<Refresh>>,
     refreshes: Cell<usize>,
@@ -167,6 +169,9 @@ impl AccountPort for Venue {
         }
         Box::pin(async move { reply })
     }
+    fn fences_commands(&self) -> bool {
+        !self.unfenced.get()
+    }
     fn command_with_authority(
         &self,
         command: Command,
@@ -243,6 +248,7 @@ fn venue() -> Rc<Venue> {
         answer: RefCell::default(),
         after_send: RefCell::default(),
         silent: Cell::new(false),
+        unfenced: Cell::new(false),
         on_refresh: RefCell::default(),
         refreshes: Cell::new(0),
         reads: Cell::new(0),
@@ -538,7 +544,7 @@ impl World {
                 }
                 // a read, not a write
                 Command::Venue {
-                    action: VenueAction::RefreshOrders { .. },
+                    action: VenueAction::RefreshOrders { .. } | VenueAction::ReadTicker { .. },
                     ..
                 } => None,
                 _ => Some("amend"),
@@ -1949,6 +1955,143 @@ fn with_two_own_stops(world: &World) {
         stop.reduce_only = true;
         stop.client_order_id = Some(format!("tsasl{id}aaaaaaaaaaaaaaa"));
         store.orders.push(stop);
+    }
+}
+
+/// Whether the symbol has a current price. It was quoted a minute ago, and is once `set(true)`.
+struct PriceIs(Rc<Venue>);
+
+impl PriceIs {
+    fn old(world: &World) -> Self {
+        let mut store = world.venue.store.borrow_mut();
+        store.price_link = safe_cex_algos::PriceLink::new(|| safe_cex_algos::PriceState::Up);
+        drop(store);
+        let price = Self(world.venue.clone());
+        price.set(false);
+        price
+    }
+
+    fn set(&self, current: bool) {
+        let at = if current {
+            940_000.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut store = self.0.store.borrow_mut();
+        store.quoted_at.insert(SYMBOL.into(), at);
+    }
+}
+
+// TEAL-1577: a side without a stop asks for its price once, then gets its stop whatever came back
+#[tokio::test]
+async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for answered in [true, false] {
+        let mut world = world();
+        let _price = PriceIs::old(&world);
+        if !answered {
+            *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+                Command::Venue { .. } => Err(refusal(Some(Outcome::NotSent), &[])),
+                _ => Ok(r#"["auto-1"]"#.to_owned()),
+            }));
+        }
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        let reads = |world: &World| {
+            let sent = world.venue.sent.borrow();
+            let read = |command: &&Command| {
+                matches!(
+                    command,
+                    Command::Venue {
+                        action: VenueAction::ReadTicker { .. },
+                        ..
+                    }
+                )
+            };
+            sent.iter().filter(read).count()
+        };
+        assert_eq!((reads(&world), world.placed().len()), (1, 0));
+        assert!(world.resident.rechecks.contains_key(PRICE_RECHECK));
+        clock.set(1_000_100.0);
+        world.round(true).await;
+        assert_eq!((reads(&world), world.placed().len()), (1, 1));
+        clock.set(1_000_000.0);
+    }
+}
+
+// TEAL-1577: a resting stop stays where it is until the price is current, however long, and the trader is told once
+#[tokio::test]
+async fn a_resting_stop_moves_only_on_a_current_price() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    let price = PriceIs::old(&world);
+    world.resident.deliver(&delivery(1, true));
+    for second in 0..600 {
+        let now = 1_000_000.0 + 1_000.0 * f64::from(second);
+        clock.set(now);
+        world.round(true).await;
+        assert_eq!(world.writes(), [""; 0]);
+        let next = world.resident.rechecks.values().copied();
+        assert!(
+            next.fold(f64::MAX, f64::min) <= now + 1_100.0,
+            "it looks again"
+        );
+    }
+    let told = world.venue.warned.borrow().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("can't move your stop"), "{told:?}");
+    price.set(true);
+    world.round(true).await;
+    assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+}
+
+// TEAL-1577: where a stop is moved by placing the new one first, that one waits too
+#[tokio::test]
+async fn a_move_that_places_first_waits_for_a_current_price_and_then_cancels_the_old_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        clock.set(1_000_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        let row = |id: &str, at: f64| {
+            let mut row = if venue == "bitrue" {
+                resting_stop(id)
+            } else {
+                full_stop_at(id, at)
+            };
+            row.price = at;
+            row
+        };
+        world.venue.store.borrow_mut().orders = vec![row("auto-1", trigger)];
+        world.settle_shown();
+        let first = world.placed()[0].clone();
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }));
+        let price = PriceIs::old(&world);
+        for at in [1_200_000.0, 1_201_000.0, 1_400_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"], "{venue}: it stays where it is");
+        }
+        price.set(true);
+        clock.set(1_401_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place"], "{venue}");
+        let moved = world.placed()[1].clone();
+        assert!(
+            moved.trigger_price.unwrap() < trigger,
+            "{venue}: for the new entry price"
+        );
+        assert_eq!(moved.amount, first.amount, "{venue}");
+        let mut shown = row("auto-2", moved.trigger_price.unwrap());
+        shown.client_order_id = moved.client_order_id.clone();
+        world.venue.store.borrow_mut().orders.push(shown);
+        clock.set(1_601_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place", "cancel"], "{venue}");
     }
 }
 
@@ -6167,6 +6310,36 @@ async fn the_resident_writes_nothing_on_coinbase_spot_and_says_why_once() {
     assert!(shrunk.contains(&"amend"), "{shrunk:?}");
     assert_eq!(writers.last(), Some(&json!("resident")));
     assert_eq!(logged, Vec::<String>::new());
+}
+
+// Seen on KuCoin 2027-01-02: each of the resident's writes is refused unsent there.
+#[tokio::test]
+async fn the_page_keeps_auto_sl_where_the_engine_cannot_fence_the_residents_writes() {
+    for unfenced in [true, false] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let capture = crate::state::log_capture::capture();
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "kucoin".into();
+        world.venue.unfenced.set(unfenced);
+        world.resident.deliver(&delivery(1, true));
+        for at in [1_020_000.0, 1_040_000.0, 1_060_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes().is_empty(), unfenced, "{:?}", world.writes());
+        // a page that offers to stand down hears who maintains
+        world.held.set(true);
+        world.stands_down.set(true);
+        world.resident.take_input(Input::Joined);
+        let writer = if unfenced { "client" } else { "resident" };
+        assert_eq!(world.writers().last(), Some(&json!(writer)));
+        let logged = capture
+            .finish()
+            .into_iter()
+            .filter(|line| line.contains("kucoin cannot fence its writes"))
+            .count();
+        assert_eq!(logged, usize::from(unfenced));
+    }
 }
 
 #[tokio::test]

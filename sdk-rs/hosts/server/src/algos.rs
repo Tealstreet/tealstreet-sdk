@@ -1311,6 +1311,9 @@ impl AccountPort for Port {
     fn command(&self, command: Command) -> CommandFuture {
         self.dispatch_command(command, false, None, None)
     }
+    fn fences_commands(&self) -> bool {
+        self.handle.fences_command_writes()
+    }
     fn command_with_authority(
         &self,
         command: Command,
@@ -2762,6 +2765,10 @@ pub(crate) async fn run_with_identity(
         client: Cell::new(client),
         store: RefCell::new(AlgoStore {
             venue: who.venue.clone(),
+            price_link: {
+                let handle = handle.clone();
+                safe_cex_algos::PriceLink::new(move || handle.price_state())
+            },
             ..AlgoStore::default()
         }),
         order_view: Cell::default(),

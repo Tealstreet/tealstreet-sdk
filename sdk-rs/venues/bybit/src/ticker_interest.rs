@@ -166,7 +166,8 @@ impl BybitLinear {
         let Ok(context) = cx.admit_http_command(policy) else {
             return;
         };
-        if !self.ticker_stale(cx.store, &symbol, cx.now) {
+        // The stream that brought a streamed symbol's price may have ended (TEAL-1577).
+        if !self.ticker_stale(cx.store, &symbol, cx.now) && !cx.store.awaits_quote(&symbol) {
             let _ = cx.done_context(&context, "null".into());
             return;
         }
@@ -212,7 +213,7 @@ impl BybitLinear {
             .filter(priced)
             .and_then(|ticker| self.listed_ticker(cx.store, ticker));
         // The stream may have answered while the read was out, and is newer.
-        if !self.public.heard_tickers.contains(&symbol) {
+        if !self.public.heard_tickers.contains(&symbol) || cx.store.awaits_quote(&symbol) {
             let Some(ticker) = ticker else {
                 let _ = cx.fail_context(&context, unread(&symbol).kind(ErrorKind::Network));
                 return;
