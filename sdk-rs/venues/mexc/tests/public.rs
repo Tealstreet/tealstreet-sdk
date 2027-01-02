@@ -10,7 +10,7 @@ fn documented_markets_and_tickers_convert_contract_volume() {
     assert_eq!(m.contract_size, Some(0.0001));
     assert_eq!(m.precision.amount, 0.0001);
     let t = e.store().ticker("BTCUSDT").unwrap();
-    assert_eq!(t.open_interest, 60001.0);
+    assert_eq!(t.open_interest, 60001.0 / 2.0);
     assert_eq!(t.volume, 5.0);
     assert_eq!(t.percentage, 1.0);
 }
@@ -454,7 +454,7 @@ fn all_market_prices_and_selected_ticker_details_survive_reconnect() {
     assert_eq!(ticker.mark, 62000.0);
     assert_eq!(ticker.percentage, 2.0);
     assert_eq!(ticker.volume, 0.02);
-    assert!((ticker.open_interest - 62000.0).abs() < 1e-8);
+    assert!((ticker.open_interest - 62000.0 / 2.0).abs() < 1e-8);
     assert_eq!(ticker.index, before.index);
     assert_eq!(ticker.bid, before.bid);
     assert_eq!(ticker.ask, before.ask);
@@ -674,7 +674,7 @@ fn mini_ticker_zero_unavailable_prices_preserve_quotes_and_apply_valid_fields() 
     assert_eq!(ticker.volume, 0.0);
     assert_eq!(ticker.quote_volume, 0.0);
     assert_eq!(ticker.funding_rate, before.funding_rate);
-    assert!((ticker.open_interest - 62000.0).abs() < 1e-8);
+    assert!((ticker.open_interest - 62000.0 / 2.0).abs() < 1e-8);
     for missing in ["0", "null"] {
         ws(
             &mut e,

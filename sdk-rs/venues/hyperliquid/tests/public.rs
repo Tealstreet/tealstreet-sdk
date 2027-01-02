@@ -124,7 +124,7 @@ fn markets_units_and_compressed_partial_fields() {
     let btc = e.store().ticker("BTC-PERP").unwrap();
     assert_eq!(
         (btc.volume, btc.quote_volume, btc.open_interest),
-        (2.0, 195001.0, 195001.0)
+        (2.0, 195001.0, 195001.0 / 2.0)
     );
     message(
         &mut e,

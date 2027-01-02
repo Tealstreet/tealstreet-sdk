@@ -23,6 +23,10 @@ pub struct Ticker {
     /// Exchange-published midpoint; absent is distinct from a numeric zero.
     pub mid_price: Option<f64>,
     pub percentage: f64,
+    /// Each open contract counted once. An adapter halves it where the exchange
+    /// adds longs and shorts (Bybit, Hyperliquid, MEXC, ApeX; TEAL-1595), so no
+    /// reader halves it again. Tealstreet's ticker service applies the same rule
+    /// to the cross-exchange totals it sends itself.
     pub open_interest: f64,
     pub funding_rate: f64,
     pub funding_time: f64,

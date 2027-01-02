@@ -237,8 +237,12 @@ pub struct TickerRow<'a> {
     pub price24h_pcnt: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub change24h: Opt<'a>,
+    /// Counts the long and the short holder of every contract; see
+    /// `one_sided_open_interest`.
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub open_interest: Opt<'a>,
+    #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
+    pub single_open_interest: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
     pub funding_rate: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "borrow_optional_str")]
@@ -356,6 +360,8 @@ pub struct TickerDelta<'a> {
     pub change24h: Option<f64>,
     #[serde(default, deserialize_with = "optional_decimal")]
     pub open_interest: Option<f64>,
+    #[serde(default, deserialize_with = "optional_decimal")]
+    pub single_open_interest: Option<f64>,
     #[serde(default, deserialize_with = "optional_decimal")]
     pub funding_rate: Option<f64>,
     #[serde(default, deserialize_with = "optional_decimal")]
@@ -1707,6 +1713,7 @@ mod tests {
                 &legacy.index_price,
                 &legacy.price24h_pcnt,
                 &legacy.open_interest,
+                &legacy.single_open_interest,
                 &legacy.funding_rate,
                 &legacy.next_funding_time,
                 &legacy.volume24h,
@@ -1721,6 +1728,7 @@ mod tests {
                 delta.index_price.value,
                 delta.price24h_pcnt,
                 delta.open_interest,
+                delta.single_open_interest,
                 delta.funding_rate,
                 delta.next_funding_time,
                 delta.volume24h,
@@ -1742,6 +1750,7 @@ mod tests {
             "indexPrice",
             "price24hPcnt",
             "openInterest",
+            "singleOpenInterest",
             "fundingRate",
             "nextFundingTime",
             "volume24h",

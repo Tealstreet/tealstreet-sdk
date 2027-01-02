@@ -612,7 +612,10 @@ impl MexcFutures {
             } else {
                 raw.rise_fall_rate
             },
-            open_interest: raw.hold_vol * size * mark,
+            // MEXC adds longs and shorts; count each contract once, as most
+            // exchanges do (TEAL-1595). Its docs don't say so, but its number is
+            // twice CoinGecko's one-sided one on every market compared.
+            open_interest: raw.hold_vol / 2.0 * size * mark,
             funding_rate: raw.funding_rate,
             funding_time: millis(raw.funding_time),
             volume: raw.volume24 * size,

@@ -25,6 +25,12 @@ export type Ticker = {
      */
     readonly midPrice?: number;
     readonly percentage: number;
+    /**
+     * Each open contract counted once. An adapter halves it where the exchange
+     * adds longs and shorts (Bybit, Hyperliquid, MEXC, ApeX; TEAL-1595), so no
+     * reader halves it again. Tealstreet's ticker service applies the same rule
+     * to the cross-exchange totals it sends itself.
+     */
     readonly openInterest: number;
     readonly fundingRate: number;
     readonly fundingTime: number;

@@ -237,3 +237,5 @@ HL's three proven refusals are `REFUSALS`, all Rejected: a wallet HL does not kn
 an auth failure and is retried by the next account start (one signed write per start until it
 deposits, accepted). On mainnet 2026-12-22 HL evaluated an agent-signed setReferrer against the
 master (refused: already set); the success path is covered offline only.
+
+Ticker open interest is half of what Hyperliquid sends: it adds longs and shorts (TEAL-1595).

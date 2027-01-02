@@ -232,7 +232,7 @@ describe('MEXC futures audit regressions', () => {
 
     expect(ticker.symbol).toBe('BTCUSDT');
     expect(ticker.percentage).toBeCloseTo(0.24);
-    expect(ticker.openInterest).toBeCloseTo(65245.2606 * 77181.8);
+    expect(ticker.openInterest).toBeCloseTo((65245.2606 / 2) * 77181.8);
     expect(ticker.volume).toBeCloseTo(61359.0677);
   });
 

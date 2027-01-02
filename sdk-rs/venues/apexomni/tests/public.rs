@@ -68,6 +68,8 @@ fn instrument_batch_maps_native_id_mark_fallback_and_signed_funding() {
     let t = &e.store().tickers()[0];
     assert_eq!((t.last, t.mark, t.index), (60000.0, 60001.0, 60001.0));
     assert_eq!(t.percentage, 1.23);
+    // 20 sent, longs and shorts together.
+    assert_eq!(t.open_interest, 10.0);
     assert_eq!(t.funding_rate, -0.0002);
     assert_eq!(t.quote_volume, 240000.0);
 }

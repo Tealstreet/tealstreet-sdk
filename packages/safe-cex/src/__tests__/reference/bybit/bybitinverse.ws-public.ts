@@ -1,4 +1,5 @@
 import type { StoreData } from '../../../generated/StoreData';
+import { oneSidedOpenInterest } from './bybit.openInterest';
 import type { BybitInverseExchange } from './bybitinverse.exchange';
 
 import chunk from 'lodash/chunk';
@@ -235,8 +236,8 @@ export class BybitInversePublicWebsocket extends BaseWebSocket<BybitInverseExcha
       update.percentage = parseFloat(d.price24hPcnt) * 100;
     }
 
-    if (d.openInterest) {
-      update.openInterest = parseFloat(d.openInterest);
+    if (d.openInterest || d.singleOpenInterest) {
+      update.openInterest = oneSidedOpenInterest(d);
     }
 
     if (d.fundingRate) {

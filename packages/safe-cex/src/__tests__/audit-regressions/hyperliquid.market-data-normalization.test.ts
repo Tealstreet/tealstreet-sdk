@@ -47,7 +47,7 @@ describe('Hyperliquid market-data normalization', () => {
       volume: 13_876_581.8999999966,
       quoteVolume: 4_732_907.5820689993,
     });
-    expect(tickers[0].openInterest).toBeCloseTo(76_651_392 * 0.34254, 6);
+    expect(tickers[0].openInterest).toBeCloseTo((76_651_392 / 2) * 0.34254, 6);
     expect(tickers[0].percentage).toBeCloseTo(((0.34254 - 0.34085) / 0.34085) * 100, 10);
   });
 
@@ -67,7 +67,7 @@ describe('Hyperliquid market-data normalization', () => {
       volume: 13_876_581.8999999966,
       quoteVolume: 4_732_907.5820689993,
     });
-    expect(tickers[0].openInterest).toBeCloseTo(76_651_392 * 0.34254, 6);
+    expect(tickers[0].openInterest).toBeCloseTo((76_651_392 / 2) * 0.34254, 6);
     expect(tickers[0].percentage).toBeCloseTo(((0.34254 - 0.34085) / 0.34085) * 100, 10);
   });
 });

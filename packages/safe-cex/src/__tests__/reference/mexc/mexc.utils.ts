@@ -129,7 +129,8 @@ const normalizePercentage = (value: unknown): number => {
 export const normalizeTicker = (raw: Record<string, any>, market: Market): Ticker => {
   const last = toNumber(raw.lastPrice ?? raw.last, 0);
   const mark = toNumber(raw.fairPrice ?? raw.markPrice, last);
-  const openInterestBase = nativeVolumeToAmount(raw.holdVol ?? raw.openInterest, market);
+  // Longs and shorts together; count each contract once (TEAL-1595).
+  const openInterestBase = nativeVolumeToAmount(raw.holdVol ?? raw.openInterest, market) / 2;
   return {
     id: market.id,
     symbol: market.symbol,

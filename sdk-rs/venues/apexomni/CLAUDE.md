@@ -20,3 +20,6 @@ orders, since each reserves one resend, so scaled orders need no spacing (TEAL-1
 ApeX answers `PENDING`; the next status decides the order. A cancel is announced in a socket's first
 5 seconds only for an order created since it opened, so older ones it replays stay quiet. See
 `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
+
+Ticker open interest is half of what ApeX sends: it adds longs and shorts (TEAL-1595). Measured: 2 LIT
+traded, its open interest moved by 4.

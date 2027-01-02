@@ -14,3 +14,6 @@ row that fails to decode is dropped without a notice, so accept both.
 
 Book volumes, live and from `fetchOrderBook`, are plain contracts as MEXC sends them (TEAL-1400). Orders,
 positions, fills and tickers are still multiplied by `contractSize`; the book must not be.
+
+Ticker open interest is half of `holdVol`: MEXC adds longs and shorts (TEAL-1595). Its docs don't say
+so; its number was twice CoinGecko's one-sided one on 1,018 markets (2027-01-02).

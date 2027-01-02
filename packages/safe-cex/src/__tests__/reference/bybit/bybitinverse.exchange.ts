@@ -3,6 +3,7 @@ import type { ManipulateType } from 'dayjs';
 import type { BybitPlaceOrderOpts } from '../../../exchanges/bybit/bybit.order-params';
 import type { StoreData } from '../../../generated/StoreData';
 import type { ExchangeName } from '../../../types';
+import { oneSidedOpenInterest } from './bybit.openInterest';
 import type { BybitIncomeContext } from './bybit.income';
 
 import rateLimit from 'axios-rate-limit';
@@ -1009,7 +1010,7 @@ export class BybitInverseExchange extends BaseExchange {
         mark: parseFloat(t.markPrice),
         index: parseFloat(t.indexPrice),
         percentage: parseFloat(t.price24hPcnt) * 100,
-        openInterest: parseFloat(t.openInterest),
+        openInterest: oneSidedOpenInterest(t),
         fundingRate: market.isExpiring ? 0 : parseFloat(t.fundingRate),
         fundingTime: market.isExpiring ? 0 : parseFloat(t.nextFundingTime),
         volume: volume24h,
