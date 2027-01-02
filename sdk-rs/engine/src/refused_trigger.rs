@@ -1,0 +1,151 @@
+//! One mark for a resting stop or take profit the venue refused as it triggered (TEAL-1318).
+//!
+//! Such an end looks like a cancel, and the position stays open without its stop. A venue that can
+//! tell the two apart calls [`Cx::trigger_refused`] instead of [`Cx::exchange_cancelled_row`]; an
+//! open page shows the same notice as before, and a server that holds the account reads the mark
+//! with [`RefusedTrigger::read`] to alert a trader whose app is closed.
+use crate::Cx;
+use crate::engine::CoreCx;
+use crate::error::VenueError;
+use crate::exchange_cancel::CancelReason;
+use crate::log::{Level, LogEvent, Value, code};
+use crate::model::{Order, OrderSide, OrderType};
+
+const FIRED: &str = "fired";
+const REFUSAL: &str = "refusal";
+
+/// Why, as far as the venue's answer proves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TriggerRefusal {
+    /// Under the venue's minimum order, with its published minimum value in USD if it has one.
+    BelowMinimum(Option<f64>),
+    InsufficientMargin,
+    Other,
+}
+
+impl TriggerRefusal {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BelowMinimum(_) => "belowMinimum",
+            Self::InsufficientMargin => "insufficientMargin",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The mark's fields, for a venue whose notice has words of its own. That notice also carries
+/// `symbol`, `side`, `orderId` and, where known, `orderType` and `clientOrderId`. `closes` is false
+/// for a trigger that opens a position: nothing was waiting for it.
+pub fn mark(refusal: TriggerRefusal, closes: bool) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        (FIRED, true.into()),
+        (REFUSAL, Value::StaticStr(refusal.as_str())),
+        ("reduceOnly", closes.into()),
+    ];
+    if let TriggerRefusal::BelowMinimum(Some(minimum)) = refusal {
+        fields.push(("minimumValue", minimum.into()));
+    }
+    fields
+}
+
+pub(crate) fn side_word(side: OrderSide) -> Value {
+    Value::StaticStr(match side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    })
+}
+
+impl<P> Cx<'_, P> {
+    /// Tells that the venue refused this trigger order as it fired, once per order. `legs` is the
+    /// one order, or both of a stop and target pair that ended together, which then names neither.
+    /// `error` is what the venue said.
+    pub fn trigger_refused(
+        &mut self,
+        legs: &[Order],
+        closes: bool,
+        refusal: TriggerRefusal,
+        error: &VenueError,
+    ) {
+        self.core().trigger_refused(legs, closes, refusal, error)
+    }
+}
+
+impl CoreCx<'_> {
+    #[inline(never)]
+    fn trigger_refused(
+        &mut self,
+        legs: &[Order],
+        closes: bool,
+        refusal: TriggerRefusal,
+        error: &VenueError,
+    ) {
+        let mut fields = mark(refusal, closes);
+        match legs {
+            [] => self.notice_error_with(Level::Error, code::ORDER_REJECTED, error, Vec::new()),
+            [order] => {
+                let reason = match refusal {
+                    TriggerRefusal::InsufficientMargin => CancelReason::Margin,
+                    _ => CancelReason::of(error),
+                };
+                self.exchange_cancelled(order, reason, error, fields);
+            }
+            [first, ..] => {
+                fields.push(("orderId", first.id.as_str().into()));
+                fields.push(("symbol", first.symbol.as_str().into()));
+                fields.push(("side", side_word(first.side)));
+                if let Some(id) = &first.client_order_id {
+                    fields.push(("clientOrderId", id.as_str().into()));
+                }
+                self.notice_error_with(Level::Error, code::ORDER_REJECTED, error, fields);
+            }
+        }
+    }
+}
+
+/// A marked notice, as a host reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedTrigger {
+    pub symbol: String,
+    pub order_id: String,
+    pub client_order_id: Option<String>,
+    /// The order's side, opposite to the position it was to close.
+    pub side: OrderSide,
+    /// False too for a pair that ended together: its stop is gone with it.
+    pub take_profit: bool,
+    pub refusal: TriggerRefusal,
+}
+
+impl RefusedTrigger {
+    /// `None` for any other event, and for a trigger that was to open a position.
+    pub fn read(event: &LogEvent) -> Option<Self> {
+        let field = |name: &str| {
+            let found = event.fields.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| value)
+        };
+        let text = |name: &str| field(name).and_then(Value::as_str);
+        let on = |name: &str| matches!(field(name), Some(Value::Bool(true)));
+        if !on(FIRED) || !on("reduceOnly") {
+            return None;
+        }
+        let minimum = match field("minimumValue") {
+            Some(Value::Num(minimum)) => Some(*minimum),
+            _ => None,
+        };
+        Some(Self {
+            symbol: text("symbol")?.to_owned(),
+            order_id: text("orderId")?.to_owned(),
+            client_order_id: text("clientOrderId").map(str::to_owned),
+            side: match text("side")? {
+                "buy" => OrderSide::Buy,
+                "sell" => OrderSide::Sell,
+                _ => return None,
+            },
+            take_profit: text("orderType") == Some(OrderType::TakeProfit.as_str()),
+            refusal: match text(REFUSAL)? {
+                "belowMinimum" => TriggerRefusal::BelowMinimum(minimum),
+                "insufficientMargin" => TriggerRefusal::InsufficientMargin,
+                _ => TriggerRefusal::Other,
+            },
+        })
+    }
+}

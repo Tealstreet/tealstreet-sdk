@@ -2,8 +2,9 @@
 //! it fires, once the position grows; and one sent while the position list was out of date was never
 //! checked. Each is told once. The trader's order is never changed or cancelled here.
 use super::cover::is_separate_id;
-use super::small_stop::{Shortfall, is_auto_stop_id, is_known, stop_word};
+use super::small_stop::{Shortfall, is_auto_stop_id, stop_word};
 use super::*;
+use safe_cex_engine::whole_stop::is_known;
 use safe_cex_engine::{LogEvent, Store};
 use std::collections::HashMap;
 

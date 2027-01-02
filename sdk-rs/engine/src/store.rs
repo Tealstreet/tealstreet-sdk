@@ -6,7 +6,7 @@ use crate::fence::{Epoch, Stamp};
 use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
-    Position, StopTriggerType, Ticker,
+    Position, SecondPosition, StopTriggerType, Ticker,
 };
 #[cfg(any(test, feature = "product-semantics"))]
 use crate::model::{DerivativeProduct, InstrumentClassification, PositionGreeks, ProductKind};
@@ -202,6 +202,9 @@ pub struct Store {
     /// `account_orders_listed_at`.
     #[cfg(not(target_arch = "wasm32"))]
     orders_listed_at: Option<f64>,
+    /// Only a venue whose grid stops can expire keeps this (Hyperliquid).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: crate::model::ExchangeTime,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -259,6 +262,7 @@ pub struct Store {
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
     unified_account: bool,
+    second_positions: Vec<SecondPosition>,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -2466,6 +2470,15 @@ impl Store {
 
     pub fn set_unified_account(&mut self, unified: bool) {
         self.unified_account = unified;
+    }
+
+    /// Open positions the venue holds behind a listed one with the same ID.
+    pub fn second_positions(&self) -> &[SecondPosition] {
+        &self.second_positions
+    }
+
+    pub fn set_second_positions(&mut self, positions: Vec<SecondPosition>) {
+        self.second_positions = positions;
     }
 
     /// Change market rows in place (indexes and symbols must not change).
