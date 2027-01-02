@@ -65,14 +65,16 @@ it('shows a resting stop that is too small as a user warning, text alone', () =>
   expect(receive(false, ...small).log).toHaveBeenCalledOnce();
 });
 
-it.each(['order.without_stop', 'account.updates_missing', 'close.after_leave'])(
-  'shows %s as a user warning, text alone',
-  (code) => {
-    const { warning, log } = receive(true, { since: 1 }, code);
-    expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
-    expect(log).not.toHaveBeenCalled();
-  },
-);
+it.each([
+  'order.without_stop',
+  'order.stop_cancelled_on_firing',
+  'account.updates_missing',
+  'close.after_leave',
+])('shows %s as a user warning, text alone', (code) => {
+  const { warning, log } = receive(true, { since: 1 }, code);
+  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+  expect(log).not.toHaveBeenCalled();
+});
 
 it('shows exactly the warnings the engine lists', () => {
   const codes = readFileSync(path.resolve(__dirname, '../../../../../sdk-rs/engine/src/log.rs'), 'utf8');

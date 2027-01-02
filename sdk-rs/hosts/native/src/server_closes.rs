@@ -162,7 +162,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
     /// Each goes the whole way again, its authority and limits included, and is not held twice.
     fn send_closes(&mut self, commands: Vec<u32>) {
         for id in commands {
-            self.host.command_fences.remove(&id);
+            self.host.forget_fences(id);
             self.host.engine.clear_command_authority(id);
             let Some(pending) = self.pending.remove(&id) else {
                 continue;

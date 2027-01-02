@@ -5858,6 +5858,19 @@ pub trait Venue {
         false
     }
 
+    /// Whether every order write names its command, as a context's owner or through
+    /// [`Self::http_write_command`], on a venue that leaves [`Self::fences_command_writes`] false.
+    /// A host then asks a command's send authority itself, as the write leaves (TEAL-1617). Every other
+    /// request that is not a read must say `Some(false)` in `http_budget_write_owned`. Set it only after
+    /// a live check.
+    #[inline]
+    fn names_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// The fee this account's orders add to the market's maker and taker rates, as a fraction of
     /// notional: a builder fee. Fixed at construction.
     fn added_fee_rate(&self) -> f64 {

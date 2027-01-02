@@ -14,9 +14,7 @@ import { prepareRecordedHttp } from '../support/managedHttp';
 
 type Kind = 'StopLoss' | 'TakeProfit';
 type Scope = 'Full' | 'Partial';
-type ProofAxis = 'target' | 'live' | 'history';
 type Owner = { ownerId: string; generation: number } | undefined;
-type ReadFault = 'none' | 'target' | 'live' | 'history' | 'afterCancel' | 'network' | 'denied' | 'changed';
 const cleanup: Array<() => void> = [];
 let accountsBuilt = 0;
 afterEach(() => cleanup.splice(0).forEach((dispose) => dispose()));
@@ -29,13 +27,10 @@ async function account(
 ) {
   const calls: Array<{ role: string; method: string; path: string; query: string; body?: string }> = [];
   let cancelled = false;
-  let fault: ReadFault = 'none';
-  let afterCancel = () => {};
-  let heldProof: { axis: ProofAxis; entered: () => void; resume: Promise<void> } | undefined;
+  let afterAdd = () => {};
   let heldWrite: { path: string; entered: () => void; resume: Promise<void> } | undefined;
   let beforeWriteReady: { path: string; callback: () => void } | undefined;
-  // TEAL-312: Bybit refuses native Partial stop edits it cannot apply with 110060.
-  let amendReply: 'unsupported' | 'accepted' = 'unsupported';
+  let amendRefused = false;
   let owner: Owner;
   const original = {
     category: 'linear',
@@ -191,33 +186,22 @@ async function account(
           result = list([position]);
           break;
         case '/v5/order/realtime':
-          result = parsed.searchParams.has('orderId')
-            ? // AGT-108: live Bybit returns a page cursor beside an orderId read's single row.
-              {
-                ...list([{ ...original, orderStatus: cancelled ? 'Cancelled' : 'Untriggered' }]),
-                nextPageCursor: `${original.orderId}%3A${original.createdTime}%2C${original.orderId}%3A${original.createdTime}`,
-              }
-            : list(cancelled ? [] : [original]);
+          result = list(cancelled ? [] : [original]);
           break;
         case '/v5/order/history':
           result = list([]);
           break;
         case '/v5/order/cancel-batch':
           cancelled = true;
-          afterCancel();
           result = list([{ orderId: original.orderId }]);
           retExtInfo = { list: [{ code: 0, msg: 'OK' }] };
           break;
-        case '/v5/order/cancel':
-          cancelled = true;
-          afterCancel();
-          result = { orderId: original.orderId };
-          break;
         case '/v5/position/trading-stop':
+          afterAdd();
           result = {};
           break;
         case '/v5/order/amend':
-          if (amendReply === 'unsupported') {
+          if (amendRefused) {
             return {
               status: 200,
               body: new TextEncoder().encode(
@@ -236,33 +220,6 @@ async function account(
         default:
           throw new Error(`Unexpected fixture request ${method} ${path}`);
       }
-      const axis =
-        path === '/v5/order/history'
-          ? 'history'
-          : path === '/v5/order/realtime'
-            ? parsed.searchParams.has('orderId')
-              ? 'target'
-              : 'live'
-            : undefined;
-      if (role === 'page' && axis && (fault === axis || (fault === 'afterCancel' && cancelled))) {
-        result = { category: 'linear', list: null, nextPageCursor: '' };
-      }
-      if (role === 'page' && axis && fault === 'network') throw new Error('Fixture proof transport unavailable');
-      if (role === 'page' && axis && fault === 'denied') {
-        return {
-          status: 200,
-          body: new TextEncoder().encode(JSON.stringify({ retCode: 10005, retMsg: 'Permission denied', result: {} })),
-        };
-      }
-      if (role === 'page' && axis === 'target' && fault === 'changed') {
-        result = list([{ ...original, triggerPrice: '89', orderStatus: cancelled ? 'Cancelled' : 'Untriggered' }]);
-      }
-      if (role === 'page' && heldProof && axis === heldProof.axis) {
-        const held = heldProof;
-        heldProof = undefined;
-        held.entered();
-        await held.resume;
-      }
       return {
         status: 200,
         body: new TextEncoder().encode(JSON.stringify({ retCode: 0, retMsg: 'OK', result, retExtInfo })),
@@ -272,7 +229,7 @@ async function account(
     clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   });
   let available = true;
-  let refusesProofSigning = false;
+  let refusesWriteSigning = false;
   let availabilityChanged: (available: boolean) => void = () => {};
   const signer: RemoteSigner = {
     accountName: 'fixture',
@@ -302,7 +259,7 @@ async function account(
   const pageSigner: RemoteSigner = {
     ...signer,
     sign: async (request) =>
-      refusesProofSigning && request.wsAuth?.toSign.includes('category=linear&symbol=BTCUSDT')
+      refusesWriteSigning && request.wsAuth?.toSign.includes('"category":"linear"')
         ? { id: request.id, error: 'Signing provider is unavailable' }
         : signer.sign(request),
   };
@@ -350,18 +307,17 @@ async function account(
     calls,
     order,
     edit: () => page.updateOrder({ order, update: { price: kind === 'StopLoss' ? 95 : 115 } }),
-    fault: (value: ReadFault) => {
-      fault = value;
-    },
-    refuseProofSigning: () => {
-      refusesProofSigning = true;
+    /** Across the price: the stop becomes a take profit, or the other way round. */
+    cross: () => page.updateOrder({ order, update: { price: kind === 'StopLoss' ? 115 : 95 } }),
+    refuseWriteSigning: () => {
+      refusesWriteSigning = true;
     },
     disableSigner: () => {
       available = false;
       availabilityChanged(false);
     },
-    afterCancel: (callback: () => void) => {
-      afterCancel = callback;
+    afterAdd: (callback: () => void) => {
+      afterAdd = callback;
     },
     bindOwner: (value: Owner = { ownerId: 'A', generation: 1 }) => {
       owner = value;
@@ -370,8 +326,8 @@ async function account(
     changeOwner: (value: Owner) => {
       owner = value;
     },
-    acceptAmend: () => {
-      amendReply = 'accepted';
+    refuseAmend: () => {
+      amendRefused = true;
     },
     pauseWrite: (path: string) => {
       const entered = Promise.withResolvers<void>();
@@ -382,27 +338,13 @@ async function account(
     beforeWriteReady: (path: string, callback: () => void) => {
       beforeWriteReady = { path, callback };
     },
-    pauseProof: (axis: ProofAxis = 'target') => {
-      const entered = Promise.withResolvers<void>();
-      const resumed = Promise.withResolvers<void>();
-      heldProof = { axis, entered: entered.resolve, resume: resumed.promise };
-      return { entered: entered.promise, resume: resumed.resolve };
-    },
-    changeSourceOrder: async () => {
-      const oldPrice = order.price;
-      original.triggerPrice = '89';
-      await source.refreshAccountOrders(['BTCUSDT']);
-      await vi.waitFor(() => {
-        expect(page.store.orders.find((row) => row.id === original.orderId)?.price).not.toBe(oldPrice);
-      });
-    },
     // Public catalogue startup is independent of the private proof/write path.
     pageCalls: () => calls.filter((call) => call.role === 'page' && !call.path.startsWith('/v5/market/')),
     writes: () => calls.filter((call) => call.role === 'page' && call.method === 'POST'),
   };
 }
 
-describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () => {
+describe('Bybit frame-fed COSIGNED protective edits (real WASM)', () => {
   it('waits for the page catalogue even when source markets and orders are loaded', async () => {
     let entered = () => {};
     let release = () => {};
@@ -434,21 +376,28 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       release();
     }
     await expect(result).resolves.toBe('applied');
-    expect(fixture.writes().map((call) => call.path)).toEqual([
-      '/v5/order/amend',
-      '/v5/order/cancel-batch',
-      '/v5/position/trading-stop',
-    ]);
+    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend']);
   }, 15_000);
 
   for (const localPage of [false, true]) {
-    for (const axis of ['target', 'live', 'history'] as const) {
+    const where = `on a ${localPage ? 'local' : 'remote'} page`;
+    it(`refuses an initially unavailable owner ${where}`, async () => {
+      const fixture = await account('StopLoss', 'Partial', localPage);
+      fixture.bindOwner();
+      fixture.changeOwner(undefined);
+      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
+      expect(fixture.writes()).toEqual([]);
+    }, 15_000);
+    for (const [edit, path] of [
+      ['edit', '/order/amend'],
+      ['cross', '/position/trading-stop'],
+    ] as const) {
       for (const transition of ['B', 'ABA', 'unavailable', 'unchanged'] as const) {
-        it(`fences ${localPage ? 'local' : 'remote'} page ${axis} proof across owner ${transition}`, async () => {
+        it(`fences ${path} preparation across owner ${transition} ${where}`, async () => {
           const fixture = await account('StopLoss', 'Partial', localPage);
           fixture.bindOwner();
-          const gate = fixture.pauseProof(axis);
-          const result = fixture.edit().catch((error: unknown) => error);
+          const gate = fixture.pauseWrite(path);
+          const result = fixture[edit]().catch((error: unknown) => error);
           try {
             await gate.entered;
             if (transition !== 'unchanged') fixture.changeOwner({ ownerId: 'B', generation: 2 });
@@ -458,240 +407,102 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
             gate.resume();
           }
           if (transition === 'unchanged') {
-            await expect(result).resolves.toEqual([]);
-            expect(fixture.writes().map((call) => call.path)).toEqual([
-              '/v5/order/amend',
-              '/v5/order/cancel-batch',
-              '/v5/position/trading-stop',
-            ]);
+            await expect(result).resolves.toBeInstanceOf(Array);
+            expect(fixture.writes()[0]?.path).toBe(`/v5${path}`);
           } else {
             await expect(result).resolves.toMatchObject({ outcome: 'notSent' });
             expect(fixture.writes()).toEqual([]);
+            expect(fixture.page.store.orders).toContainEqual(fixture.order);
           }
         }, 15_000);
       }
+      it(`rechecks owner after ${path} readiness ${where}`, async () => {
+        const fixture = await account('StopLoss', 'Partial', localPage);
+        fixture.bindOwner();
+        fixture.beforeWriteReady(path, () => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
+        await expect(fixture[edit]()).rejects.toMatchObject({ outcome: 'notSent' });
+        expect(fixture.writes()).toEqual([]);
+      }, 15_000);
     }
-    it(`refuses an initially unavailable owner on a ${localPage ? 'local' : 'remote'} page`, async () => {
+    it(`leaves the old stop open when the owner changes after the new order ${where}`, async () => {
       const fixture = await account('StopLoss', 'Partial', localPage);
       fixture.bindOwner();
-      fixture.changeOwner(undefined);
-      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
-      expect(fixture.writes()).toEqual([]);
-    }, 15_000);
-    it(`rechecks owner after deferred cancel preparation on a ${localPage ? 'local' : 'remote'} page`, async () => {
-      const fixture = await account('StopLoss', 'Partial', localPage);
-      fixture.bindOwner();
-      const gate = fixture.pauseWrite('/order/cancel');
-      const result = fixture.edit().catch((error: unknown) => error);
-      try {
-        await gate.entered;
-        fixture.changeOwner({ ownerId: 'B', generation: 2 });
-      } finally {
-        gate.resume();
-      }
-      const error = await result;
-      // The native amend was refused (110060), so the fenced cancel leaves the edit rejected.
-      expect(error).toMatchObject({
-        outcome: 'rejected',
-        venueCode: '110060',
-        elements: [
-          { index: 0, status: 'notSent' },
-          { index: 1, status: 'notSent', error: { outcome: 'notSent' } },
-          { index: 2, status: 'notSent' },
-        ],
+      fixture.afterAdd(() => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
+      await expect(fixture.cross()).rejects.toMatchObject({
+        outcome: 'unknown',
+        message: expect.stringContaining(
+          'Your BTCUSDT stop was not cancelled, because Bybit didn’t confirm the new take profit.',
+        ),
       });
-      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend']);
+      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/position/trading-stop']);
       expect(fixture.page.store.orders).toContainEqual(fixture.order);
-    }, 15_000);
-    it(`rechecks owner after cancel readiness on a ${localPage ? 'local' : 'remote'} page`, async () => {
-      const fixture = await account('StopLoss', 'Partial', localPage);
-      fixture.bindOwner();
-      fixture.beforeWriteReady('/order/cancel', () => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
-      const error = await fixture.edit().catch((error: unknown) => error);
-      // The native amend was refused (110060), so the fenced cancel leaves the edit rejected.
-      expect(error).toMatchObject({
-        outcome: 'rejected',
-        venueCode: '110060',
-        elements: [
-          { index: 0, status: 'notSent' },
-          { index: 1, status: 'notSent', error: { outcome: 'notSent' } },
-          { index: 2, status: 'notSent' },
-        ],
-      });
-      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend']);
-      expect(fixture.page.store.orders).toContainEqual(fixture.order);
-    }, 15_000);
-    it(`rechecks owner after deferred native amend preparation on a ${localPage ? 'local' : 'remote'} page`, async () => {
-      const fixture = await account('StopLoss', 'Partial', localPage);
-      fixture.bindOwner();
-      const gate = fixture.pauseWrite('/order/amend');
-      const result = fixture.edit().catch((error: unknown) => error);
-      try {
-        await gate.entered;
-        fixture.changeOwner({ ownerId: 'B', generation: 2 });
-      } finally {
-        gate.resume();
-      }
-      await expect(result).resolves.toMatchObject({ outcome: 'notSent' });
-      expect(fixture.writes()).toEqual([]);
-    }, 15_000);
-    it(`rechecks owner after native amend readiness on a ${localPage ? 'local' : 'remote'} page`, async () => {
-      const fixture = await account('StopLoss', 'Partial', localPage);
-      fixture.bindOwner();
-      fixture.beforeWriteReady('/order/amend', () => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
-      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
-      expect(fixture.writes()).toEqual([]);
-    }, 15_000);
-    it(`keeps owner loss after cancel Unknown and fenced on a ${localPage ? 'local' : 'remote'} page`, async () => {
-      const fixture = await account('StopLoss', 'Partial', localPage);
-      fixture.bindOwner();
-      fixture.afterCancel(() => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
-      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'unknown' });
-      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend', '/v5/order/cancel-batch']);
-      await expect(
-        fixture.page.placeOrder({
-          symbol: 'BTCUSDT',
-          side: OrderSide.Buy,
-          type: OrderType.Limit,
-          amount: 1,
-          price: 100,
-        }),
-      ).rejects.toThrow('An earlier order hasn’t been confirmed');
     }, 15_000);
   }
   for (const kind of ['StopLoss', 'TakeProfit'] as const) {
-    it(`checks ${kind} proof before a local page cancels a COSIGNED source's stop`, async () => {
-      const fixture = await account(kind, 'Partial', true);
-      fixture.fault('target');
-      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
-      expect(fixture.writes()).toEqual([]);
-      expect(fixture.rpc).toEqual([]);
-    }, 15_000);
-    it(`does not gate a healthy local ${kind} edit on an unrelated unavailable source signer`, async () => {
+    const [moved, crossed] = kind === 'StopLoss' ? ['95', '115'] : ['115', '95'];
+    it(`amends a local ${kind} while an unrelated source signer is unavailable`, async () => {
       const fixture = await account(kind, 'Partial', true);
       fixture.disableSigner();
       await expect(fixture.source.readPositions()).rejects.toThrow('Signing provider');
-      await expect(fixture.edit()).resolves.toEqual([]);
-      expect(fixture.writes().map((call) => call.path)).toEqual([
-        '/v5/order/amend',
-        '/v5/order/cancel-batch',
-        '/v5/position/trading-stop',
-      ]);
-      expect(fixture.pageCalls().filter((call) => call.method === 'GET')).toHaveLength(6);
+      await expect(fixture.edit()).resolves.toEqual(['protective-1']);
+      expect(fixture.pageCalls().map((call) => call.path)).toEqual(['/v5/order/amend']);
       expect(fixture.rpc).toEqual([]);
     }, 15_000);
-    for (const axis of ['target', 'live', 'history', 'network', 'denied', 'changed'] as const) {
-      it(`refuses ${kind} without cancelling when ${axis} proof cannot be read`, async () => {
-        const fixture = await account(kind);
-        fixture.fault(axis);
-        await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
-        expect(fixture.writes()).toEqual([]);
-        expect(fixture.rpc).toEqual([]);
-        expect(fixture.page.store.orders).toContainEqual(fixture.order);
-      }, 15_000);
-    }
-    it(`refuses ${kind} before cancellation when signing is unavailable`, async () => {
+    it(`refuses a ${kind} edit when signing is unavailable`, async () => {
       const fixture = await account(kind);
       fixture.disableSigner();
       await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
       expect(fixture.writes()).toEqual([]);
     }, 15_000);
-    it(`refuses ${kind} when the proof signer refuses despite advertising availability`, async () => {
+    it(`refuses a ${kind} edit when the signer refuses despite advertising availability`, async () => {
       const fixture = await account(kind);
-      fixture.refuseProofSigning();
+      fixture.refuseWriteSigning();
       await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
       expect(fixture.writes()).toEqual([]);
+      expect(fixture.page.store.orders).toContainEqual(fixture.order);
     }, 15_000);
-    it(`amends ${kind} natively after proof without cancelling`, async () => {
+    it(`amends ${kind} in place with one request`, async () => {
       const fixture = await account(kind);
-      fixture.acceptAmend();
       await expect(fixture.edit()).resolves.toEqual(['protective-1']);
-      expect(fixture.writes().map((call) => call.body)).toEqual([
-        `{"category":"linear","symbol":"BTCUSDT","orderId":"protective-1","triggerPrice":"${kind === 'StopLoss' ? 95 : 115}"}`,
+      expect(fixture.pageCalls().map((call) => call.body)).toEqual([
+        `{"category":"linear","symbol":"BTCUSDT","orderId":"protective-1","triggerPrice":"${moved}"}`,
       ]);
-      const calls = fixture.pageCalls();
-      expect(
-        calls
-          .slice(
-            0,
-            calls.findIndex((call) => call.method === 'POST'),
-          )
-          .map((call) => call.path),
-      ).toEqual(['/v5/order/realtime', '/v5/order/realtime', '/v5/order/history']);
       expect(fixture.rpc).toEqual([]);
     }, 15_000);
-    it(`keeps ${kind} cancel-then-place and post-cancel proof after a native 110060 refusal`, async () => {
+    it(`leaves ${kind} unchanged when Bybit refuses the amend`, async () => {
       const fixture = await account(kind);
-      await expect(fixture.edit()).resolves.toEqual([]);
-      expect(fixture.writes().map((call) => call.path)).toEqual([
-        '/v5/order/amend',
-        '/v5/order/cancel-batch',
-        '/v5/position/trading-stop',
-      ]);
-      expect(fixture.writes().map((call) => call.body)).toEqual([
-        `{"category":"linear","symbol":"BTCUSDT","orderId":"protective-1","triggerPrice":"${kind === 'StopLoss' ? 95 : 115}"}`,
-        '{"category":"linear","request":[{"symbol":"BTCUSDT","orderId":"protective-1"}]}',
-        kind === 'StopLoss'
-          ? '{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","stopLoss":"95","slTriggerBy":"MarkPrice","slSize":"7"}'
-          : '{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","takeProfit":"115","tpTriggerBy":"MarkPrice","tpSize":"7"}',
-      ]);
-      const calls = fixture.pageCalls();
-      const amendIndex = calls.findIndex((call) => call.path === '/v5/order/amend');
-      const cancelIndex = calls.findIndex((call) => call.path === '/v5/order/cancel-batch');
-      // The proof precedes the first write; the refused amend changed nothing.
-      expect(calls.slice(0, amendIndex).map((call) => call.path)).toEqual([
-        '/v5/order/realtime',
-        '/v5/order/realtime',
-        '/v5/order/history',
-      ]);
-      expect(calls.slice(amendIndex + 1, cancelIndex).map((call) => call.path)).toEqual([]);
-      expect(calls.slice(cancelIndex + 1, -1).map((call) => call.path)).toEqual([
-        '/v5/order/realtime',
-        '/v5/order/realtime',
-        '/v5/order/history',
+      fixture.refuseAmend();
+      await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'rejected', venueCode: '110060' });
+      expect(fixture.pageCalls().map((call) => call.path)).toEqual(['/v5/order/amend']);
+      expect(fixture.page.store.orders).toContainEqual(fixture.order);
+    }, 15_000);
+    it(`adds the new order before it cancels a ${kind} moved across the price`, async () => {
+      const fixture = await account(kind);
+      await expect(fixture.cross()).resolves.toBeInstanceOf(Array);
+      expect(fixture.pageCalls().map((call) => [call.path, call.body])).toEqual([
+        [
+          '/v5/position/trading-stop',
+          kind === 'StopLoss'
+            ? `{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","takeProfit":"${crossed}","tpTriggerBy":"LastPrice","tpSize":"7"}`
+            : `{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","stopLoss":"${crossed}","slTriggerBy":"MarkPrice","slSize":"7"}`,
+        ],
+        ['/v5/order/cancel-batch', '{"category":"linear","request":[{"symbol":"BTCUSDT","orderId":"protective-1"}]}'],
       ]);
       expect(fixture.rpc).toEqual([]);
     }, 15_000);
   }
-  // AGT-34: this pin was `keeps Unknown and fences new placements if ${failure} is lost
-  // after cancellation`; it moved to #3704's exactly-one-stop rule. Ending Unknown after a
-  // certain (retCode 0) cancel left the position with no stop. Unreadable proof now gets
-  // one final orderId read and then the replacement, and the command's own result says a
-  // second stop may exist; a lost signer cannot send anything, so the outcome is
-  // explicitly Unprotected. Neither leaves an uncertain write, so placements are not fenced.
-  it('places the replacement after a final read when proof is unreadable after cancellation', async () => {
+  it('leaves the old stop open when the signer is lost after the new order', async () => {
     const fixture = await account('StopLoss');
-    fixture.fault('afterCancel');
-    await expect(fixture.edit()).rejects.toThrow(/Check your open orders for a second stop/);
-    expect(fixture.writes().map((call) => call.path)).toEqual([
-      '/v5/order/amend',
-      '/v5/order/cancel-batch',
-      '/v5/position/trading-stop',
-    ]);
-    expect(fixture.writes()[2]?.body).toContain('"stopLoss":"95"');
+    fixture.afterAdd(() => fixture.disableSigner());
+    await expect(fixture.cross()).rejects.toThrow(
+      'Your new BTCUSDT take profit is set, but Bybit didn’t cancel the old stop. Both are open now.',
+    );
+    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/position/trading-stop']);
+    expect(fixture.page.store.orders).toContainEqual(fixture.order);
   }, 15_000);
-  it('ends explicitly Unprotected if the signer is lost after cancellation', async () => {
+  it('sends nothing after the page is retired while the edit is prepared', async () => {
     const fixture = await account('StopLoss');
-    fixture.afterCancel(() => fixture.disableSigner());
-    await expect(fixture.edit()).rejects.toMatchObject({ protection: 'unprotected' });
-    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend', '/v5/order/cancel-batch']);
-  }, 15_000);
-  it('does not cancel after the captured order changes during a proof read', async () => {
-    const fixture = await account('StopLoss');
-    const gate = fixture.pauseProof();
-    const result = fixture.edit().catch((error: unknown) => error);
-    try {
-      await gate.entered;
-      await fixture.changeSourceOrder();
-    } finally {
-      gate.resume();
-    }
-    await expect(result).resolves.toMatchObject({ outcome: 'notSent' });
-    expect(fixture.writes()).toEqual([]);
-  }, 15_000);
-  it('cannot release a late cancellation after the page is retired during a proof read', async () => {
-    const fixture = await account('StopLoss');
-    const gate = fixture.pauseProof();
+    const gate = fixture.pauseWrite('/order/amend');
     const result = fixture.edit().catch((error: unknown) => error);
     await gate.entered;
     fixture.page.dispose();
@@ -699,7 +510,7 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
     await result;
     expect(fixture.writes()).toEqual([]);
   }, 15_000);
-  it('keeps Full TP/SL in-place without a cancel or proof preflight', async () => {
+  it('edits Full TP/SL with one trading-stop request', async () => {
     const fixture = await account('StopLoss', 'Full');
     await expect(fixture.edit()).resolves.toEqual([]);
     expect(fixture.pageCalls().map((call) => call.path)).toEqual(['/v5/position/trading-stop']);
