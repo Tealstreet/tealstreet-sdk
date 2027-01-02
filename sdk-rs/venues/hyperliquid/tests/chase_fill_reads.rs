@@ -443,3 +443,42 @@ fn a_stop_s_own_check_still_goes_out_beside_every_fills_read() {
         .expect("a critical read is not held behind the fills reads");
     assert_eq!(e.http_read_class(check.id), HttpReadClass::Critical);
 }
+
+/// Right after a start, or a dozen moves, the routine reads have taken all of theirs. A move still reads the
+/// order, and afterwards what of it had filled, instead of warning about an order nothing filled of.
+#[test]
+fn a_moved_order_is_read_though_the_routine_reads_are_used_up() {
+    let (mut e, socket) = ready("disabled");
+    let order = open_order("BTC", 9);
+    let frame =
+        format!(r#"{{"channel":"orderUpdates","data":[{{"order":{order},"status":"open"}}]}}"#);
+    message(&mut e, socket, 1900., &frame);
+    for command in 100..160 {
+        e.handle(2000., Event::Command(settle(command, "1")));
+    }
+    for command in 200..210 {
+        let query = Query::OrderByClientId {
+            symbol: "BTC-PERP".into(),
+            client_order_id: format!("0x{command:032x}"),
+        };
+        e.handle(2000., Event::Command(Command::Query { command, query }));
+    }
+    prepared_now(&mut e);
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 300,
+            id: "9".into(),
+            price: Some(41.),
+            amount: None,
+        }),
+    );
+    let read = prepared_now(&mut e).into_iter().find_map(|a| match a {
+        Action::Http(r) if kind(&r) == "orderStatus" && r.body.as_deref()?.contains(":9}") => {
+            Some(r)
+        }
+        _ => None,
+    });
+    let read = read.expect("the order is read at once");
+    assert_eq!(e.http_read_class(read.id), HttpReadClass::Critical);
+}

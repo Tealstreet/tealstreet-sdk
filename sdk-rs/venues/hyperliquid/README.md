@@ -879,6 +879,11 @@ The same goes for an order on the stream that says too little of itself, as afte
 list it (TEAL-1600).
 A reconnect and an unconfirmed write still re-read every exchange at once.
 
+**An order being changed has its own read room (TEAL-1600).** Routine reads stop at 1,000 of the account's allowance; the
+few reads of an order being moved or cancelled may go to 1,100 and go before a queued census. Without that a start or a
+busy account left a move waiting its 5 s, which ended in "the order read did not answer", or after an accepted move in the
+warning that more than asked may be open.
+
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.
 

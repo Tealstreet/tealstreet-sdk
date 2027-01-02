@@ -293,6 +293,9 @@ impl QueuedRead {
     }
     fn capacity(&self) -> u32 {
         match self.priority {
+            // An order being changed has read room of its own beside a start or a census, within
+            // Hyperliquid's 1,200: a move that has to wait ends unconfirmed (TEAL-1600).
+            ReadPriority::Foreground if !self.occupies_account_slot() => 1100,
             ReadPriority::Foreground | ReadPriority::Core | ReadPriority::Financial => 1000,
             // A stop's own check (20 at most) always fits beside it.
             ReadPriority::Settlement => 980,
@@ -826,7 +829,7 @@ impl Hyperliquid {
                         || !read.occupies_account_slot())
                     && !(issuance_waiting && read.needs_shared_issuance())
             })
-            .min_by_key(|(_, read)| read.priority)
+            .min_by_key(|(_, read)| (read.priority, read.occupies_account_slot()))
             .map(|(index, _)| index)
         {
             let read = &self.account.reads[index];
