@@ -948,7 +948,7 @@ impl Coinbase {
                 } else {
                     for ticker in tickers {
                         cx.store
-                            .update_ticker(&ticker.symbol.clone(), |old| *old = ticker);
+                            .update_ticker(&ticker.symbol, |old| old.clone_from(&ticker));
                     }
                 }
                 if missing_quotes {
@@ -1103,7 +1103,7 @@ impl Coinbase {
                 } else {
                     for ticker in tickers {
                         cx.store
-                            .update_ticker(&ticker.symbol.clone(), |old| *old = ticker);
+                            .update_ticker(&ticker.symbol, |old| old.clone_from(&ticker));
                     }
                 }
                 if !self.public.seeding && self.public.poll.is_none() {

@@ -7740,6 +7740,18 @@ impl<V: Venue> Engine<V> {
         self.venue.ticker_stale(&self.store, symbol, now)
     }
 
+    /// A connection that brought prices ended or went silent (`Store::quotes_ended`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_ended(&mut self, socket: SocketId) {
+        self.store.quotes_ended(socket);
+    }
+
+    /// Where the prices in the events until the next call come from.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_come_from(&mut self, source: crate::store::QuoteSource) {
+        self.store.quotes_come_from(source);
+    }
+
     /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
         let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);
@@ -7766,6 +7778,7 @@ impl<V: Venue> Engine<V> {
     pub fn start(&mut self, now: f64) {
         self.assert_live();
         self.io.core.dispatch_now = now;
+        self.store.set_clock(now);
         self.expire_read_roots(now);
         if std::mem::replace(&mut self.started, true) {
             return;

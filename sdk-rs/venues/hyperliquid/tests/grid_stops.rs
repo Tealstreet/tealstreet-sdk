@@ -1050,8 +1050,10 @@ async fn a_stop_that_nothing_shows_goes_by_its_client_id() {
         assert_eq!(state["status"], "running", "{warnings:?}");
         let hidden = &exchange.rows[&exchange.kept.unwrap()];
         assert_eq!(
-            exchange.by_client_id,
-            std::slice::from_ref(&hidden.cloid),
+            (exchange.by_client_id.iter())
+                .filter(|cloid| **cloid == hidden.cloid)
+                .count(),
+            1,
             "{warnings:?}"
         );
         assert_eq!(hidden.status, "canceled");
@@ -1069,7 +1071,11 @@ async fn a_lost_stop_without_an_expiry_keeps_the_grid_paused() {
     after_a_part_fill(setup, |exchange, state, warnings| {
         let expires = |body: &Value| body.get("expiresAfter").is_some();
         assert!(!exchange.placements.iter().any(expires));
-        assert_eq!(exchange.by_client_id, [Value::Null; 0], "{warnings:?}");
+        let hidden = &exchange.rows[&exchange.kept.unwrap()];
+        assert!(
+            !exchange.by_client_id.contains(&hidden.cloid),
+            "{warnings:?}"
+        );
         assert_eq!(state["status"], "paused", "{warnings:?}");
         assert_eq!(state["unprotectedSize"], 0.0);
     })

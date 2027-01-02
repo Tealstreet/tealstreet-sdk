@@ -167,6 +167,17 @@ impl Journal {
         }
     }
 
+    /// The result of an earlier cancel of this order.
+    pub(super) fn revise_cancel(&mut self, id: &str, result: ElementResult) {
+        let sent = self.cancels.iter().rev().find_map(|(write, ids)| {
+            let row = ids.iter().position(|own| own == id)?;
+            Some((*write, row))
+        });
+        if let Some((write, row)) = sent {
+            let _ = self.writes[write].record(row, result);
+        }
+    }
+
     pub(super) fn settle(&mut self, results: Vec<ElementResult>) {
         self.record(results);
         self.pending = None;
