@@ -2679,7 +2679,9 @@ fn a_whole_stop_stays_watched_while_its_position_is_listed() {
     let body = place_stop(&mut h, 1, &typed);
     let stops = both_stops(body["clientOid"].as_str().unwrap());
     assert_eq!(cancelled_after(&mut h, &stops, NO_POSITION), None);
-    assert_eq!(cancelled_after(&mut h, &stops, &held), None);
+    // opened after the one that `ready` listed had closed
+    let opened = held.replace("1610000000000", "1610000001000");
+    assert_eq!(cancelled_after(&mut h, &stops, &opened), None);
     assert!(cancelled_after(&mut h, &stops, NO_POSITION).is_some());
 }
 
