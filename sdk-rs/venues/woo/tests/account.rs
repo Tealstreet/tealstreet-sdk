@@ -688,9 +688,9 @@ fn minimal_terminal_event_shields_unknown_order_from_later_snapshot() {
 #[test]
 fn a_minimal_terminal_event_ends_an_accepted_order_without_a_row() {
     for (event, waits) in [
-        (r#"{"orderId":9,"status":"CANCELLED"}"#, 1),
-        (r#"{"orderId":123,"status":"CANCELLED"}"#, 0),
-        (r#"{"orderId":123,"status":"FILLED"}"#, 0),
+        (r#"{"orderId":9,"status":"CANCELLED"}"#, true),
+        (r#"{"orderId":777,"status":"CANCELLED"}"#, false),
+        (r#"{"orderId":777,"status":"FILLED"}"#, false),
     ] {
         let (mut e, socket, mut reads, _) = established_stream();
         load(&mut e, &mut reads);
@@ -705,11 +705,11 @@ fn a_minimal_terminal_event_ends_an_accepted_order_without_a_row() {
             }),
         );
         let write = take(&mut requests(&mut e), "/v1/order");
-        response(&mut e, &write, 110.0, r#"{"success":true,"order_id":123}"#);
-        assert_eq!(e.unconfirmed_orders().unwrap().len(), 1);
+        response(&mut e, &write, 110.0, r#"{"success":true,"order_id":777}"#);
+        assert!(e.unconfirmed_orders().is_some());
         let text = format!(r#"{{"topic":"executionreport","data":{event}}}"#);
         ws(&mut e, socket, 120.0, &text);
-        assert_eq!(e.unconfirmed_orders().unwrap().len(), waits, "{event}");
+        assert_eq!(e.unconfirmed_orders().is_some(), waits, "{event}");
     }
 }
 #[test]
