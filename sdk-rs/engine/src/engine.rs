@@ -7378,17 +7378,28 @@ impl<V: Venue> Engine<V> {
         if update.ended {
             self.end_shared_feed(now);
         }
+        // Rows the venue wrote meanwhile are restored first, so each row below only adds its update.
+        self.restore_shared_tickers(false, now);
+        for symbol in &update.ended_tickers {
+            self.shared_tickers.remove(symbol);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store.stop_quote(symbol);
+        }
+        self.shared_ticker_revision = self.store.ticker_revision();
         if let Some(stats) = update.message_handler_stats {
             self.store.set_public_message_stats(stats, now);
         }
-        // Rows the venue wrote meanwhile are restored first, so each row below only adds its update.
-        self.restore_shared_tickers(false, now);
         self.take_shared_tickers(update.tickers, now);
         let mut cx = Cx {
             now,
             store: &mut self.store,
             io: &mut self.io,
         };
+        for symbol in update.ended_books {
+            if self.shared_books.remove(&symbol).is_some() {
+                cx.book_changed(&symbol);
+            }
+        }
         for update in update.books {
             if cx.store.market(&update.symbol).is_none() {
                 continue;
@@ -17714,6 +17725,33 @@ mod startup_watch_tests {
             engine.apply_public_feed(4_000., fed(both)).unwrap();
             assert_eq!(waits(&engine), [false, false]);
         }
+    }
+
+    /// One of the provider's connections dropped: only the coins it brought wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_coin_the_feed_says_has_ended_waits_alone_until_it_is_reported_again() {
+        let mut engine = crate::test_support::seeded_engine(Idle);
+        engine
+            .set_public_feed_policy(PublicFeedPolicy::Shared)
+            .unwrap();
+        engine.start(0.);
+        let store = engine.store_mut();
+        store.set_markets(vec![market("A"), market("B")]);
+        store.set_tickers(vec![]);
+        let both = r#"{"tickers":[{"symbol":"A","last":9},{"symbol":"B","last":9}],
+            "books":[{"symbol":"A","bids":[[9,1]],"asks":[]},{"symbol":"B","bids":[[9,1]],"asks":[]}]}"#;
+        engine.apply_public_feed(1., fed(both)).unwrap();
+        let ended = r#"{"endedTickers":["A"],"endedBooks":["A"]}"#;
+        engine.apply_public_feed(2., fed(ended)).unwrap();
+        let waits = |engine: &Engine<Idle>| ["A", "B"].map(|s| engine.store().awaits_quote(s));
+        assert_eq!(waits(&engine), [true, false]);
+        assert!(engine.book("A").is_none() && engine.book("B").is_some());
+        let b = r#"{"tickers":[{"symbol":"B","last":8}]}"#;
+        engine.apply_public_feed(3., fed(b)).unwrap();
+        assert_eq!(waits(&engine), [true, false], "A is not written again");
+        engine.apply_public_feed(4., fed(both)).unwrap();
+        assert_eq!(waits(&engine), [false, false]);
     }
 
     /// The ended feed's rows are forgotten: nothing writes them back as current prices.

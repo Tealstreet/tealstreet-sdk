@@ -21,6 +21,12 @@ pub struct PublicFeedUpdate {
     /// effect before the rest of this update. What it brings afterwards must be whole rows again.
     #[serde(default)]
     pub ended: bool,
+    /// The same for these coins' prices alone, and for these books: one of the provider's several
+    /// connections dropped, or it streams them no longer.
+    #[serde(default)]
+    pub ended_tickers: Vec<String>,
+    #[serde(default)]
+    pub ended_books: Vec<String>,
     #[serde(default)]
     pub tickers: Vec<PublicTicker>,
     #[serde(default)]
