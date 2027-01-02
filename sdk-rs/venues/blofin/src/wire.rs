@@ -292,6 +292,9 @@ pub struct OrderRow<'a> {
     /// `user_canceled` for a user's cancel (BloFin documents no other values).
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub cancel_source: Str<'a>,
+    /// Which leg of a TP/SL order triggered, `sl` or `tp`. Empty in every row recorded so far.
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub actual_side: Str<'a>,
     #[serde(borrow, default)]
     pub side: Str<'a>,
     #[serde(borrow, default)]

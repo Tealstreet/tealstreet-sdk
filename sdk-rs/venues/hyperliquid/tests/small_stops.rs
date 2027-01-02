@@ -503,7 +503,7 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
         let marked = safe_cex_engine::refused_trigger::RefusedTrigger::read(&events[0]);
         assert_eq!(marked.is_some(), reduce_only, "{order_type} {status}");
         if let Some(marked) = marked {
-            use safe_cex_engine::refused_trigger::TriggerRefusal;
+            use safe_cex_engine::refused_trigger::{TriggerRefusal, Triggered};
             let why = match status {
                 "minTradeNtlRejected" => TriggerRefusal::BelowMinimum(Some(10.0)),
                 "perpMarginRejected" => TriggerRefusal::InsufficientMargin,
@@ -514,7 +514,12 @@ fn a_resting_stop_refused_as_it_fires_is_told_once() {
                 (&*marked.symbol, marked.side),
                 ("BTC-PERP", safe_cex_engine::model::OrderSide::Sell)
             );
-            assert_eq!(marked.take_profit, name == "take profit");
+            let triggered = if name == "take profit" {
+                Triggered::TakeProfit
+            } else {
+                Triggered::StopLoss
+            };
+            assert_eq!(marked.triggered, triggered);
         }
     }
 }

@@ -52,7 +52,10 @@ implementations, so nothing restates these types by hand.
 - **`stop.refused` (TEAL-1318) is a resting stop or take profit the venue refused as it
   triggered**, never one it refused when placed and never one that opens a position. Its reason is
   ours (`STOP_REFUSED_REASONS`), never the venue's text, which reaches phones. A kind or reason a
-  hub does not know is refused there and nobody is told: **the gateway ships first**, always.
+  hub does not know is refused there and nobody is told: **the gateway ships first**, always. Its `stop` is
+  `pair` when the venue refused a stop and target in one order without saying which triggered: never send the
+  stop for it, or the trader believes the price reached their stop. A `stop` newer than the reader is `unknown`
+  and keeps its alert, but only for a reader that has `StopKind::Unknown`.
 - **`event_id` is the one id construction** (§6.4): the box's
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
