@@ -1798,9 +1798,12 @@ fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() 
         );
         let text = text.map_or_else(|| format!("Polymarket HTTP {status}: {body}"), Into::into);
         if matches!(status, 408 | 429 | 500..) {
+            let [(9, Err(shown))] = h.done.as_slice() else {
+                panic!("{:?}", h.done);
+            };
             assert_eq!(
-                h.done,
-                [(9, Err("We couldn’t confirm this change. Check your open orders before trying again.".into()))]
+                safe_cex_engine::test_support::without_cause(shown),
+                "We couldn’t confirm this change. Check your open orders before trying again."
             );
             assert_eq!(error.venue_message.as_deref(), Some(text.as_str()));
         } else if status != 200 || text.starts_with("Polymarket placement") {

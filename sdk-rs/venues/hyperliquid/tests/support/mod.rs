@@ -770,7 +770,9 @@ pub fn assert_unknown_publication(
         1,
         "Unknown telemetry must be emitted: {events:?}"
     );
-    let message = error["message"].as_str().unwrap_or_default();
+    let message = safe_cex_engine::test_support::without_cause(
+        error["message"].as_str().expect("terminal message"),
+    );
     let (standard, http) = if message.contains(SETTING_UNKNOWN_TEXT) {
         (
             SETTING_UNKNOWN_TEXT,
@@ -783,13 +785,7 @@ pub fn assert_unknown_publication(
         )
     };
     assert_eq!(error["outcome"], "unknown");
-    assert!(
-        error["message"]
-            .as_str()
-            .expect("terminal message")
-            .contains(standard),
-        "{error}"
-    );
+    assert!(message.contains(standard), "{error}");
     let elements = error["elements"].as_array().expect("published journal");
     let unknown: Vec<_> = elements
         .iter()

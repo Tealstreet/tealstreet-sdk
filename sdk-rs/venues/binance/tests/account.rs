@@ -1523,7 +1523,7 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
         );
         if status >= 500 {
             assert_eq!(
-                error.message,
+                safe_cex_engine::test_support::without_cause(&error.message),
                 "The exchange reply didn’t confirm this change. Check your open orders before trying again."
             );
             let native: Option<serde_json::Value> = serde_json::from_str(body).ok();

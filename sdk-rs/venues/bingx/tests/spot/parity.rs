@@ -50,7 +50,7 @@ fn unknown_outcome_and_journal(actions: &[Action], accepted: &[&str]) {
     let error = failure(actions);
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::test_support::without_cause(&error.message).contains(ENGINE_UNKNOWN_TEXT),
         "{}",
         error.message
     );

@@ -2096,7 +2096,11 @@ fn assert_split_unknown_contract(sized_stop: bool) {
                     .unwrap_or_default(),
                 placed_ids
             );
-            assert!(error.message.contains(UNKNOWN_OUTCOME_TEXT), "{error:?}");
+            assert!(
+                safe_cex_engine::test_support::without_cause(&error.message)
+                    .contains(UNKNOWN_OUTCOME_TEXT),
+                "{error:?}"
+            );
             let rows = error.elements.as_ref().expect("indexed split journal");
             assert_eq!(rows.len(), 4);
             for (index, row) in rows.iter().enumerate() {

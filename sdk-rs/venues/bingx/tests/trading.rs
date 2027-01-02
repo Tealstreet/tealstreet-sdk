@@ -1426,7 +1426,10 @@ fn assert_writeplan_middle_failure(h: &Harness, unknown: bool) {
     assert!(matches!(&elements[0].result,
         ElementResult::Placed { order_ids } if order_ids == &["accepted-first-lot"]));
     if unknown {
-        assert!(h.failures[0].message.contains(ENGINE_UNKNOWN_TEXT));
+        assert!(
+            safe_cex_engine::test_support::without_cause(&h.failures[0].message)
+                .contains(ENGINE_UNKNOWN_TEXT)
+        );
         assert!(matches!(&elements[1].result,
             ElementResult::Unknown { error } if error.outcome == Some(safe_cex_engine::Outcome::Unknown)));
     } else {

@@ -158,6 +158,17 @@ describe('placementFailure', () => {
     expect(error?.message).toContain('Check your open orders before trying again.');
   });
 
+  it.each([
+    'We couldn’t confirm this change: the exchange said "Service busy" (50001). Check your open orders before trying again.',
+    'The exchange reply didn’t confirm this change. Check your open orders before trying again.',
+  ])('keeps the exchange’s own reason and asks to check open orders once: %s', async (message) => {
+    const failure = Object.assign(new Error(message), { outcome: 'unknown', venueCode: '50001' });
+    const error = placementFailure('Venue', [market, market], ['a'], await decide(['a'], []), failure);
+    expect(error).toMatchObject({ outcome: 'unknown', venueCode: '50001', partialOrderIds: ['a'] });
+    expect(error?.message.startsWith(message)).toBe(true);
+    expect(error?.message.match(/Check your open orders/g)).toHaveLength(1);
+  });
+
   it('counts an order refused after part of it filled as placed', async () => {
     const decisions = await decide(['a'], [refused('a', 'cancelled')], ['a']);
     expect(placementFailure('Venue', [market], ['a'], decisions)).toBeUndefined();

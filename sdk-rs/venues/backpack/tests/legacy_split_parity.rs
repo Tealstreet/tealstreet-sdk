@@ -179,7 +179,8 @@ fn unknown_stop(path: &str) -> Result {
         let error = failure(&out)?;
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert!(
-            error.message.contains(ENGINE_UNKNOWN_TEXT),
+            safe_cex_engine::test_support::without_cause(&error.message)
+                .contains(ENGINE_UNKNOWN_TEXT),
             "{}",
             error.message
         );

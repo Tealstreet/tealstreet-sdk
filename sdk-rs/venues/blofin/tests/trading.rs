@@ -755,8 +755,9 @@ fn assert_dispatched_ambiguity_for<'a>(
                     .contains("Check Open Orders")
             };
             assert!(guidance, "{operation} {failure:?}: {error:?}");
+            // Only the exchange's own quoted words may say it.
             assert!(
-                !error.message.contains("refused")
+                !safe_cex_engine::test_support::without_cause(&error.message).contains("refused")
                     || (operation == "protective-put-back" && error.message.contains("confirm")),
                 "{operation} {failure:?}: {error:?}"
             );

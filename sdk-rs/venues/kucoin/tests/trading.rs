@@ -3654,8 +3654,10 @@ fn dispatched_write_ambiguity_matrix() {
                     .contains("check open orders")
             };
             assert!(text.contains("confirm") && guidance, "{case}");
+            // Only the exchange's own quoted words may say it.
+            let ours = safe_cex_engine::test_support::without_cause(&error.message);
             assert!(
-                !text.contains("refused") && !text.contains("no stop"),
+                !ours.contains("refused") && !ours.contains("no stop"),
                 "{case}"
             );
             assert_eq!(error.protection, None, "{case}");
@@ -3828,7 +3830,10 @@ fn review_3259_futures_warning_is_normalized_before_the_terminal() {
             .position(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
             .unwrap();
         assert!(warning_at < terminal_at);
-        assert_eq!(message, &failure(&h).message);
+        assert_eq!(
+            message,
+            &safe_cex_engine::test_support::without_cause(&failure(&h).message)
+        );
         assert!(writes(&h).is_empty());
     }
 }

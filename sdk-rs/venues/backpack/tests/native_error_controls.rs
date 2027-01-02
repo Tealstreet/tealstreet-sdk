@@ -17,8 +17,10 @@ const SETTING_UNKNOWN_MESSAGE: &str =
 
 fn assert_unknown(error: &VenueError) {
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
-    assert_eq!(error.message, UNKNOWN_MESSAGE);
+    assert_eq!(
+        safe_cex_engine::test_support::without_cause(&error.message),
+        UNKNOWN_MESSAGE
+    );
     assert!(!error.message.to_ascii_lowercase().contains("rejected"));
 }
 
@@ -127,7 +129,10 @@ fn unknown_child_stops(body: &str, expected_code: Option<&str>, expected_message
             _ => None,
         })
         .ok_or("missing child failure warning")?;
-    assert_eq!(warning.message, error.message);
+    assert_eq!(
+        warning.message,
+        safe_cex_engine::test_support::without_cause(&error.message)
+    );
     assert_eq!(error.venue_code.as_deref(), expected_code);
     assert_eq!(error.venue_message.as_deref(), Some(expected_message));
     assert_eq!(
@@ -329,7 +334,10 @@ fn dispatched_child_transport_failure_guides_terminal_and_warning() -> Result {
             _ => None,
         })
         .ok_or("missing child warning")?;
-    assert_eq!(warning.message, error.message);
+    assert_eq!(
+        warning.message,
+        safe_cex_engine::test_support::without_cause(&error.message)
+    );
     assert!(!out.iter().any(|action| matches!(action, Action::Http(_))));
     assert!(requests(&mut engine).is_empty());
     assert_ne!(entry.id, child.id);

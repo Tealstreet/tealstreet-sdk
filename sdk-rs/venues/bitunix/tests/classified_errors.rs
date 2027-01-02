@@ -385,7 +385,7 @@ fn mixed_cancel_unknown_has_guidance_and_one_independent_diagnostic() {
         .collect();
     assert_eq!(
         (
-            error.message.contains(
+            safe_cex_engine::test_support::without_cause(&error.message).contains(
                 "We couldn’t confirm this change. Check your open orders before trying again."
             ),
             diagnostics.len()

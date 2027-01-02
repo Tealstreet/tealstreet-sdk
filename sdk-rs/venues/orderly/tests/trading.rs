@@ -2065,7 +2065,11 @@ fn aggregation_keeps_unknown_warning_for_mixed_family_cancellation() {
                         .contains("check open orders"),
                 "first ambiguous={ambiguous_first}, response={status}: {error:?}"
             );
-            assert!(!text.contains("refused"), "{text}");
+            // Only the exchange's own quoted words may say it.
+            assert!(
+                !safe_cex_engine::test_support::without_cause(&text).contains("refused"),
+                "{text}"
+            );
             if matches!(status, 200 | 400) {
                 assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::RateLimited));
                 assert_eq!(error.venue_code.as_deref(), Some("-1003"));
@@ -2143,8 +2147,10 @@ fn assert_dispatched_unknown(
             .contains("check open orders")
     };
     assert!(text.contains("confirm") && guidance, "{text}");
+    // Only the exchange's own quoted words may say it.
+    let ours = safe_cex_engine::test_support::without_cause(&text);
     assert!(
-        !text.contains("refused") && !text.contains("no stop"),
+        !ours.contains("refused") && !ours.contains("no stop"),
         "{text}"
     );
 }

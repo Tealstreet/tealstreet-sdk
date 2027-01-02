@@ -1462,7 +1462,7 @@ fn assert_unknown_batch_stop(h: &mut Harness, placed: &[&str]) {
         .expect_err("uncertainty cannot complete successfully");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(
-        error.message.contains(ENGINE_UNKNOWN_TEXT),
+        safe_cex_engine::test_support::without_cause(&error.message).contains(ENGINE_UNKNOWN_TEXT),
         "{}",
         error.message
     );
