@@ -704,6 +704,7 @@ impl Splits {
 
     /// Takes a cancel by ID over where it goes out in parts, or where another command has one
     /// of its orders.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin(
         &mut self,
         command: &Command,
@@ -712,11 +713,13 @@ impl Splits {
         busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
+        has_entry: impl Fn(&Order) -> bool,
     ) -> Begun {
-        self.take(command, store, shape, busy, group, family)
+        self.take(command, store, shape, busy, group, family, has_entry)
             .unwrap_or(Begun::Whole)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn take(
         &mut self,
         command: &Command,
@@ -725,6 +728,7 @@ impl Splits {
         busy: impl Fn(&str, &str) -> Option<Busy>,
         group: impl Fn(&Order) -> CancelGroup,
         family: impl Fn(&str, Option<&Order>) -> Option<String>,
+        has_entry: impl Fn(&Order) -> bool,
     ) -> Option<Begun> {
         let id = command.completion_id()?;
         if self.active.iter().any(|split| split.command == id) {
@@ -771,7 +775,7 @@ impl Splits {
             })
             .collect();
         for at in 0..targets.len() {
-            let behind = may_be_entry_of(&targets, at, store, &family);
+            let behind = may_be_entry_of(&targets, at, store, &family, &has_entry);
             targets[at].behind = behind;
         }
         // An order named twice gets one cancel, and both places its result.
@@ -1789,13 +1793,14 @@ fn may_be_entry_of(
     at: usize,
     store: &Store,
     family: &impl Fn(&str, Option<&Order>) -> Option<String>,
+    has_entry: &impl Fn(&Order) -> bool,
 ) -> Vec<usize> {
     let stop = &targets[at];
     let row = store.last_known_order(&stop.id);
     let Some(row) = row.filter(|row| protective(row)) else {
         return Vec::new();
     };
-    let linked = family(&stop.id, Some(row)).is_some();
+    let linked = family(&stop.id, Some(row)).is_some() && has_entry(row);
     let may_be = |own: &Target| {
         !own.known
             && (own.family == stop.family
