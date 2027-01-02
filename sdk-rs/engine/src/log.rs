@@ -250,6 +250,9 @@ pub mod code {
     /// An entry was placed again without the stop loss it had, because that stop was cancelled.
     /// Hosts show it to the user, with its `symbol`.
     pub const ORDER_WITHOUT_STOP: &str = "order.without_stop";
+    /// The venue cancelled a stop loss or take profit as it fired, so it did not close the position.
+    /// Hosts show it to the user, with its `symbol` and `orderId`.
+    pub const STOP_CANCELLED_ON_FIRING: &str = "order.stop_cancelled_on_firing";
     /// A stop for a whole position had no such position left to close, so the SDK cancelled it or
     /// could not confirm that. Hosts show it to the user, with its `symbol` and `orderId`.
     pub const STOP_WITHOUT_POSITION: &str = "order.stop_without_position";
@@ -260,10 +263,11 @@ pub mod code {
     pub const ACCOUNT_UPDATES_BACK: &str = "account.updates_back";
     /// Warnings a host passes on as text for its user; any other warning reaches only the log.
     /// `rust.exchange.ts` holds the same list for a page's own engine.
-    pub const SHOWN: [&str; 5] = [
+    pub const SHOWN: [&str; 6] = [
         ORDER_PART_UNPROTECTED,
         STOP_TOO_SMALL,
         ORDER_WITHOUT_STOP,
+        STOP_CANCELLED_ON_FIRING,
         STOP_WITHOUT_POSITION,
         ACCOUNT_UPDATES_MISSING,
     ];

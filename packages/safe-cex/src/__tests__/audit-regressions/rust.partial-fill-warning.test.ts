@@ -60,7 +60,12 @@ it('shows a resting stop that is too small as a user warning, text alone', () =>
   expect(receive(false, ...small).log).toHaveBeenCalledOnce();
 });
 
-it.each(['order.without_stop', 'order.stop_without_position', 'account.updates_missing'])('shows %s as a user warning, text alone', (code) => {
+it.each([
+  'order.without_stop',
+  'order.stop_cancelled_on_firing',
+  'order.stop_without_position',
+  'account.updates_missing',
+])('shows %s as a user warning, text alone', (code) => {
   const { warning, log } = receive(true, { since: 1 }, code);
   expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
   expect(log).not.toHaveBeenCalled();

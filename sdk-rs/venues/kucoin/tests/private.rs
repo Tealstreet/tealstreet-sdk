@@ -754,13 +754,7 @@ fn full_position_stop_keeps_close_flag_after_documented_partial_event() {
         amount: None,
     }));
     h.pace();
-    h.reply(
-        "/orders/full-stop",
-        r#"{"code":"200000","data":{"cancelledOrderIds":["full-stop"]}}"#,
-    );
-    h.pace();
-    h.reply("/orders/full-stop", r#"{"code":"200000","data":{"id":"full-stop","isActive":false,"cancelExist":true,"size":0,"filledSize":0}}"#);
-    h.pace();
+    // the new stop is placed before the old one is cancelled
     let body = h.http("/api/v1/orders").body.unwrap();
     assert!(body.contains(r#""closeOrder":true"#), "{body}");
     assert!(body.contains(r#""reduceOnly":true"#), "{body}");
@@ -2202,7 +2196,7 @@ fn stop_notices(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
         .iter()
         .filter_map(|action| match action {
             Action::Notice(safe_cex_engine::Notice::Event(event))
-                if event.code == safe_cex_engine::log::code::CHILD_LEG_FAILED =>
+                if event.code == safe_cex_engine::log::code::STOP_CANCELLED_ON_FIRING =>
             {
                 Some(event)
             }
@@ -2244,7 +2238,7 @@ fn a_stop_cancelled_as_it_fires_is_reported_once() {
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert_eq!(
         notices[0].message,
-        "Your BTCUSDT stop loss was triggered, but KuCoin cancelled it (it was larger than the open position). Your position may still be open. Check your position."
+        "Your BTCUSDT stop loss was triggered, but KuCoin cancelled it (it was larger than the open position). Your position of 0.01 BTC is still open without this stop loss. Check your position and its stop."
     );
     for field in [
         ("orderId", "own-stop".into()),
@@ -2254,6 +2248,35 @@ fn a_stop_cancelled_as_it_fires_is_reported_once() {
         assert!(notices[0].fields.contains(&field), "{:?}", notices[0]);
     }
     assert!(h.engine.store().order("own-stop").is_none());
+}
+
+/// The size is named only from a list that is whole and up to date.
+#[test]
+fn a_cancelled_take_profit_on_an_incomplete_list_names_no_size() {
+    let mut h = Harness::new();
+    h.ready();
+    h.poll();
+    let row = resting_stop_row(20).replace(r#""stop":"down""#, r#""stop":"up""#);
+    h.reply("/stopOrders?", &Harness::page(&row, 1));
+    h.reply("/orders?", &Harness::page(ORDER, 1));
+    let held = format!(r#"{{"code":"200000","data":[{POSITION}]}}"#);
+    h.reply("/positions", &held);
+    h.engine.store_mut().invalidate_positions();
+    let up = |event: String| event.replace(r#""stop":"down""#, r#""stop":"up""#);
+    h.ws(
+        "/contractMarket/advancedOrders",
+        &up(stop_event("triggered", 20)),
+    );
+    h.ws(
+        "/contractMarket/tradeOrders",
+        &fired_order_event("canceled", 20, 0),
+    );
+    let notices = stop_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].message,
+        "Your BTCUSDT take profit was triggered, but KuCoin cancelled it (it was larger than the open position). Your position may still be open. Check your position and its stop."
+    );
 }
 
 #[test]
@@ -2654,6 +2677,11 @@ fn a_cancel_that_kucoin_does_not_confirm_is_told_once_and_sent_again() {
             assert!(after >= wait, "{status}: again after {after} ms");
         }
         let cancel = h.http("own-stop");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            !h.engine.http_write_unnamed(cancel.id),
+            "a host that guards a command lets the engine's own cancel pass"
+        );
         h.respond(&cancel, 200, CANCELLED);
         let notices = side_stop_notices(&h);
         assert_eq!(notices.len(), 2, "{notices:?}");
