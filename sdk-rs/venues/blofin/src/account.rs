@@ -213,6 +213,8 @@ pub(crate) struct Account {
     account_busy: bool,
     /// Open positions whose ID the listed one in the other margin mode has.
     second: HashMap<String, Position>,
+    /// By position ID, when the cross and the isolated one were opened; 0 while unknown.
+    opened: HashMap<String, [f64; 2]>,
     /// Numbers every positions read, so `readPositions` can name one it may trust.
     positions_read: u32,
     /// The latest read asked for before the stream was lost or renewed. What changed in
@@ -1590,6 +1592,7 @@ impl Blofin {
                     }
                     if let Some(position) = self.map_position(cx, &p) {
                         margin.add(&p.inst_id, p.maintenance_margin.0, position.unrealized_pnl);
+                        self.account.note_opened(&position, p.create_time.0);
                         positions.push(position);
                     } else if p.positions.0 != 0.0
                         && (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
@@ -2326,8 +2329,6 @@ impl Blofin {
                             if !clean {
                                 cover_unproven.push(String::new());
                             }
-                            // Read before the commit, which marks them loaded.
-                            let first_orders = !cx.store.loaded().orders;
                             let committed = cx
                                 .commit_orders_read_from(
                                     earliest,
@@ -2344,9 +2345,6 @@ impl Blofin {
                                     next.keys().map(|id| (id.clone(), seq)).collect();
                                 self.account.sources = next;
                                 cx.store.set_orders_loaded();
-                                if first_orders {
-                                    self.relist_by_orders(cx);
-                                }
                                 refused_symbols = refused;
                                 // A fence stands only while its row still reads as proven.
                                 let orders = cx.store.orders();
@@ -2792,6 +2790,7 @@ impl Blofin {
                                     row.unrealized_pnl.0,
                                 );
                                 if let Some(position) = self.map_position(cx, &row) {
+                                    self.account.note_opened(&position, row.create_time.0);
                                     positions.push(position);
                                 } else if row.positions.0 != 0.0
                                     && cx.store.market_by_id(&row.inst_id).is_none()

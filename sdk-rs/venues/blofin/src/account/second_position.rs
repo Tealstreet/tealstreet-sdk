@@ -23,33 +23,26 @@ impl Account {
         rows
     }
 
-    /// The one a resting order closes, else cross. After a restart only such an order brings an isolated
-    /// one opened first back to the top: BloFin's rows don't say which came first.
-    fn mode_to_list(&self, store: &safe_cex_engine::Store, position: &Position) -> MarginType {
-        let closes = match position.side {
-            PositionSide::Long => OrderSide::Sell,
-            PositionSide::Short => OrderSide::Buy,
-        };
-        let closed = |mode: &str| {
-            store.orders().iter().any(|order| {
-                order.symbol == position.symbol
-                    && order.side == closes
-                    && order.reduce_only
-                    && order.status == OrderStatus::Open
-                    && (self.sources.get(&order.id)).is_some_and(|s| s.margin_mode == mode)
-            })
-        };
-        if closed("isolated") && !closed("cross") {
-            MarginType::Isolated
-        } else {
+    /// Remembers when BloFin says a position was opened.
+    pub(super) fn note_opened(&mut self, position: &Position, at: f64) {
+        let opened = self.opened.entry(position.id.clone()).or_default();
+        opened[usize::from(position.margin_type == Some(MarginType::Isolated))] = at;
+    }
+
+    /// The margin mode of the position opened first, so a restart lists the same one again.
+    fn opened_first(&self, id: &str) -> Option<MarginType> {
+        let [cross, isolated] = *self.opened.get(id)?;
+        (cross > 0.0 && isolated > 0.0 && cross != isolated).then_some(if cross < isolated {
             MarginType::Cross
-        }
+        } else {
+            MarginType::Isolated
+        })
     }
 }
 
 impl Blofin {
-    /// Of a list's rows, keeps those to list and files each second position. While both are open the
-    /// listed one stays. A `partial` list doesn't settle a second position it leaves out.
+    /// Of a list's rows, keeps those to list and files each second position: the one opened later.
+    /// So while both are open the listed one stays. A `partial` list doesn't settle a second position it leaves out.
     pub(super) fn set_second_apart(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -72,10 +65,10 @@ impl Blofin {
                 *twin = row;
                 continue;
             }
-            let held = (cx.store.position(&row.id))
-                .filter(|held| !flat(held))
-                .and_then(|held| held.margin_type);
-            let mode = held.unwrap_or_else(|| self.account.mode_to_list(cx.store, &row));
+            let held = (cx.store.position(&row.id)).filter(|held| !flat(held));
+            let mode = (self.account.opened_first(&row.id))
+                .or(held.and_then(|held| held.margin_type))
+                .unwrap_or(MarginType::Cross);
             if row.margin_type == Some(mode) {
                 std::mem::swap(twin, &mut row);
             }
@@ -91,27 +84,6 @@ impl Blofin {
         }
         self.publish_second(cx);
         listed
-    }
-
-    /// The first order list may show that the other position is the one to list.
-    pub(super) fn relist_by_orders(&mut self, cx: &mut Cx<'_, Pending>) {
-        let ids: Vec<_> = self.account.second.keys().cloned().collect();
-        for id in ids {
-            let (Some(second), Some(listed)) = (
-                self.account.second.get(&id),
-                cx.store.position(&id).cloned(),
-            ) else {
-                continue;
-            };
-            if second.margin_type != Some(self.account.mode_to_list(cx.store, second)) {
-                continue;
-            }
-            if let Some(second) = self.account.second.insert(id, listed) {
-                self.position_settings(cx, std::slice::from_ref(&second));
-                cx.store.upsert_position(second);
-            }
-        }
-        self.publish_second(cx);
     }
 
     fn publish_second(&self, cx: &mut Cx<'_, Pending>) {

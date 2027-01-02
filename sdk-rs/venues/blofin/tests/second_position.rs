@@ -13,6 +13,10 @@ fn held(mode: &str, side: &str, size: &str) -> Value {
     json!({"instId":"BTC-USDT","instType":"SWAP","positionSide":side,"marginMode":mode,
         "positions":size,"averagePrice":"60000","markPrice":"60000","leverage":"3"})
 }
+fn opened(mut row: Value, at: u32) -> Value {
+    row["createTime"] = at.to_string().into();
+    row
+}
 fn cross() -> Value {
     held("cross", "long", "4")
 }
@@ -138,16 +142,36 @@ fn isolated_opened_first_stays_listed_and_is_what_a_close_and_both_kinds_of_stop
 }
 
 #[test]
-fn after_a_reload_the_one_a_resting_stop_closes_is_listed() {
-    for size in ["-1", "7"] {
-        // The positions come first, so cross is listed until the orders are known.
-        let h = started(&[cross(), isolated()], &[stop("91", "isolated", size)]);
-        expect(&h, ISOLATED);
+fn the_one_opened_first_is_listed_also_after_a_restart_and_whatever_rests() {
+    for (cross_at, isolated_at, expected) in [(1, 2, CROSS), (2, 1, ISOLATED)] {
+        let rows = [opened(cross(), cross_at), opened(isolated(), isolated_at)];
+        let stops = [stop("91", "isolated", "-1"), stop("92", "cross", "4")];
+        for stops in [&stops[..1], &stops[1..], &[]] {
+            let mut h = started(&rows, stops);
+            expect(&h, expected);
+            push(&mut h, &[rows[1].clone(), rows[0].clone()]);
+            expect(&h, expected);
+        }
     }
-    let both = [stop("91", "isolated", "-1"), stop("92", "cross", "-1")];
-    for stops in [&both[..], &both[1..], &[]] {
-        expect(&started(&[isolated(), cross()], stops), CROSS);
-    }
+    // Without the times the listed one stays, and cross is listed when nothing was.
+    expect(&started(&[isolated(), cross()], &[]), CROSS);
+}
+
+#[test]
+fn a_close_names_the_listed_ones_mode_even_when_the_coins_setting_differs() {
+    let rows = [
+        opened(isolated(), 1),
+        opened(cross(), 2),
+        held("cross", "short", "-4"),
+    ];
+    let mut h = started(&rows, &[]);
+    let setting = h.e.store().setting("BTCUSDT").unwrap().margin_type;
+    assert_eq!(
+        setting,
+        Some(MarginType::Cross),
+        "the short's row came last"
+    );
+    assert_eq!(sent(&mut h, close("sell"))["marginMode"], "isolated");
 }
 
 #[test]
