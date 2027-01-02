@@ -144,6 +144,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(user_idle_release).with_state(proof.clone()),
         )
         .route(
+            "/proof/user-automations",
+            post(user_automations)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/proof/live-activity/position",
             post(live_activity_position).with_state(proof.clone()),
         )
@@ -160,11 +166,18 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             ),
         )
         .route(
+            "/proof/risk-policy",
+            post(risk_policy_notice)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/metrics", get(metrics))
         .route(
             "/admin/public-topics",
             post(public_topics).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -230,7 +243,9 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "bootId": app.registry.router_leases.boot_id(),
         "uptime": app.started.elapsed().as_secs(),
         "release": app.config.release,
+        "riskPolicyRead": app.registry.policy_reads.state(),
         "region": app.config.region,
+        "sharedFeed": app.registry.shared_feeds.state(),
         "connections": connections,
         "accounts": app.registry.account_count(),
         "hyperliquidStreams": {
@@ -245,6 +260,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "disposes": disposes,
         "typedOutcomes": crate::audit::typed_outcomes(),
         "delegatedMemory": delegated_memory_health(),
+        "delegatedSleep": app.registry.sleep_counts(),
     });
     let status = if draining {
         StatusCode::SERVICE_UNAVAILABLE
@@ -256,6 +272,21 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+/// Prometheus text for the agent on this box alone: counts, never an identity.
+async fn metrics(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !admin_peer(&headers, peer) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let text =
+        app.registry.policy_reads.metrics(&app.registry) + &app.registry.shared_feeds.metrics();
+    let kind = [(header::CONTENT_TYPE, "text/plain; version=0.0.4")];
+    (kind, text).into_response()
 }
 
 /// Headers an edge or proxy adds. cloudflared dials this port from loopback, so a
@@ -421,6 +452,24 @@ fn idle_request(body: &[u8]) -> Result<IdleReleaseRequest, StatusCode> {
     Ok(request)
 }
 
+/// The router's word that a user's webhooks or alert commands changed (TEAL-1581).
+async fn user_automations(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    match serde_json::from_slice::<crate::user_automations::Notice>(&body) {
+        Ok(notice) if !notice.user_id.is_empty() => {
+            axum::Json(proof.registry.user_automations.notice(&notice)).into_response()
+        }
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
 async fn user_idle_release(
     State(proof): State<Arc<Proof>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -506,6 +555,32 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router's word that a user's risk policy changes. 404 where this server does not read it
+/// (`risk_policy_read::URL_ENV` unset), as on one that does not know the route.
+async fn risk_policy_notice(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let reads = &proof.registry.policy_reads;
+    if !reads.on() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let notice = serde_json::from_slice::<crate::risk_policy_read::Notice>(&body).ok();
+    let Some(notice) = notice.filter(|notice| (1..=512).contains(&notice.user_id.len())) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut response = axum::Json(reads.notice(&proof.registry, &notice).await).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1190,15 +1265,22 @@ pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
         .unwrap_or(peer_ip)
 }
 
+/// A header only the router sets, and only its own identity makes believable.
+async fn trusted_header<'a>(
+    verifier: &crate::access::Verifier,
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Option<&'a str> {
+    let raw = headers.get(name)?.to_str().ok()?;
+    let jwt = headers.get("Cf-Access-Jwt-Assertion")?.to_str().ok()?;
+    verifier.verify(jwt).await.then_some(raw)
+}
+
 async fn trusted_interruption(
     verifier: &crate::access::Verifier,
     headers: &HeaderMap,
 ) -> Option<crate::interruption::Marker> {
-    let raw = headers.get("X-Tealstreet-Interrupted")?.to_str().ok()?;
-    let jwt = headers.get("Cf-Access-Jwt-Assertion")?.to_str().ok()?;
-    if !verifier.verify(jwt).await {
-        return None;
-    }
+    let raw = trusted_header(verifier, headers, "X-Tealstreet-Interrupted").await?;
     crate::interruption::Marker::parse(raw, now_ms())
 }
 
@@ -1317,10 +1399,24 @@ async fn upgrade(
         }
     };
     if let Some(user) = &identity.user
+        && app.registry.policy_reads.on()
+    {
+        let name = crate::risk_policy_read::REVISION_HEADER;
+        let revision = trusted_header(&access, &headers, name).await;
+        if let Some(revision) = revision.and_then(crate::risk_policy_read::named_revision) {
+            app.registry.policy_reads.named(user, revision);
+        }
+    }
+    if let Some(user) = &identity.user
         && let Some(marker) = trusted_interruption(&access, &headers).await
         && app.registry.interruptions.record(user, marker).is_err()
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let Some(user) = &identity.user {
+        let told = trusted_header(&access, &headers, "X-Tealstreet-Automations").await;
+        let told = told.and_then(crate::user_automations::Told::parse);
+        app.registry.user_automations.heard(user, told);
     }
     let public_ip = identity.user.is_none().then(|| client_ip(&headers, peer));
     if let Some(ip) = public_ip {
@@ -3282,7 +3378,10 @@ mod tests {
     async fn health_counts_running_chases_and_twaps_and_reports_draining() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let registry = crate::accounts::tests::registry();
+                // Its settings read is set up wrong, which health shows and never turns red for.
+                let reads = crate::risk_policy_read::PolicyReads::parse(Some("https://app.invalid/"), None);
+                let registry = Arc::try_unwrap(crate::accounts::tests::registry()).ok().unwrap();
+                let registry = Arc::new(registry.with_policy_reads(reads));
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
                     crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
@@ -3350,6 +3449,7 @@ mod tests {
                 assert_eq!(body["ok"], true);
                 assert_eq!(body["bootId"], registry.router_leases.boot_id());
                 assert_eq!(body["draining"], false);
+                assert_eq!(body["riskPolicyRead"], "misconfigured");
                 assert_eq!(body["algos"], json!({"chases": 1, "twaps": 1}));
                 // Process-lifetime typed receipt counts; the unknown rate is unknown/settled.
                 assert!(body["typedOutcomes"]["settled"].is_u64(), "{body}");

@@ -16,6 +16,7 @@ mod price_sockets;
 pub mod report;
 mod routing;
 mod server;
+pub mod shared_feed;
 mod socket_health;
 pub mod stream_addresses;
 mod transport;
@@ -37,7 +38,7 @@ pub use server::UnconfirmedCoins;
 pub use server::spawn_venue_account;
 pub use server::{
     AccountHandle, BookLevels, ClientLink, CommandFence, DisposalCause, FrameServer, InputRefused,
-    OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
+    OpenWrites, OrderView, Outgoing, RESIDENT_ORDER_VIEW_CHANGED, ServerConfig, spawn_account,
 };
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
@@ -52,7 +53,8 @@ pub use transport::{DrainFuture, Drained};
 use safe_cex_engine::socket_lifecycle::{InterestObservation, InterestObserver};
 use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{
-    Action, Command, Engine, Event, Notice, RequestId, SocketId, TimerId, Venue, VenueError,
+    Action, Command, Engine, Event, Notice, PublicFeedPolicy, RequestId, SHARED_FEED, SocketId,
+    TimerId, Venue, VenueError,
 };
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -217,6 +219,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
     pub fn new(mut engine: Engine<V>, transport: T) -> Self {
         engine.enable_websocket_write_host();
         let (events, inbox) = mpsc::unbounded_channel();
+        let socket_health = socket_health::SocketTracker::default();
+        if engine.public_feed_policy() == PublicFeedPolicy::Shared {
+            socket_health.feed_expected();
+        }
         Self {
             engine,
             transport,
@@ -224,7 +230,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             inbox,
             sockets: HashMap::new(),
             socket_writers: HashMap::new(),
-            socket_health: Default::default(),
+            socket_health,
             legacy_interest_observer: None,
             timers: HashMap::new(),
             managed_http: Default::default(),
@@ -470,10 +476,32 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
     }
 
-    /// A silent connection looks like a quiet market, so its coins' prices end with it.
-    fn end_silent_prices(&mut self) {
-        for socket in self.socket_health.gone_silent() {
-            self.engine.quotes_ended(socket);
+    /// A silent connection looks like a quiet market, so its coins' prices end with it. True when it
+    /// was the feed shared with other accounts.
+    fn end_silent_prices(&mut self) -> bool {
+        let silent = self.socket_health.gone_silent();
+        for socket in &silent {
+            self.engine.quotes_ended(*socket);
+        }
+        let feed = silent.contains(&SHARED_FEED);
+        if feed {
+            self.socket_health.feed_ended();
+        }
+        feed
+    }
+
+    /// What the account read off the board it shares. Without a sign of life the source's silence
+    /// goes on counting.
+    fn take_shared(&mut self, taken: shared_feed::Taken) {
+        if taken.update.ended {
+            self.socket_health.feed_ended();
+        }
+        if taken.alive && self.socket_health.feed_heard() {
+            self.engine.quotes_ended(SHARED_FEED);
+        }
+        let now = (self.clock)();
+        if let Err(error) = self.engine.apply_public_feed(now, taken.update) {
+            self.engine.report_public_feed_error(error);
         }
     }
 
@@ -494,6 +522,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
             #[cfg(feature = "http-mutation-barriers")]
             HostEvent::HttpGroupWake(permit) => self.claim_http_group_resources(permit),
             HostEvent::PublicFeedUpdate(update) => {
+                // The provider sends an empty one while there is nothing to tell, so that silence
+                // means it is gone.
+                if self.socket_health.feed_heard() {
+                    engine.quotes_ended(SHARED_FEED);
+                }
                 if let Err(error) = engine.apply_public_feed(now, update) {
                     // A configuration error is observable through the normal notice path.
                     engine.report_public_feed_error(error);

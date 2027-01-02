@@ -146,17 +146,56 @@ fn resident_with_authority(
     Arc<Account>,
     mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
 ) {
-    resident_from(registry, user, key, proxy, |init| {
-        prepare_delegated(
-            init,
-            DelegatedPair::new(init.key.clone(), "synthetic-secret".into(), None),
-        )
-        .unwrap()
-        .resident
-    })
+    resident_from(registry, user, key, proxy, copy_of_key)
+}
+
+pub(super) fn resident_with_venue<V: safe_cex_engine::Venue + 'static>(
+    venue: V,
+    registry: &Registry,
+    user: &str,
+) -> (
+    Arc<Account>,
+    mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    resident_on(
+        venue,
+        registry,
+        user,
+        Some("synthetic-key"),
+        false,
+        copy_of_key,
+    )
+}
+
+fn copy_of_key(init: &InitPayload) -> Arc<ResidentCopy> {
+    prepare_delegated(
+        init,
+        DelegatedPair::new(init.key.clone(), "synthetic-secret".into(), None),
+    )
+    .unwrap()
+    .resident
 }
 
 fn resident_from(
+    registry: &Registry,
+    user: &str,
+    key: Option<&str>,
+    proxy: bool,
+    resident: impl FnOnce(&InitPayload) -> Arc<ResidentCopy>,
+) -> (
+    Arc<Account>,
+    mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+) {
+    let venue = testing::HeldLoad {
+        placed: Arc::default(),
+        load_after_ms: Some(0.),
+        ticker: true,
+    };
+    resident_on(venue, registry, user, key, proxy, resident)
+}
+
+fn resident_on<V: safe_cex_engine::Venue + 'static>(
+    venue: V,
     registry: &Registry,
     user: &str,
     key: Option<&str>,
@@ -174,11 +213,7 @@ fn resident_from(
     };
     let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
     let (mut account, inbox) = testing::account_on(
-        testing::HeldLoad {
-            placed: Arc::default(),
-            load_after_ms: Some(0.),
-            ticker: true,
-        },
+        venue,
         (user, &init.account_name, &init.exchange_name),
         None,
         crate::delegated::fingerprint(&init),

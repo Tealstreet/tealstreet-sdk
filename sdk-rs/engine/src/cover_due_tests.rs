@@ -71,6 +71,23 @@ fn failed(outcome: Outcome) -> VenueError {
 }
 
 #[test]
+fn a_stop_of_ours_is_watched_until_it_is_gone_however_long_its_entry_has_ended() {
+    let (mut due, mut store) = (CoverDue::default(), book(vec![entry(4.0), leg()]));
+    assert!(!due.watches(&store, 0.0), "control: nobody asked yet");
+    ask(&mut due, &store, 0.0);
+    assert!(due.watches(&store, 0.0));
+    store.set_orders(vec![ours()]);
+    ask(&mut due, &store, 1_000.0);
+    assert!(due.watches(&store, 100.0 * LATE_MS), "only the stop rests");
+    store.set_orders(vec![]);
+    assert!(
+        due.watches(&store, LATE_MS),
+        "one may still turn up, or is being put back"
+    );
+    assert!(!due.watches(&store, 2_000.0 + LATE_MS));
+}
+
+#[test]
 fn a_filled_part_is_due_a_second_after_its_fill_and_once_per_fill() {
     let (mut due, mut store) = (CoverDue::default(), book(vec![entry(0.0), leg()]));
     assert_eq!(ask(&mut due, &store, 0.0), (vec![], None));

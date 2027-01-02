@@ -11,9 +11,22 @@ pub enum PublicFeedPolicy {
     Shared,
 }
 
+/// Where the prices of a shared feed come from, as if it were a socket of the account's own.
+pub const SHARED_FEED: crate::SocketId = crate::SocketId(u64::MAX);
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicFeedUpdate {
+    /// What the provider brought so far is no longer current: its own connection dropped. Takes
+    /// effect before the rest of this update. What it brings afterwards must be whole rows again.
+    #[serde(default)]
+    pub ended: bool,
+    /// The same for these coins' prices alone, and for these books: one of the provider's several
+    /// connections dropped, or it streams them no longer.
+    #[serde(default)]
+    pub ended_tickers: Vec<String>,
+    #[serde(default)]
+    pub ended_books: Vec<String>,
     #[serde(default)]
     pub tickers: Vec<PublicTicker>,
     #[serde(default)]
@@ -40,7 +53,7 @@ pub struct PublicMessageStat {
     pub age_ms: Option<f64>,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicTicker {
     pub symbol: String,
@@ -112,6 +125,27 @@ impl PublicFeedUpdate {
 }
 
 impl PublicTicker {
+    /// The whole row.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(row: &Ticker) -> Self {
+        Self {
+            symbol: row.symbol.clone(),
+            observed_at: None,
+            bid: Some(row.bid),
+            ask: Some(row.ask),
+            last: Some(row.last),
+            mark: Some(row.mark),
+            index: Some(row.index),
+            percentage: Some(row.percentage),
+            open_interest: Some(row.open_interest),
+            funding_rate: Some(row.funding_rate),
+            funding_time: Some(row.funding_time),
+            volume: Some(row.volume),
+            quote_volume: Some(row.quote_volume),
+            mid_price: Some(row.mid_price),
+        }
+    }
+
     pub(crate) fn has_values(&self) -> bool {
         [
             self.bid,
@@ -218,7 +252,7 @@ impl PublicTicker {
     }
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicBook {
     pub symbol: String,
@@ -226,7 +260,7 @@ pub struct PublicBook {
     pub asks: Vec<(f64, f64)>,
 }
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublicCandle {
     pub symbol: String,
@@ -240,6 +274,20 @@ pub struct PublicCandle {
 }
 
 impl PublicCandle {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(symbol: &str, interval: crate::model::Interval, candle: &Candle) -> Self {
+        Self {
+            symbol: symbol.to_owned(),
+            interval,
+            timestamp: candle.timestamp,
+            open: candle.open,
+            high: candle.high,
+            low: candle.low,
+            close: candle.close,
+            volume: candle.volume,
+        }
+    }
+
     pub(crate) fn candle(&self) -> Candle {
         Candle {
             timestamp: self.timestamp,

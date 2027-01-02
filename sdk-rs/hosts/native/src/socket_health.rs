@@ -2,7 +2,7 @@
 //! native server can report `store.socketHealth` like the browser engine does.
 use crate::price_sockets::PriceSockets;
 use safe_cex_engine::store::QuoteSource;
-use safe_cex_engine::{SocketChannel, SocketId};
+use safe_cex_engine::{SHARED_FEED, SocketChannel, SocketId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -138,6 +138,42 @@ impl SocketTracker {
 
     pub(crate) fn prices(&self) -> Arc<Mutex<PriceSockets>> {
         self.prices.clone()
+    }
+
+    /// The account's prices come from a feed it shares, which counts as a price socket of its own:
+    /// until it has brought something, and while it is silent, they are not current.
+    pub(crate) fn feed_expected(&self) {
+        let now = wall_ms();
+        self.with_feed(|prices| prices.connecting(SHARED_FEED, now));
+    }
+
+    /// True when the prices read before it are too old (`PriceSockets::received`).
+    pub(crate) fn feed_heard(&self) -> bool {
+        let now = wall_ms();
+        self.with_feed_stats(|stats| {
+            (stats.open, stats.initialized) = (1, 1);
+            stats.last_received = now;
+            stats.close_streak = 0;
+        });
+        self.with_feed(|prices| prices.received(SHARED_FEED, now))
+    }
+
+    /// The feed dropped or fell silent: a page shows the public connection as lost.
+    pub(crate) fn feed_ended(&self) {
+        self.with_feed_stats(|stats| {
+            stats.disconnects += stats.open;
+            stats.close_streak += stats.open;
+            (stats.open, stats.initialized) = (0, 0);
+        });
+    }
+
+    fn with_feed_stats(&self, update: impl FnOnce(&mut SocketStats)) {
+        let health = self.shared.lock();
+        update(&mut health.unwrap_or_else(|error| error.into_inner()).public);
+    }
+
+    fn with_feed<R>(&self, update: impl FnOnce(&mut PriceSockets) -> R) -> R {
+        update(&mut (self.prices.lock()).unwrap_or_else(|error| error.into_inner()))
     }
 
     /// False for a socket that brings no prices.

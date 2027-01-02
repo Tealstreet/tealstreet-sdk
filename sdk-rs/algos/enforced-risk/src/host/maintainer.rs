@@ -167,9 +167,10 @@ pub struct StoreView<'a> {
     pub remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
     /// TS countMayBeLow: the live book may leave out an order the exchange holds on the side being judged.
     pub count_may_be_low: bool,
-    /// The symbol's price is not current (TEAL-1577): a resting stop stays where it is, by whatever write the
-    /// venue moves one, and only its size follows the position. Never true in the browser.
-    pub price_is_old: bool,
+    /// The symbol's price is not current (TEAL-1577), or the trader's settings may have changed and cannot be
+    /// read: a resting stop stays where it is, by whatever write the venue moves one, and only its size follows
+    /// the position. Never true in the browser.
+    pub stops_stay: bool,
 }
 
 impl StoreView<'_> {
@@ -206,7 +207,7 @@ pub enum Event {
     CheckPastLossAfter { k: String, delay_ms: f64 },
     /// That check of `k` is no longer wanted.
     CancelPastLossCheck { k: String },
-    /// A stop should move and stays where it is for now (`StoreView::price_is_old`). Said on every pass.
+    /// A stop should move and stays where it is for now (`StoreView::stops_stay`). Said on every pass.
     MoveWaitsForPrice { symbol: String, side: PositionSide },
     /// Plan the side again as soon as this pass ends (TS `rerun`).
     PassAgain { k: String },
@@ -4042,7 +4043,7 @@ fn shrink_by_replacing(
     let rests = |o: &Order| view.remaining_of(o);
     let mut by_size = group.parts.clone();
     by_size.sort_by(|a, b| rests(b).total_cmp(&rests(a)));
-    if view.price_is_old {
+    if view.stops_stay {
         // the farthest gets smaller first
         by_size.sort_by(|a, b| {
             let (a, b) = (stop_trigger_of(a), stop_trigger_of(b));
@@ -4392,7 +4393,7 @@ pub struct SidePass {
     held_error: Option<WriteFailure>,
     /// A stop of the side itself waits to be moved: nothing beside it is cancelled or made smaller.
     own_move_held: bool,
-    /// A stop of the side should move, and its price is old (`StoreView::price_is_old`).
+    /// A stop of the side should move, and its price is old (`StoreView::stops_stay`).
     waits_for_price: bool,
     stage: Stage,
     /// The write `next` asked for, as telemetry records it, until `resolve` hears its answer;
@@ -6668,7 +6669,7 @@ impl SidePass {
                 .recheck_after(&k, math_max(until - now, hold_left));
             return Ok(None);
         }
-        if ctx.view.price_is_old {
+        if ctx.view.stops_stay {
             self.wait_for_price(ctx);
             return Ok(None);
         }
@@ -6784,7 +6785,7 @@ impl SidePass {
         // of the others, only those at least as near as it count
         let at = stop_trigger_of(&stop).unwrap_or(f64::NAN);
         // what replaced it may rest farther, at a price that is old by now
-        let price = if ctx.view.price_is_old { at } else { price };
+        let price = if ctx.view.stops_stay { at } else { price };
         if !self.others_stand_in_for(ctx, &stop, &plan, price, at) {
             // one as near that covers less grows below, and this one rests until then
             let own = self.own_stops_now(ctx, &plan);
@@ -6907,7 +6908,7 @@ impl SidePass {
             .contains(&pending_key)
         {
             // a replacement that never showed is not sent again at an old price either
-            if view.price_is_old && !resize {
+            if view.stops_stay && !resize {
                 self.wait_for_price(ctx);
                 self.replaced.insert(stop.id.clone());
                 return self.continue_after(after);
@@ -7000,7 +7001,7 @@ impl SidePass {
     ) -> bool {
         let at = stop_trigger_of(stop);
         // at an old price it counts where it rests
-        !view.price_is_old
+        !view.stops_stay
             && shares_size(view, stop)
             && self.sized_down(view, plan, stop).is_some()
             && at.is_some()
@@ -7345,7 +7346,7 @@ impl SidePass {
         if ctx.maintainer.arrivals_by_id
             && !self.fresh(ctx).is_some_and(|(plan, planned)| {
                 // never let go of a nearer stop for the closed trade's price (TEAL-1071), or for an old one
-                let price = if ctx.view.price_is_old {
+                let price = if ctx.view.stops_stay {
                     stop_trigger_of(&stop).unwrap_or(f64::NAN)
                 } else {
                     self.held_stop_price(ctx, &plan, planned)
@@ -7577,7 +7578,7 @@ impl SidePass {
         going: Option<&Order>,
     ) -> Vec<Rc<Order>> {
         let view = &ctx.view;
-        if !view.price_is_old {
+        if !view.stops_stay {
             return orders;
         }
         let (gone, going_too) = (
@@ -8081,7 +8082,7 @@ impl SidePass {
                 .filter(|o| full.is_none_or(|full| is_full_stop(o) == full))
                 .min_by(|a, b| self.nearest_first(a, b))
         };
-        let (kept, price) = if view.price_is_old {
+        let (kept, price) = if view.stops_stay {
             let kept = kept.map(|kept| nearest(Some(is_full_stop(&kept))).unwrap_or(kept));
             let rests = kept.clone().or_else(|| nearest(None));
             let rests = rests.and_then(|o| stop_trigger_of(&o));
@@ -8113,7 +8114,7 @@ impl SidePass {
                 return self.done(ctx);
             }
             // one stop for stops that hold the whole position only moves them
-            if view.price_is_old && self.held_where_it_rests(ctx, &plan) {
+            if view.stops_stay && self.held_where_it_rests(ctx, &plan) {
                 self.wait_for_price(ctx);
                 return self.done(ctx);
             }
@@ -8305,7 +8306,7 @@ impl SidePass {
         {
             if cannot_amend_stops(view.exchange_name) {
                 self.shrinking = true;
-                let rests = stop_trigger_of(&order).filter(|_| view.price_is_old);
+                let rests = stop_trigger_of(&order).filter(|_| view.stops_stay);
                 let price = rests.unwrap_or(price);
                 return self.replace(ctx, order, price, &plan, Some(amount), After::Done);
             }

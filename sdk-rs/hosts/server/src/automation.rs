@@ -1519,7 +1519,25 @@ pub async fn run(
     answering.answered(run_in_turn(registry, body, dispatch, action, turn).await)
 }
 
-/// One planning read of the resident's store.
+impl Action {
+    /// Whether it can open or grow something, as far as the action itself says: a close and a
+    /// reduce-only order cannot, and on a spot market neither can a sell.
+    fn opens(&self, spot: bool) -> bool {
+        match self {
+            Self::Order {
+                side, reduce_only, ..
+            }
+            | Self::Chase {
+                side, reduce_only, ..
+            } => !reduce_only && !(spot && *side == Side::Sell),
+            Self::Close { .. } => false,
+        }
+    }
+}
+
+/// One planning read of the resident's store. An opening on a market without a current price is
+/// refused `SizeUnavailable`, naming the market, so that its price can be read (TEAL-1575): with
+/// no page open only the prices the account needs stream.
 async fn plan_on(
     account: &crate::accounts::Account,
     action: &Action,
@@ -1527,6 +1545,7 @@ async fn plan_on(
 ) -> Result<Result<Plan, Refusal>, Reason> {
     let (action, limits, venue) = (action.clone(), limits.clone(), account.venue.clone());
     let capabilities = *account.handle.capabilities();
+    let prices = account.handle.price_state();
     let read = account.handle.read(move |store| {
         let loaded = store.loaded();
         let view = View {
@@ -1547,7 +1566,21 @@ async fn plan_on(
                 order.is_ok_and(|order| capabilities.reduce_only_enforced(store, &order))
             },
         };
-        plan(&action, &limits, &view)
+        let plan = plan(&action, &limits, &view)?;
+        if let Some(market) = &plan.market
+            && action.opens(
+                (store.market(&market.symbol)).is_some_and(|market| market.is_spot == Some(true)),
+            )
+            && !prices.current(store.quoted_at(&market.symbol), safe_cex_native::now_ms())
+        {
+            return Err(Refusal {
+                reason: Reason::SizeUnavailable,
+                symbol_input: plan.symbol_input,
+                market: plan.market,
+                choices: Vec::new(),
+            });
+        }
+        Ok(plan)
     });
     match tokio::time::timeout(PLAN_READ, read).await {
         Ok(planned) => planned.ok_or(Reason::NoSession),
@@ -1557,6 +1590,8 @@ async fn plan_on(
 
 /// How often a wait for the venue's own balance read looks at the store.
 const BALANCE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long a trigger's opening waits for its price.
+const PRICE_READ: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Why a re-read brought nothing new.
 #[derive(Debug, PartialEq)]
@@ -1624,6 +1659,26 @@ async fn positions_read(account: &crate::accounts::Account) -> Result<(), String
     answer.await.unwrap_or_else(|_| Err(stopped()))
 }
 
+/// Asks the exchange for the price an opening needs. One that cannot be read leaves the store as
+/// it was, and the next plan refuses.
+async fn price_read(account: &crate::accounts::Account, symbol: &str) -> Result<(), Reason> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let symbol = symbol.to_owned();
+    let asked = (account.algos.as_ref()).is_some_and(|algos| {
+        algos
+            .send(crate::algos::AlgoInput::ReadPrice { symbol, reply })
+            .is_ok()
+    });
+    if asked {
+        let _ = tokio::time::timeout(PRICE_READ, answer).await;
+    }
+    if account.running.io_allowed() {
+        Ok(())
+    } else {
+        Err(Reason::Fenced)
+    }
+}
+
 /// Waits for the balance read every spot venue makes by itself once its private stream is back.
 async fn balances_read(account: &crate::accounts::Account) -> Result<(), String> {
     while !account
@@ -1637,10 +1692,11 @@ async fn balances_read(account: &crate::accounts::Account) -> Result<(), String>
     Ok(())
 }
 
-/// Plans, and once more after a fresh read when out-of-date positions or balances stopped it.
+/// Plans, and once more after a fresh read when out-of-date positions or balances, or a market
+/// without a current price, stopped it.
 async fn plan_current<P, R>(
     planning: impl Fn() -> P,
-    reread: impl FnOnce(Reason) -> R,
+    reread: impl FnOnce(Refusal) -> R,
 ) -> Result<Result<Plan, Refusal>, Reason>
 where
     P: Future<Output = Result<Result<Plan, Refusal>, Reason>>,
@@ -1650,14 +1706,14 @@ where
         Err(refusal)
             if matches!(
                 refusal.reason,
-                Reason::PositionsStale | Reason::BalancesStale
+                Reason::PositionsStale | Reason::BalancesStale | Reason::SizeUnavailable
             ) =>
         {
             refusal
         }
         planned => return Ok(planned),
     };
-    if let Err(reason) = reread(refusal.reason).await {
+    if let Err(reason) = reread(refusal.clone()).await {
         return Ok(Err(Refusal { reason, ..refusal }));
     }
     planning().await
@@ -1733,7 +1789,18 @@ async fn run_in_turn(
     }
     let planned = plan_current(
         || plan_on(&account, &action, &dispatch.limits),
-        |stale| reread(&account, stale),
+        |stale: Refusal| {
+            let account = &account;
+            async move {
+                match (stale.reason, stale.market) {
+                    (Reason::SizeUnavailable, Some(market)) => {
+                        price_read(account, &market.symbol).await
+                    }
+                    (Reason::SizeUnavailable, None) => Ok(()),
+                    (reason, _) => reread(account, reason).await,
+                }
+            }
+        },
     )
     .await;
     let planned = match planned {

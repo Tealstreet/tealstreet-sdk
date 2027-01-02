@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::command::HostInput;
 use safe_cex_engine::model::Interval;
+use safe_cex_engine::ticker_interest::TickerInterest;
 use safe_cex_engine::{Command, Event, Level, Notice, SubscriptionTopic, Value, Venue, VenueError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -92,6 +93,14 @@ pub struct ServerConfig {
     /// Who signs this account (`hosted_cosign`, or `public` with no key), named on
     /// its start-failure line; None outside the Hosted server.
     pub signing_mode: Option<&'static str>,
+    /// Where this account reads its exchange's public data. Its engine must be built for it
+    /// (`PublicFeedPolicy::Shared`).
+    pub shared_feed: Option<Arc<crate::shared_feed::Board>>,
+    /// The account keeps its own public connection, asks the board for the same and only compares.
+    /// Its engine is then built as without a board.
+    pub shared_feed_shadow: bool,
+    /// Where this engine brings its public data for others: it is that board's source.
+    pub feeds: Option<Arc<crate::shared_feed::Board>>,
     /// Optional deployment-owned observation of actual upstream socket topics.
     pub interest_observer: Option<safe_cex_engine::socket_lifecycle::InterestObserver>,
     /// In-process facts from trusted local setup, never deserialized from account JSON.
@@ -119,6 +128,9 @@ impl Default for ServerConfig {
             log_label: None,
             report_user: None,
             signing_mode: None,
+            shared_feed: None,
+            shared_feed_shadow: false,
+            feeds: None,
             interest_observer: None,
             #[cfg(feature = "venues")]
             trusted_signer_state: None,
@@ -428,6 +440,22 @@ pub type OrderMinimumOf<'a> = dyn Fn(
 type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
 
 /// Each coin (`""`: the account) with an unconfirmed order, and its orders' side where known.
+/// What an account's writes leave open ([`AccountHandle::open_writes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenWrites {
+    /// One has not been answered yet.
+    pub in_flight: bool,
+    /// One ended with an unknown outcome, and no later read of the account's orders settled it.
+    pub unknown: bool,
+    /// The separate stop of a filled part may still have to be changed or taken back, also once its
+    /// entry has ended (`Engine::watches_filled_parts`).
+    pub filled_part: bool,
+}
+
+/// How long after a write ended unknown a read of the orders must have been asked for to prove what
+/// it did: a venue may still take an order it answered late.
+const UNKNOWN_SETTLES_AFTER_MS: f64 = 60_000.0;
+
 pub type UnconfirmedCoins = Vec<(String, Option<safe_cex_engine::model::OrderSide>)>;
 
 /// One account actor reached in-process, for hosts that own their client wire.
@@ -848,6 +876,14 @@ impl AccountHandle {
         result.await.ok()?
     }
 
+    /// Whether a write of this account is out, or ended without proof of what it did. `None` when
+    /// the account is closed.
+    pub async fn open_writes(&self) -> Option<OpenWrites> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Control::OpenWrites(reply)).await.ok()?;
+        result.await.ok()
+    }
+
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
@@ -1022,6 +1058,39 @@ fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
     id.as_str()
 }
 
+/// How long nobody must have listened before unneeded prices stop: a page that reloads or
+/// reconnects costs hundreds of subscriptions otherwise.
+const NARROW_PRICES_AFTER: Duration = Duration::from_secs(120);
+
+/// How long a coin whose price an algo asked for stays among the needed ones.
+const LOOKED_AT_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// The account's side of the board it shares with its exchange's other accounts.
+struct SharedFeed {
+    reader: crate::shared_feed::Reader,
+    /// The account's markets when it last read everything.
+    catalogue: Option<safe_cex_engine::store::ReadMark>,
+    looked_at: HashMap<String, tokio::time::Instant>,
+    /// What its clients named with `SetTickerSymbols`.
+    named: Vec<String>,
+    shadow: Option<crate::shared_feed::Shadow>,
+}
+
+struct Feeds {
+    publisher: crate::shared_feed::Publisher,
+    told: Option<safe_cex_engine::store::ReadMark>,
+}
+
+async fn feed_changed(shared: &mut Option<SharedFeed>) {
+    match shared {
+        Some(shared) if shared.shadow.is_none() => shared.reader.changed().await,
+        _ => std::future::pending().await,
+    }
+}
+/// How often the page sections are brought up to date while no page hears them: the unrealized PnL
+/// windows a later page shows take one sample a second.
+const UNHEARD_SECTIONS_EVERY: Duration = Duration::from_secs(1);
+
 enum Control {
     /// Some client provably received the standing notice of this order.
     NoticeHeard(String),
@@ -1058,6 +1127,7 @@ enum Control {
     Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Unconfirmed(oneshot::Sender<Option<UnconfirmedCoins>>),
+    OpenWrites(oneshot::Sender<OpenWrites>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
 
@@ -1091,6 +1161,8 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    /// It can place, change or cancel an order.
+    writes: bool,
     join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
@@ -1192,6 +1264,16 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    shared: Option<SharedFeed>,
+    feeds: Option<Feeds>,
+    /// Since when no page has listened.
+    unheard_since: Option<tokio::time::Instant>,
+    /// The algos' markets the price streams are narrowed to; `None` while all stream.
+    streamed_for: Option<std::collections::BTreeSet<String>>,
+    /// When a write last ended without proof of what it did.
+    unknown_write_at: Option<f64>,
+    /// When `store_frames` last ran.
+    sections_made: Option<tokio::time::Instant>,
     /// `Store::quote_news` at the last flush.
     quote_news: u64,
     placements: crate::own_placements::Placements,
@@ -1203,6 +1285,17 @@ struct Account<V: Venue, T: Transport> {
 impl<V: Venue, T: Transport> Account<V, T> {
     fn new(mut host: Host<V, T>, config: ServerConfig) -> Self {
         host.engine.set_book_deltas(true);
+        let shared = config.shared_feed.as_ref().map(|board| SharedFeed {
+            reader: board.reader(),
+            catalogue: None,
+            looked_at: HashMap::new(),
+            named: Vec::new(),
+            shadow: config.shared_feed_shadow.then(Default::default),
+        });
+        let feeds = config.feeds.as_ref().map(|board| Feeds {
+            publisher: board.publisher(),
+            told: None,
+        });
         Self {
             #[cfg(feature = "address-nonce")]
             host: crate::SetupRunOwner {
@@ -1225,6 +1318,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            shared,
+            feeds,
+            unheard_since: None,
+            streamed_for: None,
+            unknown_write_at: None,
+            sections_made: None,
             quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
@@ -1351,6 +1450,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             .then(|| self.host.engine.unconfirmed_orders());
                         let _ = reply.send(told.flatten());
                     }
+                    Some(Control::OpenWrites(reply)) => {
+                        let mut open = self.open_writes();
+                        open.in_flight |= !held_commands.is_empty();
+                        let _ = reply.send(open);
+                    }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols
                             .into_iter()
@@ -1364,9 +1468,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     None => break,
                 },
                 Some(event) = self.host.inbox.recv() => self.host.dispatch(event),
+                () = feed_changed(&mut self.shared) => self.take_feed(),
                 _ = flush.tick() => {
                     let gone: Vec<_> = self.peers.iter().filter(|(_, peer)| peer.outgoing.is_closed()).map(|(id, _)| *id).collect();
                     for client in gone { self.leave(client); }
+                    self.follow_listeners();
                     self.flush();
                     self.recheck_startup();
                 }
@@ -1393,9 +1499,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
         if self.peers.len() >= self.config.max_clients_per_account {
             return Err("account client limit reached");
         }
+        if self.hearing_of(client) != Hearing::Never {
+            self.stream_every_price();
+        }
         // Snapshot and registration share this actor turn. Existing peers
         // establish the same baseline before a new peer takes its snapshot.
-        self.flush();
+        self.flush_for(self.hearing_of(client) != Hearing::Never || self.page_listens());
         let snapshot = self
             .host
             .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
@@ -1439,6 +1548,116 @@ impl<V: Venue, T: Transport> Account<V, T> {
         Ok(())
     }
 
+    fn page_listens(&self) -> bool {
+        (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never)
+    }
+
+    /// Streams every market's price while a page listens, and only the ones the account needs
+    /// once none has for a while: its algos' markets, beside what the venue itself keeps (positions,
+    /// orders, books and candles). A venue without `on_ticker_interest` streams all either way.
+    fn follow_listeners(&mut self) {
+        self.narrow_to_listeners();
+        self.narrow_feed();
+    }
+
+    /// The same for prices off a shared board, where the venue streams nothing itself.
+    fn narrow_feed(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let store = self.host.engine.store();
+        let held = || safe_cex_engine::ticker_interest::account_symbols(store).map(str::to_owned);
+        (shared.reader).name(held().chain(shared.named.iter().cloned()).collect());
+        if shared.shadow.is_some() {
+            return;
+        }
+        let needed = self.streamed_for.as_ref().map(|algos| {
+            let now = tokio::time::Instant::now();
+            (shared.looked_at).retain(|_, at| now.duration_since(*at) < LOOKED_AT_FOR);
+            held()
+                .chain(algos.iter().cloned())
+                .chain(shared.looked_at.keys().cloned())
+                .chain(self.books.keys().cloned())
+                .chain(self.candles.keys().map(|(symbol, _)| symbol.clone()))
+                .collect()
+        });
+        let dropped = shared.reader.want_prices(needed);
+        if !dropped.is_empty() {
+            self.host.take_shared(crate::shared_feed::Taken {
+                update: safe_cex_engine::PublicFeedUpdate {
+                    ended_tickers: dropped,
+                    ..Default::default()
+                },
+                alive: false,
+            });
+        }
+    }
+
+    fn take_feed(&mut self) {
+        let Some(shared) = &mut self.shared else {
+            return;
+        };
+        let store = self.host.engine.store();
+        // A row of a market the account does not know yet would be lost.
+        if !store.loaded().markets {
+            return;
+        }
+        if let Some(shadow) = &mut shared.shadow {
+            if shadow.due() {
+                shadow.look(&mut shared.reader, store);
+            }
+            return;
+        }
+        if (shared.catalogue).is_none_or(|read| store.catalogue_changed_since(read)) {
+            shared.catalogue = Some(store.read_mark());
+            shared.reader.read_again();
+        }
+        if let Some(taken) = shared.reader.take() {
+            self.host.turn(|host| host.take_shared(taken));
+        }
+    }
+
+    /// The source says what its prices, books and candles are now, before the frame takes them.
+    fn bring(&mut self) {
+        if let Some(feeds) = &mut self.feeds {
+            let engine = &self.host.engine;
+            let update = engine.shared_update(feeds.told);
+            feeds.told = Some(engine.store().read_mark());
+            feeds.publisher.publish(update);
+        }
+    }
+
+    fn narrow_to_listeners(&mut self) {
+        if self.page_listens() {
+            self.unheard_since = None;
+            return self.stream_every_price();
+        }
+        let now = tokio::time::Instant::now();
+        let since = *self.unheard_since.get_or_insert(now);
+        // Narrowing before the account's own lists are in would drop what it holds.
+        if now.duration_since(since) < NARROW_PRICES_AFTER
+            || !self.host.engine.private_startup_complete()
+        {
+            return;
+        }
+        let needed = self.store_inputs.lock().unwrap().algo_symbols();
+        if self.streamed_for.as_ref() != Some(&needed) {
+            let symbols = needed.iter().cloned().collect();
+            self.streamed_for = Some(needed);
+            self.handle(Command::SetTickerInterest {
+                interest: TickerInterest::Symbols(symbols),
+            });
+        }
+    }
+
+    fn stream_every_price(&mut self) {
+        if self.streamed_for.take().is_some() {
+            self.handle(Command::SetTickerInterest {
+                interest: TickerInterest::default(),
+            });
+        }
+    }
+
     fn hearing_of(&self, client: u64) -> Hearing {
         let hearing = self.hearing.get(&client).copied();
         hearing.unwrap_or(Hearing::WhenSent)
@@ -1474,6 +1693,29 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if outgoing.try_send(Outgoing::Text(text)).is_ok() && hearing == Hearing::WhenSent {
                 self.heard.insert(order.to_owned());
             }
+        }
+    }
+
+    fn open_writes(&self) -> OpenWrites {
+        let engine = &self.host.engine;
+        // The engine's own fences outlast a read that cannot prove a placement.
+        let fenced = engine
+            .unconfirmed_orders()
+            .is_some_and(|coins| !coins.is_empty());
+        let store = engine.store();
+        let read_at = store
+            .account_read_cover()
+            .or_else(|| store.account_orders_listed_at());
+        let settled = |at: f64| {
+            let loaded = store.loaded();
+            loaded.orders
+                && !loaded.orders_stale
+                && read_at.is_some_and(|read| read >= at + UNKNOWN_SETTLES_AFTER_MS)
+        };
+        OpenWrites {
+            in_flight: self.pending.values().any(|pending| pending.writes),
+            unknown: fenced || self.unknown_write_at.is_some_and(|at| !settled(at)),
+            filled_part: engine.watches_filled_parts((self.host.clock)()),
         }
     }
 
@@ -1542,6 +1784,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     self.host.forget_fences(command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
+                    if pending.as_ref().is_some_and(|pending| pending.writes)
+                        && !definitively_refused(&error)
+                    {
+                        self.unknown_write_at = Some((self.host.clock)());
+                    }
                     if let Some(pending) = &pending
                         && pending.own.is_some()
                     {
@@ -2007,6 +2254,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn flush(&mut self) {
+        self.flush_for(self.page_listens());
+    }
+
+    /// `page`: a client outside this process hears this frame, or joins right after it. Without
+    /// one the sections made for pages are brought up to date once a second, not on every frame:
+    /// each time copies the account's rows and the exchange's whole ticker table.
+    fn flush_for(&mut self, page: bool) {
         if self
             .startup_failure
             .as_ref()
@@ -2016,7 +2270,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.startup_failure = None;
         }
-        self.host.end_silent_prices();
+        if self.host.end_silent_prices()
+            && let Some(shared) = &mut self.shared
+        {
+            shared.reader.read_again();
+        }
+        self.take_feed();
+        self.bring();
         let frame = self.host.turn(|host| {
             let now = (host.clock)();
             host.engine
@@ -2025,7 +2285,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .unwrap_or_else(|| safe_cex_store_frames::empty(now))
         });
         if let Some(frame) = frame {
-            let frame = self.decorate_store_frame(frame, false);
+            let now = tokio::time::Instant::now();
+            let due = |at| now.duration_since(at) >= UNHEARD_SECTIONS_EVERY;
+            let frame = if page || self.sections_made.is_none_or(due) {
+                self.sections_made = Some(now);
+                let unheard = (!page).then(|| frame.clone());
+                let made = self.decorate_store_frame(frame, false);
+                unheard.unwrap_or(made)
+            } else {
+                self.store_frames.miss(&frame);
+                frame
+            };
             let news = self.host.engine.store().quote_news();
             let news = std::mem::replace(&mut self.quote_news, news) != news;
             if frame.len() > 16 {
@@ -2273,6 +2543,34 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn handle(&mut self, command: Command) {
+        match (&self.feeds, &command) {
+            (Some(feeds), Command::UnsubscribeOrderBook { symbol }) => {
+                feeds.publisher.forget_book(symbol);
+            }
+            (Some(feeds), Command::UnsubscribeCandles { symbol, interval }) => {
+                feeds.publisher.forget_candles(symbol, *interval);
+            }
+            _ => {}
+        }
+        if let Some(shared) = &mut self.shared {
+            let SharedFeed { reader, named, .. } = shared;
+            match &command {
+                Command::SetTickerSymbols { symbols } => named.clone_from(symbols),
+                // The account has no subscription of its own to renew; the board has the whole state.
+                Command::RepairSubscription(_) if shared.shadow.is_none() => {
+                    return reader.read_again();
+                }
+                Command::SubscribeOrderBook { symbol } => reader.want_book(symbol, true),
+                Command::UnsubscribeOrderBook { symbol } => reader.want_book(symbol, false),
+                Command::SubscribeCandles { symbol, interval } => {
+                    reader.want_candles(symbol, *interval, true);
+                }
+                Command::UnsubscribeCandles { symbol, interval } => {
+                    reader.want_candles(symbol, *interval, false);
+                }
+                _ => {}
+            }
+        }
         self.host
             .turn(|host| host.engine.handle((host.clock)(), Event::Command(command)));
     }
@@ -2455,6 +2753,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.send(client, Outgoing::Text(self.bounded_done(command, text)));
             return;
         }
+        if let Some(shared) = &mut self.shared
+            && let Some(symbol) = command.reads_price_of()
+        {
+            let now = tokio::time::Instant::now();
+            shared.looked_at.insert(symbol.to_owned(), now);
+        }
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;
         let owned = self
@@ -2598,6 +2902,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.pending.insert(
             internal,
             Pending {
+                writes: {
+                    use safe_cex_engine::classify::Intent;
+                    !matches!(command.write_intent(), Intent::Read | Intent::Setting)
+                },
                 join_command: crate::own_placements::JoinCommand::new(
                     internal,
                     &self.pending.keys().copied().collect::<Vec<_>>(),
@@ -5467,6 +5775,219 @@ mod tests {
         }
     }
 
+    /// Loads an empty account and keeps every interest it is told.
+    #[derive(Default)]
+    struct StreamsPrices {
+        told: std::rc::Rc<std::cell::RefCell<Vec<TickerInterest>>>,
+    }
+    impl Venue for StreamsPrices {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            let market = serde_json::json!({
+                "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 0.001, "price": 0.1},
+                "limits": {"amount": {"min": 0.001, "max": 100.0}, "leverage": {"min": 1.0, "max": 50.0}},
+            });
+            (cx.store).set_markets(vec![serde_json::from_value(market).unwrap()]);
+            cx.store.set_balance(Default::default());
+            cx.store.set_orders(Vec::new());
+            cx.store.set_positions(Vec::new());
+        }
+        fn on_ticker_interest(&mut self, _: &mut Cx<'_, ()>, interest: TickerInterest) {
+            self.told.borrow_mut().push(interest);
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1575: every price streams while a page listens, and only the algos' markets (beside
+    /// what the venue itself keeps) once none has for two minutes.
+    #[tokio::test(start_paused = true)]
+    async fn prices_narrow_without_a_page_and_widen_before_one_joins() {
+        let venue = StreamsPrices::default();
+        let told = venue.told.clone();
+        let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+        engine.set_account_startup(true);
+        let mut actor = Account::new(Host::new(engine, NoTransport), ServerConfig::default());
+        let named = |symbols: &[&str]| {
+            TickerInterest::Symbols(symbols.iter().map(|symbol| (*symbol).to_owned()).collect())
+        };
+        let join = |actor: &mut Account<StreamsPrices, NoTransport>, client, hearing| {
+            let (outgoing, messages) = mpsc::channel(64);
+            actor.hearing.insert(client, hearing);
+            actor
+                .join(client, outgoing, watch::channel(false).0, false)
+                .unwrap();
+            messages
+        };
+        let _algos = join(&mut actor, 1, Hearing::Never);
+        let wait = async |actor: &mut Account<StreamsPrices, NoTransport>, seconds| {
+            actor.follow_listeners();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            actor.follow_listeners();
+        };
+        wait(&mut actor, 600).await;
+        assert!(
+            told.borrow().is_empty(),
+            "the account's lists are not in yet"
+        );
+
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+        wait(&mut actor, 1).await;
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&[])], "once");
+        let chase = |symbol: &str, stopped: bool| -> safe_cex_store_frames::ActiveChaser {
+            serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "side": "buy", "size": 1.0, "attempts": 0,
+                "maxAttempts": 10, "reduceOnly": false, "isStopped": stopped,
+                "stopReason": "", "currentOrderIds": [], "remainingSize": 1.0,
+            }))
+            .unwrap()
+        };
+        let twaps = serde_json::json!([{"symbol": "ETHUSDT"}]);
+        let chasers = [chase("BTCUSDT", false), chase("SOLUSDT", true)];
+        actor.store_inputs.lock().unwrap().algos(&chasers, &twaps);
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
+
+        let _page = join(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(
+            told.take(),
+            [TickerInterest::default()],
+            "before its snapshot"
+        );
+        wait(&mut actor, 600).await;
+        assert!(told.borrow().is_empty());
+        actor.leave(2);
+        wait(&mut actor, 119).await;
+        assert!(
+            told.borrow().is_empty(),
+            "a page that reloads costs nothing"
+        );
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
+    }
+
+    /// BTCUSDT at one price. `crash` ends its actor by a panic, a second after the start.
+    struct OnePrice {
+        crash: bool,
+        source: bool,
+    }
+    impl Venue for OnePrice {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            let market = serde_json::json!({
+                "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 0.001, "price": 0.1},
+                "limits": {"amount": {"min": 0.001, "max": 100.0}, "leverage": {"min": 1.0, "max": 50.0}},
+            });
+            (cx.store).set_markets(vec![serde_json::from_value(market).unwrap()]);
+            let price = |last| safe_cex_engine::model::Ticker {
+                id: "BTCUSDT".into(),
+                symbol: "BTCUSDT".into(),
+                last,
+                ..Default::default()
+            };
+            (cx.store).set_tickers(vec![price(if self.source { 2. } else { 1. })]);
+            if self.crash {
+                cx.set_timer(1_000.);
+            }
+        }
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {
+            panic!("the source crashed");
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1575: a source that crashes ends the prices it brought and no account, and the next one
+    /// makes them current again.
+    #[tokio::test]
+    async fn a_crashed_source_ends_its_prices_and_no_account() {
+        let board = Arc::new(crate::shared_feed::Board::default());
+        let spawn = |venue: OnePrice| {
+            let source = venue.source;
+            let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+            if !source {
+                let shared = safe_cex_engine::PublicFeedPolicy::Shared;
+                engine.set_public_feed_policy(shared).unwrap();
+            }
+            let config = ServerConfig {
+                shared_feed: (!source).then(|| board.clone()),
+                feeds: source.then(|| board.clone()),
+                flush_every: Duration::from_millis(5),
+                ..Default::default()
+            };
+            spawn_account(Host::new(engine, NoTransport), config).unwrap()
+        };
+        let sees = async |account: &AccountHandle, expected: (f64, bool)| {
+            let read = async || {
+                account
+                    .read(|store| {
+                        let price = store.ticker("BTCUSDT").unwrap().last;
+                        (price, store.awaits_quote("BTCUSDT"))
+                    })
+                    .await
+            };
+            let seen = tokio::time::timeout(Duration::from_secs(10), async {
+                while read().await != Some(expected) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            assert!(seen.await.is_ok(), "{expected:?}: {:?}", read().await);
+        };
+        let run = async {
+            let accounts: Vec<_> = (0..2)
+                .map(|_| {
+                    spawn(OnePrice {
+                        crash: false,
+                        source: false,
+                    })
+                })
+                .collect();
+            let source = |crash| OnePrice {
+                crash,
+                source: true,
+            };
+            let (_first, first) = spawn(source(true));
+            for (account, _) in &accounts {
+                sees(account, (2., false)).await;
+            }
+            assert!(first.await.is_err(), "it panicked");
+            for (account, _) in &accounts {
+                sees(account, (2., true)).await;
+            }
+            let _second = spawn(source(false));
+            for (account, _) in &accounts {
+                sees(account, (2., false)).await;
+            }
+        };
+        tokio::task::LocalSet::new().run_until(run).await;
+    }
+
     /// Tells one resting stop too small as it starts.
     #[derive(Default)]
     struct TellsSmallStop {
@@ -5546,6 +6067,62 @@ mod tests {
         let now = (actor.host.clock)();
         actor.host.engine.start(now);
         actor.execute();
+    }
+
+    /// TEAL-1575: sections made for pages are not built while only the algo host listens, and a
+    /// page that joins gets them all.
+    #[tokio::test(start_paused = true)]
+    async fn page_sections_are_built_for_pages_and_once_a_second_without_one() {
+        const ACTIVE_CHASERS: u16 = 27;
+        fn with_sections(messages: &mut mpsc::Receiver<Outgoing>) -> usize {
+            std::iter::from_fn(|| messages.try_recv().ok())
+                .filter(|message| {
+                    matches!(message, Outgoing::Frame(frame)
+                        if safe_cex_engine::wire::sections(frame)
+                            .any(|(kind, _)| kind == ACTIVE_CHASERS))
+                })
+                .count()
+        }
+        let mut actor = small_stop_actor();
+        actor
+            .store_inputs
+            .lock()
+            .unwrap()
+            .configure("account-1", "bybit");
+        let mut algos = hears(&mut actor, 1, Hearing::Never);
+        with_sections(&mut algos);
+        let mut built = 0;
+        let mut last = actor.sections_made;
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(60)).await;
+            actor.flush();
+            built += usize::from(actor.sections_made != last);
+            last = actor.sections_made;
+        }
+        assert!((5..=6).contains(&built), "{built} times in 6 seconds");
+        assert_eq!(with_sections(&mut algos), 0, "nobody here reads them");
+
+        let mut page = hears(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(with_sections(&mut page), 1, "its snapshot has them");
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_millis(60)).await;
+        actor.flush();
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+
+        // The algo host joins again after a stall: the open page still gets what changed.
+        let chase = serde_json::json!({
+            "id": "chase-1", "symbol": "BTCUSDT", "side": "buy", "size": 1.0, "attempts": 0,
+            "maxAttempts": 10, "reduceOnly": false, "isStopped": false, "stopReason": "",
+            "currentOrderIds": [], "remainingSize": 1.0,
+        });
+        let chasers = [serde_json::from_value(chase).unwrap()];
+        with_sections(&mut page);
+        let none = serde_json::json!([]);
+        actor.store_inputs.lock().unwrap().algos(&chasers, &none);
+        tokio::time::advance(2 * UNHEARD_SECTIONS_EVERY).await;
+        let _algos = hears(&mut actor, 3, Hearing::Never);
+        actor.flush();
+        assert_eq!(with_sections(&mut page), 1);
     }
 
     /// TEAL-1424: told with nobody there, or only the algos, it waits for the first client.

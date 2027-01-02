@@ -14,6 +14,8 @@ mod control_frame;
 pub mod cover;
 #[cfg(feature = "command-cover-filled-part")]
 mod cover_due;
+#[cfg(all(feature = "command-cover-filled-part", not(target_arch = "wasm32")))]
+pub use cover_due::may_need_cover;
 pub mod coverage;
 pub mod credential_selection;
 pub mod credentials;
@@ -141,7 +143,9 @@ pub use model::{OrderIdentityKind, OrderIdentityReceipt};
 pub use order_pace::{MAX_PLANNED_ORDERS, OrderLimit, OrderTurn, stopped_early, too_many_orders};
 pub use store::{OrderSnapshotToken, Store};
 
-pub use public_feed::{PublicFeedPolicy, PublicFeedUpdate};
+pub use public_feed::{
+    PublicBook, PublicCandle, PublicFeedPolicy, PublicFeedUpdate, PublicTicker, SHARED_FEED,
+};
 
 #[cfg(feature = "address-nonce")]
 pub use engine::{AddressSetupCleanup, AddressSetupProgress, SetupHostSupport};

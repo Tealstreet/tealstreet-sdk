@@ -1967,6 +1967,118 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
+// The stored settings do not know the account's name, so its empty records are no news: a side the trader keeps out
+// of Auto SL stays out, and the mode still counts
+#[tokio::test]
+async fn a_policy_without_the_accounts_name_brings_the_mode_and_keeps_the_exclusions() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let unnamed = |revision: u64, on: bool| Delivery {
+        keeps_records: true,
+        ..delivery(revision, on)
+    };
+    let mut world = world();
+    world.resident.deliver(&unnamed(1, true));
+    world.round(true).await;
+    assert!(
+        world.writes().is_empty(),
+        "nothing known of its records yet"
+    );
+    let excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    world.resident.deliver(&Delivery {
+        excluded,
+        ..delivery(2, true)
+    });
+    world.resident.deliver(&unnamed(3, true));
+    world.round(true).await;
+    assert!(world.writes().is_empty(), "{:?}", world.writes());
+    world.resident.deliver(&unnamed(4, false));
+    let policy = world.resident.policy.as_ref().unwrap();
+    assert_eq!(policy.revision, 4);
+    assert!(!policy.state.auto_stop_setting_on(ACCOUNT));
+}
+
+// A position that grows while the policy is unread is never left partly without a stop, and no stop moves for it
+#[tokio::test]
+async fn an_unread_policy_still_has_the_stops_follow_the_size_of_the_position() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert!(world.writes().is_empty(), "covered, and nothing moves");
+    {
+        let mut store = world.venue.store.borrow_mut();
+        let position = &mut store.positions[0];
+        position.contracts *= 2.0;
+        position.notional *= 2.0;
+    }
+    world.round(true).await;
+    world.round(true).await;
+    let placed = world.placed();
+    assert_eq!(placed.len(), 1, "{:?}", world.writes());
+    assert_eq!(
+        placed[0].trigger_price,
+        Some(57_000.0),
+        "where the others rest"
+    );
+    assert!(!world.writes().contains(&"cancel"));
+}
+
+// A policy that became unread while a client wrote is told once the resident writes: its stops stay from then on.
+#[tokio::test]
+async fn an_unread_policy_is_told_when_the_resident_becomes_the_writer() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.held.set(true);
+    world.resident.take_input(Input::Joined);
+    world.round(true).await;
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert!(world.venue.warned.borrow().is_empty(), "the client writes");
+    world.held.set(false);
+    world.resident.take_input(Input::Left);
+    world.round(true).await;
+    world.round(true).await;
+    assert_eq!(world.venue.warned.borrow().len(), 1);
+    // Read again and lost again: told again.
+    world.resident.take_input(Input::PolicyUnread(false));
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert_eq!(world.venue.warned.borrow().len(), 2);
+}
+
+// A policy that may have changed and cannot be read moves no stop and adds one only for a part no stop covers; a side
+// without any still gets its stop by the last policy known, and the trader is told once.
+#[tokio::test]
+async fn an_unread_policy_keeps_the_stops_and_covers_only_a_bare_side() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for bare in [false, true] {
+        let mut world = world();
+        if !bare {
+            with_two_own_stops(&world);
+        }
+        world.resident.deliver(&delivery(1, true));
+        assert!(world.resident.take_input(Input::PolicyUnread(true)));
+        assert!(
+            !world.resident.take_input(Input::PolicyUnread(true)),
+            "no news"
+        );
+        world.round(true).await;
+        world.round(true).await;
+        let expected: &[&str] = if bare { &["place"] } else { &[] };
+        assert_eq!(world.writes(), expected);
+        assert_eq!(world.venue.warned.borrow().len(), 1);
+        if !bare {
+            assert!(world.resident.take_input(Input::PolicyUnread(false)));
+            world.round(true).await;
+            assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+        }
+    }
+}
+
 /// Whether the symbol has a current price. It was quoted a minute ago, and is once `set(true)`.
 struct PriceIs(Rc<Venue>);
 

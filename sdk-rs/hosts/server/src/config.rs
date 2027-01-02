@@ -313,6 +313,15 @@ pub(crate) fn resident_auto_stop_from_env() -> Result<bool, String> {
     )
 }
 
+/// TEAL-1581: whether an unattended DELEGATED account the server has no job for ends after ten
+/// minutes. Startup-only; off, `/health` only counts who would.
+pub fn delegated_sleep_from_env() -> Result<bool, String> {
+    parse_switch(
+        "TEALSTREET_DELEGATED_SLEEP",
+        std::env::var("TEALSTREET_DELEGATED_SLEEP").ok().as_deref(),
+    )
+}
+
 /// Whether grids may start, resume or be restored on this box. Startup-only, and off by default
 /// until traders can start grids (lead, 2026-12-30). The default goes back to on in the same
 /// release: a server without it could not bring grids back after a restart. Grids already

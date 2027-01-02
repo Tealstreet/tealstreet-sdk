@@ -33,8 +33,10 @@ pub mod pacing;
 pub mod public_topics;
 mod publication;
 pub mod resident_auto_stop;
+pub mod risk_policy_read;
 pub mod router_lease;
 pub mod session;
+pub mod shared_feeds;
 mod signing_diagnostics;
 pub mod state;
 /// The shared symbol module, plus resolution against a session's own markets.
@@ -42,5 +44,6 @@ pub mod symbols;
 pub mod telemetry;
 pub mod threads;
 pub mod twap_owner;
+pub mod user_automations;
 pub mod user_drain;
 mod venue_budget;

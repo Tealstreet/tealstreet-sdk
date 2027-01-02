@@ -23,6 +23,7 @@ mod label_state;
 use label_state::LabelState;
 mod settings;
 mod signing;
+pub mod sleep;
 pub(crate) use settings::SettingsConflict;
 use signing::AccountSigner;
 mod flowstack_cap;
@@ -271,6 +272,8 @@ pub enum Disposal {
     NoBrowser,
     /// No admitted client returned during DELEGATED retention.
     NoClient48h,
+    /// Nobody connected and no job for it: ended quietly (`sleep`).
+    Asleep,
     /// Interim #3424: retained proxy authority expired; erase and stop.
     ProxyTokenExpired,
     /// The page disposed it: the user removed or deactivated it, or the page dropped it.
@@ -296,6 +299,7 @@ impl Disposal {
             Self::SignerFailures => "signer_failures",
             Self::NoBrowser => "no_browser",
             Self::NoClient48h => "no_client_48h",
+            Self::Asleep => "asleep",
             Self::ProxyTokenExpired => "proxy_token_expired",
             Self::PageDisposed => "page_disposed",
             Self::Orphaned => "orphaned",
@@ -1088,6 +1092,8 @@ impl Account {
             let _holders = self.holders.lock();
             self.running
                 .report_risk_policy(delivery.revision, delivery.mode["enabled"] == true);
+            self.running
+                .report_auto_stop(delivery.revision, &delivery.mode);
             delivery.transit = Some(self.running.risk_transit());
         }
         self.algos.as_ref().is_some_and(|algos| {
@@ -1095,6 +1101,13 @@ impl Account {
                 .send(crate::algos::AlgoInput::RiskPolicy(Box::new(delivery)))
                 .is_ok()
         })
+    }
+
+    /// The stored policy may have changed and cannot be read, or could again (`risk_policy_read`).
+    pub(crate) fn risk_policy_unread(&self, unread: bool) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::RiskPolicyUnread(unread));
+        }
     }
 
     /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
@@ -1607,10 +1620,14 @@ impl Drop for InitAttempt<'_> {
 }
 
 pub struct Registry {
+    pub user_automations: crate::user_automations::UserAutomations,
+    sleeping: sleep::Sleeping,
+    pub(crate) fill_notices: Arc<sleep::FillNotices>,
     pub public_topics: Arc<crate::public_topics::PublicTopics>,
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
     pub interruptions: Arc<crate::interruption::Notices>,
+    pub policy_reads: crate::risk_policy_read::PolicyReads,
     accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
@@ -1618,6 +1635,7 @@ pub struct Registry {
     flowstack_cap: flowstack_cap::FlowstackCap,
     /// Where Hyperliquid account streams leave from.
     hyperliquid_streams: Arc<safe_cex_native::stream_addresses::StreamAddresses>,
+    pub shared_feeds: crate::shared_feeds::SharedFeeds,
     /// Told of each account after it is published; the router's heartbeat reads it.
     pub partner_accounts: partner_accounts::PartnerAccounts,
     parked: Mutex<HashMap<String, Parked>>,
@@ -1894,6 +1912,55 @@ fn with_session_blofin_broker_id(
 
 /// Built engine options with the exemption switch set. Init fields never reach
 /// it: `engine_options` copies an allowlist, and `InitPayload` has no such field.
+fn with_shared_feed(options: String) -> Result<String, String> {
+    let mut options: Map<String, Value> =
+        serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
+    options.insert("publicFeed".into(), json!({"mode": "shared"}));
+    Ok(Value::Object(options).to_string())
+}
+
+/// An engine without an account that brings its exchange's public data to `board`, on a thread of its
+/// own (`crate::shared_feeds`).
+fn shared_feed_source(
+    venue: &str,
+    options: &str,
+    plan: &RoutingPlan,
+    config: &ServerConfig,
+    board: Arc<safe_cex_native::shared_feed::Board>,
+) -> impl Future<Output = Result<crate::shared_feeds::Source, String>> + Send + use<> {
+    let (venue, options, plan) = (venue.to_owned(), options.to_owned(), plan.clone());
+    let config = ServerConfig {
+        feeds: Some(board),
+        signing_mode: Some("public"),
+        log_label: Some(format!("shared feed {venue}")),
+        // It stands for every account on the exchange.
+        max_subscriptions_per_client: config.max_subscriptions_per_account,
+        ..config.clone()
+    };
+    async move {
+        let thread = EngineThreads::start(1).map_err(|error| error.to_string())?;
+        let (spawned, started) = tokio::sync::oneshot::channel();
+        thread.place(move |placement| {
+            let tokens = ProxyToken::new().provider();
+            let transport = NetworkTransport::with_routing(plan, tokens).with_venue(&venue);
+            let account =
+                safe_cex_native::spawn_venue_account(&venue, &options, transport, None, config);
+            let handle = account.map(|(handle, task)| {
+                tokio::task::spawn_local(async move {
+                    let _ = task.await;
+                    drop(placement);
+                });
+                handle
+            });
+            let _ = spawned.send(handle.map_err(|error| error.to_string()));
+        });
+        let handle = tokio::time::timeout(Duration::from_secs(30), started).await;
+        let handle = handle.map_err(|_| "no answer from its thread")?;
+        let handle = handle.map_err(|_| "its start crashed")??;
+        Ok(crate::shared_feeds::Source { handle, thread })
+    }
+}
+
 fn exempt_from_builder_fees(options: String) -> Result<String, String> {
     let mut value: Value =
         serde_json::from_str(&options).map_err(|_| "Invalid engine options".to_owned())?;
@@ -2272,15 +2339,20 @@ impl Drop for Forcing {
 impl Registry {
     pub fn new(threads: EngineThreads, account_flush: Duration, resume_grace: Duration) -> Self {
         Self {
+            user_automations: Default::default(),
+            sleeping: Default::default(),
+            fill_notices: Default::default(),
             public_topics: Arc::default(),
             user_drains: crate::user_drain::Users::default(),
             router_leases: Arc::new(crate::router_lease::Users::new(Default::default())),
             interruptions: Default::default(),
+            policy_reads: Default::default(),
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
             resident_budget: Default::default(),
             flowstack_cap: Default::default(),
+            shared_feeds: Default::default(),
             hyperliquid_streams: safe_cex_native::stream_addresses::StreamAddresses::new(
                 Vec::new(),
                 usize::MAX,
@@ -2329,12 +2401,59 @@ impl Registry {
         self
     }
 
+    /// Whether unattended accounts without a job fall asleep; off, they are only counted.
+    pub fn with_sleep(mut self, on: bool) -> Self {
+        self.sleeping = sleep::Sleeping::new(on);
+        self
+    }
+
     pub fn with_flowstack_limits(mut self, limits: crate::config::FlowstackLimits) -> Self {
         self.flowstack_cap = flowstack_cap::FlowstackCap::new(limits);
         self
     }
 
     /// See `DESIGN.md` "Hyperliquid stream addresses".
+    pub fn with_shared_feeds(mut self, feeds: crate::shared_feeds::SharedFeeds) -> Self {
+        self.shared_feeds = feeds;
+        self
+    }
+
+    /// The board this account shares with its exchange's others, and how, where the server is set to.
+    fn shared_feed(
+        &self,
+        init: &InitPayload,
+    ) -> Result<
+        Option<(
+            Arc<safe_cex_native::shared_feed::Board>,
+            crate::shared_feeds::Mode,
+        )>,
+        String,
+    > {
+        let Some(mode) = self.shared_feeds.mode(&init.exchange_name) else {
+            return Ok(None);
+        };
+        // What shapes the exchange's public data and nothing else: neither the user nor their route.
+        let public = InitPayload {
+            account_name: PUBLIC_ACCOUNT.into(),
+            exchange_name: init.exchange_name.clone(),
+            testnet: init.testnet,
+            bybit_site_id: init.bybit_site_id.clone(),
+            enable_spot_markets: init.enable_spot_markets,
+            enable_inverse_markets: init.enable_inverse_markets,
+            enable_option_markets: init.enable_option_markets,
+            ..Default::default()
+        };
+        let Prepared { plan, options, .. } = prepare(&public, true, None)?;
+        let config = self.engine_config.clone();
+        let (venue, source_options) = (init.exchange_name.clone(), options.clone());
+        let start = Arc::new(move |board| {
+            let source = shared_feed_source(&venue, &source_options, &plan, &config, board);
+            Box::pin(source) as crate::shared_feeds::Starting
+        });
+        let board = (self.shared_feeds).board(&init.exchange_name, &options, start);
+        Ok(Some((board, mode)))
+    }
+
     pub fn with_hyperliquid_streams(
         mut self,
         streams: Arc<safe_cex_native::stream_addresses::StreamAddresses>,
@@ -2379,7 +2498,24 @@ impl Registry {
         self
     }
 
+    pub fn with_policy_reads(mut self, reads: crate::risk_policy_read::PolicyReads) -> Self {
+        self.policy_reads = reads;
+        self
+    }
+
+    /// The user's accounts here whose key this server holds.
+    pub(crate) fn delegated_accounts(&self, user: &str) -> Vec<Arc<Account>> {
+        let accounts = self.accounts.lock().unwrap();
+        (accounts.values())
+            .filter(|account| account.user == user && account.delegated().is_some())
+            .cloned()
+            .collect()
+    }
+
     pub fn with_events(mut self, outbox: Option<Arc<crate::event_link::Outbox>>) -> Self {
+        if let Some(outbox) = &outbox {
+            self.fill_notices = outbox.fills.clone();
+        }
         self.events = outbox;
         self
     }
@@ -3390,6 +3526,15 @@ impl Registry {
             public_only,
             self.blofin_broker_id(socket),
         )?;
+        let shared_feed = if public_only {
+            None
+        } else {
+            self.shared_feed(init)?
+        };
+        let options = match &shared_feed {
+            Some((_, crate::shared_feeds::Mode::On)) => with_shared_feed(options)?,
+            _ => options,
+        };
         let identities = if let Some(resident) = &delegated {
             resident.identities().clone()
         } else {
@@ -3435,6 +3580,10 @@ impl Registry {
         config.trusted_signer_identities = None;
         if let Some(resident) = &delegated {
             resident.configure(&mut config);
+        }
+        if let Some((board, mode)) = shared_feed {
+            config.shared_feed = Some(board);
+            config.shared_feed_shadow = mode == crate::shared_feeds::Mode::Shadow;
         }
         config.log_label = Some(self.account_log_label(user, &init.account_name, &venue));
         config.report_user = (!public_only).then(|| safe_cex_native::report::ReportUser::new(user));
@@ -4461,6 +4610,7 @@ impl Registry {
             Disposal::Moving if self.planned_move(&account.user) => DisposalCause::Moving,
             Disposal::Moving
             | Disposal::NoClient48h
+            | Disposal::Asleep
             | Disposal::ProxyTokenExpired
             | Disposal::JoinFailed
             | Disposal::SocketClosed => DisposalCause::Stopped,
@@ -7462,13 +7612,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn registry() -> Arc<Registry> {
+        Arc::new(registry_value())
+    }
+
+    pub(crate) fn registry_value() -> Registry {
         let mut registry = Registry::new(
             EngineThreads::start(1).unwrap(),
             Duration::from_millis(1),
             Duration::from_secs(60),
         );
         testing::set_join_admission(&mut registry, false);
-        Arc::new(registry)
+        registry
     }
 
     #[tokio::test]
@@ -9340,6 +9494,10 @@ mod delegated_construction_tests;
 #[cfg(test)]
 #[path = "delegated_retention_tests.rs"]
 mod delegated_retention_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "risk_policy_read_tests.rs"]
+mod risk_policy_read_tests;
 
 #[cfg(test)]
 #[path = "delegated_return_tests.rs"]

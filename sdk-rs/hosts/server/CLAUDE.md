@@ -192,6 +192,15 @@ peak=P peakAt=ms; ...`. It stops on shutdown and does not catch up missed interv
 Both the route and log are counts-only: never add user IDs, account names, topic
 keys, symbol lists, request payloads, credentials, or per-user breakdowns.
 
+## Accounts nobody has open
+
+Most accounts have no page open, only the algo host as a listener (`Hearing::Never`). For those the
+native host builds the sections made for pages (displayed positions, risk, algo rows) once a second
+instead of with every frame, and the algo host gets the plain engine frame, which carries the fills.
+Never skip them for good: the unrealized PnL windows take one sample a second, and a TWAP keeps the
+market it last saw. A page that joins catches up first, so its snapshot is the same as if it had
+listened all along (TEAL-1575).
+
 ## DELEGATED construction
 
 DELEGATED is available on every venue admitted by the shared hosted server gate,
@@ -1148,6 +1157,17 @@ Its decisions are the crate's; change policy in the crate (TS
 parity), never here. A client starts it by reporting its whole risk policy (`risk.policy`, DESIGN
 "Hosted risk policy delivery"): a report without the exclusion, ownership, frozen and planned
 records never does. The settings route raises no revision for those records, so never drop an equal one.
+
+## Prices without a page (TEAL-1575)
+
+Two minutes after the last page left, an account streams only the prices it needs: the markets of its
+positions, orders, books and candles (the venue keeps those itself), and of its listed chases, TWAPs
+and grids (`Inputs::algo_symbols`). `Account::follow_listeners` in the native host decides it, and a
+page that joins widens it before its snapshot. Bybit and Bitget follow it (`Venue::on_ticker_interest`);
+elsewhere all prices still stream. The other rows are read every 30 s and only to show: they have no
+current price, so nothing opens on one. A chase or TWAP is listed as it starts and waits for its
+stream; a trigger's opening reads the price first (`automation::price_read`, at most 2 s) and is refused
+`sizeUnavailable` without one. Anything new that opens an order without a page must do one of the two.
 
 ## Old prices (TEAL-1577, TEAL-1578)
 

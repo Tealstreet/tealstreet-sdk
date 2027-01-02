@@ -5,7 +5,7 @@ use safe_cex_engine::model::*;
 use safe_cex_engine::store_frame_wire::{self as wire, Section};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 mod codec;
 mod model;
 use model::*;
@@ -61,6 +61,18 @@ impl Inputs {
         self.active_chasers = chasers.to_vec();
         self.active_twaps = serde_json::to_value(twaps).expect("native TWAP options");
     }
+    /// The markets the account's listed algos trade: each needs a live price.
+    pub fn algo_symbols(&self) -> BTreeSet<String> {
+        let chasers = (self.active_chasers.iter())
+            .filter(|chaser| !chaser.is_stopped)
+            .map(|chaser| chaser.symbol.clone());
+        let rows = [Some(&self.active_twaps), self.active_grids.as_ref()];
+        let rows = (rows.into_iter().flatten())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|row| row["symbol"].as_str().map(str::to_owned));
+        chasers.chain(rows).collect()
+    }
     /// The grids' state rows. An account that never had one gets no section.
     pub fn grids(&mut self, grids: Vec<Value>) {
         if self.active_grids.is_some() || !grids.is_empty() {
@@ -100,8 +112,17 @@ pub struct Emitter {
     last_pnl_sample: f64,
     socket_health: Option<Value>,
     socket_health_at: f64,
+    /// The sections of engine frames that went by without [`Self::frame`].
+    missed: BTreeSet<u16>,
 }
 impl Emitter {
+    /// An engine frame no page hears. What it changed is taken up by the next [`Self::frame`],
+    /// which must still run each second: the unrealized PnL windows sample then.
+    pub fn miss(&mut self, frame: &[u8]) {
+        self.missed
+            .extend(safe_cex_engine::wire::sections(frame).map(|(kind, _)| kind));
+    }
+
     pub fn frame(
         &mut self,
         mut frame: Vec<u8>,
@@ -111,9 +132,8 @@ impl Emitter {
     ) -> Vec<u8> {
         let now = f64::from_le_bytes(frame[8..16].try_into().expect("SCXF time"));
         let first = self.data.is_none();
-        let changed: Vec<_> = safe_cex_engine::wire::sections(&frame)
-            .map(|(kind, _)| kind)
-            .collect();
+        let mut changed = std::mem::take(&mut self.missed);
+        changed.extend(safe_cex_engine::wire::sections(&frame).map(|(kind, _)| kind));
         let has = |kind| first || snapshot || changed.contains(&kind);
         let inputs_changed = self.last_inputs.as_ref().is_none_or(|old| {
             old.account != input.account
@@ -1225,6 +1245,48 @@ assert.equal(store.ordersReadCover(''), 1_003_000);
         store.set_positions(vec![]);
         emitter.frame(empty(62_000.0), &store, &input, true);
         assert!(emitter.pnl.is_empty());
+    }
+    /// TEAL-1575: a page that joins after nobody listened gets what it would have got anyway.
+    #[test]
+    fn a_page_that_joins_an_unheard_account_gets_the_same_sections() {
+        let (mut heard, mut unheard) = (Emitter::default(), Emitter::default());
+        let (mut store, input) = (store(), input());
+        let tick = |now: f64| {
+            let mut changed = safe_cex_engine::wire::FrameWriter::new(vec![], now);
+            changed.begin(4);
+            changed.end();
+            changed.finish()
+        };
+        let price = |step: u32| 100.0 + f64::from(step % 7);
+        for step in 0..700 {
+            let now = f64::from(step) * 100.0;
+            store.update_ticker("BTCUSDT", |ticker| ticker.last = price(step));
+            heard.frame(tick(now), &store, &input, false);
+            if step % 10 == 0 {
+                unheard.frame(tick(now), &store, &input, false);
+            } else {
+                unheard.miss(&tick(now));
+            }
+        }
+        assert_eq!(heard.pnl, unheard.pnl, "the PnL windows keep their samples");
+        // The join: the frame before it catches up, then the snapshot.
+        let now = 70_000.0;
+        for emitter in [&mut heard, &mut unheard] {
+            emitter.frame(empty(now), &store, &input, false);
+        }
+        assert_eq!(
+            heard.frame(empty(now), &store, &input, true),
+            unheard.frame(empty(now), &store, &input, true)
+        );
+        // Back to a value from before it joined is a change to this page.
+        for step in 700..720 {
+            let now = f64::from(step) * 100.0;
+            store.update_ticker("BTCUSDT", |ticker| ticker.last = price(step));
+            assert_eq!(
+                heard.frame(tick(now), &store, &input, false),
+                unheard.frame(tick(now), &store, &input, false)
+            );
+        }
     }
     #[test]
     fn risk_matches_the_maintained_typescript_across_position_and_order_branches() {

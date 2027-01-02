@@ -19,6 +19,8 @@ use crate::log::{Health, Level, LogEvent, Value, code as log_code};
 use crate::model::{
     CancelOrderRef, Candle, Interval, OrderIdentityReceipt, OrderSide, PlaceOrderOpts, PositionSide,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::public_feed::SHARED_FEED;
 use crate::public_feed::{PublicFeedPolicy, PublicFeedUpdate};
 use crate::store::Store;
 use crate::ticker_interest::TickerInterest;
@@ -1121,7 +1123,7 @@ pub enum Command {
 impl Command {
     /// The logical intent a write under this command serves. Venue actions
     /// classify conservatively as placements.
-    pub(crate) fn write_intent(&self) -> crate::classify::Intent {
+    pub fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
             Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,
@@ -1167,6 +1169,18 @@ impl Command {
             | Self::FetchMaxLeverage { .. }
             | Self::Query { .. }
             | Self::FetchCandles { .. } => Intent::Read,
+        }
+    }
+
+    /// The coin whose price this command asks for, as an algo does before it prices an order.
+    pub fn reads_price_of(&self) -> Option<&str> {
+        match self {
+            #[cfg(feature = "command-ticker-interest")]
+            Self::Venue {
+                action: VenueAction::ReadTicker { symbol },
+                ..
+            } => Some(symbol),
+            _ => None,
         }
     }
 
@@ -7386,32 +7400,31 @@ impl<V: Venue> Engine<V> {
         }
         // Validate the complete update before changing state.
         update.validate()?;
+        if update.ended {
+            self.end_shared_feed(now);
+        }
+        // Rows the venue wrote meanwhile are restored first, so each row below only adds its update.
+        self.restore_shared_tickers(now);
+        for symbol in &update.ended_tickers {
+            self.shared_tickers.remove(symbol);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store.stop_quote(symbol);
+        }
+        self.shared_ticker_revision = self.store.ticker_revision();
         if let Some(stats) = update.message_handler_stats {
             self.store.set_public_message_stats(stats, now);
         }
-        let mut accepted_tickers = false;
-        for ticker in update.tickers {
-            if !ticker.has_values() || self.store.market(&ticker.symbol).is_none() {
-                continue;
-            }
-            accepted_tickers = true;
-            match self.shared_tickers.entry(ticker.symbol.clone()) {
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().merge(ticker)
-                }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(ticker);
-                }
-            }
-        }
-        // Book/candle traffic must not replay quote-dependent account updates.
-        // Still restore independently changed native ticker revisions.
-        self.restore_shared_tickers(accepted_tickers, now);
+        self.take_shared_tickers(update.tickers, now);
         let mut cx = Cx {
             now,
             store: &mut self.store,
             io: &mut self.io,
         };
+        for symbol in update.ended_books {
+            if self.shared_books.remove(&symbol).is_some() {
+                cx.book_changed(&symbol);
+            }
+        }
         for update in update.books {
             if cx.store.market(&update.symbol).is_none() {
                 continue;
@@ -7434,17 +7447,112 @@ impl<V: Venue> Engine<V> {
     }
 
     #[inline]
-    fn restore_shared_tickers(&mut self, force: bool, now: f64) {
+    fn restore_shared_tickers(&mut self, now: f64) {
         if self.public_feed_policy() != PublicFeedPolicy::Shared
-            || (!force && self.shared_ticker_revision == self.store.ticker_revision())
+            || self.shared_ticker_revision == self.store.ticker_revision()
         {
             return;
         }
         self.apply_shared_tickers(now);
     }
 
+    /// What this engine's public data brought since `mark`, for the accounts that share it
+    /// (`apply_public_feed`): whole rows, and the coins and books that are no longer current. To be
+    /// asked before [`Self::take_frame`], which takes the books and candles.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shared_update(&self, mark: Option<crate::store::ReadMark>) -> PublicFeedUpdate {
+        use crate::public_feed::{PublicBook, PublicCandle, PublicTicker};
+        let mut update = PublicFeedUpdate::default();
+        for row in self.store.tickers_since(mark).1 {
+            if self.store.awaits_quote(&row.symbol) {
+                update.ended_tickers.push(row.symbol);
+            } else {
+                update.tickers.push(PublicTicker::of(&row));
+            }
+        }
+        let core = &self.io.core;
+        for symbol in &core.changed_books[..core.changed_books_active] {
+            match self.book(symbol) {
+                Some(book) => update.books.push(PublicBook {
+                    symbol: symbol.clone(),
+                    bids: book.bids().to_vec(),
+                    asks: book.asks().to_vec(),
+                }),
+                None => update.ended_books.push(symbol.clone()),
+            }
+        }
+        update.candles = (core.candles.iter())
+            .map(|(symbol, interval, candle)| PublicCandle::of(symbol, *interval, candle))
+            .collect();
+        update
+    }
+
+    /// Writes only the rows this update names: a feed brings a few at a time, of hundreds.
+    fn take_shared_tickers(&mut self, tickers: Vec<crate::public_feed::PublicTicker>, now: f64) {
+        let mut accepted = false;
+        for ticker in tickers {
+            if !ticker.has_values() || self.store.market(&ticker.symbol).is_none() {
+                continue;
+            }
+            accepted = true;
+            let symbol = ticker.symbol.clone();
+            let row = match self.shared_tickers.remove(&symbol) {
+                Some(mut row) => {
+                    row.merge(ticker);
+                    row
+                }
+                None => ticker,
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            self.store
+                .quotes_come_from(crate::store::QuoteSource::Socket(SHARED_FEED));
+            copy_shared_rows(&mut self.store, std::iter::once(&row));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.store.hear_shared_ticker(&row);
+                self.store.quotes_come_from(crate::store::QuoteSource::Read);
+            }
+            self.shared_tickers.insert(symbol, row);
+        }
+        // Book/candle traffic must not replay quote-dependent account updates.
+        if accepted {
+            self.shared_tickers_written(now);
+        }
+    }
+
+    /// The feed's connection dropped, or it fell silent: its prices stay to be shown and none is
+    /// current, and its books may have missed a change.
+    fn end_shared_feed(&mut self, now: f64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.store.quotes_ended(SHARED_FEED);
+        self.shared_tickers.clear();
+        self.shared_ticker_revision = self.store.ticker_revision();
+        let books: Vec<String> = self
+            .shared_books
+            .drain()
+            .map(|(symbol, _)| symbol)
+            .collect();
+        let mut cx = Cx {
+            now,
+            store: &mut self.store,
+            io: &mut self.io,
+        };
+        for symbol in books {
+            cx.book_changed(&symbol);
+        }
+    }
+
     fn apply_shared_tickers(&mut self, now: f64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.store
+            .quotes_come_from(crate::store::QuoteSource::Socket(SHARED_FEED));
         copy_shared_tickers(&mut self.store, &self.shared_tickers);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.store.quotes_come_from(crate::store::QuoteSource::Read);
+        self.shared_tickers_written(now);
+    }
+
+    fn shared_tickers_written(&mut self, now: f64) {
         // A venue may have revalued its account using REST prices before restoration.
         let mut cx = Cx {
             now,
@@ -7535,6 +7643,15 @@ impl<V: Venue> Engine<V> {
             return held_symbols(symbols).map(|(_, named)| named);
         }
         None
+    }
+
+    /// Whether a filled part's separate stop is still the host's to look after (`cover_due`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watches_filled_parts(&self, _now: f64) -> bool {
+        #[cfg(feature = "command-cover-filled-part")]
+        return self.io.core.cover_due.watches(&self.store, _now);
+        #[cfg(not(feature = "command-cover-filled-part"))]
+        false
     }
 
     /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
@@ -7734,6 +7851,9 @@ impl<V: Venue> Engine<V> {
     /// A connection that brought prices ended or went silent (`Store::quotes_ended`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn quotes_ended(&mut self, socket: SocketId) {
+        if socket == SHARED_FEED {
+            return self.end_shared_feed(self.store.clock());
+        }
         self.store.quotes_ended(socket);
     }
 
@@ -7787,7 +7907,7 @@ impl<V: Venue> Engine<V> {
         self.flush_http_plans(now);
         self.startup_started_at = now.is_finite().then_some(now);
         self.startup_watch_at = Some(now + STARTUP_WATCH_MS);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
         self.flush_http_owner_retirements();
     }
 
@@ -9658,7 +9778,7 @@ impl<V: Venue> Engine<V> {
         self.flush_bearer_fences(now);
         self.flush_http_owner_retirements();
         self.finish_deferred_commands(now);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
         self.flush_http_owner_retirements();
         self.flush_http_plans(now);
     }
@@ -9731,7 +9851,7 @@ impl<V: Venue> Engine<V> {
         }
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
-        self.restore_shared_tickers(false, now);
+        self.restore_shared_tickers(now);
     }
 
     /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
@@ -11424,13 +11544,20 @@ impl SigningLatch {
 
 /// Shared provider quotes into the Store: a placeholder row for each missing
 /// ticker, then every quote. Venue-independent, so one copy serves every family.
-#[inline(never)]
 fn copy_shared_tickers(
     store: &mut Store,
     shared: &HashMap<String, crate::public_feed::PublicTicker>,
 ) {
+    copy_shared_rows(store, shared.values());
+}
+
+#[inline(never)]
+fn copy_shared_rows<'a>(
+    store: &mut Store,
+    shared: impl Iterator<Item = &'a crate::public_feed::PublicTicker> + Clone,
+) {
     let mut added = false;
-    for ticker in shared.values() {
+    for ticker in shared.clone() {
         if store.ticker(&ticker.symbol).is_none() && store.ensure_ticker(&ticker.symbol).is_some() {
             added = true;
         }
@@ -11439,7 +11566,7 @@ fn copy_shared_tickers(
         store.set_loaded(|loaded| loaded.tickers = true);
     }
     // Venue REST seeds may fill omitted fields, but cannot overwrite provider quotes.
-    for ticker in shared.values() {
+    for ticker in shared {
         if store.market(&ticker.symbol).is_some() {
             store.apply_shared_ticker(ticker);
         }
@@ -17618,6 +17745,111 @@ mod startup_watch_tests {
                 .drain_actions()
                 .any(|a| matches!(a, Action::Notice(Notice::StartupFailed { .. })))
         );
+    }
+
+    fn fed(rows: &str) -> PublicFeedUpdate {
+        serde_json::from_str(rows).unwrap()
+    }
+
+    /// TEAL-1575: what TEAL-1577 promises of an account's own price connection holds for a feed it
+    /// shares with others.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shared_price_is_current_until_its_feed_ends_and_again_once_reported() {
+        let mut engine = crate::test_support::seeded_engine(Idle);
+        engine
+            .set_public_feed_policy(PublicFeedPolicy::Shared)
+            .unwrap();
+        engine.start(0.);
+        let store = engine.store_mut();
+        store.set_markets(vec![market("A"), market("B")]);
+        store.set_tickers(vec![]);
+        let both = r#"{"tickers":[{"symbol":"A","bid":9,"ask":10},{"symbol":"B","bid":9,"ask":10}],
+            "books":[{"symbol":"A","bids":[[9,1]],"asks":[[10,1]]}]}"#;
+        engine.apply_public_feed(1_000., fed(both)).unwrap();
+        let waits = |engine: &Engine<Idle>| ["A", "B"].map(|s| engine.store().awaits_quote(s));
+        assert_eq!(waits(&engine), [false, false]);
+        assert_eq!(engine.store().quoted_at("A"), Some(1_000.));
+        assert!(engine.book("A").is_some());
+
+        // Silence ends them as a dropped feed does.
+        for silent in [true, false] {
+            if silent {
+                engine.quotes_ended(SHARED_FEED);
+            } else {
+                let ended = fed(r#"{"ended":true}"#);
+                engine.apply_public_feed(2_000., ended).unwrap();
+            }
+            assert_eq!(waits(&engine), [true, true]);
+            assert_eq!(engine.store().ticker("A").unwrap().bid, 9., "still shown");
+            assert!(engine.book("A").is_none(), "it may have missed a change");
+            // An unchanged price counts, for its own coin alone. A size or funding rate does not.
+            let one = r#"{"tickers":[{"symbol":"A","bid":9,"ask":10},{"symbol":"B","volume":7}]}"#;
+            engine.apply_public_feed(3_000., fed(one)).unwrap();
+            assert_eq!(waits(&engine), [false, true]);
+            engine.apply_public_feed(4_000., fed(both)).unwrap();
+            assert_eq!(waits(&engine), [false, false]);
+        }
+    }
+
+    /// One of the provider's connections dropped: only the coins it brought wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_coin_the_feed_says_has_ended_waits_alone_until_it_is_reported_again() {
+        let mut engine = crate::test_support::seeded_engine(Idle);
+        engine
+            .set_public_feed_policy(PublicFeedPolicy::Shared)
+            .unwrap();
+        engine.start(0.);
+        let store = engine.store_mut();
+        store.set_markets(vec![market("A"), market("B")]);
+        store.set_tickers(vec![]);
+        let both = r#"{"tickers":[{"symbol":"A","last":9},{"symbol":"B","last":9}],
+            "books":[{"symbol":"A","bids":[[9,1]],"asks":[]},{"symbol":"B","bids":[[9,1]],"asks":[]}]}"#;
+        engine.apply_public_feed(1., fed(both)).unwrap();
+        let ended = r#"{"endedTickers":["A"],"endedBooks":["A"]}"#;
+        engine.apply_public_feed(2., fed(ended)).unwrap();
+        let waits = |engine: &Engine<Idle>| ["A", "B"].map(|s| engine.store().awaits_quote(s));
+        assert_eq!(waits(&engine), [true, false]);
+        assert!(engine.book("A").is_none() && engine.book("B").is_some());
+        let b = r#"{"tickers":[{"symbol":"B","last":8}]}"#;
+        engine.apply_public_feed(3., fed(b)).unwrap();
+        assert_eq!(waits(&engine), [true, false], "A is not written again");
+        engine.apply_public_feed(4., fed(both)).unwrap();
+        assert_eq!(waits(&engine), [false, false]);
+    }
+
+    /// The ended feed's rows are forgotten: nothing writes them back as current prices.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_ended_feed_brings_no_price_back_and_an_update_writes_only_its_own_rows() {
+        let mut engine = crate::test_support::seeded_engine(Idle);
+        engine
+            .set_public_feed_policy(PublicFeedPolicy::Shared)
+            .unwrap();
+        engine.start(0.);
+        let store = engine.store_mut();
+        store.set_markets(vec![market("A"), market("B")]);
+        store.set_tickers(vec![]);
+        let both = r#"{"tickers":[{"symbol":"A","last":9},{"symbol":"B","last":9}]}"#;
+        engine.apply_public_feed(1., fed(both)).unwrap();
+        let mark = engine.store().read_mark();
+        let a = r#"{"tickers":[{"symbol":"A","last":10}]}"#;
+        engine.apply_public_feed(2., fed(a)).unwrap();
+        let (_, rows) = engine.store().tickers_since(Some(mark));
+        assert_eq!(rows.len(), 1, "B was not touched");
+
+        // The venue's own slower read never beats the feed, whichever row comes next.
+        engine.store_mut().update_ticker("B", |row| row.last = 1.);
+        engine.apply_public_feed(3., fed(a)).unwrap();
+        assert_eq!(engine.store().ticker("B").unwrap().last, 9.);
+
+        engine
+            .apply_public_feed(4., fed(r#"{"ended":true}"#))
+            .unwrap();
+        engine.store_mut().update_ticker("B", |row| row.last = 1.);
+        engine.apply_public_feed(5., fed(a)).unwrap();
+        assert_eq!(engine.store().ticker("B").unwrap().last, 1.);
     }
 
     #[test]

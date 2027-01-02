@@ -63,6 +63,11 @@ pub enum AlgoInput {
     ReadPositions {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Ask the exchange for one market's price, which then also streams for a while (TEAL-1575).
+    ReadPrice {
+        symbol: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// The hub's `replay` (§10.4): re-read the venue's fills for a window an
@@ -70,6 +75,8 @@ pub enum AlgoInput {
     ReplayFills { from_ms: u64, to_ms: u64 },
     /// A client delivered the account's risk policy (TEAL-835, §14), for the resident's Auto SL.
     RiskPolicy(Box<crate::resident_auto_stop::Delivery>),
+    /// That policy may have changed and has been unreadable for a minute, or was read again.
+    RiskPolicyUnread(bool),
     /// A registration was held (TEAL-838): the resident re-reads its writer and re-advertises it.
     AutoStopHolders,
     /// A registration left (TEAL-838): the resident re-reads its writer at once.
@@ -216,6 +223,8 @@ pub struct Running {
     /// the algo host reads it, so a resident round on an older one yields before its next write.
     risk_revision: std::sync::atomic::AtomicU64,
     automation_risk_policy: Mutex<Option<(u64, bool)>>,
+    /// Whether the newest report turns Auto SL on, with its revision.
+    auto_stop: Mutex<Option<(u64, bool)>>,
     /// Cloned into each delivery on its way to the resident, which drops it once applied.
     risk_transit: Arc<()>,
     /// Holds the resident (DELEGATED) signer for one background write; None while the
@@ -263,6 +272,7 @@ impl Running {
             unheard_budget: &UNHEARD,
             risk_revision: std::sync::atomic::AtomicU64::new(0),
             automation_risk_policy: Mutex::new(None),
+            auto_stop: Mutex::new(None),
             risk_transit: Arc::new(()),
             resident_signer: OnceLock::new(),
             resident_authority: OnceLock::new(),
@@ -280,6 +290,23 @@ impl Running {
         if stored.is_none_or(|(previous, _)| previous < revision) {
             *stored = Some((revision, enforced));
         }
+    }
+
+    pub(crate) fn report_auto_stop(&self, revision: u64, mode: &Value) {
+        let on = mode["enabled"] == true && mode["autoStopLoss"] == true;
+        let mut stored = self.auto_stop.lock().unwrap();
+        if stored.is_none_or(|(previous, _)| previous <= revision) {
+            *stored = Some((revision, on));
+        }
+    }
+
+    /// Whether Auto SL is on for this account; `None` until a client reported the risk settings.
+    pub(crate) fn auto_stop(&self) -> Option<bool> {
+        self.auto_stop.lock().unwrap().map(|(_, on)| on)
+    }
+
+    pub(crate) fn user(&self) -> Option<&Arc<crate::user_drain::User>> {
+        self.user.get()
     }
 
     /// Latest report for dispatch admission: revision and whether enforced risk governs this account.
@@ -3349,6 +3376,15 @@ pub(crate) async fn run_with_identity(
                         });
                     }
                 }
+                Some(AlgoInput::ReadPrice { symbol, reply }) => {
+                    if running.io_allowed() {
+                        let port = port.clone();
+                        cx.spawn(async move {
+                            let read = venue_answer(&port, VenueAction::ReadTicker { symbol }, None).await;
+                            let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
+                        });
+                    }
+                }
                 Some(AlgoInput::Automation(run)) => {
                     use crate::automation::{Reason, RunResult, Work};
                     let crate::automation::Run { work, intent_id, deadline_ms, may_start, authority, started, audit, owner, turn, reply } = *run;
@@ -3542,6 +3578,9 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::RiskPolicy(delivery)) => {
                     tell_resident(crate::resident_auto_stop::Input::Deliver(delivery));
+                }
+                Some(AlgoInput::RiskPolicyUnread(unread)) => {
+                    tell_resident(crate::resident_auto_stop::Input::PolicyUnread(unread));
                 }
                 Some(AlgoInput::WholeOrders(input)) => tell_resident(input),
                 Some(AlgoInput::AutoStopHolders) => {

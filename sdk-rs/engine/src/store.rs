@@ -903,6 +903,19 @@ impl Store {
         }
     }
 
+    /// The venue streams `symbol` no longer: its price stays to be shown and is not current.
+    pub fn stop_quote(&mut self, _symbol: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(index) = self.ticker_index(_symbol)
+            && !self.quote_unheard(index)
+        {
+            self.ticker_quotes[index as usize] = Quoted::default();
+            self.ticker_revision = self.ticker_revision.wrapping_add(1);
+            self.ticker_row_revisions[index as usize] = self.ticker_revision;
+            self.quote_news += 1;
+        }
+    }
+
     /// Counts what no frame tells: prices that ended with their connection, and unchanged ones
     /// heard again. A host whose algos read this store tells them when it moved.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1057,6 +1070,14 @@ impl Store {
                 }
             }
             self.set_observation_times(index, times);
+        }
+    }
+
+    /// `update` came from the feed just now: an unchanged price in it counts as reported too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hear_shared_ticker(&mut self, update: &crate::public_feed::PublicTicker) {
+        if let Some(index) = self.ticker_index(&update.symbol) {
+            self.note_repeated_quote(index, |row| update.apply(row));
         }
     }
 
@@ -5303,6 +5324,26 @@ mod tests {
         store.quotes_come_from(QuoteSource::Socket(two));
         store.update_ticker("A", |ticker| ticker.last = 99.);
         assert_eq!(waits(&store), [false, true]);
+    }
+
+    /// TEAL-1575: a coin the account streams no longer has no current price from that moment.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_coin_no_longer_streamed_has_no_current_price_until_it_is_again() {
+        let one = crate::SocketId(1);
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.quotes_come_from(QuoteSource::Socket(one));
+        store.set_tickers(vec![priced("A", 99., 100.), priced("B", 99., 100.)]);
+        let (mark, news) = (store.read_mark(), store.quote_news());
+        store.stop_quote("A");
+        store.stop_quote("A");
+        store.stop_quote("UNKNOWN");
+        assert!(store.awaits_quote("A") && !store.awaits_quote("B"));
+        assert_eq!(store.tickers_since(Some(mark)).1.len(), 1);
+        assert_eq!(store.quote_news(), news + 1, "once");
+        store.update_ticker("A", |ticker| ticker.last = 99.);
+        assert!(!store.awaits_quote("A"));
     }
 
     /// Zero stands for no price, whoever writes it.
