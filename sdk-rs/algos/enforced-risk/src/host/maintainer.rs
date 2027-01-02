@@ -6104,6 +6104,15 @@ impl SidePass {
         }
     }
 
+    /// The side's own resting stops cover its whole position, also where the venue wants one stop.
+    fn held_where_it_rests(&self, ctx: &PassContext<'_, '_>, plan: &SidePlan) -> bool {
+        let positions = ctx.view.positions.iter().map(|row| &row.position);
+        let size = positions
+            .filter(|p| p.symbol == self.symbol && p.side == self.side)
+            .find_map(|position| native_position_size(position, &plan.market));
+        size.is_some_and(|size| self.own_parts(ctx, plan).covered >= size * (1.0 - 1e-9))
+    }
+
     /// TS backOffReplacement.
     fn back_off_replacement(&self, ctx: &mut PassContext<'_, '_>, message: Param) {
         ctx.maintainer.replace_backoff(
@@ -7869,6 +7878,11 @@ impl SidePass {
                 self.none_goes_farther = true;
                 // no frame need follow the market back
                 ctx.maintainer.recheck_after(&k, CONSOLIDATE_RETRY_MS);
+                return self.done(ctx);
+            }
+            // one stop for stops that hold the whole position only moves them
+            if view.price_is_old && self.held_where_it_rests(ctx, &plan) {
+                self.wait_for_price(ctx);
                 return self.done(ctx);
             }
             let beside_farther = self.only_farther_on_the_way(ctx, &plan.market, price);

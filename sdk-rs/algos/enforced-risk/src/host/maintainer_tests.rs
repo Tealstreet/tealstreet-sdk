@@ -1060,9 +1060,7 @@ fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
     for venue in ["bybit", "hyperliquid", "bitrue", "coinbase"] {
         let mut world = bitrue();
         world.exchange = venue.into();
-        if venue == "coinbase" {
-            world.positions = vec![long(1.0)];
-        }
+        world.positions = vec![long(1.0)];
         world.venue = listing_venue();
         world.price_is_old = true;
         world.pass();
