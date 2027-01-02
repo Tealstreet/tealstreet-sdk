@@ -18,23 +18,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 
-// Valid test names (must match the test names in spec.cy.ts)
-const VALID_TESTS = [
-  'all',
-  'load-balance',
-  'place-market-orders',
-  'place-limit-orders',
-  'position-flip',
-  'partial-closes',
-  'position-mode',
-  'reduce-orders',
-  'hedge-mode',
-  'bracket-orders',
-  'margin-slider',
-  'stop-orders',
-  'bad-api-key',
-  'add-api-key',
-];
+const { VALID_TESTS, selectTests } = require('../config/scenarios.js');
 
 // Read valid exchanges from exchanges.js (single source of truth)
 const exchangeConfigs = require('../config/exchanges.js');
@@ -89,9 +73,6 @@ for (let i = 0; i < args.length; i++) {
   if (arg === '--exchange' && i + 1 < args.length) {
     env.CYPRESS_EXCHANGE = args[i + 1];
     i++;
-  } else if (arg === '--tests' && i + 1 < args.length) {
-    env.CYPRESS_ENABLED_TESTS = args[i + 1];
-    i++;
   } else if (arg === '--open') {
     openMode = true;
   } else if (arg === '--browser' && i + 1 < args.length) {
@@ -104,6 +85,11 @@ for (let i = 0; i < args.length; i++) {
     i++;
   } else if (arg === '--record') {
     record = true;
+  } else if (arg === '--tests') {
+    i++; // selectTests validates the original flag and value below.
+  } else {
+    console.error('Invalid test selection or unknown option. Check the runner arguments.');
+    process.exit(1);
   }
 }
 
@@ -116,18 +102,13 @@ if (env.CYPRESS_EXCHANGE && !VALID_EXCHANGES.includes(env.CYPRESS_EXCHANGE)) {
   process.exit(1);
 }
 
-// Validate tests
-if (env.CYPRESS_ENABLED_TESTS) {
-  const requestedTests = env.CYPRESS_ENABLED_TESTS.split(',').map((t) => t.trim());
-  const invalidTests = requestedTests.filter((test) => !VALID_TESTS.includes(test));
-
-  if (invalidTests.length > 0) {
-    console.error(`\n❌ Error: Invalid test name(s): ${invalidTests.join(', ')}\n`);
-    console.error('Valid test names:');
-    VALID_TESTS.forEach((test) => console.error(`  - ${test}`));
-    console.error('');
-    process.exit(1);
-  }
+try {
+  const tests = selectTests(args, env.CYPRESS_EXCHANGE ? [env.CYPRESS_EXCHANGE] : [], env.CYPRESS_ENABLED_TESTS);
+  // Leave the variable absent so Cypress can honor a narrower local configuration.
+  if (tests !== undefined) env.CYPRESS_ENABLED_TESTS = tests;
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
 }
 
 // Build Cypress command arguments
@@ -166,7 +147,7 @@ if (openMode || headed) {
   console.log(`   Browser: ${browser}`);
 }
 console.log(`   Exchange: ${env.CYPRESS_EXCHANGE || 'okx (default)'}`);
-console.log(`   Tests: ${env.CYPRESS_ENABLED_TESTS || 'all'}`);
+console.log(`   Tests: ${env.CYPRESS_ENABLED_TESTS ?? 'Cypress configuration'}`);
 if (resolvedUrl) {
   console.log(`   URL: ${resolvedUrl}`);
 } else {
