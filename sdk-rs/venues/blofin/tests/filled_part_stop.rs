@@ -719,7 +719,8 @@ fn the_other_margin_modes_stop_and_size_say_nothing_about_this_position() {
 
 #[test]
 fn a_part_cut_elsewhere_has_no_stop_when_only_the_other_margin_mode_has_one() {
-    for (mode, is_bare) in [("cross", true), ("isolated", false)] {
+    // One that names no mode may be the other position's.
+    for (mode, is_bare) in [("cross", true), ("isolated", false), ("", true)] {
         let mut run = resting();
         let both = [held("isolated", "4"), held("cross", "9")];
         push(&mut run, "positions", &both);
@@ -729,7 +730,7 @@ fn a_part_cut_elsewhere_has_no_stop_when_only_the_other_margin_mode_has_one() {
         let cut = entry("13", "4", "partially_canceled");
         push(&mut run, "orders", &[cut]);
         let told = run.said().contains("The filled part has no stop");
-        assert_eq!(told, is_bare, "a {mode} stop");
+        assert_eq!(told, is_bare, "a stop in mode {mode:?}");
     }
 }
 

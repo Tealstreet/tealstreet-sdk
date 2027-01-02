@@ -694,7 +694,10 @@ impl Venue for Blofin {
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
         let ours = self.account.margin;
         if let Some(second) = self.account.apply_venue_state(state) {
-            cx.store.set_second_positions(second);
+            // A source that can't tell says nothing against those already known.
+            if let Some(second) = second {
+                cx.store.set_second_positions(second);
+            }
             self.hold_margin_over_source(cx, ours);
         } else {
             cx.venue_state_unreadable("Unreadable BloFin venue state from the data source");

@@ -1960,9 +1960,21 @@ impl Blofin {
                 self.account.account_busy = false;
                 if positions_revision == self.account.positions_revision {
                     self.account.positions_lost = false;
-                    // A rejected row cannot prove its position flat; keep the stored copy.
-                    let positions =
-                        positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
+                    // A rejected row cannot prove its position flat; keep the stored copy. It may be
+                    // either margin mode's, so the other one's row replaces only its own.
+                    let listed = cx.store.positions().iter();
+                    let kept: Vec<_> = listed
+                        .chain(self.account.second.values())
+                        .filter(|held| {
+                            !positions.allows_absence(&held.id)
+                                && !positions.rows().iter().any(|row| {
+                                    row.id == held.id && row.margin_type == held.margin_type
+                                })
+                        })
+                        .cloned()
+                        .collect();
+                    let mut positions = positions.commit([], |p| p.id.clone());
+                    positions.extend(kept);
                     let positions = self.set_second_apart(cx, positions, true);
                     self.commit_positions(cx, positions);
                 } else {

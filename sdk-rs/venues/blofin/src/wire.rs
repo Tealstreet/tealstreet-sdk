@@ -340,7 +340,7 @@ pub struct PositionRow<'a> {
     pub inst_type: Str<'a>,
     #[serde(borrow, default)]
     pub position_side: Str<'a>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "margin_mode")]
     pub margin_mode: Str<'a>,
     #[serde(borrow, default, deserialize_with = "nullable_text")]
     pub liquidation_price: Str<'a>,
@@ -360,6 +360,14 @@ pub struct PositionRow<'a> {
     pub create_time: Number,
 }
 
+/// BloFin holds cross and isolated apart, so a row in a mode we don't know is unreadable, not cross.
+fn margin_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Str<'de>, D::Error> {
+    let mode = Str::<'de>::deserialize(d)?;
+    if matches!(mode.as_ref(), "" | "cross" | "isolated") {
+        return Ok(mode);
+    }
+    Err(serde::de::Error::custom("unknown BloFin margin mode"))
+}
 fn position_size<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {
     safe_cex_engine::de::number(d).map(Number)
 }

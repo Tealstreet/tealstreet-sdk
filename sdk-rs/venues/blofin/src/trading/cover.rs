@@ -69,6 +69,9 @@ struct Stop {
 fn same_mode(one: &str, other: &str) -> bool {
     one.is_empty() || other.is_empty() || one == other
 }
+fn has_second(store: &safe_cex_engine::Store, symbol: &str) -> bool {
+    store.second_positions().iter().any(|p| p.symbol == symbol)
+}
 fn mode_of(mode: &str) -> Option<MarginType> {
     match mode {
         "isolated" => Some(MarginType::Isolated),
@@ -707,6 +710,9 @@ impl Blofin {
             let listed = listed.filter(|stop| {
                 stop.kind == OrderType::StopLoss && stop.status == OrderStatus::Open
             });
+            // With two positions open, one that names no margin mode may protect the other.
+            let listed = listed
+                .filter(|stop| !row.margin_mode.is_empty() || !has_second(cx.store, &stop.symbol));
             stops.extend(listed.map(|stop| Stop {
                 row: stop,
                 from: row.source_order_id.to_string(),
@@ -804,6 +810,7 @@ impl Blofin {
                 })
                 .collect();
             if live.status != OrderStatus::Open {
+                cover.sources.insert(live.id.clone(), source);
                 if cover.plan.keeps() && live.status == OrderStatus::Closed {
                     let known = &mut self.trading.separate_stops;
                     cover.plan.filled_whole(live, guards, known);
@@ -972,9 +979,9 @@ impl Blofin {
             order.side,
             (order.filled, order.amount),
             mode_of(&row.margin_mode),
-            |stop| {
-                let of = sources.get(&stop.id);
-                of.is_none_or(|of| same_mode(&of.margin_mode, &row.margin_mode))
+            |stop| match sources.get(&stop.id).map(|of| of.margin_mode.as_str()) {
+                None | Some("") => !has_second(cx.store, &stop.symbol),
+                Some(mode) => same_mode(mode, &row.margin_mode),
             },
         ) {
             cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);

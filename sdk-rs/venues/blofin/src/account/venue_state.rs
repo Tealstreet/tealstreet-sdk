@@ -133,21 +133,24 @@ impl Account {
         out
     }
 
-    /// Replace the exported state with a data source's and return its second positions; `None`
-    /// leaves it as it was when the bytes are not a version this build reads.
-    pub(crate) fn apply_venue_state(&mut self, bytes: &[u8]) -> Option<Vec<SecondPosition>> {
+    /// Replace the exported state with a data source's and return its second positions, `Some(None)`
+    /// where it can't tell. `None` leaves the state as it was: not a version this build reads.
+    pub(crate) fn apply_venue_state(
+        &mut self,
+        bytes: &[u8],
+    ) -> Option<Option<Vec<SecondPosition>>> {
         let (mode_loaded, margin, sources, mut fills) = decode(bytes)?;
         let second = match fills
             .last()
             .and_then(|(id, _)| id.strip_prefix(SECOND_POSITIONS))
         {
             Some(rows) => {
-                // Unreadable rows must not cost the page its orders' sources: it can't tell, then.
-                let rows = serde_json::from_str(rows).unwrap_or_default();
+                // Unreadable rows must not cost the page its orders' sources.
+                let rows = serde_json::from_str(rows).ok();
                 fills.pop();
                 rows
             }
-            None => Vec::new(),
+            None => None,
         };
         self.mode_loaded = mode_loaded;
         self.margin = margin;
@@ -272,7 +275,7 @@ mod tests {
         let mut copy = Account::new();
         copy.store_execution_prefix("order-1", Cursor::seed(1., Some(60_000.)).unwrap());
         copy.fills.get_mut("order-1").unwrap().live = true;
-        assert_eq!(copy.apply_venue_state(&bytes), Some(vec![]));
+        assert_eq!(copy.apply_venue_state(&bytes), Some(None));
         assert!(copy.mode_loaded);
         assert_eq!(copy.margin, Some(MarginType::Isolated));
         let source = &copy.sources["algo-1"];
@@ -327,7 +330,7 @@ mod tests {
         bytes.remove(bytes.len() - 5);
 
         let mut copy = Account::new();
-        assert_eq!(copy.apply_venue_state(&bytes), Some(vec![]));
+        assert_eq!(copy.apply_venue_state(&bytes), Some(None));
         assert_eq!(copy.sources["stop"].tpsl_id, "stop");
         assert!(!copy.sources["stop"].reduce_only);
     }
@@ -339,12 +342,12 @@ mod tests {
         let mut copy = Account::new();
         let untold = account.export_venue_state(false);
         assert!(!String::from_utf8_lossy(&untold).contains(SECOND_POSITIONS));
-        assert_eq!(copy.apply_venue_state(&untold), Some(vec![]));
+        assert_eq!(copy.apply_venue_state(&untold), Some(None));
 
         let none = account.export_venue_state(true);
         // Where the page looks: the id of the last fill, before its two numbers.
         assert!(none[..none.len() - 16].ends_with(b"second-positions:[]"));
-        assert_eq!(copy.apply_venue_state(&none), Some(vec![]));
+        assert_eq!(copy.apply_venue_state(&none), Some(Some(vec![])));
 
         let position = Position {
             id: "BTCUSDT:long".into(),
@@ -367,13 +370,13 @@ mod tests {
             let bytes = account.export_venue_state(whole);
             assert_eq!(
                 copy.apply_venue_state(&bytes),
-                Some(vec![SecondPosition {
+                Some(Some(vec![SecondPosition {
                     id: "BTCUSDT:long".into(),
                     symbol: "BTCUSDT".into(),
                     side: PositionSide::Long,
                     margin_type: MarginType::Isolated,
                     contracts: 0.5,
-                }])
+                }]))
             );
             // An older reader decodes the same bytes; it only holds one more fill.
             assert_eq!(decode(&bytes).unwrap().3.len(), 2);
@@ -388,7 +391,7 @@ mod tests {
         );
         let mut copy = Account::new();
         let odd = odd.export_venue_state(false);
-        assert_eq!(copy.apply_venue_state(&odd), Some(vec![]));
+        assert_eq!(copy.apply_venue_state(&odd), Some(None));
         assert!(copy.mode_loaded, "the rest still applies");
     }
 }

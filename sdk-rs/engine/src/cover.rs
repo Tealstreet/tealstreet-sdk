@@ -543,13 +543,18 @@ fn stored_in(store: &Store, symbol: &str, side: OrderSide, mode: Option<MarginTy
         OrderSide::Buy => PositionSide::Long,
         OrderSide::Sell => PositionSide::Short,
     };
-    let listed = (store.positions().iter())
+    let mut listed = (store.positions().iter())
         .filter(|p| p.symbol == symbol && p.side == of && p.margin_type == Some(mode))
-        .map(|p| p.contracts.abs());
-    let second = (store.second_positions().iter())
+        .map(|p| p.contracts.abs())
+        .peekable();
+    // A second position whose listed one has closed is the listed one by now.
+    if listed.peek().is_some() {
+        return listed.sum();
+    }
+    (store.second_positions().iter())
         .filter(|p| p.symbol == symbol && p.side == of && p.margin_type == mode)
-        .map(|p| p.contracts.abs());
-    listed.chain(second).sum()
+        .map(|p| p.contracts.abs())
+        .sum()
 }
 /// Whether the price has yet to reach the part's stop, as far as the store knows.
 fn is_ahead(store: &Store, part: &Part) -> bool {

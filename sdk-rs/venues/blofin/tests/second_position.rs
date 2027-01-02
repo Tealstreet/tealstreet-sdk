@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 mod support;
 use safe_cex_engine::model::{MarginType, PlaceOrderOpts};
-use safe_cex_engine::{Command, Event};
+use safe_cex_engine::{Command, Event, VenueAction};
 use serde_json::{Value, json};
 use support::*;
 
@@ -223,4 +223,55 @@ fn an_unreadable_row_keeps_the_known_second_position() {
     push(&mut h, &[cross(), broken]);
     expect(&h, CROSS);
     assert!(!h.e.store().positions_complete());
+}
+
+/// A REST read in which one of the two rows can't be read, and the store before it.
+fn read_with_broken(broken: usize, field: &str, before: [Value; 2]) -> Harness {
+    let mut h = started(&before, &[]);
+    let mut rows = before;
+    rows[broken][field] = "x".into();
+    h.handle(
+        h.now,
+        Event::Command(Command::Venue {
+            command: 8,
+            action: VenueAction::ReadPositions,
+        }),
+    );
+    h.collect();
+    h.reply("account/positions", &list(&rows));
+    h
+}
+
+#[test]
+fn a_read_that_cannot_read_one_of_the_two_rows_keeps_both_positions() {
+    for (expected, times) in [(CROSS, [1, 2]), (ISOLATED, [2, 1])] {
+        for broken in [0, 1] {
+            // Its size, or a margin mode we don't know: never taken for the other one's.
+            for field in ["positions", "marginMode"] {
+                let before = [opened(cross(), times[0]), opened(isolated(), times[1])];
+                let mut h = read_with_broken(broken, field, before);
+                expect(&h, expected);
+                let store = h.e.store();
+                let sizes = [
+                    store.positions()[0].contracts,
+                    store.second_positions()[0].contracts,
+                ];
+                let (cross, isolated) = (0.004, 0.007);
+                let first_is_cross = expected.0 == MarginType::Cross;
+                let held = [[isolated, cross], [cross, isolated]][usize::from(first_is_cross)];
+                assert_eq!(sizes, held);
+                let mode = if first_is_cross { "cross" } else { "isolated" };
+                assert_eq!(sent(&mut h, close("sell"))["marginMode"], mode);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_read_that_cannot_read_the_only_position_keeps_it_and_invents_no_second_one() {
+    let mut h = started(&[isolated()], &[]);
+    let mut row = isolated();
+    row["positions"] = "x".into();
+    push(&mut h, &[row]);
+    assert_eq!(shown(&h), (MarginType::Isolated, vec![]));
 }
