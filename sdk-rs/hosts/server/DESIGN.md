@@ -94,6 +94,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
+| `TEALSTREET_SHARED_FEED`                                                        | unset          | `bybit=shadow` or `bybit=on`, comma separated per exchange: its accounts share one public connection ("Shared public feeds"). Unset or `off`, each has its own. A value that cannot be read counts as unset, with one error line in the log and `sharedFeed: "misconfigured"` in `/health` |
 | `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
@@ -1554,11 +1555,30 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - Each account still takes `ServerConfig` per-account limits.
   - The server caps sockets at `TEALSTREET_MAX_CONNECTIONS` (default 4096).
 - **Reconnect pacing:** account starts are paced at 5 to 10 per second per egress IP, with jitter. A mass reconnect queues inits rather than stampeding venue REST and WebSocket logins. Queued inits still get their snapshot when they start.
-- **Shared public feeds and market loads (follow-up after the first slice):**
-  - one public engine per venue and region;
-  - account engines use `PublicFeedPolicy::Shared`, fed through `HostEvent::PublicFeedUpdate`;
-  - markets are loaded once per venue.
-  - This halves the venue socket fleet and protects public rate limits on mass reconnect.
+- **Markets** are still loaded once per account; loading them once per venue follows the shared feed.
+
+### Shared public feeds (TEAL-1575)
+
+With `TEALSTREET_SHARED_FEED` the accounts of an exchange read its prices, books and candles off one board
+(`hosts/native/src/shared_feed.rs`), which one source brings (`src/shared_feeds.rs`). Private connections, orders and
+signing stay each account's own. The source always calls from the server's own address; an account's proxy or tunnel
+carries what has its key and no longer its public data.
+
+- **The source** is an engine without an account, on a thread of its own. Accounts share one when the options that shape
+  the public data are the same (testnet, site, the spot, inverse and option switches). It starts with its first account
+  and ends five minutes after the last.
+- **The board** holds the newest state and no queue. Each account reads what changed since it last looked, so a slow one
+  skips ahead and holds up nobody. What no account needs any more (a book, a candle, an option's price) the source drops.
+- **Old prices** mean what they mean on a connection of its own (TEAL-1577). If one of the source's connections drops,
+  the coins it brought count as old on every account until each is reported again. If the source ends, all of them do and
+  the books are gone. The source says every flush that it is alive; after 45 seconds without that an account counts its
+  prices as old by itself, so a source that hangs is noticed too. The next source brings everything whole.
+- **A source that crashes or hangs** is replaced after 1, 2, 4 ... 60 seconds. It can only lose its own thread.
+- **`shadow`:** each account keeps its own connection and uses nothing of the board. Every 10 seconds it compares, and
+  counts a price only if it differs twice in a row while neither side has moved.
+- **`GET /health`** has `sharedFeed`, the setting as it was read.
+- **A new exchange** goes into `READY` only once its adapter values the account on `Venue::on_public_feed` and opens no
+  public connection under `PublicFeedPolicy::Shared`.
 
 ### Per-user admission fairness and resident capacity
 
