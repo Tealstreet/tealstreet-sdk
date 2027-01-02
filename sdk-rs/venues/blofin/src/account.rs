@@ -2326,6 +2326,8 @@ impl Blofin {
                             if !clean {
                                 cover_unproven.push(String::new());
                             }
+                            // Read before the commit, which marks them loaded.
+                            let first_orders = !cx.store.loaded().orders;
                             let committed = cx
                                 .commit_orders_read_from(
                                     earliest,
@@ -2341,7 +2343,6 @@ impl Blofin {
                                 self.account.source_written =
                                     next.keys().map(|id| (id.clone(), seq)).collect();
                                 self.account.sources = next;
-                                let first_orders = !cx.store.loaded().orders;
                                 cx.store.set_orders_loaded();
                                 if first_orders {
                                     self.relist_by_orders(cx);
