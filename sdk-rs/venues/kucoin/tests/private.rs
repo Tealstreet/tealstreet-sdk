@@ -180,6 +180,24 @@ impl Harness {
         self.now = at_ms;
         self.event(Event::TimerFired { timer });
     }
+    /// Opens the public socket, so that KuCoin's mark price is fresh.
+    fn fresh_mark_price(&mut self, price: u32) {
+        self.reply("/bullet-public", r#"{"code":"200000","data":{"token":"public-token","instanceServers":[{"endpoint":"wss://example.test/public","pingInterval":18000,"pingTimeout":10000}]}}"#);
+        let socket = self
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::WsConnect { socket, url, .. } if url.contains("/public?") => Some(*socket),
+                _ => None,
+            })
+            .unwrap();
+        self.event(Event::WsOpened { socket });
+        self.event(Event::WsMessage {
+            socket,
+            text: r#"{"type":"welcome"}"#,
+        });
+        self.event(Event::WsMessage { socket, text: &format!(r#"{{"type":"message","topic":"/contract/instrument:XBTUSDTM","data":{{"markPrice":{price}}}}}"#) });
+    }
     fn pace(&mut self) {
         self.advance(20.0);
     }
@@ -732,21 +750,7 @@ fn full_position_stop_keeps_close_flag_after_documented_partial_event() {
         h.engine.store().order("full-stop").unwrap().close,
         Some(true)
     );
-    h.reply("/bullet-public", r#"{"code":"200000","data":{"token":"public-token","instanceServers":[{"endpoint":"wss://example.test/public","pingInterval":18000,"pingTimeout":10000}]}}"#);
-    let socket = h
-        .actions
-        .iter()
-        .find_map(|a| match a {
-            Action::WsConnect { socket, url, .. } if url.contains("/public?") => Some(*socket),
-            _ => None,
-        })
-        .unwrap();
-    h.event(Event::WsOpened { socket });
-    h.event(Event::WsMessage {
-        socket,
-        text: r#"{"type":"welcome"}"#,
-    });
-    h.event(Event::WsMessage { socket, text: r#"{"type":"message","topic":"/contract/instrument:XBTUSDTM","data":{"markPrice":100}}"# });
+    h.fresh_mark_price(100);
     h.event(Event::Command(Command::AmendOrder {
         command: 1,
         id: "full-stop".into(),
@@ -2142,6 +2146,178 @@ fn other_order_endings_do_not_report_a_cancelled_close() {
                 "{order} {event}"
             );
         }
+    }
+}
+
+#[test]
+fn a_first_event_that_cancels_an_order_after_it_rested_is_not_a_refusal() {
+    let limit = MARKET_CLOSE
+        .replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100")
+        .replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    // The event's `ts` is 1610000000001 ms.
+    for (ordered, notices) in [
+        ("1609999999987000000", 1),
+        ("1609999999001000000", 1),
+        ("1609999999000000000", 0),
+        ("1609999997801000000", 0),
+    ] {
+        let event = market_order_event("canceled", 0)
+            .replace("\"ts\":", &format!("\"orderTime\":{ordered},\"ts\":"));
+        for stream_first in [false, true] {
+            assert_eq!(
+                market_close_notices(&limit, &event, stream_first).len(),
+                notices,
+                "{event}"
+            );
+        }
+    }
+}
+
+/// A limit order KuCoin has answered as placed, with no event of it yet.
+fn placed_limit() -> Harness {
+    let limit = MARKET_CLOSE
+        .replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100")
+        .replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    let mut h = Harness::new();
+    h.ready();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![serde_json::from_str(&limit).unwrap()],
+    }));
+    let placement = h.http("/api/v1/orders");
+    h.respond(
+        &placement,
+        200,
+        r#"{"code":"200000","data":{"orderId":"own"}}"#,
+    );
+    h.pace();
+    h
+}
+
+/// Cancelled 230 ms after it was placed: the time alone would call it refused.
+fn soon_cancelled(h: &mut Harness) -> usize {
+    let event = market_order_event("canceled", 0)
+        .replace("\"ts\":", "\"orderTime\":1609999999771000000,\"ts\":");
+    h.ws("/contractMarket/tradeOrders", &event);
+    order_rejections(&h.actions).len()
+}
+
+fn sent_cancel(h: &mut Harness, path: &str) -> HttpRequest {
+    let request = h.http(path);
+    assert_eq!(request.method, safe_cex_engine::Method::Delete);
+    request
+}
+
+#[test]
+fn our_own_cancel_is_not_a_refusal_however_soon_it_comes() {
+    assert_eq!(soon_cancelled(&mut placed_limit()), 1);
+    let mut h = placed_limit();
+    h.event(Event::Command(Command::CancelOrders {
+        command: 2,
+        ids: vec!["own".into()],
+    }));
+    sent_cancel(&mut h, "/api/v1/orders/own");
+    assert_eq!(soon_cancelled(&mut h), 0);
+}
+
+#[test]
+fn our_own_cancel_of_a_symbol_or_the_account_is_not_a_refusal() {
+    for (symbol, notices) in [("BTCUSDT", 0), ("", 0), ("ETHUSDT", 1)] {
+        let mut h = placed_limit();
+        h.event(Event::Command(Command::CancelSymbolOrders {
+            command: 2,
+            symbol: symbol.into(),
+        }));
+        sent_cancel(&mut h, "/api/v3/orders");
+        assert_eq!(soon_cancelled(&mut h), notices, "{symbol}");
+    }
+}
+
+#[test]
+fn a_cancel_kucoin_refused_does_not_hide_a_refusal() {
+    for (command, path) in [
+        (
+            Command::CancelOrders {
+                command: 2,
+                ids: vec!["own".into()],
+            },
+            "/api/v1/orders/own",
+        ),
+        (
+            Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "BTCUSDT".into(),
+            },
+            "/api/v3/orders",
+        ),
+    ] {
+        for (status, notices) in [(400, 1), (500, 0)] {
+            let mut h = placed_limit();
+            h.event(Event::Command(command.clone()));
+            let cancel = sent_cancel(&mut h, path);
+            h.respond(
+                &cancel,
+                status,
+                r#"{"code":"100004","msg":"The order cannot be canceled."}"#,
+            );
+            assert_eq!(soon_cancelled(&mut h), notices, "{path} {status}");
+        }
+    }
+}
+
+const OWN_LIMIT: &str = r#"{"id":"own","clientOid":"caller-id","symbol":"XBTUSDTM","type":"limit","status":"open","side":"sell","price":"100","size":6,"filledSize":0,"reduceOnly":false,"closeOrder":false,"postOnly":false,"timeInForce":"GTC","createdAt":1609999999771}"#;
+
+fn edited_to_101(h: &mut Harness) {
+    h.event(Event::Command(Command::AmendOrder {
+        command: 2,
+        id: "own".into(),
+        price: Some(101.0),
+        amount: None,
+    }));
+}
+
+#[test]
+fn the_cancel_of_our_own_edit_is_not_a_refusal() {
+    let mut h = placed_limit();
+    h.advance(480.0);
+    h.reply("/orders?", &Harness::page(OWN_LIMIT, 1));
+    edited_to_101(&mut h);
+    h.in_band();
+    sent_cancel(&mut h, "/api/v1/orders/own");
+    assert_eq!(soon_cancelled(&mut h), 0);
+}
+
+/// An entry with an attached stop is edited through the protective path.
+#[test]
+fn the_cancel_of_our_own_protected_edit_is_not_a_refusal() {
+    for (status, notices) in [(None, 0), (Some(400), 1)] {
+        let mut h = placed_limit();
+        h.advance(480.0);
+        h.reply("/stopOrders?", EMPTY);
+        let row = OWN_LIMIT.replace(
+            "\"createdAt\"",
+            "\"triggerStopUpPrice\":120,\"stopPriceType\":\"MP\",\"createdAt\"",
+        );
+        h.reply("/orders?", &Harness::page(&row, 1));
+        let short = POSITION.replace("\"currentQty\":10", "\"currentQty\":-10");
+        h.reply(
+            "/positions",
+            &format!(r#"{{"code":"200000","data":[{short}]}}"#),
+        );
+        assert!(h.engine.store().order("own__stop_loss").is_some());
+        h.fresh_mark_price(100);
+        edited_to_101(&mut h);
+        h.pace();
+        h.in_band();
+        let cancel = sent_cancel(&mut h, "/api/v1/orders/own");
+        if let Some(status) = status {
+            h.respond(
+                &cancel,
+                status,
+                r#"{"code":"100004","msg":"The order cannot be canceled."}"#,
+            );
+        }
+        assert_eq!(soon_cancelled(&mut h), notices, "{status:?}");
     }
 }
 

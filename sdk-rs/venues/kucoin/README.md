@@ -104,6 +104,16 @@ A reduce-only limit larger than the position and a post-only order that would tr
 (captured live 2026-12-24): `canceled` is their only event, while an accepted order starts with
 `open` or `match`.
 
+KuCoin stamps that cancel 3 to 14 ms after the order (`ts` against `orderTime`, four orders, measured live
+2027-01-02). An order that rested can also show its cancel first, when its `open` event was missed, for example
+because the private socket was not subscribed yet. So a cancel the engine itself sent, by order ID, for a symbol or
+the whole account, or as part of an edit, is never reported as a refusal. A cancel KuCoin refused or that never left
+does not count. For any other one the time decides: stamped more than a second after the order, it is not reported
+either. Without both times the first event decides alone.
+
+Editing an order KuCoin has just refused therefore shows no refusal for that order: the edit places a new one, and
+KuCoin's decision on the new one is reported as usual.
+
 So the engine remembers the client order ID of each placement until its first event. An unfilled
 cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. Later
 cancels and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live

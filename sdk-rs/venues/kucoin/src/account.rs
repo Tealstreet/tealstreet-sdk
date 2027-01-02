@@ -126,9 +126,12 @@ pub(crate) struct Account {
 /// A placement KuCoin has not decided, with what its refusal must say.
 pub(crate) struct Undecided {
     pub client_order_id: String,
+    pub symbol: String,
     pub market: bool,
     pub reduce_only: bool,
     pub post_only: bool,
+    /// A cancel of ours is out for it and was not refused.
+    pub cancel_sent: bool,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +213,8 @@ pub(crate) fn contract_size(store: &Store, symbol: &str) -> f64 {
         .and_then(|m| m.contract_size)
         .unwrap_or(1.0)
 }
+/// The longest KuCoin takes to cancel an order it refuses, with room to spare.
+const REFUSED_WITHIN_MS: f64 = 1_000.0;
 fn timestamp(value: f64) -> f64 {
     if value >= 1e17 {
         (value / 1e6).floor()
@@ -747,6 +752,32 @@ impl Kucoin {
             undecided.pop_front();
         }
     }
+    pub(crate) fn account_cancel_sent(&mut self, store: &Store, id: &str, sent: bool) {
+        let account = &mut self.account;
+        let Some(own) = account
+            .placed_orders
+            .get(id)
+            .or_else(|| store.order(id))
+            .and_then(|order| order.client_order_id.as_deref())
+        else {
+            return;
+        };
+        if let Some(entry) = account
+            .undecided
+            .iter_mut()
+            .find(|entry| entry.client_order_id == own)
+        {
+            entry.cancel_sent = sent;
+        }
+    }
+    /// An empty symbol means every one.
+    pub(crate) fn account_cancel_all_sent(&mut self, symbol: &str, sent: bool) {
+        for entry in &mut self.account.undecided {
+            if symbol.is_empty() || entry.symbol == symbol {
+                entry.cancel_sent = sent;
+            }
+        }
+    }
     /// KuCoin answers a placement it goes on to refuse as placed, then cancels it unfilled with
     /// no reason. An order's first event decides it; a later cancel is not a refusal.
     fn account_order_decided(
@@ -773,6 +804,15 @@ impl Kucoin {
             self.notice_cancelled_on_firing(cx, &order.id);
             return;
         };
+        // Without our own cancel the time decides: KuCoin stamps a refusal milliseconds after the
+        // order, so one cancelled later had rested, even if the event that opened it never came.
+        let ordered = timestamp(row.order_time.get());
+        if sent.cancel_sent
+            || (ordered > 0.0 && timestamp(row.ts.get()) - ordered > REFUSED_WITHIN_MS)
+        {
+            cx.order_accepted(&order.id);
+            return;
+        }
         let side = if order.side == OrderSide::Buy {
             "buy"
         } else {
