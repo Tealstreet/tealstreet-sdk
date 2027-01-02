@@ -3,11 +3,18 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jw
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const KEY_TTL: Duration = Duration::from_secs(300);
-const KEY_REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// Fetched again after this, beside the requests that go on with the keys at hand.
+const KEY_REFRESH_AFTER: Duration = Duration::from_secs(300);
+/// Keys older than this are not used. Until then a failed fetch refuses nobody: every lease
+/// renewal passes here, and the shortest lease lasts 45 seconds.
+const KEY_MAX_AGE: Duration = Duration::from_secs(3_600);
+const KEY_RETRY_EVERY: Duration = Duration::from_secs(5);
+/// Anyone can name a key we don't know, so those ask less often.
+const UNKNOWN_KEY_RETRY_EVERY: Duration = Duration::from_secs(30);
 const MAX_KEY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -43,12 +50,33 @@ struct Keys {
     set: JwkSet,
     fetched: Option<Instant>,
     attempted: Option<Instant>,
+    /// Closed when the fetch that runs now is over.
+    fetching: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl Keys {
+    fn older_than(&self, age: Duration) -> bool {
+        self.fetched.is_none_or(|at| at.elapsed() >= age)
+    }
+
+    fn store(&mut self, set: Option<JwkSet>) {
+        match set {
+            Some(set) => {
+                self.set = set;
+                self.fetched = Some(Instant::now());
+            }
+            None => crate::state::Log::warn(&format!(
+                "Access keys not refreshed; the ones in use are {} s old",
+                self.fetched.map_or(0, |at| at.elapsed().as_secs())
+            )),
+        }
+    }
 }
 
 pub struct Verifier {
     config: Option<Config>,
     client: Option<reqwest::Client>,
-    keys: tokio::sync::Mutex<Keys>,
+    keys: Arc<tokio::sync::Mutex<Keys>>,
 }
 
 impl Verifier {
@@ -69,11 +97,12 @@ impl Verifier {
         Self {
             config,
             client,
-            keys: tokio::sync::Mutex::new(Keys {
+            keys: Arc::new(tokio::sync::Mutex::new(Keys {
                 set: JwkSet { keys: Vec::new() },
                 fetched: None,
                 attempted: None,
-            }),
+                fetching: None,
+            })),
         }
     }
 
@@ -87,7 +116,7 @@ impl Verifier {
     async fn verify_with<F, Fut>(&self, token: &str, fetch: F) -> bool
     where
         F: FnOnce(reqwest::Client, String) -> Fut,
-        Fut: std::future::Future<Output = Option<JwkSet>>,
+        Fut: std::future::Future<Output = Option<JwkSet>> + Send + 'static,
     {
         let (Some(config), Some(client)) = (&self.config, &self.client) else {
             return false;
@@ -105,20 +134,40 @@ impl Verifier {
             return false;
         };
         let mut keys = self.keys.lock().await;
-        let stale = keys.fetched.is_none_or(|at| at.elapsed() >= KEY_TTL);
-        let unknown = keys.set.find(&kid).is_none();
-        if (stale || unknown)
-            && keys
-                .attempted
-                .is_none_or(|at| at.elapsed() >= KEY_REFRESH_EVERY)
+        let usable = !keys.older_than(KEY_MAX_AGE) && keys.set.find(&kid).is_some();
+        let due = keys.older_than(KEY_REFRESH_AFTER);
+        let wait = if due {
+            KEY_RETRY_EVERY
+        } else {
+            UNKNOWN_KEY_RETRY_EVERY
+        };
+        let mut fetching = keys
+            .fetching
+            .clone()
+            .filter(|running| running.has_changed().is_ok());
+        if fetching.is_none()
+            && (due || !usable)
+            && keys.attempted.is_none_or(|at| at.elapsed() >= wait)
         {
             keys.attempted = Some(Instant::now());
-            if let Some(set) = fetch(client.clone(), config.issuer.clone()).await {
-                keys.set = set;
-                keys.fetched = Some(Instant::now());
-            }
+            let (running, over) = tokio::sync::watch::channel(());
+            let fetched = fetch(client.clone(), config.issuer.clone());
+            let shared = self.keys.clone();
+            tokio::spawn(async move {
+                let set = fetched.await;
+                shared.lock().await.store(set);
+                drop(running);
+            });
+            keys.fetching = Some(over.clone());
+            fetching = Some(over);
         }
-        if keys.fetched.is_none_or(|at| at.elapsed() >= KEY_TTL) {
+        // Only who can't go on without new keys waits for them, and never with the lock.
+        if !usable && let Some(mut running) = fetching {
+            drop(keys);
+            let _ = running.changed().await;
+            keys = self.keys.lock().await;
+        }
+        if keys.older_than(KEY_MAX_AGE) {
             return false;
         }
         let Some(key) = keys
@@ -365,36 +414,140 @@ pub(crate) mod tests {
         assert!(!Verifier::new(None).verify(&token(json!({}), "test")).await);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn jwks_cache_is_bounded_refreshes_unknown_kid_and_fails_closed_after_expiry() {
+    /// Answers with the fixture's keys while `up`, and counts.
+    struct Source {
+        up: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn ask(verifier: &Verifier, source: &Arc<Source>, kid: &str) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let source = source.clone();
+        let verified = verifier
+            .verify_with(&token(json!({}), kid), move |_, _| async move {
+                source.reads.fetch_add(1, SeqCst);
+                source.up.load(SeqCst).then(|| fixture().1)
+            })
+            .await;
+        // Lets a refresh beside the request finish.
+        tokio::task::yield_now().await;
+        verified
+    }
+
+    fn fresh() -> (Verifier, Arc<Source>) {
         let verifier = Verifier::new(Config::parse(
             Some("test-team.cloudflareaccess.com"),
             Some("abcdef"),
         ));
-        let token = token(json!({}), "test");
-        let reads = std::cell::Cell::new(0);
-        let fetch = |_, _| {
-            reads.set(reads.get() + 1);
-            std::future::ready(Some(fixture().1))
-        };
-        assert!(verifier.verify_with(&token, fetch).await);
-        assert!(verifier.verify_with(&token, fetch).await);
-        assert_eq!(reads.get(), 1);
-        let unknown = self::token(json!({}), "rotated");
-        assert!(!verifier.verify_with(&unknown, fetch).await);
-        assert_eq!(reads.get(), 1);
-        tokio::time::advance(KEY_REFRESH_EVERY).await;
-        assert!(!verifier.verify_with(&unknown, fetch).await);
-        assert_eq!(reads.get(), 2);
-        tokio::time::advance(KEY_TTL).await;
-        assert!(
-            !verifier
-                .verify_with(&token, |_, _| std::future::ready(None))
-                .await
+        let source = Arc::new(Source {
+            up: true.into(),
+            reads: 0.into(),
+        });
+        (verifier, source)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keys_are_kept_refreshed_and_asked_for_when_unknown() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (verifier, source) = fresh();
+        assert!(ask(&verifier, &source, "test").await);
+        assert!(ask(&verifier, &source, "test").await);
+        assert_eq!(source.reads.load(SeqCst), 1);
+        assert!(!ask(&verifier, &source, "rotated").await);
+        assert_eq!(source.reads.load(SeqCst), 1);
+        tokio::time::advance(UNKNOWN_KEY_RETRY_EVERY).await;
+        assert!(!ask(&verifier, &source, "rotated").await);
+        assert_eq!(source.reads.load(SeqCst), 2);
+        tokio::time::advance(KEY_REFRESH_AFTER).await;
+        assert!(ask(&verifier, &source, "test").await);
+        assert!(ask(&verifier, &source, "test").await);
+        assert_eq!(source.reads.load(SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_refuses_nobody_until_the_keys_are_too_old() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (verifier, source) = fresh();
+        assert!(ask(&verifier, &source, "test").await);
+        source.up.store(false, SeqCst);
+        tokio::time::advance(KEY_REFRESH_AFTER).await;
+        for _ in 0..30 {
+            assert!(ask(&verifier, &source, "test").await);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(source.reads.load(SeqCst), 1 + 6, "it asks every 5 seconds");
+        tokio::time::advance(KEY_MAX_AGE).await;
+        assert!(!ask(&verifier, &source, "test").await);
+        source.up.store(true, SeqCst);
+        tokio::time::advance(KEY_RETRY_EVERY).await;
+        assert!(ask(&verifier, &source, "test").await);
+    }
+
+    /// Verifies `kid` against a source that takes two seconds and may fail, and says how long
+    /// that took.
+    async fn ask_slow(
+        verifier: &Verifier,
+        reads: &Arc<std::sync::atomic::AtomicUsize>,
+        kid: &str,
+        up: bool,
+    ) -> (bool, Duration) {
+        let (begun, reads) = (Instant::now(), reads.clone());
+        let verified = verifier
+            .verify_with(&token(json!({}), kid), move |_, _| async move {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                up.then(|| fixture().1)
+            })
+            .await;
+        (verified, begun.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_who_needs_new_keys_waits_for_them_and_one_fetch_runs_at_a_time() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let two = Duration::from_secs(2);
+        let (verifier, _) = fresh();
+        let reads = Arc::default();
+        // At the start everybody needs the keys: one fetch serves them all.
+        let (a, b) = tokio::join!(
+            ask_slow(&verifier, &reads, "test", true),
+            ask_slow(&verifier, &reads, "test", true),
         );
-        assert!(!verifier.verify_with(&token, fetch).await);
-        tokio::time::advance(KEY_REFRESH_EVERY).await;
-        assert!(verifier.verify_with(&token, fetch).await);
+        assert_eq!((a, b), ((true, two), (true, two)));
+        assert_eq!(reads.load(SeqCst), 1);
+
+        // Due for a refresh, with an unknown key first in line.
+        for up in [false, true] {
+            tokio::time::advance(KEY_REFRESH_AFTER).await;
+            let before = reads.load(SeqCst);
+            let (unknown, known, again) = tokio::join!(
+                ask_slow(&verifier, &reads, "rotated", up),
+                ask_slow(&verifier, &reads, "test", up),
+                ask_slow(&verifier, &reads, "test", up),
+            );
+            assert_eq!(unknown, (false, two));
+            assert_eq!(known, (true, Duration::ZERO));
+            assert_eq!(again, (true, Duration::ZERO));
+            assert_eq!(reads.load(SeqCst), before + 1);
+        }
+
+        // Not due: an unknown key alone asks, and still holds nobody up.
+        tokio::time::advance(UNKNOWN_KEY_RETRY_EVERY).await;
+        let (unknown, known) = tokio::join!(
+            ask_slow(&verifier, &reads, "rotated", true),
+            ask_slow(&verifier, &reads, "test", true),
+        );
+        assert_eq!((unknown, known), ((false, two), (true, Duration::ZERO)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_that_panics_does_not_end_the_refreshes() {
+        let (verifier, source) = fresh();
+        let broken = |_, _| async { panic!("the fetch broke") };
+        let token = token(json!({}), "test");
+        assert!(!verifier.verify_with(&token, broken).await);
+        tokio::time::advance(KEY_RETRY_EVERY).await;
+        assert!(ask(&verifier, &source, "test").await);
     }
 
     #[tokio::test(start_paused = true)]

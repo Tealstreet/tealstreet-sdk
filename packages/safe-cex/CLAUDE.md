@@ -1042,7 +1042,14 @@ alone do not establish it. Callers must handle typed readiness failures.
 `frameFedSupported` builds its own engine with `frameFed: true`, the account's
 key and route, and starts it only when `construction().frameFed` is true (no
 venue streams, no account reads). `frameFedReady` resolves whether it did;
-otherwise manual writes refuse locally with `unsupported/notSent`. The sole
+otherwise manual writes refuse locally with `unsupported/notSent`, and
+`pageEngineFailure` and the refusal's `causeCode` say why:
+`PAGE_ENGINE_LOAD_FAILED` (the module or the clock did not arrive) or
+`PAGE_ENGINE_SETUP_FAILED` (the engine loaded, but this account could not be set
+up; its signer is used up, so only a new account object can try again). In a
+worker, a host's loader that gives up sets `ENGINE_LOAD_FAILED` or
+`ENGINE_LOAD_OUTDATED`, and `classifiedError` must keep both, or the page takes a
+lost download for a refused key. The sole
 exception is a non-DELEGATED worker mirror whose loaded module explicitly
 reports `frameFedSupported(venue) === false`: it uses the existing owning-source
 `callMethod` writer, including protective amendments. LOCAL (including the legacy
