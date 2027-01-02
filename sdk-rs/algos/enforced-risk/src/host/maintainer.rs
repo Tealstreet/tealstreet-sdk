@@ -20,9 +20,9 @@ use super::saved_max_loss::SavedMaxLoss;
 use super::state::{
     AutoStopState, AutoStopTradeState, HostPosition, by_venue_id, gathers_own_stops,
     holds_one_whole_stop, is_full_slot_stop, is_full_stop, is_loss_stop_for, keeps_full_stop_on,
-    may_be_placed_again, pairs_by_replacement, replaces_sized_stop, resizes_resting_stops,
-    shares_size_with_target, splits_sized_stops, stop_guards_side, stop_row_id, stop_trigger_of,
-    whole_stop_replaces_take_profit,
+    may_be_placed_again, may_leave_stops_after_close, pairs_by_replacement, pairs_share_one_size,
+    replaces_sized_stop, resizes_resting_stops, shares_size_with_target, splits_sized_stops,
+    stop_guards_side, stop_row_id, stop_trigger_of, whole_stop_replaces_take_profit,
 };
 use super::telemetry::{
     AutoStopDecision, AutoStopRecord, AutoStopTelemetry, AutoStopWhere, DecisionInput,
@@ -252,6 +252,9 @@ pub enum Action {
     /// TS readOrdersAgain, no write either. `Done` only once the store holds a read of the symbol's
     /// orders sent after this ask; `Failed` where the engine can prove none.
     ReadOrders { symbol: String },
+    /// TS readSidePosition, no write either. `Done` only where the exchange's own answer, asked for after
+    /// this, shows the side flat; `Failed` where it is open or nothing proves it.
+    ReadPosition { symbol: String, side: PositionSide },
 }
 
 /// How a write ended.
@@ -3796,9 +3799,16 @@ fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
 const GROWTH_TRIES: u32 = 2;
 
 /// TS: sharesSize. A new size for this stop would be the trader's take profit's too, so it keeps the one it
-/// has (TEAL-1535).
+/// has and is never cancelled while the position is open (TEAL-1535, TEAL-1571).
 fn shares_size(view: &StoreView<'_>, stop: &Order) -> bool {
-    resizes_resting_stops(view.exchange_name) && shares_size_with_target(stop, view.orders)
+    pairs_share_one_size(view.exchange_name) && shares_size_with_target(stop, view.orders)
+}
+
+/// TS: countsParts. Whether the side's own sized stops cover it together: the kept one follows no position,
+/// or one of them shares its size with a take profit, so the missing part gets a stop of its own.
+fn counts_parts(view: &StoreView<'_>, plan: &SidePlan) -> bool {
+    let shared = |o: &Rc<Order>| !is_full_stop(o) && shares_size(view, o);
+    rests_sized(plan, view.exchange_name) || plan.stops.iter().any(shared)
 }
 
 /// TS: restsSized. The side's stop has a size of its own where a whole one was expected, so it follows
@@ -3857,7 +3867,13 @@ impl Lots {
             max: 0.0,
         };
         let limits = view.amount_limits;
-        lots.min = lots.up(math_max(limits.min, lots.step));
+        // TS: nativeMinimumOf. BloFin lists its minimum in coins, its step, maximum and order sizes in contracts
+        let min = match (view.exchange_name, market.contract_size) {
+            ("blofin", Some(size)) if size > 0.0 => limits.min / size,
+            ("blofin", _) => 0.0,
+            _ => limits.min,
+        };
+        lots.min = lots.up(math_max(min, lots.step));
         lots.max = if lots.step > 0.0 {
             (limits.max / lots.step + 1e-9).floor() * lots.step
         } else {
@@ -4237,6 +4253,8 @@ enum Stage {
     AwaitUnneededRead(Option<After>),
     /// TS clearLeftoverStops: the cancel of a flat side's own stops.
     AwaitLeftovers(Vec<Rc<Order>>),
+    /// A flat side's stops, until the exchange says whether the side is flat.
+    AwaitFlatProof(Vec<Rc<Order>>),
     /// The cancel of old stops whose replacement filled first.
     AwaitOutlived(Vec<Rc<Order>>),
     AwaitExtras(Vec<Rc<Order>>),
@@ -4602,9 +4620,10 @@ impl SidePass {
         if let Some(step) = self.cancel_outlived(ctx, &plan) {
             return Some(step);
         }
+        let leaves = may_leave_stops_after_close(view.exchange_name);
         if plan.open != Some(false) {
             ctx.maintainer.forget_leftovers(&k);
-        } else if places_before_cancel(view.exchange_name)
+        } else if (leaves || places_before_cancel(view.exchange_name))
             && let Some(step) = self.clear_leftovers(ctx, &plan)
         {
             return Some(step);
@@ -4785,8 +4804,9 @@ impl SidePass {
     }
 
     /// TS: clearLeftoverStops. Auto stop loss's own standalone stops on a flat side, where one could
-    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`]. `None` once none rests; else the pass
-    /// says and does nothing more.
+    /// open a position; elsewhere only those [`MaintainerState::owed_cancel`], and where the exchange may leave them
+    /// resting after a close, any once it proved the side flat: one would close the next position at the old price
+    /// (TEAL-1571). `None` once none rests; else the pass says and does nothing more.
     fn clear_leftovers(
         &mut self,
         ctx: &mut PassContext<'_, '_>,
@@ -4795,6 +4815,7 @@ impl SidePass {
         let (k, m, now) = (self.k.clone(), self.m.clone(), ctx.now);
         let view = ctx.view;
         let may_open = cannot_amend_stops(view.exchange_name);
+        let may_stay = may_leave_stops_after_close(view.exchange_name);
         let maintainer = &mut *ctx.maintainer;
         let left: Vec<Rc<Order>> = plan
             .stops
@@ -4804,7 +4825,7 @@ impl SidePass {
                 !ctx.state
                     .is_resting_entry_stop(o, view.orders, &self.account)
                     && !maintainer.consolidate_cancelled.contains(&key)
-                    && (may_open || maintainer.owed_cancel(&key, &view))
+                    && (may_open || maintainer.owed_cancel(&key, &view) || may_stay)
             })
             .cloned()
             .collect();
@@ -4857,10 +4878,53 @@ impl SidePass {
             }
             return Some(PassStep::Finished);
         }
+        if may_stay {
+            // the list may not show a position that just opened: only the exchange's own answer will do
+            self.stage = Stage::AwaitFlatProof(left);
+            return Some(PassStep::Send(Action::ReadPosition {
+                symbol: self.symbol.clone(),
+                side: self.side,
+            }));
+        }
+        Some(self.cancel_leftovers(ctx, left))
+    }
+
+    fn cancel_leftovers(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: Vec<Rc<Order>>,
+    ) -> PassStep {
         self.stage = Stage::AwaitLeftovers(left.clone());
         let action = Action::Cancel { orders: left };
         self.record_sent(ctx, &action);
-        Some(PassStep::Send(action))
+        PassStep::Send(action)
+    }
+
+    /// The answer to [`Self::clear_leftovers`]'s read: cancels what still rests where it proved the side flat.
+    fn flat_answered(
+        &mut self,
+        ctx: &mut PassContext<'_, '_>,
+        left: Vec<Rc<Order>>,
+        proven: bool,
+    ) -> PassStep {
+        let (k, view) = (self.k.clone(), ctx.view);
+        if !proven {
+            ctx.maintainer.back_off_leftovers(&k, ctx.now);
+            return PassStep::Finished;
+        }
+        let rests = |o: &Rc<Order>| {
+            let listed = view.orders.iter().find(|row| row.id == o.id);
+            listed.is_some_and(|row| is_working(row))
+        };
+        let left: Vec<Rc<Order>> = left.into_iter().filter(rests).collect();
+        if left.is_empty()
+            || view.orders_stale
+            || side_open(&view, &self.symbol, self.side) != Some(false)
+        {
+            ctx.maintainer.pass_again(&k);
+            return PassStep::Finished;
+        }
+        self.cancel_leftovers(ctx, left)
     }
 
     /// The answer to [`Self::clear_leftovers`]'s cancel.
@@ -5258,7 +5322,9 @@ impl SidePass {
                 ),
                 None,
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => return,
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                return;
+            }
         };
         let (kind, details) = write;
         if let Some(side) = AutoStopWhere::of_key(&self.k, ctx.view.exchange_name) {
@@ -5739,6 +5805,10 @@ impl SidePass {
                 Ok(after)
             }
             Stage::AwaitLeftovers(left) => return self.leftovers_answered(ctx, &left, result),
+            Stage::AwaitFlatProof(left) => {
+                let proven = matches!(result, SendResult::Done { .. });
+                return self.flat_answered(ctx, left, proven);
+            }
             Stage::AwaitOutlived(left) => return self.outlived_answered(ctx, &left, result),
             Stage::AwaitUnneededRead(after) => {
                 if matches!(result, SendResult::Done { .. }) {
@@ -7554,7 +7624,7 @@ impl SidePass {
     ) -> Option<PartGroup> {
         let venue = ctx.view.exchange_name;
         let one_stop =
-            splits_sized_stops(venue) || cannot_amend_stops(venue) || rests_sized(plan, venue);
+            splits_sized_stops(venue) || cannot_amend_stops(venue) || counts_parts(&ctx.view, plan);
         if !(sized > 0.0 && !is_full_stop(kept) && one_stop) {
             return None;
         }
@@ -7652,7 +7722,7 @@ impl SidePass {
             }
             ctx.maintainer.last_sent_price.remove(&k); // a size change, as below
             self.note_asking(ctx, &order.id, None);
-            self.growing = rests_sized(plan, view.exchange_name)
+            self.growing = counts_parts(&view, plan)
                 .then(|| (order.id.clone(), (sized - group.covered, sized)));
             self.stage = Stage::AwaitAmend(After::Done);
             return Ok(Some(Action::Amend {
@@ -7704,7 +7774,7 @@ impl SidePass {
             own.iter()
                 .any(|o| self.is_left_behind(&view, plan, o, price))
         };
-        let says_part = no_amend || (rests_sized(plan, view.exchange_name) && !left_behind());
+        let says_part = no_amend || (counts_parts(&view, plan) && !left_behind());
         self.uncovered = says_part.then_some((sized - group.covered, sized));
         Ok(Some(self.place_side_stop(ctx, price, amount, true)))
     }

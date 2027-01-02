@@ -952,7 +952,8 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
 /// V1 is not proven, and an order that could open waits on both.
 #[test]
 fn only_a_plain_v3_close_passes_an_unknown_placement() {
-    // its own signer: V3 nonces release in order per signer across this binary
+    // Every V3 test needs its own wallet: the process keeps one nonce sequence per wallet, so a
+    // parallel test on the same one makes this test's signature stale before `drain` claims it.
     let secret = "06".repeat(32);
     let wallet = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
     let v3 = || {
@@ -1129,13 +1130,18 @@ impl safe_cex_engine::signing::Signer for Refusing {
 /// and the business signature itself is what refuses.
 #[test]
 fn a_refused_write_signature_is_not_sent() {
+    let secret = "07".repeat(32);
     for (options, immediate) in [
         Options {
             key: Some("synthetic-key".into()),
             secret: Some("synthetic-secret".into()),
             ..Options::default()
         },
-        Options::v3_wallet(),
+        Options {
+            key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+            secret: Some(secret),
+            ..Options::v3_wallet()
+        },
     ]
     .into_iter()
     .flat_map(|options| [(options.clone(), true), (options, false)])

@@ -339,9 +339,14 @@ the box verifies `Cf-Access-Jwt-Assertion`: RS256 signature against
 `https://<host>`, the configured AUD in `aud`, and unexpired `exp` (no leeway).
 It checks `nbf` when present. Team config accepts only a bare single-label team
 host under `cloudflareaccess.com`; URLs, paths, userinfo and ports are refused.
-JWKS has a five-minute TTL, a 256 KiB/64-key bound, a two-second HTTPS deadline,
-no redirects and a single-flight refresh; unknown-kid refresh is limited to
-once per 30 seconds. An expired or unavailable key set fails closed. Invalid
+JWKS is refreshed after five minutes, beside the requests, with a 256 KiB/64-key bound,
+a two-second HTTPS deadline, no redirects and one fetch at a time. Only a request that can't be
+checked without new keys waits for it. **A failed refresh refuses
+nobody:** the keys at hand stay in use for up to an hour, and it is tried again every
+5 seconds. Every lease renewal passes here. Until January 2027 the keys ended after five
+minutes, and one failed fetch refused every renewal for 30 seconds, where two in a row are
+longer than a user's lease. An unknown kid asks at most once per 30 seconds. Keys older than an
+hour, or none, fail closed. Invalid
 JWTs get 403 without logging tokens. Proof requests allow a burst of 40 then
 10/second per direct peer IP, with at most 1024 active source entries; all calls
 through one cloudflared peer share that limit. Responses have `Cache-Control:
