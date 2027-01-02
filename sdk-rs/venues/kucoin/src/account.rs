@@ -456,6 +456,34 @@ fn map_order(store: &Store, raw: &RawValue, now: f64, stops: bool) -> Result<Vec
     }
     Ok(orders)
 }
+/// Whether an open closing stop of the same kind and side, at least as large, rests beside `own`
+/// in KuCoin's list of open stops. `None` while the list cannot be read or does not show `own`;
+/// `old` is the one both edits replace.
+pub(crate) fn stop_beside(store: &Store, body: &str, own: &str, old: &str) -> Option<bool> {
+    #[derive(Deserialize)]
+    struct Stops<'a> {
+        #[serde(borrow)]
+        items: Vec<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow)]
+        data: Stops<'a>,
+    }
+    let mut stops = Vec::new();
+    for row in serde_json::from_str::<Answer>(body).ok()?.data.items {
+        stops.push(map_order(store, row, 0.0, true).ok()?.swap_remove(0));
+    }
+    stops.retain(|stop| stop.status == OrderStatus::Open);
+    let own = stops.iter().find(|stop| stop.id == own)?;
+    let whole = |stop: &Order| stop.close == Some(true);
+    Some(stops.iter().any(|stop| {
+        ![own.id.as_str(), old].contains(&stop.id.as_str())
+            && stop.symbol == own.symbol
+            && (stop.side, stop.kind) == (own.side, own.kind)
+            && (whole(stop) || stop.reduce_only && !whole(own) && stop.amount >= own.amount)
+    }))
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PositionRow<'a> {
