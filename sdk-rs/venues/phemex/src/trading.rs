@@ -330,14 +330,6 @@ fn refusal_text(code: i64, message: &str) -> String {
     };
     format!("Your account is at Phemex’s {limit} limit. Cancel some orders, then try again.")
 }
-/// How a failed write ended, which decides when its open orders are read.
-pub(crate) enum Outcome {
-    /// The venue proved no order was created; no read is owed.
-    Rejected,
-    /// No proof either way (unproven answer, transport, non-2xx): Phemex may still
-    /// accept the write until its signed expiry, so read once that passes.
-    Unknown,
-}
 /// Margin for the client clock running ahead of Phemex's when bounding a late write.
 const CLOCK_SKEW_MS: f64 = 5_000.;
 /// How long an amend waits for the socket to end the order its cancel moved to PendingCancel.
@@ -3314,7 +3306,9 @@ impl PhemexPerpetuals {
                     self.finish_failed_trade(cx, request, error, false);
                     return;
                 }
-                self.trade_failed(cx, request, error, Outcome::Unknown)
+                // No proof either way: Phemex may still accept the write until its signed expiry.
+                let error = VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown);
+                self.finish_failed_trade(cx, request, error, true);
             }
         }
     }
@@ -3410,20 +3404,6 @@ impl PhemexPerpetuals {
             .jobs
             .get(&request.native.command?)
             .filter(|job| job.plan.owner() == request.plan.owner())
-    }
-
-    pub(crate) fn trade_failed(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        request: Request,
-        error: impl Into<String>,
-        outcome: Outcome,
-    ) {
-        let error = VenueError::new(error).outcome(match outcome {
-            Outcome::Rejected => safe_cex_engine::Outcome::Rejected,
-            Outcome::Unknown => safe_cex_engine::Outcome::Unknown,
-        });
-        self.finish_failed_trade(cx, request, error, matches!(outcome, Outcome::Unknown));
     }
 
     fn fail_unissued_trade(
