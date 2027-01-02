@@ -207,7 +207,7 @@ impl Blofin {
                 active.job.steps.push_front(step);
                 let plan = active.plan.clone().expect("live Plan");
                 match cx.continue_serial_plan_after(&plan, &slot, &context, VERIFY_PAUSE_MS, next) {
-                    Ok(()) => self.trading.active = Some(active),
+                    Ok(()) => self.trading.jobs.push(active),
                     Err(reason) => {
                         let error = VenueError::new(reason.venue_error().message);
                         self.end(cx, active, current, error);

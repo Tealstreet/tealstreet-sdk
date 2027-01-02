@@ -301,6 +301,7 @@ impl Write {
 /// orders or a stop is still being placed, the free ones are cancelled by ID at once and the rest
 /// once `beside` has answered: with the symbol's own cancel-all when nothing was placed meanwhile,
 /// else by ID. Elsewhere the cancel-all itself goes first, and by ID what `beside` left after it.
+/// Where only some orders are locked and none of those is, it goes first too, and once `again`.
 struct Sweep {
     command: CommandId,
     symbol: String,
@@ -366,6 +367,8 @@ struct Sweep {
     passes_cancelled: bool,
     /// `Venue::cancel_needs_stored_order`.
     needs_row: bool,
+    /// `Shape::again`.
+    again: bool,
     /// Every order asked for by ID, each time.
     asks: Vec<String>,
     /// Where a cancel by ID stopped: it goes last the next time, so it stops no other again.
@@ -419,6 +422,9 @@ pub(crate) struct Shape {
     pub(crate) names_accepted: bool,
     /// `Venue::cancel_needs_stored_order`.
     pub(crate) needs_row: bool,
+    /// A cancel-all that went first as it came may go out so once more, for an opening order
+    /// beside it that had no clear answer or is still open.
+    pub(crate) again: bool,
 }
 
 #[derive(Default)]
@@ -629,7 +635,7 @@ impl Splits {
     }
 
     /// Takes a cancel-all over when other commands have some of its orders, or place new ones.
-    /// `locked`: the venue's orders are locked, so the cancel-all cannot go out beside those.
+    /// `locked`: some of its orders may be locked, so the cancel-all cannot go out beside those.
     pub(crate) fn begin_all(
         &mut self,
         command: &Command,
@@ -663,6 +669,7 @@ impl Splits {
         own.parts = shape.parts;
         own.passes_cancelled = shape.passes_cancelled;
         own.needs_row = shape.needs_row;
+        own.again = shape.again;
         own.covers = covers;
         let alone = beside.is_empty() && !(locked && locks.repairs_on(symbol));
         for landed in &self.landed {
@@ -1336,6 +1343,7 @@ impl Sweep {
             parts: false,
             passes_cancelled: false,
             needs_row: false,
+            again: false,
             asks: Vec::new(),
             stopped_at: Vec::new(),
             proving: false,
@@ -1669,7 +1677,8 @@ impl Sweep {
     fn last(&mut self, store: &Store, locks: &OrderLocks) -> Option<Command> {
         let command = self.command;
         self.wide = false;
-        if self.by_id {
+        let unclear = self.unanswered || self.unnamed || !self.left(store).is_empty();
+        if self.by_id || self.again && unclear {
             let new = self.others(store);
             if new.is_empty()
                 && self.kept.is_empty()

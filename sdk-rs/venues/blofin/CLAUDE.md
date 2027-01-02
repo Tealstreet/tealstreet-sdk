@@ -102,3 +102,10 @@ back, and one that fired but left the part open is placed once more, only while 
 A stop may move while another order is unconfirmed only on BloFin's own word that it closes (TEAL-1409, `moves_stop_in_place`):
 the side its row names, or `reduceOnly` in net mode. BloFin ignores that flag in hedge mode. VENUE_STATE version 2 carries
 the flag; version 1 still reads, with every flag false, so those stops stay held.
+
+**More than one command can be under way (TEAL-1372).** What closes or cancels passes a write without an answer
+(`engine/src/beside.rs`), so find a job in `Trading::jobs` by its command or Plan, never by position. The legs of one
+whole-position order wait for each other. README "A write without an answer".
+
+BloFin declares `closing_orders_only_close` (TEAL-1409) only in hedge mode, where it is proven live; one-way mode is not, so
+it stays `false` there. It changes with the account's mode: read it from `capabilities()`, never keep a copy.

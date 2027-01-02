@@ -3,11 +3,10 @@
 //! goes out beside it. Whatever arrives for a job first brings that job back to the active place.
 use super::*;
 use safe_cex_engine::Store;
-use safe_cex_engine::client_order_id::is_from_grid;
+use safe_cex_engine::beside::{Kind, MOST, Work};
 
-/// Jobs under way at once: one ordinary and three that passed it. With the setting slot that is
-/// five writes, one short of the six connections a browser opens to one host.
-const MOST: usize = 4;
+// `MOST` and the setting slot make five writes, one short of the six connections a browser opens
+// to one host.
 
 /// A job under way that is not in the active place, with everything only it waits on.
 pub(super) struct Beside {
@@ -105,10 +104,6 @@ impl Trading {
 /// Tells whether an order is sent as reduce-only: `Hyperliquid::sent_reduce_only`.
 pub(super) type Closes<'a> = &'a dyn Fn(&PlaceOrderOpts) -> bool;
 
-fn is_trigger(order: &PlaceOrderOpts) -> bool {
-    matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-}
-
 impl Job {
     /// A new order for this job's position, or the end of one: never a changed order.
     pub(super) fn only_closes(&self, closes: Closes<'_>) -> bool {
@@ -121,14 +116,40 @@ impl Job {
                 _ => false,
             })
     }
-    /// Whether nothing this still has to send could open or grow a position.
-    fn protects(&self, closes: Closes<'_>) -> bool {
-        (self.replacing_stop.is_some() && self.orders().all(closes))
-            || self.cover.is_some()
-            || self.only_closes(closes)
-            || (self.amend_source.is_none()
-                && matches!(self.steps.front(), Some(Step::Cancel(_)))
-                && self.steps.len() == 1)
+    /// What the shared rules have to know of it (`safe_cex_engine::beside`): everything it sent or
+    /// still has to send. Hyperliquid clips a reduce-only order itself.
+    fn work(&self, closes: Closes<'_>, store: &Store) -> Work {
+        let mut work = Work::new(if self.only_closes(closes) {
+            Kind::Closes
+        } else if self.cover.is_some()
+            || (self.replacing_stop.is_some() && self.orders().all(closes))
+        {
+            Kind::Moves
+        } else if self.amend_source.is_none()
+            && matches!(self.steps.front(), Some(Step::Cancel(_)))
+            && self.steps.len() == 1
+        {
+            Kind::Cancels
+        } else {
+            Kind::Ordinary
+        });
+        work.holds = self.cover.is_some();
+        for order in self.orders() {
+            let closes = closes(order);
+            work.places(order, closes, closes);
+        }
+        let (placed, cancelled) = self.written();
+        placed.iter().for_each(|order| work.sent(order, store));
+        (self.cancels().chain(cancelled)).for_each(|order| work.touches(order));
+        (self.amend_source.iter()).for_each(|id| work.names(id.as_str()));
+        (self.replacing_stop.iter().map(|(symbol, ..)| symbol))
+            .chain(&self.replacing_order)
+            .for_each(|symbol| work.market(symbol));
+        if let Some(cover) = &self.cover {
+            cover.symbols().for_each(|symbol| work.market(symbol));
+            cover.named().for_each(|id| work.names(id));
+        }
+        work
     }
     pub(super) fn orders(&self) -> impl Iterator<Item = &PlaceOrderOpts> {
         self.steps.iter().flat_map(|step| match step {
@@ -156,88 +177,6 @@ impl Job {
             _ => (vec![], &[]),
         }
     }
-    /// Whether anything it sent or still has to send is about this market.
-    fn concerns(&self, symbol: &str) -> bool {
-        let (placed, cancelled) = self.written();
-        self.orders().any(|order| order.symbol == symbol)
-            || self.cancels().any(|order| order.symbol == symbol)
-            || placed.iter().any(|order| order.symbol == symbol)
-            || cancelled.iter().any(|order| order.symbol == symbol)
-            || (self.replacing_stop.as_ref()).is_some_and(|(own, _, _)| own == symbol)
-            || self.replacing_order.as_deref() == Some(symbol)
-            || (self.cover.as_ref()).is_some_and(|cover| cover.symbols().any(|own| own == symbol))
-    }
-    fn names(&self, id: &str) -> bool {
-        let (placed, cancelled) = self.written();
-        self.references(id)
-            || placed
-                .into_iter()
-                .chain(cancelled)
-                .any(|order| order.id == id || order.client_order_id.as_deref() == Some(id))
-    }
-    /// Whether it placed, or still will, an order this could be a second copy of: one of this kind
-    /// on this side of the market. A grid's stop is never such a copy. The grid sends a second one
-    /// only on purpose, when the first has no answer and one too many does less harm than none
-    /// (lead, 2026-12-30).
-    fn places_like(&self, order: &PlaceOrderOpts) -> bool {
-        let grids = order.client_order_id.as_deref().is_some_and(is_from_grid);
-        if order.kind == OrderType::StopLoss && grids {
-            return false;
-        }
-        let (placed, _) = self.written();
-        self.orders().any(|own| {
-            own.symbol == order.symbol && own.side == order.side && own.kind == order.kind
-        }) || placed.iter().any(|own| {
-            own.symbol == order.symbol && own.side == order.side && asked_kind(own) == order.kind
-        })
-    }
-    /// Whether this may go out while `other`, asked for first, is unanswered or still waits.
-    /// In one market only a stop, a target or a close may, and only for a position that is
-    /// already shown. A like order without a proven outcome could make this a second copy.
-    fn passes(&self, other: &Self, store: &Store, closes: Closes<'_>) -> bool {
-        let ids = (self.amend_source.as_deref().into_iter())
-            .chain(self.orders().filter_map(|o| o.client_order_id.as_deref()))
-            .chain(self.cancels().map(|o| o.id.as_str()))
-            .chain((self.cancels()).filter_map(|o| o.client_order_id.as_deref()));
-        if ids.into_iter().any(|id| other.names(id)) {
-            return false;
-        }
-        if self.only_closes(closes) {
-            return self.orders().all(|order| {
-                !other.concerns(&order.symbol)
-                    || (other.cover.is_none()
-                        && !other.places_like(order)
-                        && closes_shown(store, order))
-            });
-        }
-        !(self.orders().map(|order| &order.symbol))
-            .chain(self.cancels().map(|order| &order.symbol))
-            .chain(self.replacing_stop.iter().map(|(symbol, _, _)| symbol))
-            .any(|symbol| other.concerns(symbol))
-            && (self.cover.as_ref())
-                .is_none_or(|cover| cover.symbols().all(|symbol| !other.concerns(symbol)))
-    }
-}
-
-/// A market order is sent, and so recorded, as an IOC limit; nothing else is sent as IOC.
-fn asked_kind(sent: &Order) -> OrderType {
-    if sent.kind == OrderType::Limit && sent.time_in_force == Some(TimeInForce::ImmediateOrCancel) {
-        OrderType::Market
-    } else {
-        sent.kind
-    }
-}
-
-/// The store shows a position this order closes and, for a plain close, one at least as large:
-/// more than that could only come from the write without an answer.
-fn closes_shown(store: &Store, order: &PlaceOrderOpts) -> bool {
-    store.loaded().positions
-        && store.positions().iter().any(|position| {
-            position.symbol == order.symbol
-                && position.contracts > 0.
-                && (position.side == PositionSide::Long) == (order.side == OrderSide::Sell)
-                && (is_trigger(order) || order.amount <= position.contracts * (1. + 1e-9))
-        })
 }
 
 impl Hyperliquid {
@@ -282,23 +221,15 @@ impl Hyperliquid {
             })
             .collect()
     }
-    /// Whether this queued job may go out beside the jobs under way, past those queued before it.
-    pub(super) fn may_go_beside(&self, store: &Store, held: &[bool], index: usize) -> bool {
-        let queue = &self.trading.queue;
-        let job = &queue[index];
-        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
-        !held[index]
-            && job.protects(&closes)
-            && (self.trading.under_way()).all(|other| job.passes(other, store, &closes))
-            && (queue.iter().zip(held).take(index))
-                .all(|(other, held)| *held || job.passes(other, store, &closes))
+    fn work(&self, store: &Store, job: &Job) -> Work {
+        job.work(&|order| self.sent_reduce_only(order), store)
     }
     /// Whether this may share the unsent action of the active job, past every job beside it.
     pub(super) fn may_join_beside(&self, store: &Store, job: &Job) -> bool {
-        let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
-        self.trading.beside.is_empty()
-            || (job.protects(&closes)
-                && (self.trading.beside.iter()).all(|other| job.passes(&other.job, store, &closes)))
+        let beside: Vec<Work> = (self.trading.beside.iter())
+            .map(|other| self.work(store, &other.job))
+            .collect();
+        beside.is_empty() || (self.work(store, job)).may_pass(beside.iter(), store, false)
     }
     /// Takes the first job that may go out beside the others. Hyperliquid's writes leave a set
     /// gap apart, so one that would only wait for that gap stays queued, where closes still join.
@@ -308,14 +239,25 @@ impl Hyperliquid {
             return None;
         }
         let held = self.held_jobs();
+        let under_way: Vec<Work> = (self.trading.under_way())
+            .map(|job| self.work(cx.store, job))
+            .collect();
+        let queue: Vec<Work> = (self.trading.queue.iter())
+            .map(|job| self.work(cx.store, job))
+            .collect();
         let turn = self.trading.sent_at + trader_first::TURN_MS;
         let mut kept = false;
         let mut again = f64::MAX;
         let due = (0..held.len()).find(|index| {
             let job = &self.trading.queue[*index];
-            let closes = |order: &PlaceOrderOpts| self.sent_reduce_only(order);
-            let may = job.first_stop()
-                && (self.trading.under_way()).all(|other| job.passes(other, cx.store, &closes));
+            let may = job.first_stop() && {
+                let mut stop = queue[*index].clone();
+                // On spot no order is marked as one that only closes; it still is a stop.
+                if stop.kind == Kind::Ordinary {
+                    stop.kind = Kind::Moves;
+                }
+                stop.may_pass(under_way.iter(), cx.store, false)
+            };
             if may && cx.now < job.stop_due() {
                 again = again.min(job.stop_due());
             }
@@ -323,9 +265,12 @@ impl Hyperliquid {
         });
         let index = due.or_else(|| {
             (0..held.len()).find(|index| {
+                let before = (queue.iter().zip(&held).take(*index))
+                    .filter_map(|(other, held)| (!held).then_some(other));
                 // The last free place is the trader's.
                 if self.trading.queue[*index].grid && free == 1
-                    || !self.may_go_beside(cx.store, &held, *index)
+                    || held[*index]
+                    || !queue[*index].may_pass(under_way.iter().chain(before), cx.store, false)
                 {
                     return false;
                 }

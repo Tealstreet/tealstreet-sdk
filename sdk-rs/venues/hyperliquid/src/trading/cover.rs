@@ -118,6 +118,9 @@ impl Cover {
     pub(super) fn names(&self, id: &str) -> bool {
         self.plan.names(id)
     }
+    pub(super) fn named(&self) -> impl Iterator<Item = &str> {
+        self.plan.named()
+    }
     /// The markets it may still write to.
     pub(super) fn symbols(&self) -> impl Iterator<Item = &str> {
         self.plan.symbols()

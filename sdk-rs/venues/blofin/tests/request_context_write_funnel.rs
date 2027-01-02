@@ -463,18 +463,20 @@ fn an_entry_refusal_is_not_sent_without_http() {
 #[test]
 fn queued_commands_wait_without_io_and_run_in_fifo_order() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
     command(&mut h, place(7, 1.0));
-    command(&mut h, cancel(8));
+    command(&mut h, place(8, 1.0));
     command(&mut h, margin(9, true));
     assert_eq!(h.pending.len(), 1, "only the active job sends");
     let intents = reply_batch(
         &mut h,
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
-    managed(&h, &intents, "cancel-batch-orders");
+    managed(&h, &intents, "batch-orders");
     assert_eq!(count(&h, "set-margin-mode"), 0);
-    let intents = reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
+    let intents = reply_batch(
+        &mut h,
+        r#"{"code":"0","data":[{"orderId":"2","code":"0","msg":"success"}]}"#,
+    );
     managed(&h, &intents, "set-margin-mode");
 }
 
@@ -499,10 +501,9 @@ fn a_dequeue_replan_refusal_is_not_sent_and_wakes_the_next() {
 #[test]
 fn an_expired_parked_command_fails_once_and_never_sends() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
     command(&mut h, place(7, 1.0));
     h.now = 1.0;
-    h.e.handle_command(1.0, cancel(8), Some(100)).unwrap();
+    h.e.handle_command(1.0, place(8, 1.0), Some(100)).unwrap();
     release(&mut h);
     command(&mut h, margin(9, true));
     // The caller's wait lapses while the command is parked behind job 7.
@@ -512,7 +513,7 @@ fn an_expired_parked_command_fails_once_and_never_sends() {
         r#"{"code":"0","data":[{"orderId":"1","code":"0","msg":"success"}]}"#,
     );
     assert_eq!(
-        count(&h, "cancel-batch-orders"),
+        count(&h, "batch-orders"),
         0,
         "an expired command never sends"
     );

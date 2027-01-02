@@ -4,6 +4,8 @@ mod filled_part_stop;
 #[path = "trading/stop_first.rs"]
 mod stop_first;
 mod support;
+#[path = "trading/unanswered_write.rs"]
+mod unanswered_write;
 #[path = "trading/unknown_hook.rs"]
 mod unknown_hook;
 use safe_cex_crypto::signer::{

@@ -3,6 +3,8 @@
 mod hosted_parity;
 #[path = "trading/limit_amend.rs"]
 mod limit_amend;
+#[path = "trading/unanswered_write.rs"]
+mod unanswered_write;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketChannel, SocketId, TimerId,

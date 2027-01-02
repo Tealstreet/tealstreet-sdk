@@ -1191,6 +1191,307 @@ pub fn ladder<V: Venue>(
     }
 }
 
+/// What `behind_unanswered` saw: each write that got no answer, and when it left.
+#[derive(Debug, Default)]
+pub struct Behind {
+    /// The writes of the first command, sent before the second one came.
+    pub first: Vec<String>,
+    /// Every later write, with the milliseconds since the second command came.
+    pub later: Vec<(f64, String)>,
+    /// How each command ended, in the same milliseconds.
+    pub ended: Vec<(crate::CommandId, f64, Result<String, crate::VenueError>)>,
+}
+/// The longest a venue spaces two writes apart (Bybit), which is no wait for an answer.
+const WRITE_GAP_MS: f64 = 200.;
+
+/// How long a host waits for an answer where the request names no time itself.
+const HOST_TIMEOUT_MS: u32 = 20_000;
+
+/// Gives the engine `first` and, 100 ms later, `second`. A request `answer` gives a body for is
+/// answered at once; any other stays unanswered until the engine or, where the venue leaves that
+/// to it, the host gives up. Runs for five minutes of engine time.
+pub fn behind_unanswered<V: Venue>(
+    engine: &mut Engine<V>,
+    start: f64,
+    first: Command,
+    second: Command,
+    mut answer: impl FnMut(&HttpRequest) -> Option<String>,
+) -> Behind {
+    let mut seen = Behind::default();
+    let mut timers: Vec<(crate::TimerId, f64)> = engine.execution_timer().into_iter().collect();
+    let mut hanging: Vec<(crate::RequestId, f64)> = Vec::new();
+    let pressed = start + 100.;
+    let (mut now, mut second) = (start, Some(second));
+    // A venue that releases its writes in order keeps a route until its turn comes.
+    let mut routes = Routes::new();
+    engine.space_orders(false);
+    engine.handle(now, Event::Command(first));
+    loop {
+        let mut replies = Vec::new();
+        for action in routed_actions(engine, now, &mut routes) {
+            match action {
+                Action::SetTimer { timer, at_ms } => {
+                    timers.retain(|(held, _)| *held != timer);
+                    timers.push((timer, at_ms));
+                }
+                Action::ClearTimer { timer } => timers.retain(|(held, _)| *held != timer),
+                Action::Http(request) | Action::BoundedHttp { request, .. } => {
+                    if let Some(body) = answer(&request) {
+                        replies.push((request.id, body));
+                        continue;
+                    }
+                    let timeout = f64::from(request.timeout_ms.unwrap_or(HOST_TIMEOUT_MS));
+                    hanging.push((request.id, now + timeout));
+                    let sent = request.body.as_deref().unwrap_or_default();
+                    let line = format!("{:?} {} {sent}", request.method, request.url);
+                    match second {
+                        Some(_) => seen.first.push(line),
+                        None => seen.later.push((now - pressed, line)),
+                    }
+                }
+                Action::Notice(crate::Notice::CommandDone { command, result }) => {
+                    seen.ended.push((command, now - pressed, Ok(result)));
+                }
+                Action::Notice(crate::Notice::CommandFailed { command, error }) => {
+                    seen.ended.push((command, now - pressed, Err(error)));
+                }
+                _ => {}
+            }
+        }
+        if !replies.is_empty() {
+            for (request, body) in replies {
+                let response = crate::Response {
+                    status: 200,
+                    headers: "",
+                    body: &body,
+                };
+                engine.handle(now, Event::HttpResponse { request, response });
+            }
+            continue;
+        }
+        let next = (timers.iter().enumerate())
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map(|(index, (_, at))| (index, *at));
+        // At the same instant the engine's own timer goes first, as it does on a host.
+        let gives_up = (hanging.first().copied())
+            .filter(|(_, at)| *at < pressed + 300_000. && next.is_none_or(|(_, due)| *at < due));
+        if let Some((request, at)) = gives_up
+            && (second.is_none() || at < pressed)
+        {
+            hanging.remove(0);
+            now = now.max(at);
+            let error = "HTTP request timed out";
+            engine.handle(now, Event::HttpFailed { request, error });
+            continue;
+        }
+        if second.is_some() && next.is_none_or(|(_, at)| at >= pressed) {
+            now = pressed;
+            engine.handle(now, Event::Command(second.take().expect("given once")));
+            continue;
+        }
+        match next {
+            Some((index, at)) if at < pressed + 300_000. => {
+                let (timer, _) = timers.swap_remove(index);
+                now = now.max(at);
+                engine.handle(now, Event::TimerFired { timer });
+            }
+            _ => return seen,
+        }
+    }
+}
+
+/// One coin of an account that must be able to get out: what `getting_out` trades.
+#[derive(Clone, Copy, Debug)]
+pub struct Held<'a> {
+    pub symbol: &'a str,
+    /// The size of its long position and of its resting entry.
+    pub size: f64,
+    pub price: f64,
+    /// The ID its resting entry has on the venue.
+    pub resting: &'a str,
+}
+impl Held<'_> {
+    pub fn opts(&self, side: crate::model::OrderSide) -> crate::model::PlaceOrderOpts {
+        crate::model::PlaceOrderOpts {
+            symbol: self.symbol.into(),
+            kind: crate::model::OrderType::Limit,
+            side,
+            amount: self.size,
+            price: Some(self.price),
+            trigger_price: None,
+            stop_loss: None,
+            take_profit: None,
+            reduce_only: None,
+            time_in_force: None,
+            trigger_type: None,
+            tp_trigger_type: None,
+            sl_trigger_type: None,
+            client_order_id: None,
+            close: None,
+            stp_mode: None,
+            implied_volatility: None,
+            max_slippage_pct: None,
+            bybit_bbo: None,
+            bybit_slippage_tolerance_ticks: None,
+            attached_stop_scope: None,
+            replaces_order_id: None,
+        }
+    }
+    /// A long position and a resting entry on this coin, as a full account read leaves them.
+    pub fn seed(&self, store: &mut crate::Store) {
+        use crate::model::{MarginType, Order, OrderSide, OrderStatus, OrderType, Position};
+        let mut positions = store.positions().to_vec();
+        positions.retain(|held| held.symbol != self.symbol);
+        positions.push(Position {
+            id: format!("{}_long", self.symbol),
+            symbol: self.symbol.into(),
+            side: crate::model::PositionSide::Long,
+            entry_price: self.price,
+            notional: self.size * self.price,
+            leverage: 10.,
+            margin_type: Some(MarginType::Cross),
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: self.size,
+            liquidation_price: 0.,
+            margin_size: None,
+            last_update: None,
+        });
+        store.set_positions(positions);
+        store.upsert_order(Order {
+            id: self.resting.into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: self.symbol.into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            price: self.price,
+            amount: self.size,
+            filled: 0.,
+            remaining: self.size,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+    }
+    /// Every way out of this coin, as commands numbered 2.
+    pub fn ways_out(&self) -> [(&'static str, Command); 4] {
+        use crate::model::{OrderSide::Sell, OrderType};
+        let close = crate::model::PlaceOrderOpts {
+            kind: OrderType::Market,
+            price: None,
+            reduce_only: Some(true),
+            ..self.opts(Sell)
+        };
+        let stop = crate::model::PlaceOrderOpts {
+            kind: OrderType::StopLoss,
+            price: Some(self.price * 0.9),
+            trigger_price: Some(self.price * 0.9),
+            reduce_only: Some(true),
+            ..self.opts(Sell)
+        };
+        let place = |order| Command::PlaceOrders {
+            command: 2,
+            orders: vec![order],
+        };
+        let cancel = Command::CancelOrders {
+            command: 2,
+            ids: vec![self.resting.into()],
+        };
+        let all = Command::CancelSymbolOrders {
+            command: 2,
+            symbol: self.symbol.into(),
+        };
+        [
+            ("close", place(close)),
+            ("stop", place(stop)),
+            ("cancel", cancel),
+            ("cancel all", all),
+        ]
+    }
+}
+
+/// Lists the second coin as a copy of the first, where the fixture lists only one.
+fn list_second_coin(store: &mut crate::Store, [first, second]: [Held<'_>; 2]) {
+    if store.market(second.symbol).is_some() {
+        return;
+    }
+    let renamed = |id: &str| match id.contains("ETH") {
+        true => id.replace("ETH", "BTC"),
+        false => id.replace("XBT", "ETH").replace("BTC", "ETH"),
+    };
+    let mut markets = store.markets().to_vec();
+    let mut market = store.market(first.symbol).expect("the first coin").clone();
+    (market.id, market.base) = (renamed(&market.id), "ETH".into());
+    market.symbol = second.symbol.into();
+    markets.push(market);
+    store.set_markets(markets);
+    let mut tickers = store.tickers().to_vec();
+    if let Some(mut ticker) = store.ticker(first.symbol).cloned() {
+        (ticker.id, ticker.symbol) = (renamed(&ticker.id), second.symbol.into());
+        tickers.push(ticker);
+        store.set_tickers(tickers);
+        store.observe_ticker_fields(second.symbol, (1 << 2) | (1 << 3) | (1 << 4));
+    }
+}
+
+/// Every way out of both coins, each behind an opening on the first that is never answered.
+pub fn getting_out<V: Venue>(
+    coins: [Held<'_>; 2],
+    mut ready: impl FnMut() -> (Engine<V>, f64),
+    mut answer: impl FnMut(&HttpRequest) -> Option<String>,
+) -> Vec<(String, Behind)> {
+    let mut seen = Vec::new();
+    for coin in coins {
+        for (way, command) in coin.ways_out() {
+            let (mut engine, now) = ready();
+            list_second_coin(engine.store_mut(), coins);
+            for held in coins {
+                held.seed(engine.store_mut());
+            }
+            prepared_actions(&mut engine, now);
+            let opening = Command::PlaceOrders {
+                command: 1,
+                orders: vec![coins[0].opts(crate::model::OrderSide::Buy)],
+            };
+            let behind = behind_unanswered(&mut engine, now, opening, command, &mut answer);
+            seen.push((format!("{way} {}", coin.symbol), behind));
+        }
+    }
+    seen
+}
+
+/// Every one of those ways out leaves as soon as it is asked for, while the opening is unanswered.
+/// A failure shows the timeline of each run that waited.
+pub fn assert_gets_out(seen: &[(String, Behind)]) {
+    let cut = |text: &str| text.chars().take(230).collect::<String>();
+    let mut waited = String::new();
+    for (name, behind) in seen {
+        let at_once = (behind.later.first()).is_some_and(|(at, _)| *at <= WRITE_GAP_MS);
+        let opening_out = !behind.first.is_empty()
+            && !(behind.ended.iter()).any(|(command, at, _)| *command == 1 && *at <= 0.);
+        if at_once && opening_out {
+            continue;
+        }
+        waited += &format!("\n{name}, behind {} unanswered", behind.first.len());
+        for (at, line) in behind.later.iter().take(4) {
+            waited += &format!("\n   +{at} {}", cut(line));
+        }
+        for (command, at, result) in &behind.ended {
+            let result = result.as_ref().map_err(|e| (e.outcome, &e.message));
+            waited += &format!("\n   ended {command} +{at} {}", cut(&format!("{result:?}")));
+        }
+    }
+    assert!(waited.is_empty(), "these waited:{waited}");
+}
+
 /// Drops a private socket and answers what the venue does next, until its currency balances are
 /// current again. Only a read that `is_balance` names may make them so. `answer` gives a
 /// response body, `None` leaving the request open; `says` is what the venue's server sends
