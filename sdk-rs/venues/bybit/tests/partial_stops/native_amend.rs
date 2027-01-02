@@ -428,3 +428,68 @@ fn native_partial_unsupported_refusal_echoing_a_foreign_order_never_falls_back()
     assert!(!h.has_request("/v5/position/trading-stop"));
     assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
 }
+
+/// TEAL-1562: cancel and add again left the position without a stop for 0.67 s (live 2027-01-02).
+#[test]
+fn a_size_change_goes_in_place_and_never_cancels() {
+    for kind in ["StopLoss", "TakeProfit"] {
+        for price in [None, Some(if kind == "StopLoss" { 95. } else { 105. })] {
+            for (reply, accepted) in [
+                (
+                    r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial"}}"#,
+                    true,
+                ),
+                (
+                    r#"{"retCode":110060,"retMsg":"unsupported","result":{}}"#,
+                    false,
+                ),
+            ] {
+                let case = format!("{kind}/{price:?}/{accepted}");
+                let profile = PROFILES[0];
+                let mut h = ready(profile);
+                seed(&mut h, profile, "Sell", kind, "LastPrice", false, true);
+                let before = h.engine.store().order("partial").unwrap().price;
+                h.command(Command::AmendOrder {
+                    command: 91,
+                    id: "partial".into(),
+                    price,
+                    amount: Some(5.),
+                });
+                let request = h.take("/v5/order/amend");
+                let sent = body(&request);
+                assert!(sent.contains(r#""orderId":"partial""#), "{case}: {sent}");
+                assert!(sent.contains(r#""qty":"5""#), "{case}: {sent}");
+                let trigger = format!(r#""triggerPrice":"{}""#, price.unwrap_or(before));
+                assert!(sent.contains(&trigger), "{case}: {sent}");
+                h.reply(request.id, 200, reply);
+                h.advance(250.);
+                assert_eq!(h.result(91).unwrap().is_ok(), accepted, "{case}");
+                assert!(!h.has_request(profile.cancel_path()), "{case}");
+                assert!(!h.has_request("/v5/position/trading-stop"), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_size_beside_a_new_price_is_a_price_change() {
+    let profile = PROFILES[0];
+    let mut h = ready(profile);
+    seed(
+        &mut h,
+        profile,
+        "Sell",
+        "StopLoss",
+        "LastPrice",
+        false,
+        true,
+    );
+    h.command(Command::AmendOrder {
+        command: 91,
+        id: "partial".into(),
+        price: Some(95.),
+        amount: Some(7.),
+    });
+    let request = h.take("/v5/order/amend");
+    assert!(!body(&request).contains("qty"));
+}

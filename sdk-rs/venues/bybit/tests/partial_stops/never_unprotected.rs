@@ -313,26 +313,6 @@ fn every_partial_tp_sl_edit_shape_survives_the_cursor() {
             "111",
             "0.001",
         ),
-        (
-            "StopLoss",
-            "90",
-            None,
-            Some(0.002),
-            "stopLoss",
-            "slSize",
-            "90",
-            "0.002",
-        ),
-        (
-            "TakeProfit",
-            "110",
-            None,
-            Some(0.002),
-            "takeProfit",
-            "tpSize",
-            "110",
-            "0.002",
-        ),
     ] {
         let shape = format!("{kind}/{price:?}/{amount:?}");
         let mut h = ready(profile);
@@ -735,7 +715,6 @@ fn our_own_cancel_frame_is_not_a_change_for_the_replacement_or_put_back() {
     for (kind, trigger, price, amount, level, expected) in [
         ("StopLoss", "90", Some(95.0), None, "stopLoss", "95"),
         ("TakeProfit", "110", Some(111.0), None, "takeProfit", "111"),
-        ("StopLoss", "90", None, Some(0.002), "stopLoss", "90"),
     ] {
         for status in ["Cancelled", "Deactivated"] {
             for refused in [false, true] {
@@ -864,7 +843,9 @@ fn our_own_cancel_frame_is_not_a_change_on_every_profile() {
             ),
         ] {
             // Bybit inverse trading-stop has no size field: size edits refuse before the cancel.
-            if amount.is_some() && profile.variant == Variant::Inverse {
+            // Linear changes a size in place, without a cancel (TEAL-1562).
+            let linear = !profile.inverse() && !profile.variant.is_hyro();
+            if amount.is_some() && (linear || profile.variant == Variant::Inverse) {
                 continue;
             }
             for status in ["Cancelled", "Deactivated"] {
