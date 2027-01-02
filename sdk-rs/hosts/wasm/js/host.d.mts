@@ -662,6 +662,8 @@ export interface WasmEngineLike {
   holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number, apart?: string): string;
   /** A `readPositions` answer as JSON, asked for at `askedAt`; absent on older builds. */
   positionsRead?(askedAt: number, body: string): boolean;
+  /** Let closes on these comma-joined symbols out with the size listed now; absent on older builds. */
+  closesAnyway?(now: number, symbols?: string): void;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -776,6 +778,9 @@ export class EngineHost {
   /** Hand over a `readPositions` answer asked for at `askedAt`, so a close or a stop an unconfirmed order
    * holds back can go out, no larger than what it left open; false when unusable or on an older build. */
   positionsRead(askedAt: number, read: unknown): boolean;
+  /** Let closes on `symbols` out with the size listed now, though an unconfirmed order holds them back, until
+   * called without symbols or for a moment; false on an older build. */
+  closesAnyway(symbols?: string[]): boolean;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

@@ -7631,13 +7631,22 @@ impl<V: Venue> Engine<V> {
     pub fn positions_listed(&mut self, _now: f64) {
         #[cfg(feature = "order-locks")]
         {
-            let listed = close_read::PositionsRead::listed(&self.store, _now);
+            let listed = close_read::PositionsRead::for_first_stop(&self.store, _now);
+            self.io.core.close_reads.last = Some(listed);
+        }
+    }
+
+    /// Like `positions_read` when the trader sends a held close anyway, for every close on `symbols`:
+    /// what is listed now. Neither the size nor what the unconfirmed order will do is known then.
+    pub fn closes_anyway(&mut self, _now: f64, _symbols: Vec<String>) {
+        #[cfg(feature = "order-locks")]
+        {
+            let listed = close_read::PositionsRead::for_closes_anyway(&self.store, _now, _symbols);
             self.io.core.close_reads.last = Some(listed);
         }
     }
 
     /// Closes held from now on need a new read.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn forget_positions_read(&mut self) {
         #[cfg(feature = "order-locks")]
         {
@@ -9461,6 +9470,10 @@ impl<V: Venue> Engine<V> {
                         fence_refusal(&message, cx.io.core.fence_hold.as_deref()),
                     );
                     return;
+                }
+                #[cfg(feature = "order-locks")]
+                for told in std::mem::take(&mut cx.io.core.close_reads.told) {
+                    tell_close(&mut cx, told);
                 }
                 let options = self.venue.capabilities().options;
                 if options.is_none() {
@@ -11724,6 +11737,36 @@ fn tell_rounded_sizes(
             ],
         };
         push_event(actions, health, min_level, event);
+    }
+}
+
+/// What a close let out beside an unconfirmed order has to say.
+#[cfg(feature = "order-locks")]
+#[inline(never)]
+fn tell_close<P>(cx: &mut Cx<'_, P>, told: close_read::Told) {
+    let symbol = told.symbol;
+    if let Some((asked, sent, unit)) = told.reduced {
+        cx.event(
+            Level::Info,
+            log_code::CLOSE_REDUCED,
+            format!("Your {symbol} order was reduced to {sent} {unit}, which is all that is open."),
+            vec![
+                ("symbol", symbol.as_str().into()),
+                ("asked", asked.into()),
+                ("sent", sent.into()),
+                ("unit", unit.into()),
+            ],
+        );
+    }
+    if told.may_grow {
+        cx.event(
+            Level::Info,
+            log_code::CLOSE_MAY_GROW,
+            format!(
+                "Your {symbol} close was sent. An earlier order isn’t confirmed yet and may still add to this position."
+            ),
+            vec![("symbol", symbol.into())],
+        );
     }
 }
 
@@ -14613,7 +14656,15 @@ mod streaming_tests {
             assert!(engine.positions_read(2., open));
             let sent = engine.venue.commands.len();
             engine.handle(3., Event::Command(close(3)));
-            assert_eq!(refusal(&mut engine), None, "scoped {scoped}");
+            let told: Vec<_> = (engine.drain_actions())
+                .filter_map(|action| match action {
+                    Action::Notice(Notice::Event(event)) => Some(event.code),
+                    Action::Notice(Notice::CommandFailed { .. }) => panic!("scoped {scoped}"),
+                    _ => None,
+                })
+                .filter(|code| code.starts_with("close."))
+                .collect();
+            assert_eq!(told, [log_code::CLOSE_REDUCED, log_code::CLOSE_MAY_GROW]);
             assert!(matches!(&engine.venue.commands[sent..],
                 [Command::PlaceOrders { command: 3, orders }] if orders[0].amount == 5.));
             assert!(

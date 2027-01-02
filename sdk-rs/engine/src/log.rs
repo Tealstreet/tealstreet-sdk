@@ -240,6 +240,11 @@ pub mod code {
     /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
     /// the command's answer, so it passes every log level.
     pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
+    /// An order that only closes went out smaller than asked: `sent` of `asked`, in `unit`, is all
+    /// that is open.
+    pub const CLOSE_REDUCED: &str = "close.reduced";
+    /// A close went out beside an unconfirmed order that may still add to the position.
+    pub const CLOSE_MAY_GROW: &str = "close.position_may_grow";
     /// What an order sized in coins or dollars goes out as, with its `command`, `index` in it,
     /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
     /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.

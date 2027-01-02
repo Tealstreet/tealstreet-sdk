@@ -22,8 +22,27 @@ pub(crate) const NOTHING_OPEN: &str =
 pub(crate) struct PositionsRead {
     asked_at: f64,
     answer: Answer,
-    /// No read: what the store last listed. Only a position's first stop may rely on it.
-    listed: bool,
+    trust: Trust,
+}
+
+/// What a close may rely on, when it is not a read.
+#[cfg_attr(test, derive(Clone))]
+enum Trust {
+    Read,
+    /// What the store last listed, for a position's first stop.
+    #[cfg(not(target_arch = "wasm32"))]
+    FirstStop,
+    /// What the store last listed, because the trader said so: for every close on these symbols.
+    Anyway(Vec<String>),
+}
+
+/// What a close that went out has to say.
+pub(crate) struct Told {
+    pub symbol: String,
+    /// The size asked and the size sent with its unit, when they differ.
+    pub reduced: Option<(f64, f64, String)>,
+    /// The unconfirmed order may still add to the position.
+    pub may_grow: bool,
 }
 
 #[derive(Deserialize)]
@@ -62,13 +81,22 @@ impl PositionsRead {
         Some(Self {
             asked_at,
             answer,
-            listed: false,
+            trust: Trust::Read,
         })
     }
 
-    /// What `store` lists, for when no read came.
+    /// What `store` lists, for when no read came: for a position's first stop.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn listed(store: &Store, now: f64) -> Self {
+    pub(crate) fn for_first_stop(store: &Store, now: f64) -> Self {
+        Self::listed(store, now, Trust::FirstStop)
+    }
+
+    /// What `store` lists, for every close on `symbols` the trader sends anyway.
+    pub(crate) fn for_closes_anyway(store: &Store, now: f64, symbols: Vec<String>) -> Self {
+        Self::listed(store, now, Trust::Anyway(symbols))
+    }
+
+    fn listed(store: &Store, now: f64, trust: Trust) -> Self {
         let open = (store.positions().iter())
             .filter(|row| row.contracts != 0.)
             .map(|row| Open {
@@ -85,7 +113,7 @@ impl PositionsRead {
                 skipped: Vec::new(),
                 open,
             },
-            listed: true,
+            trust,
         }
     }
 
@@ -119,6 +147,8 @@ pub(crate) struct Reads {
     /// Per held close, its symbol, its side and the margin mode of the position listed then. A venue
     /// that keeps a cross and an isolated position on one side lists one of them at a time.
     meant: Vec<(String, OrderSide, Option<MarginType>)>,
+    /// What the closes of the command just let by have to say.
+    pub told: Vec<Told>,
 }
 
 impl Reads {
@@ -163,6 +193,7 @@ pub(crate) fn beside(
     reads: &mut Reads,
     now: f64,
 ) -> Beside {
+    reads.told.clear();
     let Command::PlaceOrders { command, orders } = command else {
         return Beside::Fenced;
     };
@@ -175,6 +206,24 @@ pub(crate) fn beside(
     match sizes(store, locks, orders, reads, now) {
         Ok(sizes) => {
             for (order, size) in orders.iter_mut().zip(sizes) {
+                let market = store.market(&order.symbol);
+                let reduced = market.filter(|_| size < order.amount).map(|market| {
+                    let unit = match market.is_inverse {
+                        Some(true) => &market.quote,
+                        _ => &market.base,
+                    };
+                    let worth = |amount| order_minimum::worth(market, amount);
+                    (worth(order.amount), worth(size), unit.clone())
+                });
+                let may_grow =
+                    trades_now(order) && !locks.never_trades(&order.symbol, other(order.side));
+                if reduced.is_some() || may_grow {
+                    reads.told.push(Told {
+                        symbol: order.symbol.clone(),
+                        reduced,
+                        may_grow,
+                    });
+                }
                 order.amount = size;
             }
             Beside::Closes
@@ -185,6 +234,13 @@ pub(crate) fn beside(
             }
             said
         }
+    }
+}
+
+fn other(side: OrderSide) -> OrderSide {
+    match side {
+        OrderSide::Sell => OrderSide::Buy,
+        OrderSide::Buy => OrderSide::Sell,
     }
 }
 
@@ -203,12 +259,19 @@ fn sizes(
         let market = (store.market(&order.symbol)).filter(|market| market.is_spot != Some(true));
         let market = market.ok_or(Beside::Fenced)?;
         let mut open = (read.open(locks, market, order)).ok_or(Beside::Fenced)?;
-        if reads.replaced(read, order) || read.listed && !first_stop(store, order) {
+        let anyway = matches!(read.trust, Trust::Anyway(_));
+        let trusted = match &read.trust {
+            Trust::Read => !reads.replaced(read, order),
+            #[cfg(not(target_arch = "wasm32"))]
+            Trust::FirstStop => first_stop(store, order),
+            Trust::Anyway(symbols) => symbols.contains(&order.symbol),
+        };
+        if !trusted {
             return Err(Beside::Fenced);
         }
         // A stop waits beside the closes; a market or limit order takes its part now.
         if open > 0. && trades_now(order) {
-            if !locks.never_trades(&order.symbol, order.side) {
+            if !anyway && !locks.never_trades(&order.symbol, order.side) {
                 return Err(Beside::EarlierClose);
             }
             let taken: f64 = (orders.iter().zip(&sizes))
@@ -224,11 +287,7 @@ fn sizes(
         }
         if open <= 0. {
             // The unconfirmed order may still open what this one is for.
-            let opens = match order.side {
-                OrderSide::Sell => OrderSide::Buy,
-                OrderSide::Buy => OrderSide::Sell,
-            };
-            return Err(if locks.never_trades(&order.symbol, opens) {
+            return Err(if locks.never_trades(&order.symbol, other(order.side)) {
                 Beside::NothingOpen
             } else {
                 Beside::Fenced
@@ -246,6 +305,7 @@ fn sizes(
 }
 
 /// `order` is a stop, and none rests on its side yet.
+#[cfg(not(target_arch = "wasm32"))]
 fn first_stop(store: &Store, order: &PlaceOrderOpts) -> bool {
     order.kind == OrderType::StopLoss
         && !(store.orders().iter()).any(|own| {

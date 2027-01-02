@@ -1,7 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
-import type { WasmEngineModule } from '../../exchanges/rust/rust.exchange';
+import type { HeldClose, WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, StoreData } from '../../types';
 import type { TwapOptions } from '../../webworker/twap/TwapOptions';
 
@@ -980,18 +980,22 @@ describe('Rust native current-account reads', () => {
       await r.start();
       const plain = r.native.command;
       const given = vi.fn((_askedAt: number, _body: string) => true);
-      Object.assign(r.native, { positionsRead: given });
+      let anyway: string | undefined;
+      const closesAnyway = vi.fn((_now: number, symbols?: string) => void (anyway = symbols));
+      Object.assign(r.native, { positionsRead: given, closesAnyway });
+      const offers: HeldClose[] = [];
+      r.exchange.on('close-held', (offer: HeldClose) => offers.push(offer));
       const placed = vi.fn();
       r.native.command = (json, now) => {
         const command = JSON.parse(json);
         if (command.op !== 'placeOrders') return plain(json, now);
         placed(command.orders);
-        if (given.mock.results.some(({ value }) => value === true)) return plain(json, now);
+        if (anyway || given.mock.results.some(({ value }) => value === true)) return plain(json, now);
         const detail = { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' };
         return JSON.stringify([{ op: 'done', command: command.command, error: message, detail }]);
       };
       const read = vi.spyOn(r.exchange, 'readPositions').mockResolvedValue({ skipped: [], open });
-      return { ...r, given, placed, read };
+      return { ...r, given, placed, read, offers, closesAnyway };
     };
 
     it('is sent once more after a fresh position read', async () => {
@@ -1024,12 +1028,41 @@ describe('Rust native current-account reads', () => {
       expect(r.placed).toHaveBeenCalledTimes(3);
     });
 
+    it('can be sent anyway when the read fails, and only once', async () => {
+      const r = await held();
+      r.read.mockRejectedValue(new Error('rate limited'));
+      await expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      expect(r.offers).toMatchObject([{ orders: [close], reason: message }]);
+      const [{ closeAnyway }] = r.offers;
+      await expect(Promise.all([closeAnyway(), closeAnyway()])).resolves.toEqual([['order-1'], ['order-1']]);
+      expect(r.placed).toHaveBeenCalledTimes(2);
+      expect(r.closesAnyway.mock.calls.map(([, symbols]) => symbols)).toEqual(['BTCUSDT', undefined]);
+    });
+
+    it('offers it too when the engine holds the close back after the read', async () => {
+      const r = await held();
+      const command = r.native.command;
+      r.native.command = (json, now) => {
+        const sent = JSON.parse(json);
+        if (sent.op !== 'placeOrders') return command(json, now);
+        const detail = {
+          message: 'Your earlier close isn’t confirmed yet.',
+          outcome: 'notSent',
+          causeCode: 'ORDER_FENCED',
+        };
+        return JSON.stringify([{ op: 'done', command: sent.command, error: detail.message, detail }]);
+      };
+      await expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      expect(r.offers.map(({ reason }) => reason)).toEqual(['Your earlier close isn’t confirmed yet.']);
+    });
+
     it('reads nothing for an order that can open', async () => {
       const r = await held();
       const opens = { ...close, reduceOnly: false };
       for (const orders of [[opens], [close, opens]])
         await expect(r.exchange.placeOrders(orders)).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
       expect(r.read).not.toHaveBeenCalled();
+      expect(r.offers).toEqual([]);
     });
   });
 

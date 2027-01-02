@@ -485,6 +485,13 @@ const NUKE_FLAT_SETTLE_MS = 2_000;
 const NUKE_READ_SETTLE_MS = 500;
 /** How long a nuke waits for the read a held close is sized from. */
 const NUKE_HELD_READ_MS = 10_000;
+/** A `close-held` event: a close or a stop an unconfirmed order still holds back. */
+export type HeldClose = {
+  orders: readonly PlaceOrderOpts[];
+  reason: string;
+  /** Sends it with the size listed now. It can open the other side if the unconfirmed order closed the position. */
+  closeAnyway: () => Promise<string[]>;
+};
 /** How long a close held back by an unconfirmed order waits for the read it is sized from. */
 const HELD_CLOSE_READ_MS = 2_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
@@ -4515,10 +4522,19 @@ export class RustEngineExchange extends BaseExchange {
         return await sendTimed(timing);
       } catch (error) {
         if (!onlyCloses || !capabilities.freshPositions || !isOrderFenced(error)) throw error;
-        if (!(await this.readForHeldClose())) throw error;
-        assertCurrent();
-        // Nothing went out before: the engine refused it, and now sends no more than is open.
-        return sendTimed(claimWriteTiming('placeOrders'));
+        // Nothing went out before: the engine refused it, and then sends no more than is open.
+        const sendAgain = () => {
+          assertCurrent();
+          return sendTimed(claimWriteTiming('placeOrders'));
+        };
+        if (!(await this.readForHeldClose())) {
+          this.offerCloseAnyway(orders, error, sendAgain);
+          throw error;
+        }
+        return sendAgain().catch((refusal: unknown) => {
+          if (isOrderFenced(refusal)) this.offerCloseAnyway(orders, refusal, sendAgain);
+          throw refusal;
+        });
       }
     };
     const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
@@ -4553,6 +4569,26 @@ export class RustEngineExchange extends BaseExchange {
       });
     this.heldCloseRead = read;
     return read;
+  };
+
+  /**
+   * Nobody knows what is open, or whether the unconfirmed order is a close itself, so only the trader can decide.
+   * `close-held` carries `closeAnyway`, which sends with the size listed then, once however often it is called.
+   */
+  private offerCloseAnyway = (orders: PlaceOrderOpts[], refusal: unknown, sendAgain: () => Promise<string[]>) => {
+    if (!this.host) return;
+    const symbols = [...new Set(orders.map(({ symbol }) => symbol))];
+    const sendAnyway = async () => {
+      if (!this.host?.closesAnyway?.(symbols)) throw refusal;
+      try {
+        return await sendAgain();
+      } finally {
+        this.host?.closesAnyway?.();
+      }
+    };
+    let sent: Promise<string[]> | undefined;
+    const held: HeldClose = { orders, reason: errorMessage(refusal), closeAnyway: () => (sent ??= sendAnyway()) };
+    this.emitter.emit('close-held', held);
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */

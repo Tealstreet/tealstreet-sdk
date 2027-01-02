@@ -1014,6 +1014,14 @@ export class EngineHost {
     return this.invoke(this.engine.positionsRead, askedAt, JSON.stringify(read)) === true;
   }
 
+  /** Let closes on `symbols` out with the size listed now, though an unconfirmed order holds them back, until
+   * called without symbols or for a moment. `false` on an older build or a disposed engine. */
+  closesAnyway(symbols) {
+    if (this.disposed || typeof this.engine.closesAnyway !== 'function') return false;
+    this.invoke(this.engine.closesAnyway, this.transport.now(), symbols?.join(','));
+    return true;
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {

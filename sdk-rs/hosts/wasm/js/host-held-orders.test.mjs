@@ -106,3 +106,14 @@ test('a position read reaches the engine as JSON, and an older or disposed engin
   assert.equal(host.positionsRead(7, read), false);
   assert.equal(rig({}).positionsRead(7, read), false);
 });
+
+test('closes go out anyway for the symbols named, until told otherwise', () => {
+  const calls = [];
+  const host = rig({ closesAnyway: (...args) => calls.push(args) });
+  assert.equal(host.closesAnyway(['BTCUSDT', 'ETHUSDT']), true);
+  assert.equal(host.closesAnyway(), true);
+  assert.deepEqual(calls, [[5, 'BTCUSDT,ETHUSDT'], [5, undefined]]);
+  host.dispose();
+  assert.equal(host.closesAnyway(['BTCUSDT']), false);
+  assert.equal(rig({}).closesAnyway(['BTCUSDT']), false);
+});

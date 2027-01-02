@@ -356,7 +356,7 @@ fn an_inverse_close_is_sized_by_what_the_position_is_worth() {
 fn what_is_only_listed_lets_out_a_first_stop_alone() {
     let mut store = store();
     store.set_positions(vec![position(MarginType::Cross)]);
-    let listed = PositionsRead::listed(&store, 900.);
+    let listed = PositionsRead::for_first_stop(&store, 900.);
     let locks = opening("XRP");
     let say = |store: &Store, order: PlaceOrderOpts| {
         let mut command = place(9, vec![order]);
@@ -376,6 +376,57 @@ fn what_is_only_listed_lets_out_a_first_stop_alone() {
     assert_eq!(say(&store, take_profit).0, Beside::Fenced);
     store.set_orders(vec![resting_stop()]);
     assert_eq!(say(&store, stop("XRP", 5.)).0, Beside::Fenced, "it has one");
+}
+
+/// The trader was told what can go wrong and sends it all the same.
+#[test]
+fn a_close_sent_anyway_takes_the_size_listed() {
+    let mut store = store();
+    store.set_positions(vec![position(MarginType::Cross)]);
+    // the unconfirmed order may be a close itself
+    let locks = unconfirmed(100., vec![close("XRP", 5.)]);
+    let say = |symbols: &[&str], order: PlaceOrderOpts| {
+        let symbols = symbols.iter().map(|symbol| symbol.to_string()).collect();
+        let mut command = place(9, vec![order]);
+        let mut reads = Reads {
+            last: Some(PositionsRead::for_closes_anyway(&store, 900., symbols)),
+            ..Reads::default()
+        };
+        beside(&store, &locks, &mut command, &mut reads, 1_000.)
+    };
+    assert_eq!(say(&["XRP"], close("XRP", 8.)), Beside::Closes);
+    assert_eq!(say(&["TEN"], close("XRP", 8.)), Beside::Fenced);
+    let opens = order("XRP", "market", "sell", 1., false);
+    assert_eq!(say(&["XRP"], opens), Beside::Fenced);
+}
+
+#[test]
+fn a_close_says_when_it_was_cut_and_when_its_position_may_grow() {
+    let say = |locks: &OrderLocks, order: PlaceOrderOpts, read: &PositionsRead| {
+        let mut command = place(9, vec![order]);
+        let mut reads = Reads {
+            last: Some(read.clone()),
+            ..Reads::default()
+        };
+        beside(&store(), locks, &mut command, &mut reads, 1_000.);
+        let told = reads.told.pop();
+        told.map(|told| {
+            (
+                told.reduced.map(|(asked, sent, _)| (asked, sent)),
+                told.may_grow,
+            )
+        })
+    };
+    let thirty = read(900., &[("TEN", "long", 30.)], &[]);
+    // in coins, not in contracts of ten
+    let cut = Some((Some((90., 30.)), true));
+    assert_eq!(say(&opening("TEN"), close("TEN", 9.), &thirty), cut);
+    assert_eq!(
+        say(&opening("TEN"), close("TEN", 3.), &thirty),
+        Some((None, true))
+    );
+    let stops = unconfirmed(100., vec![stop("TEN", 3.)]);
+    assert_eq!(say(&stops, close("TEN", 3.), &thirty), None);
 }
 
 fn resting_stop() -> crate::model::Order {
