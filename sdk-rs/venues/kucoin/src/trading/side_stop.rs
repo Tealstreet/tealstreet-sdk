@@ -8,6 +8,9 @@ use safe_cex_engine::{Level, Store};
 /// How long a list may be behind a market order that went out just before the stop.
 const SETTLE_MS: f64 = 2_000.0;
 
+/// The wait before a cancel is sent again doubles each time, up to 64 s.
+const MOST_DOUBLINGS: u32 = 5;
+
 const MOST: usize = 64;
 
 /// A stop this engine sent as `closeOrder`, known by its client order ID alone: one placed on
@@ -21,9 +24,17 @@ pub(super) struct SideStop {
     shown: bool,
     /// When it was first seen resting, last seen with its position, or last not cancelled.
     seen: Option<f64>,
-    /// The trader knows that KuCoin did not confirm a cancel.
-    told: bool,
+    /// How many cancels in a row KuCoin did not confirm. The trader hears of the first.
+    failures: u32,
 }
+
+impl SideStop {
+    fn wait_ms(&self) -> f64 {
+        let doublings = self.failures.saturating_sub(1).min(MOST_DOUBLINGS);
+        SETTLE_MS * f64::from(1u32 << doublings)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State(VecDeque<SideStop>);
 
@@ -72,7 +83,7 @@ impl Kucoin {
             side: order.side,
             shown: closes_open(store, &order.symbol, order.side) == Some(true),
             seen: None,
-            told: false,
+            failures: 0,
         })
     }
 
@@ -120,11 +131,12 @@ impl Kucoin {
                 Some(true) => {
                     stop.shown = true;
                     stop.seen = Some(cx.now);
+                    stop.failures = 0;
                     return true;
                 }
                 // A stop sent for a position still to come waits for it.
                 None if !stop.shown => return true,
-                _ if asked < seen + SETTLE_MS => return true,
+                _ if asked < seen + stop.wait_ms() => return true,
                 _ => {}
             }
             wrong.push(Request {
@@ -217,9 +229,9 @@ impl Kucoin {
                 Why::PositionGone(stop) => {
                     let mut stop = stop.clone();
                     stop.seen = Some(cx.now);
-                    let told = std::mem::replace(&mut stop.told, true);
+                    stop.failures += 1;
                     self.side_stop_sent(Some(&stop));
-                    if told {
+                    if stop.failures > 1 {
                         return;
                     }
                     format!(
