@@ -179,7 +179,7 @@ impl Emitter {
                 data.positions = store.public_positions();
             }
             if has(7) {
-                data.orders = store.orders().to_vec();
+                data.orders = store.public_orders();
             }
             data.active_chasers.clone_from(&input.active_chasers);
             data.active_twaps = twap_rows(&input.active_twaps, &data.markets, &data.active_twaps);
@@ -972,7 +972,20 @@ mod tests {
             m.contract_size = Some(10.0);
         });
         store.set_quantity_units(safe_cex_engine::QuantityUnits::InverseContractSized);
+        let mut order = CancelOrderRef {
+            id: "inverse".into(),
+            symbol: "BTCUSDT".into(),
+        }
+        .limit_stand_in();
+        (order.price, order.amount, order.remaining) = (50.0, 5.0, 5.0);
+        order.extra = Some(safe_cex_engine::model::OrderExtra {
+            remaining_native: Some(5.0),
+            ..Default::default()
+        });
+        store.set_orders(vec![order]);
         let frame = emitter.frame(empty(2000.0), &store, &input, true);
+        // TEAL-1640: 5 contracts of 10 dollars at 50 are 1 coin, for the risk rows too
+        assert_eq!(emitter.data.as_ref().unwrap().orders[0].remaining, 1.0);
         let row = &emitter.data.as_ref().unwrap().displayed_positions[0];
         assert_eq!(row.position.unrealized_pnl, 22.0);
         assert_eq!(

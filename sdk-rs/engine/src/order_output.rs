@@ -20,7 +20,7 @@ fn divide(a: f64, b: f64) -> f64 {
 /// An order's remaining size as apps show it: coins. On an inverse market these units hold contracts,
 /// worth a fixed amount of the quote currency each, so they are divided by the order's price here, as
 /// Bybit, Bitget and OKX do in their adapters. The contracts stay in the native column (TEAL-1640).
-fn remaining_in_coins(order: &Order, market: Option<&Market>, units: u32) -> f64 {
+pub(crate) fn remaining_in_coins(order: &Order, market: Option<&Market>, units: u32) -> f64 {
     let native = finite(
         order
             .extra
