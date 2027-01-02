@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 #[path = "support/account.rs"]
 mod account_support;
 use account_support::{Plain, failures};
+#[path = "trading/unanswered_write.rs"]
+mod unanswered_write;
 #[path = "support/unknown_outcome.rs"]
 mod unknown_support;
 const NOW: f64 = 1_800_000_000_000.0;
