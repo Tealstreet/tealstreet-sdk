@@ -4921,6 +4921,32 @@ mod tests {
         assert_eq!(amount(&venue[0]), Some(3.0));
     }
 
+    /// TEAL-1400: the size is read after the authority is bound, so a refused one has to drop it.
+    #[test]
+    fn a_refused_size_leaves_no_authority_behind() {
+        for (coins, sent) in [(50, false), (250, true)] {
+            let mut actor = contract_account();
+            let (_outgoing, _) = peer(&mut actor, 1);
+            let json = format!(
+                r#"{{"op":"placeOrders","command":40,"orders":[{{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{{"unit":"base","value":{coins}}}}}]}}"#
+            );
+            actor.command_settled(
+                1,
+                safe_cex_engine::command::decode_command(&json).unwrap(),
+                Some(safe_cex_engine::test_support::Revocable::default().authority()),
+                None,
+                None,
+            );
+            let internal = actor.next_command;
+            assert_eq!(actor.pending.contains_key(&internal), sent, "{coins}");
+            assert_eq!(
+                actor.host.engine.has_command_authority(internal),
+                sent,
+                "{coins}"
+            );
+        }
+    }
+
     /// TEAL-1400: refused in coins, with the smallest size that works, and nothing is left waiting.
     #[test]
     fn a_size_below_one_contract_is_refused_unsent_in_coins() {
