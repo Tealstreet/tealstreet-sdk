@@ -179,3 +179,7 @@ A documented refusal of an order (`nothing_placed`, `src/trading.rs`) settles it
 unknown, and an unknown order holds back new orders on that coin, closes too. 11084, a second whole-position stop, was
 missing there, so each refused one held back the trader's close for seconds. Never add a duplicate-id,
 routing or internal code: that order may exist.
+
+Phemex declares `closing_stops_only_close` (TEAL-1409): every stop and take profit it sends carries
+`closeOnTrigger=true`, which Phemex documents as implicitly reduce-only. Keep that parameter on every new stop shape.
+Market and limit closes are not declared.

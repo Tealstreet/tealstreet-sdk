@@ -2223,6 +2223,41 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     );
     assert_eq!(order_writes(&retry), 0, "no write may leave while fenced");
 
+    // TEAL-1409: a plain reduce-only stop or take profit only closes, so it goes out. The
+    // same order without reduce-only, and a reduce-only close, stay held.
+    for (command, kind, reduce_only, sent) in [
+        (50, "stop_market", true, 1),
+        (51, "take_profit_market", true, 1),
+        (52, "stop_market", false, 0),
+        (53, "limit", true, 0),
+    ] {
+        e.handle(
+            NOW + 1_045.0,
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![order(serde_json::json!({
+                    "type": kind, "side": "sell", "reduceOnly": reduce_only
+                }))],
+            }),
+        );
+        let held = actions(&mut e);
+        assert_eq!(
+            order_writes(&held),
+            sent,
+            "{kind} reduce-only {reduce_only}"
+        );
+        // ApeX writes one order at a time, so answer this one before the next.
+        if let Some(write) = http(held).iter().find(|r| r.url.ends_with("/v3/order")) {
+            response(
+                &mut e,
+                write,
+                NOW + 1_046.0,
+                r#"{"code":1,"msg":"refused"}"#,
+            );
+            actions(&mut e);
+        }
+    }
+
     // The stale read completes cleanly; it was dispatched before the mark.
     response(&mut e, &stale, NOW + 1_050.0, EMPTY);
     let after_stale = actions(&mut e);

@@ -33,6 +33,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     linkedSellExits: is('okxspot', 'okxdemospot'),
     linksRestingExits: is('okxspot', 'okxdemospot'),
     closingOrdersOnlyClose: is('asterdex', 'backpack', 'binancepm', 'kucoin'),
+    closingStopsOnlyClose: is('apexomni', 'phemex'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',

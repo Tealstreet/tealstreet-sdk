@@ -141,10 +141,11 @@ describe('CrossTradeManager._safePlaceOrder', () => {
   });
 
   // Bravulasco: an uncertain refusal was retried every 3 s loop. It is a hold, not a failure.
-  // Rule 5 (Sam, 2026-11-20): both wordings keep the same no-retry hold.
+  // Rule 5 (Sam, 2026-11-20): every wording keeps the same no-retry hold.
   it.each([
     'Placement outcome is uncertain; reconcile before placing or amending',
     'An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.',
+    'Your stop wasn’t placed, because an earlier BTCUSDT order is still being confirmed. Check your open orders, then try again.',
   ])('holds a symbol for 15 s, doubling to 5 min, until a placement lands: %s', async (message) => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));

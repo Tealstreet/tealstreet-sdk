@@ -3213,6 +3213,7 @@ mod tests {
                 // TEAL-1409: docs or a live check, cited at each. OKX says so once it has read the
                 // account's level, AsterDEX on a V3 connection.
                 closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
+                closing_stops_only_close: any(&["apexomni", "phemex"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3348,6 +3349,8 @@ mod tests {
         ];
         /// Plain reduce-only orders only (TEAL-1409).
         const CLOSING: [&str; 3] = ["backpack", "binancepm", "kucoin"];
+        /// Plain reduce-only stops and take profits only (TEAL-1409).
+        const STOPS: [&str; 2] = ["apexomni", "phemex"];
         let venues = [
             "coinbase",
             "coinbasespot",
@@ -3439,6 +3442,11 @@ mod tests {
                 CLOSING.contains(&venue),
                 "{venue}"
             );
+            assert_eq!(
+                capabilities.closing_stops_only_close,
+                STOPS.contains(&venue),
+                "{venue}"
+            );
             for (kind, wire) in kinds {
                 for symbol in ["PERP", "SPOT", "UNLISTED"] {
                     for reduce_only in [None, Some(false), Some(true)] {
@@ -3455,7 +3463,9 @@ mod tests {
                                     && !matches!(
                                         kind,
                                         OrderType::Conditional | OrderType::TrailingStopLoss
-                                    ))
+                                    )
+                                || capabilities.closing_stops_only_close
+                                    && matches!(kind, OrderType::StopLoss | OrderType::TakeProfit))
                                 && symbol == "PERP"
                                 && reduce_only == Some(true),
                             "{venue} {kind:?} {symbol} {reduce_only:?}"

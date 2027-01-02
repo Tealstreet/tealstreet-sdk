@@ -85,7 +85,7 @@ list on with its hold ([`RUST_FRAME_FED_READ_COVER.md`](../RUST_FRAME_FED_READ_C
 | Kraken Spot | none: a spot stop carries no reduce-only flag |
 
 A refused move says the old stop is still active. It adds that a new one can be placed only where the
-fence lets a reduce-only order through (`enforcesReduceOnly` or `closingOrdersOnlyClose`).
+fence lets a reduce-only order through (`enforcesReduceOnly`, `closingOrdersOnlyClose` or `closingStopsOnlyClose`).
 
 ## A new order that only closes may go
 
@@ -95,6 +95,13 @@ order only: KuCoin Futures, Backpack, OKX swaps and futures once the account lev
 multi-currency margin, Binance Portfolio Margin, and AsterDEX on API V3. A trailing stop, a `conditional` order
 and an entry with legs stay held there. Each `true` cites the exchange's documentation or a live check in every
 position mode beside it. Binance USD-M and COIN-M and AsterDEX V1 were not checked, so they keep the hold.
+
+`closingStopsOnlyClose` says it of a plain stop-loss or take-profit only: Phemex, whose stops all carry
+`closeOnTrigger`, and ApeX. Their market and limit closes follow the next section.
+
+A stop or take profit that stays held says so by name, "Your stop wasn’t placed, because an earlier BTCUSDT
+order is still being confirmed. Check your open orders, then try again." On Spot it adds that the earlier order
+may use the same coins. The outcome stays `notSent` with `ORDER_FENCED`; read those, never the words.
 
 ## A close or a stop goes out after a fresh position read
 

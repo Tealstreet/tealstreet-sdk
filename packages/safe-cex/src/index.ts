@@ -476,6 +476,7 @@ export type { FilledPartsDue, OHLCVFrameRejection, OrderBookFrameRejection } fro
 export {
   attachedStopStartsWhenWhole,
   closingOrdersOnlyClose,
+  closingStopsOnlyClose,
   enforcesReduceOnly,
   linkedSellExits,
   linksRestingExits,

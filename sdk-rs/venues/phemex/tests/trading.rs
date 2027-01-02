@@ -3826,6 +3826,50 @@ fn transport_uncertain_placement_reads_open_orders_after_its_signed_expiry() {
     );
 }
 
+/// TEAL-1409: every Phemex stop and take profit carries `closeOnTrigger`, so a reduce-only
+/// one goes out beside an unconfirmed order. Any other order on the coin stays held.
+#[test]
+fn a_closing_stop_goes_out_beside_an_unconfirmed_order() {
+    for (kind, reduce_only, sent) in [
+        (OrderType::StopLoss, true, true),
+        (OrderType::TakeProfit, true, true),
+        (OrderType::StopLoss, false, false),
+        (OrderType::Limit, true, false),
+    ] {
+        let mut e = rejection_engine(vec![]);
+        let create = place_at(&mut e, 1000., 121, "unknown-caller");
+        at(
+            &mut e,
+            1500.,
+            Event::HttpFailed {
+                request: create.id,
+                error: "transport outcome unknown",
+            },
+        );
+        let mut close = opts("");
+        close.kind = kind;
+        close.side = OrderSide::Sell;
+        close.reduce_only = Some(reduce_only);
+        let a = at(
+            &mut e,
+            1600.,
+            Event::Command(Command::PlaceOrders {
+                command: 122,
+                orders: vec![close],
+            }),
+        );
+        let sends = writes(&a);
+        assert_eq!(sends.len(), usize::from(sent), "{kind:?} {reduce_only}");
+        if sent {
+            assert_eq!(p(&sends[0], "closeOnTrigger").as_deref(), Some("true"));
+            assert!(p(&sends[0], "posSide").is_some());
+        } else {
+            let held = &failure(&a).message;
+            assert!(held.contains("confirmed"), "{kind:?}: {held}");
+        }
+    }
+}
+
 #[test]
 fn an_inflight_reconcile_prevents_a_second_uncertain_placement() {
     let mut e = rejection_engine(vec![live_row("old-live")]);

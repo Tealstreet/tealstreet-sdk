@@ -858,8 +858,8 @@ fn closing_stop_move<V: Venue>(
         )
 }
 
-/// Why the fence refuses `command`. A stop known to be another order says it still stands, and
-/// that a new one can be added where the fence lets one through.
+/// Why the fence refuses `command`. A new stop says it was not placed. One known to be another
+/// order says it still stands, and that a new one can be added where the fence lets one through.
 #[cfg(feature = "order-locks")]
 fn uncertain_placement<V: Venue>(
     venue: &V,
@@ -868,21 +868,51 @@ fn uncertain_placement<V: Venue>(
     command: &Command,
 ) -> String {
     let Some(order) = locks.stop_apart(command, store) else {
-        return UNCERTAIN_PLACEMENT.into();
+        return held_stop(store, command).unwrap_or_else(|| UNCERTAIN_PLACEMENT.into());
     };
     let adds = venue
         .capabilities()
-        .plain_closes_enforced(store, &order.symbol);
+        .plain_stops_enforced(store, &order.symbol);
     kept_stop(order.kind, adds)
+}
+
+#[cfg(feature = "order-locks")]
+fn stop_word(kind: crate::model::OrderType) -> &'static str {
+    match kind {
+        crate::model::OrderType::TakeProfit => "take profit",
+        _ => "stop",
+    }
+}
+
+/// A placement of stops alone, or of take profits alone, on one symbol names what was not placed.
+#[cfg(feature = "order-locks")]
+fn held_stop(store: &Store, command: &Command) -> Option<String> {
+    use crate::model::OrderType;
+    let Command::PlaceOrders { orders, .. } = command else {
+        return None;
+    };
+    let first = orders.first()?;
+    if !matches!(first.kind, OrderType::StopLoss | OrderType::TakeProfit)
+        || !(orders.iter()).all(|order| order.kind == first.kind && order.symbol == first.symbol)
+    {
+        return None;
+    }
+    let (what, symbol) = (stop_word(first.kind), &first.symbol);
+    let spot = (store.market(symbol)).is_some_and(|market| market.is_spot == Some(true));
+    let coins = if spot {
+        " and may use the same coins"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Your {what} wasn’t placed, because an earlier {symbol} order is still being confirmed{coins}. Check your open orders, then try again."
+    ))
 }
 
 /// `adds`: a new one can be placed meanwhile.
 #[cfg(feature = "order-locks")]
 fn kept_stop(kind: crate::model::OrderType, adds: bool) -> String {
-    let what = match kind {
-        crate::model::OrderType::TakeProfit => "take profit",
-        _ => "stop",
-    };
+    let what = stop_word(kind);
     let add = if adds {
         format!(" You can add a new {what}, then cancel the old one.")
     } else {
@@ -12372,6 +12402,7 @@ mod streaming_tests {
         entry_stop_covers: bool,
         enforces_reduce_only: bool,
         closing_orders_only_close: bool,
+        closing_stops_only_close: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         needs_stored: bool,
@@ -12540,6 +12571,7 @@ mod streaming_tests {
                 symbol_cancel_misses_unseen: true,
                 enforces_reduce_only: self.enforces_reduce_only,
                 closing_orders_only_close: self.closing_orders_only_close,
+                closing_stops_only_close: self.closing_stops_only_close,
                 ..Capabilities::BASE
             }
         }
@@ -14560,7 +14592,7 @@ mod streaming_tests {
     /// TEAL-488: a reduce-only order passes the uncertain-placement fence exactly
     /// where the published record says the venue keeps its shape from opening, for
     /// every order kind, and never on a spot or unknown market. `closing_orders_only_close`
-    /// covers the plain shapes alone (TEAL-1409).
+    /// covers the plain shapes alone, `closing_stops_only_close` the two stops of them (TEAL-1409).
     #[cfg(feature = "order-locks")]
     #[test]
     fn the_fence_admits_a_reduce_only_order_exactly_where_the_capability_says() {
@@ -14573,13 +14605,19 @@ mod streaming_tests {
             (OrderType::TakeProfit, "take_profit_market"),
             (OrderType::TrailingStopLoss, "trailing_stop_market"),
         ];
-        for (enforces, closes) in [(false, false), (true, false), (false, true)] {
+        for (enforces, closes, stops) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             for scoped in [false, true] {
                 for (kind, wire) in kinds {
                     for (symbol, is_spot) in [("A", Some(false)), ("S", Some(true)), ("U", None)] {
                         let mut engine = frame_engine();
                         engine.venue.enforces_reduce_only = enforces;
                         engine.venue.closing_orders_only_close = closes;
+                        engine.venue.closing_stops_only_close = stops;
                         engine.venue.scoped = scoped;
                         let mut markets = Vec::new();
                         if let Some(is_spot) = is_spot {
@@ -14622,9 +14660,11 @@ mod streaming_tests {
                             .reduce_only_enforced(&engine.store, &close);
                         let plain =
                             !matches!(kind, OrderType::Conditional | OrderType::TrailingStopLoss);
+                        let stop = matches!(kind, OrderType::StopLoss | OrderType::TakeProfit);
                         assert_eq!(
                             published,
-                            (enforces || closes && plain) && is_spot == Some(false)
+                            (enforces || closes && plain || stops && stop)
+                                && is_spot == Some(false)
                         );
                         engine.handle(
                             0.,
@@ -14643,14 +14683,28 @@ mod streaming_tests {
                             })
                             .collect();
                         let case = format!(
-                            "{kind:?} on {symbol}, enforces {enforces}, closes {closes}, scoped {scoped}"
+                            "{kind:?} on {symbol}, enforces {enforces}, closes {closes}, stops {stops}, scoped {scoped}"
                         );
                         // Any other refusal would pass for an admitted order without testing the fence.
                         assert_eq!(refusals.is_empty(), published, "{case}: {refusals:?}");
+                        let coins = if is_spot == Some(true) {
+                            " and may use the same coins"
+                        } else {
+                            ""
+                        };
+                        let held = |what| {
+                            format!(
+                                "Your {what} wasn’t placed, because an earlier {symbol} order is still being confirmed{coins}. Check your open orders, then try again."
+                            )
+                        };
+                        let says = match kind {
+                            OrderType::StopLoss => held("stop"),
+                            OrderType::TakeProfit => held("take profit"),
+                            _ => super::UNCERTAIN_PLACEMENT.into(),
+                        };
                         assert!(
                             refusals.iter().all(|(outcome, text)| {
-                                *outcome == Some(crate::Outcome::NotSent)
-                                    && text.contains("An earlier order hasn’t been confirmed")
+                                *outcome == Some(crate::Outcome::NotSent) && *text == says
                             }),
                             "{case}: {refusals:?}"
                         );
@@ -15415,13 +15469,19 @@ mod streaming_tests {
             (crate::model::OrderType::StopLoss, "stop"),
             (crate::model::OrderType::TakeProfit, "take profit"),
         ] {
-            for (enforces, closes) in [(false, false), (true, false), (false, true)] {
+            for (enforces, closes, stops) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
                 let mut engine = engine_with_stop(|stop| stop.kind = kind);
                 engine.venue.moves_in_place = false;
                 engine.venue.enforces_reduce_only = enforces;
                 engine.venue.closing_orders_only_close = closes;
+                engine.venue.closing_stops_only_close = stops;
                 lose(&mut engine, held_place(1, "A"));
-                let add = if enforces || closes {
+                let add = if enforces || closes || stops {
                     format!(" You can add a new {what}, then cancel the old one.")
                 } else {
                     String::new()
@@ -15763,6 +15823,7 @@ mod streaming_tests {
             entry_stop_covers: false,
             enforces_reduce_only: false,
             closing_orders_only_close: false,
+            closing_stops_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
@@ -15807,6 +15868,7 @@ mod streaming_tests {
             entry_stop_covers: false,
             enforces_reduce_only: false,
             closing_orders_only_close: false,
+            closing_stops_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,

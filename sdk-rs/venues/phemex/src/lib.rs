@@ -603,6 +603,10 @@ impl Venue for PhemexPerpetuals {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
+            // Every stop and take profit goes out with `closeOnTrigger=true` and its `posSide`.
+            // Phemex: closeOnTrigger is "implicitly reduceOnly"
+            // (https://phemex-docs.github.io/#place-order-http-put-prefered).
+            closing_stops_only_close: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,
             account: safe_cex_engine::AccountLookup::Query,
