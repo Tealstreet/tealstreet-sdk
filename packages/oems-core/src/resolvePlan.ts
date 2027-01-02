@@ -8,6 +8,7 @@ import {
   venueUsesBaseAmountRails,
 } from '@tealstreet/script-api-core/src/order/orderPricing';
 import { sameNativeAmount } from '@tealstreet/script-api-core/src/order/nativeAmountRules';
+import { nativeFilledOf } from '@tealstreet/script-api-core/src/order/nativeFilledOf';
 import { canOnlyReduce } from '@tealstreet/math/src/canOnlyReduce';
 import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
@@ -995,7 +996,7 @@ const resolveAmend = (
 
   let update: { price: number } | { amount: number };
   const nativeRemaining = order.nativeRemaining ?? Number.NaN;
-  const nativeFilled = order.remaining > 0 ? (order.filled * nativeRemaining) / order.remaining : 0;
+  const nativeFilled = nativeFilledOf(order, nativeRemaining);
   const current = planned.get(order) ?? {
     // `roundToStep` answers 0 for an unknown size, which would read as an empty order.
     total: Number.isFinite(nativeRemaining + nativeFilled)

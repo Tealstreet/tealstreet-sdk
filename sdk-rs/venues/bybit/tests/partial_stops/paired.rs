@@ -205,7 +205,7 @@ fn a_bound_stop_moves_in_place_and_its_size_is_refused() {
 }
 
 #[test]
-fn an_order_of_its_own_still_changes_size_and_price_as_before() {
+fn an_order_of_its_own_changes_size_and_price_in_place() {
     for (price, amount) in [(None, Some(5.)), (Some(95.), Some(5.)), (Some(95.), None)] {
         let mut h = with(&[
             row("sl", "PartialStopLoss", "7", "2000"),
@@ -217,15 +217,17 @@ fn an_order_of_its_own_still_changes_size_and_price_as_before() {
             price,
             amount,
         });
-        let path = if amount.is_none() {
-            "/v5/order/amend"
-        } else {
-            "/v5/order/cancel-batch"
-        };
-        let sent = h.take(path);
-        assert!(
-            body(&sent).contains(r#""orderId":"sl""#),
+        let sent = h.take("/v5/order/amend");
+        let sent = body(&sent);
+        assert!(sent.contains(r#""orderId":"sl""#), "{price:?}/{amount:?}");
+        assert_eq!(
+            sent.contains(r#""qty":"5""#),
+            amount.is_some(),
             "{price:?}/{amount:?}"
+        );
+        assert!(
+            !h.has_request("/v5/order/cancel"),
+            "{price:?}/{amount:?}: nothing is cancelled for it"
         );
         assert!(h.result(91).is_none(), "{price:?}/{amount:?}");
     }
