@@ -5641,6 +5641,38 @@ async fn a_failed_move_asks_for_lists_at_a_bounded_rate() {
     assert_eq!(world.writes(), ["place", "amend"]);
 }
 
+// TEAL-1643, live on KuCoin: another device replaced the resident's stop by one past the max loss. The resident has no
+// record to ask whose it is, and waited 30 s beside it. It places the nearer one at once and leaves the other alone.
+#[tokio::test]
+async fn an_unknown_stop_past_the_max_loss_gets_a_nearer_one_at_once() {
+    for (venue, off, at_once) in [
+        ("kucoin", 2_000.0, true),
+        ("kucoin", -200.0, false),
+        ("bybit", 2_000.0, false),
+    ] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
+        world.settle_shown();
+        clock.set(1_215_000.0);
+        world.round(true).await;
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("foreign", trigger - off)];
+        for at in [1_216_000.0, 1_218_000.0, 1_221_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            if world.writes().len() > 1 {
+                break;
+            }
+        }
+        let expected: &[&str] = if at_once {
+            &["place", "place"]
+        } else {
+            &["place"]
+        };
+        assert_eq!(world.writes(), expected, "{venue} {off}");
+    }
+}
+
 fn unknown_but_placements(command: &Command) -> Result<String, VenueError> {
     match command {
         Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
