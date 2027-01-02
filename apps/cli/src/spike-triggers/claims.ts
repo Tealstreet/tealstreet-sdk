@@ -3,7 +3,8 @@ import type { SpikeRecordStep } from '@tealstreet/script-api-core/src/order/spik
 import type { SpikeFirings } from '@tealstreet/script-api-core/src/order/spikeTriggers/types';
 
 import { SPIKE_CLAIM_ANSWERS } from '@tealstreet/script-api-core/src/order/spikeTriggers/claimAnswers';
-import { getAuthState, getProxyTokenFromConfig, getTealstreetApiBaseUrl } from '../auth';
+import { getAuthState, getProxyTokenFromConfig } from '../auth';
+import { siteFetch } from '../site-fetch';
 import { captureStorageSession } from '../storage-context';
 
 const ROUTE = '/api/cli/spike-triggers';
@@ -23,7 +24,7 @@ export const claimSpikeFiring = async (firing: SpikeRecordStep): Promise<SpikeCl
   if (!token) return 'failed';
   const { id, ruleId, armedAt, ruleUpdatedAt, host, criticalRevision } = firing;
   try {
-    const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}/claim`, {
+    const response = await siteFetch(`${ROUTE}/claim`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ id, ruleId, armedAt, ruleUpdatedAt, host, criticalRevision }),
@@ -45,7 +46,7 @@ export const readSpikeFirings = async (): Promise<SpikeFirings | undefined> => {
   const token = signedInToken();
   if (!token) return undefined;
   try {
-    const response = await fetch(`${getTealstreetApiBaseUrl()}${ROUTE}/firings`, {
+    const response = await siteFetch(`${ROUTE}/firings`, {
       headers: { authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(READ_TIMEOUT_MS),
     });

@@ -85,7 +85,7 @@ describe('enforced risk setting', () => {
     await refreshEnforcedRiskSettings();
     expect(fetchMock).toHaveBeenCalledWith(
       'http://localhost:3000/api/cli/enforced-risk',
-      expect.objectContaining({ headers: { authorization: 'Bearer proxy-token' } }),
+      expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer proxy-token' }) }),
     );
     const read = readEnforcedRiskSettings();
     expect(read.status).toBe('known');

@@ -1,4 +1,5 @@
-import { getProxyTokenFromConfig, getTealstreetApiBaseUrl, isLoggedIn } from './auth';
+import { getProxyTokenFromConfig, isLoggedIn } from './auth';
+import { siteFetch } from './site-fetch';
 import { getPairingSecret } from './listener/state';
 
 const ALLOWED_PLATFORMS = new Set(['darwin', 'win32', 'linux']);
@@ -59,7 +60,7 @@ async function postCheckin(): Promise<CheckinOutcome> {
 
   try {
     const pairingSecret = getPairingSecret();
-    const response = await fetch(`${getTealstreetApiBaseUrl()}/api/cli/checkin`, {
+    const response = await siteFetch('/api/cli/checkin', {
       method: 'POST',
       headers: {
         'content-type': 'application/json',

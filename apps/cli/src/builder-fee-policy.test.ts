@@ -34,7 +34,7 @@ describe('builder fee policy', () => {
     await expect(readBuilderFeeExempt()).resolves.toBe(true);
     expect(fetchMock).toHaveBeenCalledWith(
       'http://localhost:3000/api/cli/builder-fee-policy',
-      expect.objectContaining({ headers: { authorization: 'Bearer proxy-token' } }),
+      expect.objectContaining({ headers: expect.objectContaining({ authorization: 'Bearer proxy-token' }) }),
     );
   });
 

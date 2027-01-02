@@ -115,7 +115,8 @@ import { formatBaseSize } from '../../../packages/cli-core/src/utils/formatBaseS
 import { displayPriceStep } from '../../../packages/cli-core/src/utils/marketPrecision';
 import { parseOrderNumber } from '../../../packages/cli-core/src/order/orderNumber';
 import { login, logout, showAuthStatus, isLoggedIn, tokenNeedsRefresh, getTokenExpiryDays } from './auth';
-import { getCurrentVersion, performUpdate, forceCheckForUpdates } from './updater';
+import { performUpdate, forceCheckForUpdates } from './updater';
+import { getCurrentVersion } from './version';
 import { ExchangeManager } from './exchange-manager';
 import { classifyConnectError } from './connect-error';
 import { setupExchangeListeners, type ExchangeListenerContext } from './exchange-listeners';
