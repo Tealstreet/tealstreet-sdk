@@ -80,6 +80,9 @@ struct Apex {
     /// The trader sends this while the first call of the command is out.
     also: Option<Command>,
     command: safe_cex_engine::CommandId,
+    /// What `/v3/ticker` says, and how often it was asked.
+    price: &'static str,
+    price_reads: u32,
 }
 impl Apex {
     /// A buy of 10 at 60000 with a stop at 50000 and a take profit at 65000, `filled` of it filled.
@@ -111,6 +114,8 @@ impl Apex {
             timers: vec![],
             also: None,
             command: 500,
+            price: "60000",
+            price_reads: 0,
         }
     }
     fn row(&mut self, id: &str) -> &mut Row {
@@ -218,6 +223,11 @@ impl Apex {
             let held = if self.lag > 0 { 0.0 } else { self.held };
             self.lag = self.lag.saturating_sub(1);
             holding(self.opens, held)
+        } else if url.contains("/v3/ticker") {
+            assert!(url.ends_with("symbol=BTCUSDT"), "{url}");
+            self.price_reads += 1;
+            serde_json::json!({"data":[{"symbol":"BTCUSDT","markPrice":self.price,"lastPrice":""}]})
+                .to_string()
         } else if url.contains("/v3/open-orders") {
             // ApeX never lists the stop it makes of a whole fill here.
             Self::list(
@@ -382,6 +392,55 @@ fn a_stop_that_fired_without_closing_its_part_is_placed_once_more() {
     apex.row("stop-2").status = "EXPIRED";
     let _ = apex.keep();
     assert!(apex.writes.is_empty(), "{:?}", apex.writes);
+}
+
+/// A separate stop at 50000 that fired against the rest of its own order, `age` after the last price.
+fn fired(stored: f64, age: f64, now: &'static str) -> Apex {
+    let mut apex = Apex::with(4.0);
+    apex.keep().unwrap();
+    apex.row("stop-1").status = "EXPIRED";
+    let store = apex.e.store_mut();
+    store.update_ticker("BTCUSDT", |t| (t.mark, t.last) = (stored, stored));
+    store.observe_ticker_fields("BTCUSDT", (1 << 2) | (1 << 3));
+    (apex.price, apex.price_reads) = (now, 0);
+    apex.e.now += age;
+    apex
+}
+
+#[test]
+fn a_fired_stop_is_placed_again_by_a_price_just_read_never_by_an_old_one() {
+    for (stored, now, placed) in [(49000.0, "51000", true), (51000.0, "49000", false)] {
+        let mut apex = fired(stored, 10_000.0, now);
+        apex.keep().unwrap();
+        assert_eq!(apex.price_reads, 1);
+        assert_eq!(apex.writes.len(), usize::from(placed), "{:?}", apex.writes);
+        let told = apex.told.join(" ");
+        assert_eq!(
+            told.contains("still open without a stop"),
+            !placed,
+            "{told}"
+        );
+    }
+    let mut apex = fired(51000.0, 1_000.0, "49000");
+    apex.keep().unwrap();
+    assert_eq!(
+        (apex.price_reads, apex.writes.len()),
+        (0, 1),
+        "seen just now"
+    );
+}
+
+#[test]
+fn without_a_price_a_fired_stop_is_not_placed_again_and_that_is_told() {
+    let mut apex = fired(51000.0, 10_000.0, "");
+    apex.keep().unwrap();
+    assert_eq!((apex.price_reads, apex.writes.len()), (3, 0));
+    let told = apex.told.join(" ");
+    assert!(told.contains("still open without a stop"), "{told}");
+    let mut apex = fired(51000.0, 10_000.0, "51000");
+    apex.faults.push(("/v3/ticker", Fault::Drop));
+    apex.keep().unwrap();
+    assert_eq!(apex.writes, ["place 4@50000"], "the next try answers");
 }
 
 #[test]

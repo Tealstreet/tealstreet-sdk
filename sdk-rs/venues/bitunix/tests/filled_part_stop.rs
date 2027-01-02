@@ -56,6 +56,17 @@ impl Run {
         );
         self.settle();
     }
+    /// Fires the pause that is running.
+    fn wake(&mut self) {
+        let due = self.actions.iter().find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        });
+        let (timer, at) = due.expect("a pause");
+        self.now = at;
+        self.e.handle(at, Event::TimerFired { timer });
+        self.settle();
+    }
     fn sent(&self, path: &str) -> HttpRequest {
         let found = self.actions.iter().find_map(|action| match action {
             Action::Http(request) if request.url.contains(path) => Some(request.clone()),
@@ -389,4 +400,66 @@ fn a_fill_just_told_of_gets_its_stop_at_once() {
             assert_eq!(run.body(PLACE)["slPrice"], "110");
         }
     }
+}
+
+/// A short's separate stop at 110 that fired against the rest of its own order, looked at `age` after the last
+/// price, up to the read after the history.
+fn fired(stored: f64, age: f64) -> Run {
+    let mut run = Run::new();
+    run.keep("1", &[entry("1")], &[]);
+    run.placed("50", "1");
+    let store = run.e.store_mut();
+    store.update_ticker("BTCUSDT", |t| (t.mark, t.last) = (stored, stored));
+    store.observe_ticker_fields("BTCUSDT", (1 << 2) | (1 << 3));
+    run.now += age;
+    run.keep("1", &[entry("2")], &[]);
+    run.history(&[ended("50", "1", "FILLED")]);
+    run
+}
+const PRICE: &str = "/market/tickers?symbols=BTCUSDT";
+fn price(mark: &str) -> String {
+    json!({"code":0,"data":[{"symbol":"BTCUSDT","markPrice":mark,"lastPrice":"100","open":"100","last":"0",
+        "quoteVol":"1","baseVol":"1","high":"1","low":"1"}],"msg":"Success"})
+    .to_string()
+}
+
+#[test]
+fn a_fired_stop_is_placed_again_by_a_price_just_read_never_by_an_old_one() {
+    for (stored, now, placed) in [(111., "109", true), (109., "111", false)] {
+        let mut run = fired(stored, 10_000.);
+        assert_eq!(run.writes(), 0);
+        run.answer(&run.sent(PRICE), &price(now));
+        if placed {
+            run.placed("51", "1");
+        } else {
+            run.nothing_sent();
+            let said = run.said();
+            assert!(said.contains("still open without a stop"), "{said}");
+        }
+    }
+    let mut run = fired(109., 1_000.);
+    run.placed("51", "1");
+}
+
+#[test]
+fn without_a_price_a_fired_stop_is_not_placed_again_and_that_is_told() {
+    let mut run = fired(109., 10_000.);
+    for body in [r#"{"code":2,"msg":"busy"}"#, &price("0")] {
+        run.answer(&run.sent(PRICE), body);
+        assert!(run.result().is_none(), "{:?}", run.result());
+        run.wake();
+    }
+    run.answer(&run.sent(PRICE), &price("0"));
+    run.nothing_sent();
+    let said = run.said();
+    assert!(said.contains("still open without a stop"), "{said}");
+
+    // A call that fails outright ends this look with an error, and the host asks again.
+    let mut run = fired(109., 10_000.);
+    let (request, error) = (run.sent(PRICE).id, "timeout");
+    run.e.handle(run.now, Event::HttpFailed { request, error });
+    run.settle();
+    let failed = run.result().unwrap().unwrap_err();
+    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
+    assert_eq!(run.writes(), 0);
 }

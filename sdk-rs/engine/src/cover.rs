@@ -9,7 +9,9 @@ use crate::error::{
 use crate::log::Level;
 use crate::model::{
     AttachedStopScope, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide,
+    StopTriggerType,
 };
+use crate::protective_amend::{FRESH_TICKER_MS, fresh_reference};
 use crate::stop_move::names;
 use crate::write_plan::{Element, ElementOutcome, ElementResult};
 use crate::{Store, num};
@@ -207,6 +209,9 @@ impl Known {
     /// The venue shows this stop, in whatever state.
     fn seen(&mut self, id: &str) {
         self.unseen.remove(id);
+    }
+    fn has_fired(&self) -> bool {
+        (self.ends.values()).any(|end| matches!(end, End::Fired { .. }))
     }
     fn fired(&self) -> f64 {
         let is_fired = |tag: &String| matches!(self.ends.get(tag), Some(End::Fired { .. }));
@@ -508,6 +513,8 @@ pub struct Cover {
     over: bool,
     /// The venue's past stops were read: a stop they do not show is not asked for again.
     read_history: bool,
+    /// The price was asked of the venue, once: what it is, if it answered, and when it was asked.
+    read_price: Option<(Option<f64>, f64)>,
     /// The list the entries now judged came with, unless it may leave a stop out.
     pub list: Option<Looked>,
     past: Option<Looked>,
@@ -533,19 +540,11 @@ pub(crate) fn stored_position(store: &Store, symbol: &str, side: OrderSide) -> f
         .map(|p| p.contracts.abs())
         .sum()
 }
-/// Whether the price has yet to reach the part's stop, as far as the store knows.
-fn is_ahead(store: &Store, part: &Part) -> bool {
-    store.ticker(&part.entry.symbol).is_some_and(|ticker| {
-        let price = if ticker.mark > 0. {
-            ticker.mark
-        } else {
-            ticker.last
-        };
-        match part.entry.side {
-            OrderSide::Buy => price > part.stop,
-            OrderSide::Sell => price > 0. && price < part.stop,
-        }
-    })
+/// The mark price, else the last price, if seen recently enough to say what a stop would do now.
+fn fresh_price(store: &Store, symbol: &str, now: f64) -> Option<f64> {
+    [StopTriggerType::MarkPrice, StopTriggerType::LastPrice]
+        .into_iter()
+        .find_map(|reference| fresh_reference(store, symbol, reference, now))
 }
 /// A size without the noise of a subtraction: 0.033 less 0.015 reads 0.018, not 0.018000000000000002.
 fn tidy(size: f64) -> f64 {
@@ -592,6 +591,7 @@ impl Cover {
             said: Vec::new(),
             over: false,
             read_history: false,
+            read_price: None,
             list: None,
             past: None,
         }
@@ -953,6 +953,38 @@ impl Cover {
             }
         }
     }
+    /// The symbol whose price the venue is still to be asked for before [`Self::measure`]: a separate
+    /// stop has fired, and the store has no fresh price to say whether the next would fire at once.
+    pub fn wants_price(&self, stops: &Stops, store: &Store, now: f64) -> Option<String> {
+        if self.read_price.is_some() || !self.keeps() {
+            return None;
+        }
+        // A keep has one entry.
+        let part = self.judged.first()?;
+        let symbol = &part.entry.symbol;
+        let has_fired = (stops.0.get(&part.entry.id)).is_some_and(Known::has_fired);
+        (has_fired && fresh_price(store, symbol, now).is_none()).then(|| symbol.clone())
+    }
+    /// The venue's answer to it: the price as of some moment after `asked`, `None` without one.
+    pub fn price(&mut self, price: Option<f64>, asked: f64) {
+        self.read_price = Some((
+            price.filter(|price| price.is_finite() && *price > 0.),
+            asked,
+        ));
+    }
+    /// Whether the price has yet to reach the part's stop. Without a fresh one that is not known.
+    fn is_ahead(&self, store: &Store, part: &Part, now: f64) -> bool {
+        let read = || {
+            let (price, asked) = self.read_price?;
+            price.filter(|_| now - asked <= FRESH_TICKER_MS)
+        };
+        fresh_price(store, &part.entry.symbol, now)
+            .or_else(read)
+            .is_some_and(|price| match part.entry.side {
+                OrderSide::Buy => price > part.stop,
+                OrderSide::Sell => price < part.stop,
+            })
+    }
     /// How much of a judged part is still held, so no stop is larger than what it protects.
     /// Either view may trail the fill: a position one of them shows is one to protect.
     pub fn measure(
@@ -962,6 +994,7 @@ impl Cover {
         store: &Store,
         step: f64,
         stops: &mut Stops,
+        now: f64,
     ) {
         let held = read.max(stored_position(store, &part.entry.symbol, part.entry.side));
         let known = stops.of(&part.entry.id);
@@ -1116,15 +1149,12 @@ impl Cover {
         // `given` counts a stop placed again too, so all that fired ones left open is added back.
         part.size = lot_floor((part.filled - given + sure + seen).min(room).max(0.), step);
         let vain = (sure + seen - known.refired).max(0.);
-        let fired = known
-            .ends
-            .values()
-            .any(|end| matches!(end, End::Fired { .. }));
-        if self.keeps() && fired && part.size > 0. {
+        if self.keeps() && known.has_fired() && part.size > 0. {
             // One that met the rest of the trader's own order counts as filled, and that order fills by as
             // much. Past its price the next one would fire at once and do the same again. A position that
             // only looks too large may be another trade's.
-            if is_ahead(store, &part) && seen <= 0. && (vain <= 0. || !known.placed_again) {
+            if self.is_ahead(store, &part, now) && seen <= 0. && (vain <= 0. || !known.placed_again)
+            {
                 known.placed_again |= vain > 0.;
                 known.refired += vain;
             } else {
@@ -2012,7 +2042,7 @@ mod tests {
             let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], vec![]);
             cover.judge(entry(), (0.1, 3.), attached(), []);
             let part = cover.judged.pop().unwrap();
-            cover.measure(part, held, &store, 0.1, &mut stops);
+            cover.measure(part, held, &store, 0.1, &mut stops, 0.);
             let size = match cover.next(&store, &mut stops, 0., |_| Ok("id".into())) {
                 Next::Place(stop) => Some(stop.amount),
                 _ => None,
@@ -2081,7 +2111,7 @@ mod tests {
         assert!(!unexplained || cover.wants_history(stops, 0.) || repeats(stops, past));
         cover.history(past, Looked::past(0., false, std::iter::empty()), stops, 0.);
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, held, &store, 0.1, stops);
+        cover.measure(part, held, &store, 0.1, stops, 0.);
         // Each stop has an ID of its own.
         let count = stops.0["9"].sizes.len();
         let placed = match cover.next(&store, stops, 0., |_| Ok(format!("0x{count:0>32}"))) {
@@ -2192,7 +2222,7 @@ mod tests {
             cover.history(past, history, stops, now);
         }
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, 1., &store, 0.1, stops);
+        cover.measure(part, 1., &store, 0.1, stops, now);
         let count = stops.0["9"].sizes.len();
         match cover.next(&store, stops, now, |_| {
             Ok(format!("0x{now:0>30}{count:0>2}"))
@@ -2337,6 +2367,100 @@ mod tests {
         }
     }
 
+    /// The same stop, seen to have met the rest of its own order `now` after the store last saw `stored`.
+    /// Returns whether a price is asked for, whether the stop is placed again, and what was said.
+    fn again(
+        side: OrderSide,
+        stored: Option<f64>,
+        now: f64,
+        read: Option<(Option<f64>, f64)>,
+    ) -> (bool, bool, String) {
+        let (mut stops, mut store) = (Stops::default(), Store::default());
+        store.set_tickers(vec![crate::model::Ticker {
+            symbol: "BTCUSDT".into(),
+            mark: stored.unwrap_or_default(),
+            last: stored.unwrap_or_default(),
+            ..Default::default()
+        }]);
+        let tag = RULES.tied(format!("0x{:0>32}", ""), "9");
+        let fired = past(&tag, End::Fired { closed: Some(1.) });
+        let mut cover = Cover::new(RULES, Purpose::Keep, vec![], vec![]);
+        let mut entry = entry();
+        entry.side = side;
+        cover.judge(entry, (2., 3.), attached(), []);
+        assert_eq!(
+            cover.wants_price(&stops, &store, now),
+            None,
+            "none has fired"
+        );
+        let looked = Looked::past(now, false, std::iter::empty());
+        cover.history(&fired, looked, &mut stops, now);
+        let wants = cover.wants_price(&stops, &store, now).is_some();
+        if let Some((price, asked)) = read {
+            cover.price(price, asked);
+            assert_eq!(cover.wants_price(&stops, &store, now), None, "asked once");
+        }
+        let part = cover.judged.pop().unwrap();
+        cover.measure(part, 1., &store, 0.1, &mut stops, now);
+        let next = cover.next(&store, &mut stops, now, |_| Ok(format!("0x{:0>32}", "1")));
+        let said = told(&mut cover);
+        (wants, matches!(next, Next::Place(_)), said)
+    }
+
+    /// TEAL-1630: the stop is at 80, so a long's has been passed at 79 and a short's at 81.
+    #[test]
+    fn an_old_price_never_decides_whether_a_fired_stop_is_placed_again() {
+        const OLD: f64 = FRESH_TICKER_MS + 1.;
+        for (side, ahead, passed) in [(OrderSide::Buy, 81., 79.), (OrderSide::Sell, 79., 81.)] {
+            for (name, stored, now, read, wants, placed) in [
+                ("fresh", Some(ahead), FRESH_TICKER_MS, None, false, true),
+                ("fresh", Some(passed), FRESH_TICKER_MS, None, false, false),
+                ("only an old one", Some(ahead), OLD, None, true, false),
+                ("unread", Some(ahead), OLD, Some((None, OLD)), true, false),
+                (
+                    "read",
+                    Some(passed),
+                    OLD,
+                    Some((Some(ahead), OLD)),
+                    true,
+                    true,
+                ),
+                (
+                    "read",
+                    Some(ahead),
+                    OLD,
+                    Some((Some(passed), OLD)),
+                    true,
+                    false,
+                ),
+                ("none stored", None, 0., Some((Some(ahead), 0.)), true, true),
+                (
+                    "read too long ago",
+                    None,
+                    OLD,
+                    Some((Some(ahead), 0.)),
+                    true,
+                    false,
+                ),
+                ("no price", None, 0., Some((Some(0.), 0.)), true, false),
+                (
+                    "no number",
+                    None,
+                    0.,
+                    Some((Some(f64::NAN), 0.)),
+                    true,
+                    false,
+                ),
+            ] {
+                let (asks, places, said) = again(side, stored, now, read);
+                let case = format!("{side:?} {name} {stored:?} {read:?}: {said}");
+                assert_eq!((asks, places), (wants, placed), "{case}");
+                let is_told = said.contains("still open without a stop");
+                assert_eq!(is_told, !placed, "{case}");
+            }
+        }
+    }
+
     /// A long's stop sells into a fall, so it needs more at its trigger than a short's.
     #[test]
     fn a_stop_counts_from_the_real_minimum_and_a_cancel_places_from_the_last_resort() {
@@ -2362,7 +2486,7 @@ mod tests {
                     let mut cover = Cover::new(SIDED, purpose, vec![], vec![]);
                     cover.judge(entry, (size, 3.), attached(), []);
                     let part = cover.judged.pop().unwrap();
-                    cover.measure(part, held, &store, 0.001, &mut stops);
+                    cover.measure(part, held, &store, 0.001, &mut stops, 0.);
                     let placed = match cover.next(&store, &mut stops, 0., |_| Ok("id".into())) {
                         Next::Place(stop) => Some(stop.amount),
                         _ => None,
@@ -2389,7 +2513,7 @@ mod tests {
         let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], targets);
         cover.judge(entry(), (0.1, 3.), attached(), []);
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, 0.1, &store, 0.1, &mut stops);
+        cover.measure(part, 0.1, &store, 0.1, &mut stops, 0.);
         let placed = cover.next(&store, &mut stops, 0., |_| Ok("small".into()));
         assert!(matches!(placed, Next::Place(stop) if stop.amount == 0.1));
         store.upsert_order(listed("50", "small", 0.1));
@@ -2490,7 +2614,7 @@ mod tests {
         let mut cover = Cover::new(RULES, Purpose::Cancel, vec![], vec![("9".to_owned(), None)]);
         cover.judge(entry(), (1., 3.), attached(), []);
         let part = cover.judged.pop().unwrap();
-        cover.measure(part, 1., &store, 0.1, &mut stops);
+        cover.measure(part, 1., &store, 0.1, &mut stops, 0.);
         cover.next(&store, &mut stops, 0., |_| Ok("id".into()));
         store.upsert_order(listed("50", "id", 1.));
         cover.shown(&store, &mut stops);

@@ -2159,6 +2159,10 @@ impl BitunixFutures {
                     .str("symbol", symbol),
                 None,
             ),
+            Call::Keep {
+                symbol,
+                read: cover::KeepRead::Price { .. },
+            } => (Method::Get, Params::default().str("symbols", symbol), None),
             // Both the history and the pending list are read by symbol.
             Call::ConfirmProtectionCancel { symbol, .. } | Call::Keep { symbol, .. } => (
                 Method::Get,

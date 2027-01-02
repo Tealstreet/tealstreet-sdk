@@ -756,7 +756,9 @@ for what is not covered yet. The engine never sends it by itself. The holder of 
   while the entry rests; it cannot name the entry of a stop that lands after both the entry's end and the handover.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
-  reached it; otherwise the trader is told what is still open without a stop.
+  reached it; otherwise the trader is told what is still open without a stop. Only a price seen in the last 5 s counts
+  (TEAL-1630). Without one in the store the mark is read first (`activeAssetData`, three tries), and if that fails
+  the price counts as unknown: nothing is placed, and the trader is told.
 - Fills are collected, and told once, until a stop is worth the partial minimum at its trigger ($11.12 for a long, $10.10
   for a short; "Small stops and take profits" below), or closes the whole position, which has no minimum. A cancel places
   from $10 on: nothing more fills after it, and one that may be refused beats none.

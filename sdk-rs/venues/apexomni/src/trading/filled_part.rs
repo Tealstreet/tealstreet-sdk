@@ -38,6 +38,8 @@ pub(super) enum Call {
     Own(String),
     /// One market's past stops, then all positions.
     History(String),
+    /// A symbol's price, before a stop is placed again after one that fired.
+    Price(String),
     Positions,
     Place,
     /// A separate stop: ApeX's `PENDING` answer does not prove that it rests.
@@ -75,6 +77,7 @@ impl Call {
             Self::Placed(_) | Self::Dropped(_) | Self::Ended(_) | Self::Own(..) => {
                 (CONFIRM_POLLS, CONFIRM_MS)
             }
+            Self::Price(_) => (3, READ_MS),
             _ => (10, READ_MS),
         }
     }
@@ -89,6 +92,10 @@ impl Call {
                     pair("limit", PAGE.to_string()),
                 ],
             ),
+            // The one call here that takes the symbol without its dash.
+            Self::Price(symbol) => {
+                sign::Request::get("/v3/ticker", vec![pair("symbol", symbol.clone())])
+            }
             Self::Own(client) => sign::Request::get(
                 "/v3/order-by-client-order-id",
                 vec![pair("id", client.clone())],
@@ -193,6 +200,34 @@ impl FilledPart {
             }
         }
         true
+    }
+    fn read_price(&mut self, symbol: &str, body: &str) -> bool {
+        use safe_cex_engine::de::optional_number_or_blank as number;
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Ticker<'a> {
+            #[serde(borrow)]
+            symbol: std::borrow::Cow<'a, str>,
+            #[serde(default, deserialize_with = "number")]
+            mark_price: Option<f64>,
+            #[serde(default, deserialize_with = "number")]
+            last_price: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct Answer<'a> {
+            #[serde(borrow)]
+            data: Vec<Ticker<'a>>,
+        }
+        let rows = serde_json::from_str::<Answer<'_>>(body).map(|answer| answer.data);
+        let rows = rows.unwrap_or_default();
+        let price = (rows.iter().find(|row| row.symbol == symbol)).and_then(|row| {
+            let prices = [row.mark_price, row.last_price];
+            prices.into_iter().flatten().find(|price| *price > 0.0)
+        });
+        if price.is_some() {
+            self.plan.price(price, self.asked);
+        }
+        price.is_some()
     }
     fn read_entry(&mut self, cx: &Cx<'_, Pending>, id: &str, body: &str) -> bool {
         let Some(row) = one(body).filter(|row| row.id == id) else {
@@ -411,6 +446,12 @@ impl ApexOmni {
                 return Ok(());
             }
             if part.plan.stage == Stage::Judging {
+                let stops = &self.trading.memory.stops;
+                if part.reads.front() == Some(&Call::Positions)
+                    && let Some(symbol) = part.plan.wants_price(stops, cx.store, cx.now)
+                {
+                    part.reads.push_front(Call::Price(symbol));
+                }
                 if let Some(call) = part.reads.front().cloned() {
                     job.steps.push_back(call.step());
                     return Ok(());
@@ -644,6 +685,10 @@ impl ApexOmni {
                 (Ok(()), None)
             }
             Ok(false) if !last => {
+                // A price is as old as the try that brought it.
+                if let (Call::Price(_), Some(part)) = (call, job.part.as_mut()) {
+                    part.asked = cx.now;
+                }
                 job.steps.push_front(call.clone().step());
                 (Ok(()), Some(pause))
             }
@@ -695,6 +740,7 @@ impl ApexOmni {
                 true
             }
             Call::History(_) => self.read_history(cx, part, body),
+            Call::Price(symbol) => part.read_price(symbol, body),
             Call::Positions => self.read_held(cx, part, body, last),
             Call::Own(..) => {
                 let Some(id) = own_guard("", body).and(part.placed.clone()) else {
@@ -735,6 +781,10 @@ impl ApexOmni {
         match call {
             // Without it a stop placed before a restart can be doubled, which beats none.
             Call::History(_) => part.reads.retain(|read| read != call),
+            Call::Price(_) => {
+                part.reads.retain(|read| read != call);
+                part.plan.price(None, part.asked);
+            }
             Call::Own(..) if part.plan.stage == Stage::Judging => {
                 part.reads.retain(|read| read != call);
                 self.judge_parts(cx, part);
@@ -843,7 +893,8 @@ impl ApexOmni {
         }
         for (judged, (read, step)) in std::mem::take(&mut part.plan.judged).into_iter().zip(held) {
             let stops = &mut self.trading.memory.stops;
-            part.plan.measure(judged, read, cx.store, step, stops);
+            part.plan
+                .measure(judged, read, cx.store, step, stops, cx.now);
         }
         true
     }

@@ -1618,6 +1618,10 @@ fn past_held(
         assert!(writes(&next).is_empty());
         next = run.answer(&request, &json!(history).to_string());
     }
+    // Asked for once a stop has fired. This one would let another be placed.
+    if let Some(request) = read(&next, "activeAssetData") {
+        next = run.answer(&request, r#"{"coin":"BTC","markPx":"81"}"#);
+    }
     match read(&next, "clearinghouseState") {
         Some(state) => {
             let held = STATE.replace(r#""szi":"2""#, &format!(r#""szi":"{held}""#));
@@ -2584,4 +2588,72 @@ fn every_cancel_ends_though_a_read_is_never_answered() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A separate stop that fired against the rest of its own order, looked at 10 s after the last mark,
+/// up to the price read, when one is due.
+fn fired(stored: f64, age: f64) -> (Run, Vec<Action>) {
+    let mut run = started();
+    let cloid = kept(&mut run);
+    let symbol = run.e.store().order("9").unwrap().symbol.clone();
+    run.e
+        .store_mut()
+        .update_ticker(&symbol, |t| t.mark = stored);
+    run.e.store_mut().observe_ticker_fields(&symbol, 1 << 3);
+    let mut over = stop(50, "80", "1", &cloid);
+    over["sz"] = "0".into();
+    let actions = after(&mut run, age, cover());
+    let orders = read(&actions, "frontendOpenOrders").expect("the open orders are read");
+    let next = run.answer(&orders, &json!(filled("1", &[])).to_string());
+    let request = read(&next, "historicalOrders").expect("how it ended is read");
+    let next = run.answer(&request, &json!([update(&over, "filled", 3.)]).to_string());
+    (run, next)
+}
+fn holds_one(run: &mut Run, actions: &[Action]) -> Vec<Action> {
+    let state = read(actions, "clearinghouseState").expect("then the position");
+    run.answer(&state, &STATE.replace(r#""szi":"2""#, r#""szi":"1""#))
+}
+
+#[test]
+fn a_fired_stop_is_placed_again_by_a_mark_just_read_never_by_an_old_one() {
+    for (stored, now, placed) in [(79., "81", true), (81., "79", false)] {
+        let (mut run, actions) = fired(stored, 10_000.);
+        let price = read(&actions, "activeAssetData").expect("the old mark is not trusted");
+        assert!(read(&actions, "clearinghouseState").is_none());
+        let next = run.answer(
+            &price,
+            &json!({"user":"0x1","coin":"BTC","markPx":now}).to_string(),
+        );
+        let ended = holds_one(&mut run, &next);
+        if placed {
+            run.separate(&ended, "1");
+        } else {
+            assert!(done(&ended) && writes(&ended).is_empty(), "{ended:?}");
+            let said = said(&ended);
+            assert!(said.contains("still open without a stop"), "{said}");
+        }
+    }
+    let (mut run, actions) = fired(81., 1_000.);
+    assert!(read(&actions, "activeAssetData").is_none(), "seen just now");
+    let ended = holds_one(&mut run, &actions);
+    run.separate(&ended, "1");
+}
+
+#[test]
+fn without_a_mark_a_fired_stop_is_not_placed_again_and_that_is_told() {
+    for broken in [(500, ""), (200, r#"{"coin":"ETH","markPx":"81"}"#)] {
+        let (mut run, mut actions) = fired(81., 10_000.);
+        for _ in 0..3 {
+            let price = read(&actions, "activeAssetData").expect("asked three times");
+            reply(&mut run.e, &price, broken.0, broken.1);
+            actions = run.settle();
+            actions = run.keep(actions);
+            actions.extend(run.later(1_500.));
+        }
+        assert!(read(&actions, "activeAssetData").is_none());
+        let ended = holds_one(&mut run, &actions);
+        assert!(done(&ended) && writes(&ended).is_empty(), "{ended:?}");
+        let said = said(&ended);
+        assert!(said.contains("still open without a stop"), "{said}");
+    }
 }

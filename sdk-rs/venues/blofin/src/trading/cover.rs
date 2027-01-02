@@ -18,6 +18,8 @@ const RULES: Rules = Rules {
 
 /// Reads of one answer, [`VERIFY_PAUSE_MS`] apart, before it counts as never given.
 const READS: u8 = 10;
+/// How often a price is asked for before it counts as missing.
+const PRICE_READS: u8 = 3;
 /// The most rows BloFin puts on one page.
 pub(super) const PAGE: usize = 100;
 
@@ -31,6 +33,8 @@ pub(super) enum CoverRead {
     Stops(String),
     /// Its past stops too, so none that ended is put back.
     History(String),
+    /// Its price, before a stop is placed again after one that fired.
+    Price(String),
     Position(String),
     /// The separate stop, by its own ID.
     Placed(String, String),
@@ -52,8 +56,16 @@ impl CoverRead {
                 format!("{TPSL_PENDING}?instId={inst}&limit={PAGE}")
             }
             Self::History(inst) => format!("{TPSL_HISTORY}?instId={inst}&limit={PAGE}"),
+            Self::Price(inst) => format!("/api/v1/market/tickers?instId={inst}"),
             Self::Position(inst) => format!("/api/v1/account/positions?instId={inst}"),
             Self::Placed(inst, id) => format!("{TPSL_PENDING}?instId={inst}&tpslId={id}"),
+        }
+    }
+    /// How often it is asked for before it counts as unanswered.
+    fn tries(&self) -> u8 {
+        match self {
+            Self::Price(_) => PRICE_READS,
+            _ => READS,
         }
     }
 }
@@ -295,8 +307,15 @@ impl Blofin {
             };
             let step = match cover.plan.stage {
                 Stage::Judging => match cover.reads.front().cloned() {
-                    Some(read) => {
+                    Some(mut read) => {
                         cover.asked = cx.now;
+                        let known = &self.trading.separate_stops;
+                        if let CoverRead::Position(inst) = &read
+                            && cover.plan.wants_price(known, cx.store, cx.now).is_some()
+                        {
+                            read = CoverRead::Price(inst.clone());
+                            cover.reads.push_front(read.clone());
+                        }
                         read_step(read)
                     }
                     None => {
@@ -576,6 +595,7 @@ impl Blofin {
             CoverRead::Entries(_) | CoverRead::Entry(..) => self.cover_entries(cx, job, response),
             CoverRead::Stops(inst) => self.cover_stops(cx, job, inst, response),
             CoverRead::History(_) => self.cover_history(cx, job, response),
+            CoverRead::Price(inst) => Self::cover_price(job, inst, response),
             CoverRead::Position(inst) => self.cover_position(cx, job, inst, response),
             CoverRead::Placed(_, id) => lists_stop(response, id) && self.clear_entry(cx, job),
             CoverRead::Final(inst, id) => self.cover_final(cx, job, (inst, id), response),
@@ -586,8 +606,11 @@ impl Blofin {
         };
         if settled {
             cover.tries = 0;
-        } else if cover.tries + 1 < READS {
+        } else if cover.tries + 1 < read.tries() {
             cover.tries += 1;
+            if matches!(read, CoverRead::Price(_)) {
+                cover.asked = cx.now;
+            }
             return Ok(true);
         } else {
             cover.tries = 0;
@@ -600,6 +623,10 @@ impl Blofin {
                 }
                 CoverRead::Final(..) => cover.plan.end_unread(false, GONE_ORDER_TEXT),
                 CoverRead::Own(_) => cover.plan.end_unread(true, GONE_ORDER_TEXT),
+                CoverRead::Price(_) => {
+                    cover.reads.pop_front();
+                    cover.plan.price(None, cover.asked);
+                }
                 _ => {
                     cover.reads.clear();
                     cover.plan.unread();
@@ -803,6 +830,19 @@ impl Blofin {
             cover.plan.judge(live, filled, attached, guards);
         }
     }
+    /// The last price, which the stream's rows give as the mark too.
+    fn cover_price(job: &mut Job, inst: &str, response: &Response<'_>) -> bool {
+        let read = rows::<crate::wire::Tick<'_>>(response).unwrap_or_default();
+        let row = read.iter().find(|row| row.inst_id == inst);
+        let Some(price) = row.map(|row| row.last.0).filter(|price| *price > 0.) else {
+            return false;
+        };
+        if let Some(cover) = job.cover.as_mut() {
+            cover.reads.pop_front();
+            cover.plan.price(Some(price), cover.asked);
+        }
+        true
+    }
     /// How much of each filled part is still held.
     fn cover_position(
         &mut self,
@@ -832,7 +872,9 @@ impl Blofin {
                 .sum();
             let step = self.lot(cx, &part.entry.symbol);
             let known = &mut self.trading.separate_stops;
-            cover.plan.measure(part, held, cx.store, step, known);
+            cover
+                .plan
+                .measure(part, held, cx.store, step, known, cx.now);
         }
         true
     }

@@ -17,6 +17,8 @@ const RULES: Rules = Rules {
 /// Reads of the list before a placed stop counts as never shown.
 const READS: u8 = 10;
 const READ_PAUSE_MS: f64 = 500.;
+/// How often a price is asked for before it counts as missing.
+const PRICE_READS: u8 = 3;
 const MARKS_KEPT: usize = 1024;
 /// The most rows Bitunix puts on one page.
 const PAGE: usize = 100;
@@ -34,6 +36,8 @@ pub(super) struct Separate {
 pub(super) enum KeepRead {
     /// How our stops that are gone ended.
     History,
+    /// The price, before a stop is placed again after one that fired.
+    Price { reads: u8 },
     /// The separate stop just placed.
     Placed { id: String, reads: u8 },
 }
@@ -59,6 +63,7 @@ impl Keep {
             protection: None,
             path: match read {
                 KeepRead::History => TPSL_HISTORY,
+                KeepRead::Price { .. } => crate::TICKERS,
                 KeepRead::Placed { .. } => crate::account::TPSL,
             },
             body: String::new(),
@@ -255,14 +260,24 @@ impl BitunixFutures {
                 live.job.steps.push_back(step);
             }
         } else {
-            self.measure_keep(cx, &mut keep);
+            let price = self.measure_keep(cx, &mut keep);
+            if let Some(live) = self.trading.live.get_mut(&command) {
+                live.job.steps.extend(price);
+            }
         }
         if let Some(live) = self.trading.live.get_mut(&command) {
             live.keep = Some(keep);
         }
     }
 
-    fn measure_keep(&mut self, cx: &mut Cx<'_, Pending>, keep: &mut Keep) {
+    /// Judges the keep, or names the price read that has to come first.
+    fn measure_keep(&mut self, cx: &mut Cx<'_, Pending>, keep: &mut Keep) -> Option<Step> {
+        let stops = &self.trading.separate.stops;
+        if let Some(symbol) = keep.plan.wants_price(stops, cx.store, cx.now) {
+            keep.asked = cx.now;
+            let read = KeepRead::Price { reads: PRICE_READS };
+            return Some(Keep::read_step(&symbol, read, 0.));
+        }
         keep.judged = true;
         for part in std::mem::take(&mut keep.plan.judged) {
             let entry = &part.entry;
@@ -274,10 +289,11 @@ impl BitunixFutures {
                 .sum();
             let step = (cx.store.market(&entry.symbol)).map_or(0., |m| m.precision.amount);
             let stops = &mut self.trading.separate.stops;
-            keep.plan.measure(part, held, cx.store, step, stops);
+            keep.plan.measure(part, held, cx.store, step, stops, cx.now);
         }
         keep.plan.end_judging();
         tell(cx, &mut keep.plan);
+        None
     }
 
     /// The next calls of a keep whose last one is answered; none left ends the command.
@@ -402,11 +418,23 @@ impl BitunixFutures {
                     let looked = Looked::past(keep.asked, is_full, times);
                     let stops = &mut self.trading.separate.stops;
                     keep.plan.history(&past, looked, stops, cx.now);
-                    self.measure_keep(cx, &mut keep);
+                    again = self.measure_keep(cx, &mut keep);
                     true
                 }
                 None => false,
             },
+            KeepRead::Price { reads } => {
+                let price = data.and_then(|data| ticker_price(data, &symbol));
+                if price.is_none() && *reads > 1 {
+                    keep.asked = cx.now + READ_PAUSE_MS;
+                    let read = KeepRead::Price { reads: reads - 1 };
+                    again = Some(Keep::read_step(&symbol, read, READ_PAUSE_MS));
+                } else {
+                    keep.plan.price(price, keep.asked);
+                    self.measure_keep(cx, &mut keep);
+                }
+                true
+            }
             KeepRead::Placed { id, reads } => {
                 let rows = data.and_then(|data| {
                     serde_json::from_str::<Vec<crate::wire::OrderRow<'_>>>(data).ok()
@@ -458,6 +486,15 @@ impl BitunixFutures {
         });
         past.collect()
     }
+}
+
+/// The mark price, else the last price, in Bitunix's own ticker rows.
+fn ticker_price(data: &str, symbol: &str) -> Option<f64> {
+    let rows = serde_json::from_str::<Vec<crate::wire::Daily<'_>>>(data).ok()?;
+    let row = rows.iter().find(|row| &*row.symbol == symbol)?;
+    [row.mark_price.0, row.last.0]
+        .into_iter()
+        .find(|price| *price > 0.)
 }
 
 pub(super) fn tell(cx: &mut Cx<'_, Pending>, plan: &mut engine_cover::Cover) {
