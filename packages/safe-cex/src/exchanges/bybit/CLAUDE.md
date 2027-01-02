@@ -2031,21 +2031,17 @@ known TS defects and live-connectivity limits are recorded in
 `docs/plans/BYBIT_VARIANTS_PORT.md` and
 `docs/plans/RUST_PRODUCT_SEMANTICS.md`.
 
-Rust non-Hyro linear-category Market Partial position TP/SL price-only edits that keep
-the same kind first use native `/v5/order/amend`, with tick rounding and no
-cancel/recreate unless a clean 2xx `110060` refuses it (TEAL-312). See the
-[write-plan contract](../../../../../sdk-rs/venues/bybit/write-plan.md) for
-eligibility, refusal handling and release checks.
+Rust edits a Partial position TP/SL (linear, inverse and Hyro) in place with native
+`/v5/order/amend`: price, size, or both. A Limit stop's limit price moves by the same
+distance. If Bybit refuses the amend, including with `110060`, the order stays
+unchanged and nothing else is sent (TEAL-1562). See the
+[write-plan contract](../../../../../sdk-rs/venues/bybit/write-plan.md).
 
-Other Partial edits and that fallback retain the owner-selected TS cancel/recreate
-semantics: the raw requested price against mark selects SL or TP while keeping
-Buy/Sell. A replacement uses trading-stop directly, native total quantity and
-the new leg's default trigger when flipping type. The cancellation must prove
-the captured order was accepted (matching per-row status or Hyro order ID),
-and replacement errors remain visible. Missing-mark and standalone inverse
-amount-only fallbacks retain their distinct TS fields. Shared-family success
-requests authoritative order reconciliation even with a healthy private socket;
-it never restores the old canceled row to mimic a local TS lifecycle state.
+Only an edit across the mark price, which turns a stop into a take profit or the other
+way round, needs a new order. The engine adds it with trading-stop first, using the new
+kind's default trigger, and cancels the old one only after Bybit accepted the new one. If
+the cancel then fails, both stay open and the command's error says so. Shared-family
+success requests authoritative order reconciliation even with a healthy private socket.
 
 ### Native explicit catalogue refresh
 
