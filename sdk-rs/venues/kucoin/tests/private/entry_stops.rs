@@ -292,6 +292,40 @@ fn an_entry_kucoin_cancels_takes_its_stop_along_only_when_nothing_filled() {
         for leg in ["/orders/leg-stop", "/orders/leg-target"] {
             assert_eq!(requested(&h, leg), cancelled, "{leg} after {filled} filled");
         }
+        assert!(notices(&h).is_empty(), "nothing is cancelled yet");
+    }
+}
+
+const BOTH_CANCELLED: &str = "Your BTCUSDT market order ended without filling, so its stop loss and take profit were cancelled.";
+
+#[test]
+fn the_trader_hears_which_legs_went_with_an_unfilled_entry() {
+    for target_cancelled in [true, false] {
+        let (mut h, entry, client) = legs_rest();
+        accept(&mut h, &entry, "entry");
+        h.ws(
+            "/contractMarket/tradeOrders",
+            &entry_event(&client, "canceled", 0),
+        );
+        let stop = h.http("/orders/leg-stop");
+        let target = h.http("/orders/leg-target");
+        if target_cancelled {
+            h.respond(&target, 200, CANCELLED);
+            assert!(notices(&h).is_empty(), "one notice for both");
+            h.respond(&stop, 200, CANCELLED);
+            assert_eq!(notices(&h), [BOTH_CANCELLED]);
+        } else {
+            unanswered(&mut h, &target);
+            h.respond(&stop, 200, CANCELLED);
+            assert_eq!(
+                notices(&h),
+                [
+                    "Your BTCUSDT order did not go through, but KuCoin didn’t confirm cancelling \
+                     its take profit. The take profit may still be open. Check your open orders.",
+                    "Your BTCUSDT market order ended without filling, so its stop loss was cancelled."
+                ]
+            );
+        }
     }
 }
 
@@ -623,7 +657,7 @@ fn an_entry_that_left_no_position_is_asked_about_before_its_legs_are_cancelled()
             read_often(&mut h, EMPTY, &held);
             assert_eq!(requested(&h, "/orders/entry?"), 0, "settled");
             assert_eq!(requested(&h, "/orders/leg-"), 0, "settled");
-            assert!(notices(&h).is_empty());
+            assert_eq!(notices(&h), vec![BOTH_CANCELLED; cancelled]);
         }
     }
 }

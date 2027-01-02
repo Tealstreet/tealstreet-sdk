@@ -1,6 +1,7 @@
 //! The stop loss and take profit of a market entry, sent as orders of their own that close the whole
 //! position (TEAL-1543). The ones KuCoin makes from `st-orders` carry the entry's size: they close only
 //! part of a position that grew, and KuCoin cancels them when it shrank.
+use super::side_stop::Why;
 use super::*;
 use safe_cex_engine::log::code;
 use safe_cex_engine::protective_amend::{attached_leg_refusal, fresh_reference};
@@ -61,11 +62,19 @@ struct Fired {
     kind: OrderType,
     at: f64,
 }
+/// An entry that ended unfilled, until every cancel of its legs has its answer.
+struct Ended {
+    client_order_id: String,
+    symbol: String,
+    left: usize,
+    cancelled: Vec<OrderType>,
+}
 #[derive(Default)]
 pub(crate) struct State {
     entries: VecDeque<Entry>,
     fired: VecDeque<Fired>,
     strays: VecDeque<Stray>,
+    ended: VecDeque<Ended>,
     /// When an order last may have changed a symbol's position.
     pub(super) moved: HashMap<String, f64>,
 }
@@ -335,7 +344,16 @@ impl Kucoin {
                     }
                 } else if !*late {
                     // The entry ended unfilled while this leg was on its way.
-                    self.entry_leg_cancel(cx, symbol, *kind, id, false);
+                    self.entry_leg_cancel(
+                        cx,
+                        symbol,
+                        *kind,
+                        id,
+                        Why::UnfilledEntry {
+                            told: false,
+                            entry: None,
+                        },
+                    );
                 }
             }
             Part::Entry => {
@@ -468,7 +486,7 @@ impl Kucoin {
                          {word}. The {word} may still be open. Check your open orders."
                     )
                 };
-                self.entry_ended_unfilled(cx, client);
+                self.entry_ended_unfilled(cx, client, false);
                 if !refused && let Some(receipt) = &request.step.receipt {
                     self.entry_leg_left(&receipt.identity, cx.now + TAKEN_MS);
                 }
@@ -491,7 +509,7 @@ impl Kucoin {
                     )
                 };
             }
-            Part::Entry if refused => self.entry_ended_unfilled(cx, client),
+            Part::Entry if refused => self.entry_ended_unfilled(cx, client, false),
             Part::Entry => {
                 let taken = cx.now + TAKEN_MS;
                 if let Some(entry) = self.entry(client) {
@@ -549,16 +567,71 @@ impl Kucoin {
         entries.remove(index)
     }
 
-    /// The entry never opened anything: exactly the legs placed for it are cancelled.
-    fn entry_ended_unfilled(&mut self, cx: &mut Cx<'_, Pending>, client: &str) {
-        let Some(entry) = self.entry_forget(client) else {
+    /// The entry never opened anything: exactly the legs placed for it are cancelled. `tell` when no
+    /// failed command says so.
+    fn entry_ended_unfilled(&mut self, cx: &mut Cx<'_, Pending>, client: &str, tell: bool) {
+        let Some(mut entry) = self.entry_forget(client) else {
             return;
         };
-        for (kind, id) in &entry.legs {
-            if !self.account.terminal.contains(id) {
-                self.entry_leg_cancel(cx, &entry.symbol, *kind, id, false);
-            }
+        entry
+            .legs
+            .retain(|(_, id)| !self.account.terminal.contains(id));
+        let tell = tell && !entry.legs.is_empty();
+        if tell {
+            let ended = Ended {
+                client_order_id: client.into(),
+                symbol: entry.symbol.clone(),
+                left: entry.legs.len(),
+                cancelled: Vec::new(),
+            };
+            bounded(&mut self.trading.entry_stops.ended, ended);
         }
+        for (kind, id) in &entry.legs {
+            let why = Why::UnfilledEntry {
+                told: false,
+                entry: tell.then(|| client.into()),
+            };
+            self.entry_leg_cancel(cx, &entry.symbol, *kind, id, why);
+        }
+    }
+
+    /// The cancel of a leg has its answer. After the last one the trader hears what was cancelled.
+    pub(super) fn entry_leg_answered(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        client: Option<&str>,
+        cancelled: Option<OrderType>,
+    ) {
+        let all = &mut self.trading.entry_stops.ended;
+        let Some(index) = all
+            .iter()
+            .position(|e| Some(e.client_order_id.as_str()) == client)
+        else {
+            return;
+        };
+        let ended = &mut all[index];
+        ended.left -= 1;
+        ended.cancelled.extend(cancelled);
+        if ended.left > 0 {
+            return;
+        }
+        let Some(mut ended) = all.remove(index).filter(|e| !e.cancelled.is_empty()) else {
+            return;
+        };
+        ended
+            .cancelled
+            .sort_by_key(|kind| *kind == OrderType::TakeProfit);
+        let were = if ended.cancelled.len() > 1 {
+            "were"
+        } else {
+            "was"
+        };
+        let symbol = &ended.symbol;
+        let message = format!(
+            "Your {symbol} market order ended without filling, so its {} {were} cancelled.",
+            words(ended.cancelled.iter().copied())
+        );
+        cx.event(Level::Warn, code::ENTRY_STOP, message, fields(symbol));
     }
 
     /// Watched until a list shows it, or KuCoin reports its end.
@@ -627,7 +700,7 @@ impl Kucoin {
         }
         let (symbol, closing) = (entry.symbol.clone(), entry.side.opposite());
         if self.entry_side_flat(cx, &symbol, closing) {
-            self.entry_ended_unfilled(cx, &read.client);
+            self.entry_ended_unfilled(cx, &read.client, true);
         }
     }
 
@@ -646,7 +719,16 @@ impl Kucoin {
                 continue;
             };
             if self.entry_side_flat(cx, &symbol, side) {
-                self.entry_leg_cancel(cx, &symbol, kind, &id, true);
+                self.entry_leg_cancel(
+                    cx,
+                    &symbol,
+                    kind,
+                    &id,
+                    Why::UnfilledEntry {
+                        told: true,
+                        entry: None,
+                    },
+                );
             } else if open_for(cx.store, &symbol, side) == 0.0 {
                 self.trading.entry_stops.strays.push_back(stray);
             }
@@ -675,7 +757,7 @@ impl Kucoin {
                     entry.settled.get_or_insert(now);
                 }
             } else if event == "canceled" {
-                self.entry_ended_unfilled(cx, client);
+                self.entry_ended_unfilled(cx, client, true);
             }
             return;
         }
