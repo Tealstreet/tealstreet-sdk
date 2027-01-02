@@ -444,15 +444,26 @@ async fn an_account_never_takes_what_is_stored_for_another_under_its_old_name() 
 }
 
 #[test]
-fn the_read_has_a_key_of_its_own() {
+fn the_read_has_a_key_of_its_own_and_a_bad_setting_only_turns_it_off() {
     use crate::risk_policy_read::{TOKEN_ENV, URL_ENV};
     assert_eq!(TOKEN_ENV, "TEALSTREET_RISK_POLICY_TOKEN");
+    assert_eq!(URL_ENV, "TEALSTREET_RISK_POLICY_URL");
     let url = Some("https://app.invalid/api/internal/risk-policy");
-    assert!(!PolicyReads::parse(None, Some("key")).unwrap().on());
-    assert!(PolicyReads::parse(url, Some("key")).unwrap().on());
-    for (url, token) in [(url, None), (Some("http://app.invalid/"), Some("key"))] {
-        let refused = PolicyReads::parse(url, token).err().unwrap();
-        assert!(refused.contains(URL_ENV) && refused.contains(TOKEN_ENV));
+    for (url, token, state) in [
+        (None, None, "off"),
+        (None, Some("key"), "off"),
+        (url, Some("key"), "on"),
+        // Neither keeps the server from starting: it goes on as without the URL.
+        (url, None, "misconfigured"),
+        (Some("http://app.invalid/"), Some("key"), "misconfigured"),
+        (Some("no address"), Some("key"), "misconfigured"),
+    ] {
+        let reads = PolicyReads::parse(url, token);
+        assert_eq!(
+            (reads.state(), reads.on()),
+            (state, state == "on"),
+            "{url:?} {token:?}"
+        );
     }
 }
 

@@ -50,7 +50,7 @@ use safe_cex_enforced_risk::settings::{
     AccountPolicy, MaxLoss, PlannedStops, resolve_enforced_risk_account,
     with_enforced_risk_defaults,
 };
-use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, OrderStatus, PositionSide};
+use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
 use safe_cex_enforced_risk::venues::enforces_reduce_only;
 use safe_cex_engine::VenueAction;
 use safe_cex_engine::engine::{Command, CommandId, Fill};

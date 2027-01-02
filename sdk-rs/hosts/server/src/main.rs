@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let host_notify = safe_cex_exchange_server::host_notify::Config::from_env()?;
     let event_link = safe_cex_exchange_server::event_link::Config::from_env(host_notify.as_ref())?;
-    let policy_reads = safe_cex_exchange_server::risk_policy_read::PolicyReads::from_env()?;
+    let policy_reads = safe_cex_exchange_server::risk_policy_read::PolicyReads::from_env();
     // A malformed proxy or tunnel override refuses here, not on the first account.
     let bases = safe_cex_native::resolve::route_bases()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -236,6 +236,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "bootId": app.registry.router_leases.boot_id(),
         "uptime": app.started.elapsed().as_secs(),
         "release": app.config.release,
+        "riskPolicyRead": app.registry.policy_reads.state(),
         "region": app.config.region,
         "connections": connections,
         "accounts": app.registry.account_count(),
@@ -3330,7 +3331,10 @@ mod tests {
     async fn health_counts_running_chases_and_twaps_and_reports_draining() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let registry = crate::accounts::tests::registry();
+                // Its settings read is set up wrong, which health shows and never turns red for.
+                let reads = crate::risk_policy_read::PolicyReads::parse(Some("https://app.invalid/"), None);
+                let registry = Arc::try_unwrap(crate::accounts::tests::registry()).ok().unwrap();
+                let registry = Arc::new(registry.with_policy_reads(reads));
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
                     crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
@@ -3398,6 +3402,7 @@ mod tests {
                 assert_eq!(body["ok"], true);
                 assert_eq!(body["bootId"], registry.router_leases.boot_id());
                 assert_eq!(body["draining"], false);
+                assert_eq!(body["riskPolicyRead"], "misconfigured");
                 assert_eq!(body["algos"], json!({"chases": 1, "twaps": 1}));
                 // Process-lifetime typed receipt counts; the unknown rate is unknown/settled.
                 assert!(body["typedOutcomes"]["settled"].is_u64(), "{body}");

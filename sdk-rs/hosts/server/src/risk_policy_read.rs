@@ -189,6 +189,8 @@ pub struct Told {
 #[derive(Default)]
 pub struct PolicyReads {
     transport: Option<Transport>,
+    /// `URL_ENV` is set and cannot be used.
+    misconfigured: bool,
     /// The newest revision the router named per user, with or without an account here: a user who
     /// moved to this server may have saved it while nothing of theirs ran here.
     named: Mutex<HashMap<String, u64>>,
@@ -196,24 +198,41 @@ pub struct PolicyReads {
 }
 
 impl PolicyReads {
-    /// Unset, the server learns the policy from clients alone, as before.
-    pub fn from_env() -> Result<Self, String> {
+    /// Unset, the server learns the policy from clients alone, as before. So it does where the
+    /// setting is no use: this server holds customers' stops, and nothing here is worth not starting.
+    pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-        Self::parse(var(URL_ENV).as_deref(), var(TOKEN_ENV).as_deref())
+        let reads = Self::parse(var(URL_ENV).as_deref(), var(TOKEN_ENV).as_deref());
+        if reads.misconfigured {
+            Log::error_line(&format!(
+                "{URL_ENV} is set, but it is no https URL or {TOKEN_ENV} is missing: risk settings are not read, and a change reaches an account only through a connected client"
+            ));
+        }
+        reads
     }
 
-    pub fn parse(url: Option<&str>, token: Option<&str>) -> Result<Self, String> {
+    pub fn parse(url: Option<&str>, token: Option<&str>) -> Self {
         if url.is_none() {
-            return Ok(Self::default());
+            return Self::default();
         }
         let transport = parse_config(url, token)
-            .and_then(|(url, token)| http_transport(url, &token, RESPONSE_MAX))
-            .ok_or_else(|| {
-                format!(
-                    "{URL_ENV} must be an https URL (http only for loopback) and needs {TOKEN_ENV}"
-                )
-            })?;
-        Ok(Self::new(transport))
+            .and_then(|(url, token)| http_transport(url, &token, RESPONSE_MAX));
+        transport.map_or_else(
+            || Self {
+                misconfigured: true,
+                ..Self::default()
+            },
+            Self::new,
+        )
+    }
+
+    /// For `/health`, which it never turns red.
+    pub fn state(&self) -> &'static str {
+        match (self.on(), self.misconfigured) {
+            (true, _) => "on",
+            (false, true) => "misconfigured",
+            (false, false) => "off",
+        }
     }
 
     pub fn new(transport: Transport) -> Self {
