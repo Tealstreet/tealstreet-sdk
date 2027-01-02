@@ -12,8 +12,11 @@ fn store() -> Store {
         }))
         .unwrap()
     };
+    let mut inverse: Market = market("INV", 100., false);
+    inverse.is_inverse = Some(true);
     let mut store = Store::default();
     store.set_markets(vec![
+        inverse,
         market("XRP", 1., false),
         market("TEN", 10., false),
         market("SPOT", 1., true),
@@ -249,6 +252,16 @@ fn an_order_sent_or_answered_after_the_read_was_asked_for_ends_what_it_says() {
     assert_eq!(
         ask(&locks, vec![close("XRP", 5.)], &newest),
         (Beside::Closes, vec![1.])
+    );
+}
+
+#[test]
+fn an_inverse_close_is_never_cut_to_its_size_in_coins() {
+    // 0.01 coins are worth ten contracts of 100 dollars here, not a fraction of one
+    let coins = read(900., &[("INV", "long", 0.01)], &[]);
+    assert_eq!(
+        ask(&opening("INV"), vec![close("INV", 10.)], &coins),
+        (Beside::Fenced, vec![10.])
     );
 }
 

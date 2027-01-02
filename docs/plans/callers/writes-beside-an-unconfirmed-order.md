@@ -111,4 +111,5 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   side, or one nobody knows the side of. The read cannot say whether that one still fills. It goes out once an order
   read ends the hold. A stop that is unconfirmed closes nothing yet, so it holds no close back.
 - An unconfirmed opening may still fill after the close went out and add to the position.
-- Orders that can open stay held, and so does everything on Spot, which has no position read.
+- Orders that can open stay held, and so does everything on Spot, which has no position read, and on inverse markets,
+  whose orders are sized from the position's value: the read's answer carries only coins.

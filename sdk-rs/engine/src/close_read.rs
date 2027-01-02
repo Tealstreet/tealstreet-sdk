@@ -2,7 +2,7 @@
 //! symbol until a complete order read, which may take long or never come. An order that can only
 //! close needs no order read: a fresh position read says how much is open, so it goes out with no
 //! more than that. The host reads, hands the answer to `Engine::positions_read` and sends again.
-use crate::model::{OrderType, PlaceOrderOpts, PositionSide};
+use crate::model::{Market, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_locks::OrderLocks;
 use crate::{Command, Store, num, order_minimum};
 use serde::Deserialize;
@@ -96,7 +96,10 @@ pub(crate) fn beside(
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
     for order in orders.iter() {
         let market = store.market(&order.symbol);
-        let Some(market) = market.filter(|market| market.is_spot != Some(true)) else {
+        // An inverse order is sized from the position's value, which the read does not carry.
+        let sized =
+            |market: &&Market| market.is_spot != Some(true) && market.is_inverse != Some(true);
+        let Some(market) = market.filter(sized) else {
             return Beside::Fenced;
         };
         let Some(open) = read.open(locks, order) else {

@@ -2236,7 +2236,7 @@ Match the code, not the message. Only break-even's replacement stop retries on i
 **A close or a stop it refuses is sent once more after a fresh position read** (`readForHeldClose`): the engine
 (`close_read.rs`) then cuts it to what that read left open. It stays refused when the read fails, comes after 2 s or
 is older than the unconfirmed order, and when that order may be a close itself: a second one could open the other
-side where the exchange does not keep to reduce-only. Spot has no position read, so its sells still wait.
+side where the exchange does not keep to reduce-only. Spot sells and inverse markets still wait: the read does not size them.
 A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 
