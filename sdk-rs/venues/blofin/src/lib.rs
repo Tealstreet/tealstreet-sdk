@@ -683,11 +683,18 @@ impl Venue for Blofin {
     }
 
     fn export_venue_state(&self) -> Option<Vec<u8>> {
-        Some(self.account.export_venue_state())
+        Some(self.account.export_venue_state(false))
+    }
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        Some(
+            self.account
+                .export_venue_state(self.lists_every_position(store)),
+        )
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
         let ours = self.account.margin;
-        if self.account.apply_venue_state(state) {
+        if let Some(second) = self.account.apply_venue_state(state) {
+            cx.store.set_second_positions(second);
             self.hold_margin_over_source(cx, ours);
         } else {
             cx.venue_state_unreadable("Unreadable BloFin venue state from the data source");

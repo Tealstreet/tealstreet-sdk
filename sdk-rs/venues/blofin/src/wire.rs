@@ -356,6 +356,8 @@ pub struct PositionRow<'a> {
     pub leverage: Number,
     #[serde(default)]
     pub maintenance_margin: Number,
+    #[serde(default, deserialize_with = "nullable_number")]
+    pub create_time: Number,
 }
 
 fn position_size<'de, D: Deserializer<'de>>(d: D) -> Result<Number, D::Error> {

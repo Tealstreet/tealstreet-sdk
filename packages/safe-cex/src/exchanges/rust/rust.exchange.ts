@@ -107,6 +107,7 @@ import { aggregateBybitClosedLifecycles, aggregateBybitClosedPnl } from '../../j
 import { buildVenuePositionRecords } from '../../journal/venueRecords';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
 import { FrameApplyError, FrameStore } from '../../store/frameStore';
+import { holdsSecondPositions } from '../../store/secondPosition';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
 import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
@@ -899,14 +900,14 @@ export class RustEngineExchange extends BaseExchange {
 
   /**
    * Open positions `store.positions` does not list, because the listed one has their ID (`secondPositionOf`):
-   * OKX holds cross and isolated apart (TEAL-1317). No stop, close or Auto SL of ours acts on them.
+   * OKX and BloFin hold cross and isolated apart (TEAL-1317). No stop, close or Auto SL of ours acts on them.
    */
   get secondPositions(): readonly SecondPosition[] {
-    return this.name.startsWith('okx') ? this.store.secondPositions : [];
+    return holdsSecondPositions(this.name) ? this.store.secondPositions : [];
   }
-  /** False on OKX while the engine can't say whether there is a second position: then there may be one. */
+  /** False there while the engine can't say whether there is a second position: then there may be one. */
   get secondPositionsKnown(): boolean {
-    return !this.name.startsWith('okx') || this.store.secondPositionsKnown;
+    return !holdsSecondPositions(this.name) || this.store.secondPositionsKnown;
   }
 
   private nativeStartupTags: Record<string, string> = {};

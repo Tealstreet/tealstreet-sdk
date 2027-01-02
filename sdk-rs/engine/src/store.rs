@@ -2716,6 +2716,8 @@ impl Store {
     }
 
     pub fn set_second_positions(&mut self, positions: Vec<SecondPosition>) {
+        // Hosts read them from VENUE_STATE, which goes out only with a frame.
+        self.changes.status |= self.second_positions != positions;
         self.second_positions = positions;
     }
 

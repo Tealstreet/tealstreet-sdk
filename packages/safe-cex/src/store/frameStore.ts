@@ -70,6 +70,30 @@ export type FrameSection = keyof StoreData;
 export type FrameVersions = Readonly<Partial<Record<FrameSection, number>>>;
 export type FrameListener = (data: StoreData, versions: FrameVersions) => void;
 
+const NO_SECOND_POSITIONS: readonly SecondPosition[] = [];
+const BLOFIN_SECOND_POSITIONS = 'second-positions:';
+/**
+ * Where an engine writes its second positions in VENUE_STATE (`export_venue_state` in `sdk-rs/venues/{okx,blofin}`).
+ * OKX, version 1: behind the first two bytes. BloFin, version 2: the ID of the last fill, before its two numbers.
+ */
+const secondPositionsJson = (state: Uint8Array): string | undefined => {
+  if (state[0] === 1) return new TextDecoder().decode(state.subarray(2));
+  if (state[0] !== 2 || state.length <= 16) return undefined;
+  const text = new TextDecoder().decode(state.subarray(0, -16));
+  const at = text.lastIndexOf(BLOFIN_SECOND_POSITIONS);
+  return at < 0 ? undefined : text.slice(at + BLOFIN_SECOND_POSITIONS.length);
+};
+/** Undefined where the source can't tell. A BloFin server from before version 2 also writes 1, and no JSON behind it. */
+const readSecondPositions = (state: Uint8Array): readonly SecondPosition[] | undefined => {
+  const json = secondPositionsJson(state);
+  if (!json?.startsWith('[')) return undefined;
+  try {
+    return JSON.parse(json) as SecondPosition[];
+  } catch {
+    return undefined;
+  }
+};
+
 export class FrameStore {
   private state: StoreData = { ...initialStoreData };
   private accountObservations: StoreData['updateIds'] = { ...initialStoreData.updateIds };
@@ -406,19 +430,21 @@ export class FrameStore {
   get secondPositionsKnown(): boolean {
     const { positions, positionsComplete, positionsStale } = this.loaded;
     const isCurrent = positions && positionsComplete === true && positionsStale !== true;
-    return isCurrent && this.venueState?.[0] === 1 && this.venueState.length > 2;
+    return isCurrent && this.writtenSecondPositions() !== undefined;
   }
-  private secondPositionsOf?: { state: Uint8Array; rows: readonly SecondPosition[] };
   /**
-   * OKX's `SecondPosition` rows: JSON behind the two VENUE_STATE bytes (`export_venue_state` in `sdk-rs/venues/okx`).
-   * Meaningful on an OKX stream only. Empty also for an engine that does not write them: `secondPositionsKnown`.
+   * The `SecondPosition` rows from VENUE_STATE. Meaningful on an OKX or BloFin stream only. Empty also for an engine
+   * that does not write them: `secondPositionsKnown`.
    */
   get secondPositions(): readonly SecondPosition[] {
+    return this.writtenSecondPositions() ?? NO_SECOND_POSITIONS;
+  }
+  private secondPositionsOf?: { state: Uint8Array; rows: readonly SecondPosition[] | undefined };
+  private writtenSecondPositions(): readonly SecondPosition[] | undefined {
     const state = this.venueState;
-    if (!state || state[0] !== 1 || state.length <= 2) return [];
+    if (!state) return undefined;
     if (this.secondPositionsOf?.state !== state) {
-      const rows = JSON.parse(new TextDecoder().decode(state.subarray(2))) as SecondPosition[];
-      this.secondPositionsOf = { state, rows };
+      this.secondPositionsOf = { state, rows: readSecondPositions(state) };
     }
     return this.secondPositionsOf.rows;
   }

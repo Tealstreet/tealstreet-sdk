@@ -390,6 +390,21 @@ guessed onto a symbol: "Open orders are still loading" while the store's orders 
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer
 `CancelOrdersWithSymbols`, so a named cancel is refused before planning.
 
+## A cross and an isolated position of one coin (TEAL-1603)
+
+BloFin holds both at once on one side (hedge mode, Multi-Position off; live 2027-01-02) and closes the one whose
+`marginMode` the order names. So every order that closes, stops included, names the listed position's own mode, never the
+symbol's setting. Both positions have our one ID: the store lists one, the other is its `SecondPosition`
+(`Store::second_positions`), as on OKX. Listed is the one opened first (BloFin's
+`createTime`), so it stays while both are open and a restart lists the same one. Without the times the listed one stays,
+else cross. When the listed one closes, the other is listed under the same ID, so whatever is kept by position ID then
+speaks of another position: compare `marginType`. Stops are matched by BloFin's own `marginMode`: the other position's
+stop never counts as cover for a filled part. Not tried live: one-way mode, and Multi-Position accounts.
+
+Hosts read it from VENUE_STATE, as the ID of the last fill (`second-positions:` and JSON rows): version 2 readers refuse
+added bytes, and never look up a fill no order has. `[]` says there is none, so it is written only while the list is
+complete and current. Nothing there means "can't tell".
+
 ## Cancelling a partly filled entry (TEAL-1292)
 
 BloFin has no working stop for a partly filled entry, and cancelling the rest drops the stop it was placed

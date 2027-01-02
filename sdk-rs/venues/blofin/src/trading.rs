@@ -1750,13 +1750,17 @@ impl Blofin {
         if !self.account.mode_loaded {
             return Err("BloFin position mode is not loaded".into());
         }
-        let margin_mode = cx
-            .store
-            .setting(&opts.symbol)
-            .and_then(|s| s.margin_type)
+        let protective = matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit);
+        let reduce = protective || opts.reduce_only.unwrap_or(false);
+        // BloFin holds cross and isolated apart: what closes names the position's own mode (TEAL-1603).
+        let closed = (reduce || opts.close.unwrap_or(false))
+            .then(|| closed_position(cx, &opts.symbol, opts.side))
+            .flatten();
+        let margin_mode = closed
+            .and_then(|position| position.margin_type)
+            .or_else(|| cx.store.setting(&opts.symbol).and_then(|s| s.margin_type))
             .or(self.account.margin)
             .ok_or("BloFin margin mode is not loaded")?;
-        let protective = matches!(opts.kind, OrderType::StopLoss | OrderType::TakeProfit);
         if opts.time_in_force.is_some_and(|t| {
             t != TimeInForce::GoodTillCancel
                 && (t != TimeInForce::PostOnly || opts.kind != OrderType::Limit)
@@ -1833,7 +1837,6 @@ impl Blofin {
         {
             return Err("BloFin cannot honor caller clientOrderId on this order".into());
         }
-        let reduce = protective || opts.reduce_only.unwrap_or(false);
         let side = if !cx.store.hedged() {
             "net"
         } else if (opts.side == OrderSide::Buy) ^ reduce {
@@ -6013,6 +6016,19 @@ pub(crate) fn trade_reconciliation(
     request: &Request,
 ) -> Result<ReconciliationData, safe_cex_engine::request_context::Error> {
     ReconciliationData::new(request.step.path.to_owned())
+}
+
+/// The open position an order on `side` closes.
+fn closed_position<'a>(
+    cx: &'a Cx<'_, Pending>,
+    symbol: &str,
+    side: OrderSide,
+) -> Option<&'a Position> {
+    cx.store.positions().iter().find(|position| {
+        position.symbol == symbol
+            && position.contracts > 0.0
+            && (position.side == PositionSide::Long) == (side == OrderSide::Sell)
+    })
 }
 
 /// The account margin mode lives in VENUE_STATE, so it holds under a venue key.
