@@ -5433,10 +5433,12 @@ async fn own_stop_to_move(answer: Answer) -> World {
     world
 }
 
-/// A move at 1,200,000 whose outcome nobody knows, and that left no stop behind.
-async fn failed_move() -> (ClockGuard, World) {
+/// A move at 1,200,000 whose outcome nobody knows, and that left no stop behind, at a venue whose order reads
+/// answer `reads`.
+async fn failed_move(reads: ReadAnswer) -> (ClockGuard, World) {
     let clock = ClockGuard::at(1_200_000.0);
     let mut world = own_stop_to_move(Box::new(unknown_but_placements)).await;
+    world.venue.orders_read.set(reads);
     world.round(true).await;
     assert_eq!(world.writes(), ["place", "amend"]);
     world.venue.store.borrow_mut().orders = vec![];
@@ -5454,7 +5456,7 @@ fn lists_asked_at(world: &World, orders: f64, positions: f64) {
 // in a row, each asked for after the move and 2 s apart, prove that the side has none; then one new stop goes out.
 #[tokio::test]
 async fn a_failed_move_that_left_no_stop_gets_one_after_two_lists() {
-    let (clock, mut world) = failed_move().await;
+    let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
     for (now, orders, positions) in [
         // asked for before the move
         (1_201_000.0, 1_199_000.0, 1_199_000.0),
@@ -5500,6 +5502,28 @@ async fn a_failed_move_that_left_no_stop_gets_one_after_two_lists() {
     assert_eq!(failed.count(), 1, "the trader hears of it once: {told:?}");
 }
 
+// Where the engine proves a read of one symbol, two such reads 2 s apart do it, without a list of the whole account.
+#[tokio::test]
+async fn a_failed_move_is_settled_by_two_proven_reads_of_its_symbol() {
+    let (clock, mut world) = failed_move(ReadAnswer::Covers).await;
+    let mut placed_at = None;
+    for tick in 1..=20 {
+        let now = 1_200_000.0 + 500.0 * f64::from(tick);
+        clock.set(now);
+        world.venue.store.borrow_mut().positions_requested_at = Some(now);
+        world.round(true).await;
+        if world.writes().len() > 2 {
+            placed_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        placed_at.is_some_and(|at| (1_202_000.0..=1_205_000.0).contains(&at)),
+        "placed at {placed_at:?}"
+    );
+    assert_eq!(world.writes(), ["place", "amend", "place"]);
+}
+
 // A list that is out of date, a stop that turns up between the two lists, whoever placed it, and a closed position:
 // none of them gets a second stop.
 #[tokio::test]
@@ -5525,7 +5549,7 @@ async fn a_failed_move_gets_no_stop_without_two_clean_lists() {
         ),
     ];
     for (name, change) in cases {
-        let (clock, mut world) = failed_move().await;
+        let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
         for n in 0..8 {
             let now = 1_202_000.0 + 3_000.0 * n as f64;
             clock.set(now);
@@ -5544,20 +5568,19 @@ async fn a_failed_move_gets_no_stop_without_two_clean_lists() {
 // The lists are asked for at most every 2 s, and less often once 30 s have not settled it.
 #[tokio::test]
 async fn a_failed_move_asks_for_lists_at_a_bounded_rate() {
-    let (clock, mut world) = failed_move().await;
+    let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
     let asked = |world: &World| {
-        let sent = world.venue.sent.borrow();
-        sent.iter()
-            .filter(|command| {
-                matches!(
-                    command,
-                    Command::Venue {
-                        action: VenueAction::RefreshOrders { symbols: None },
-                        ..
-                    }
-                )
-            })
-            .count()
+        let refresh = |command: &&Command| {
+            matches!(
+                command,
+                Command::Venue {
+                    action: VenueAction::RefreshOrders { .. },
+                    ..
+                }
+            )
+        };
+        let listed = world.venue.sent.borrow().iter().filter(refresh).count();
+        listed + world.venue.asked.borrow().len()
     };
     let before = asked(&world);
     for tick in 1..=60 {

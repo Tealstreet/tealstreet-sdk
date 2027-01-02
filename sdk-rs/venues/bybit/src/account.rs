@@ -2082,6 +2082,10 @@ impl BybitLinear {
             .collect();
         cx.store.set_settings(settings);
         cx.store.set_orders(orders);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(asked) = self.account.snapshot_started_at.filter(|_| !moved) {
+            cx.store.set_account_orders_listed_at(asked);
+        }
         cx.store.set_positions(
             positions
                 .into_iter()
