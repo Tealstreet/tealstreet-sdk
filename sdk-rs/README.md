@@ -771,7 +771,9 @@ pages get the same notice, with `fired`, `refusal` (`belowMinimum`, `insufficien
 
 - Pass both legs of a stop and target in one order, and as `fired` the one the venue says triggered
   (`actualSide` on OKX and BloFin). Pass `None` if it does not say: the alert then names neither.
-  Naming the stop would tell the trader that the price had reached it.
+  Naming the stop would tell the trader that the price had reached it. For the same reason, pass one
+  order as `Conditional` where nothing tells a stop from a target.
+- `refused_trigger::message` is the English text, for a venue that gives no words of its own.
 - Pass `closes: false` for a trigger that opens a position. In hedge mode the position side decides.
 - Never leave one out because the venue says there was nothing to close: OKX answers `51169` beside an
   open position too. The server checks the position.

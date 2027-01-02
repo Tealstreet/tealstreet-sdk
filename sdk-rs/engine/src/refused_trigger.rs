@@ -38,7 +38,7 @@ impl TriggerRefusal {
 pub enum Triggered {
     StopLoss,
     TakeProfit,
-    /// One of a stop and target in one order; the venue does not say which.
+    /// A stop or a target, and the venue does not say which.
     Pair,
 }
 
@@ -58,6 +58,28 @@ pub fn mark(refusal: TriggerRefusal, closes: bool) -> Vec<(&'static str, Value)>
     fields
 }
 
+/// The notice's English for a venue that gives no words of its own. `fired` and `closes` as for
+/// [`Cx::trigger_refused`].
+pub fn message(exchange: &str, legs: &[Order], fired: Option<OrderType>, closes: bool) -> String {
+    let kind = match legs {
+        [order] => Some(order.kind),
+        _ => fired,
+    };
+    let what = match kind {
+        _ if !closes => "trigger order",
+        Some(OrderType::StopLoss | OrderType::TrailingStopLoss) => "stop loss",
+        Some(OrderType::TakeProfit) => "take profit",
+        _ => "TP/SL order",
+    };
+    let symbol = legs.first().map_or("", |order| order.symbol.as_str());
+    let advice = if closes {
+        " Your position may still be open. Check your position."
+    } else {
+        ""
+    };
+    format!("{exchange} refused your {symbol} {what} when it triggered.{advice}")
+}
+
 pub(crate) fn side_word(side: OrderSide) -> Value {
     Value::StaticStr(match side {
         OrderSide::Buy => "buy",
@@ -69,7 +91,8 @@ impl<P> Cx<'_, P> {
     /// Tells that the venue refused this trigger order as it fired, once per order. `legs` is the
     /// one order, or both of a stop and target pair that ended together. `fired` is the side of a
     /// pair the venue says had triggered (OKX and BloFin name it in `actualSide`), `None` where it
-    /// does not say; for one order it is not read. `error` is what the venue said.
+    /// does not say; for one order it is not read: pass it as [`OrderType::Conditional`] where
+    /// nothing tells a stop from a target. `error` is what the venue said.
     pub fn trigger_refused(
         &mut self,
         legs: &[Order],
@@ -158,6 +181,7 @@ impl RefusedTrigger {
             },
             triggered: match text("orderType") {
                 None => Triggered::Pair,
+                Some(kind) if kind == OrderType::Conditional.as_str() => Triggered::Pair,
                 Some(kind) if kind == OrderType::TakeProfit.as_str() => Triggered::TakeProfit,
                 Some(_) => Triggered::StopLoss,
             },
