@@ -35,11 +35,13 @@ pub struct Request {
     /// KuCoin knew no such order, so the stop book is asked too.
     fallback: bool,
 }
-enum Why {
+pub(super) enum Why {
     PositionGone(SideStop),
     /// It came with an entry that never filled. `told`: the trader knows a cancel was not confirmed.
+    /// `entry`: its client order ID when a notice says what was cancelled.
     UnfilledEntry {
         told: bool,
+        entry: Option<String>,
     },
 }
 
@@ -151,13 +153,13 @@ impl Kucoin {
         symbol: &str,
         kind: OrderType,
         id: &str,
-        told: bool,
+        why: Why,
     ) {
         let request = Request {
             id: id.into(),
             symbol: symbol.into(),
             kind,
-            why: Why::UnfilledEntry { told },
+            why,
             fallback: false,
         };
         self.side_stop_cancel(cx, request);
@@ -178,7 +180,8 @@ impl Kucoin {
         let symbol = &asked.symbol;
         let message = if crate::success(status, body).is_ok() {
             self.account_order_terminal(cx, &asked.id);
-            if matches!(asked.why, Why::UnfilledEntry { .. }) {
+            if let Why::UnfilledEntry { entry, .. } = &asked.why {
+                self.entry_leg_answered(cx, entry.as_deref(), Some(asked.kind));
                 return;
             }
             format!(
@@ -193,13 +196,16 @@ impl Kucoin {
                 asked.fallback = true;
                 let path = format!("/api/v1/stopOrders/{}", encode(&asked.id));
                 self.signed(cx, Method::Delete, &path, None, Pending::SideStop(asked));
+            } else if let Why::UnfilledEntry { entry, .. } = &asked.why {
+                self.entry_leg_answered(cx, entry.as_deref(), None);
             }
             return;
         } else {
             // A cancel by order ID can be repeated: the next list that still shows the stop decides.
             match &asked.why {
-                Why::UnfilledEntry { told } => {
+                Why::UnfilledEntry { told, entry } => {
                     self.entry_leg_left(&asked.id, cx.now);
+                    self.entry_leg_answered(cx, entry.as_deref(), None);
                     if *told {
                         return;
                     }

@@ -179,7 +179,8 @@ are `closeOrder` orders of their own, so they close whatever is open when they f
 
 - With no position open, both go out before the entry; KuCoin lets them rest without a position. If one is refused or not
   confirmed, the entry is not sent. If the entry is refused, or cancelled without a fill, the two just placed are
-  cancelled by ID. If the entry is not confirmed, they stay at first.
+  cancelled by ID. When no failed command says so, a notice does, once KuCoin has answered both cancels: it names only
+  what was cancelled. If the entry is not confirmed, they stay at first.
 - The stream can miss how an entry ended. When a list asked for at least 3 s after the entry shows nothing open on its
   side, the entry is read by its order ID, or by `GET /api/v1/orders/byClientOid?clientOid=…` when KuCoin never
   answered (8 s, since KuCoin refuses a request signed more than 5 s ago). One that ended unfilled, or that KuCoin does
