@@ -51,6 +51,14 @@ struct AccountAnswer {
     records: Option<Records>,
     #[serde(default)]
     unsendable: bool,
+    /// False where the stored settings hold nothing under this name. It may be an account the trader
+    /// renamed, so its empty records prove nothing.
+    #[serde(default = "yes")]
+    named: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -282,13 +290,14 @@ impl PolicyReads {
 fn hand_over(accounts: &[Arc<Account>], answer: &Answer) -> Result<(), &'static str> {
     let mut unreadable = false;
     for account in accounts {
-        // The name it runs as goes first; the trader's settings may know only another label.
+        // The name it runs as goes first, but one the trader's settings know before any they do not.
         let labels = account.known_labels();
-        let mut known = std::iter::once(&account.name).chain(&labels);
-        let Some((label, told)) =
-            known.find_map(|label| Some((label, answer.accounts.get(label)?)))
-        else {
-            // The trader's settings have no such account any more: it keeps what it has.
+        let known = || {
+            let labels = std::iter::once(&account.name).chain(&labels);
+            labels.filter_map(|label| Some((label, answer.accounts.get(label)?)))
+        };
+        let Some((label, told)) = known().find(|(_, told)| told.named).or(known().next()) else {
+            // Left out of the answer: it keeps what it has.
             continue;
         };
         let newer = (account.running.automation_risk_policy())
@@ -298,7 +307,9 @@ fn hand_over(accounts: &[Arc<Account>], answer: &Answer) -> Result<(), &'static 
         }
         match told.report(label, answer.revision) {
             Some(report) => {
-                account.deliver_risk_policy(report.delivery(&account.name));
+                let mut delivery = report.delivery(&account.name);
+                delivery.keeps_records = !told.named;
+                account.deliver_risk_policy(delivery);
             }
             None => unreadable = true,
         }

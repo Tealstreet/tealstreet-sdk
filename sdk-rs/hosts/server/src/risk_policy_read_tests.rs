@@ -335,6 +335,32 @@ async fn unreadable_records_stop_an_on_and_never_an_off() {
     .await;
 }
 
+/// An account the stored settings do not name still hears the mode; its records are no news.
+#[tokio::test(start_paused = true)]
+async fn an_account_the_settings_do_not_name_takes_only_the_mode() {
+    run(async || {
+        for named in [json!(null), json!(true), json!(false)] {
+            let keeps = named == false;
+            let route = route(move |_| {
+                let (status, mut body) = policy(6, false).unwrap();
+                if !named.is_null() {
+                    body["accounts"]["synthetic-main"]["named"] = named.clone();
+                }
+                Ok((status, body))
+            });
+            let (_account, mut inbox) = resident_with_identity(&route.registry, "A", Some("key"));
+            let reads = &route.registry.policy_reads;
+            reads.ask(&route.registry, "A", Some(6));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (policies, unread) = taken(&mut inbox);
+            assert_eq!(revisions(&policies), [(6, false)]);
+            assert_eq!(policies[0].keeps_records, keeps);
+            assert!(unread.is_empty());
+        }
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_user_without_an_account_here_costs_no_read() {
     run(async || {

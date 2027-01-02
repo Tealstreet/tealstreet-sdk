@@ -1952,6 +1952,36 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
+// The stored settings do not know the account's name, so its empty records are no news: a side the trader keeps out
+// of Auto SL stays out, and the mode still counts
+#[tokio::test]
+async fn a_policy_without_the_accounts_name_brings_the_mode_and_keeps_the_exclusions() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let unnamed = |revision: u64, on: bool| Delivery {
+        keeps_records: true,
+        ..delivery(revision, on)
+    };
+    let mut world = world();
+    world.resident.deliver(&unnamed(1, true));
+    world.round(true).await;
+    assert!(
+        world.writes().is_empty(),
+        "nothing known of its records yet"
+    );
+    let excluded = json!({ ACCOUNT: { SYMBOL: { "long": true } } });
+    world.resident.deliver(&Delivery {
+        excluded,
+        ..delivery(2, true)
+    });
+    world.resident.deliver(&unnamed(3, true));
+    world.round(true).await;
+    assert!(world.writes().is_empty(), "{:?}", world.writes());
+    world.resident.deliver(&unnamed(4, false));
+    let policy = world.resident.policy.as_ref().unwrap();
+    assert_eq!(policy.revision, 4);
+    assert!(!policy.state.auto_stop_setting_on(ACCOUNT));
+}
+
 // A policy that may have changed and cannot be read moves no stop and adds none beside one; a side without any
 // still gets its stop by the last policy known, and the trader is told once.
 #[tokio::test]

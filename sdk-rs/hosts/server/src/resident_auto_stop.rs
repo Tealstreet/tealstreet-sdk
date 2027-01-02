@@ -188,6 +188,9 @@ pub struct Delivery {
     /// `mode_only` because the client could not send its records: the ones held may be out of date.
     #[serde(skip)]
     pub unsendable: bool,
+    /// The records say nothing: the trader's settings do not know the account by this name. Only the mode counts.
+    #[serde(skip)]
+    pub keeps_records: bool,
     /// The key the account's pages know it by between devices (`envelope::RiskPolicy::lease`).
     #[serde(skip)]
     pub lease: Option<String>,
@@ -1925,6 +1928,18 @@ impl Resident {
             }
             return;
         }
+        if delivery.keeps_records {
+            // Before a first whole policy there is nothing to keep, and one is on its way from the client.
+            let Some(policy) =
+                (self.policy.as_mut()).filter(|policy| policy.revision < delivery.revision)
+            else {
+                return;
+            };
+            policy.revision = delivery.revision;
+            policy.state.mode = with_enforced_risk_defaults(&delivery.mode);
+            self.follow_policy();
+            return;
+        }
         self.mode_only = self
             .mode_only
             .filter(|revision| *revision > delivery.revision);
@@ -1948,6 +1963,10 @@ impl Resident {
                 self.policy = Some(policy);
             }
         }
+        self.follow_policy();
+    }
+
+    fn follow_policy(&mut self) {
         // a turn-off and the turn-on after it can be taken together, with no round between them
         if let Some(policy) = &self.policy {
             self.maintainer

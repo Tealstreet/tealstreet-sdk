@@ -1927,7 +1927,8 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
 
 - **The web route:** `POST {userId, accounts: [label]}` answers `{revision, accounts: {label: {mode, records?,
   unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
-  the rules exist once. An account the trader's settings do not hold is left out, and keeps what it has.
+  the rules exist once. `named: false` marks an account the stored settings do not know by that name, perhaps because it
+  was renamed: the server takes the mode and keeps the records it has.
 - **Why it reads.** Never on a clock. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
   client that joins one, and a client whose report differs from the last read. One read at a time per user; a reason that
   comes up during one starts another after it.
