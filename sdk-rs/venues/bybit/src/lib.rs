@@ -3555,14 +3555,6 @@ impl Venue for BybitLinear {
             members: safe_cex_engine::request_context::DomainMembers::Mutations,
         })
     }
-    fn http_release_veto(
-        &self,
-        store: &safe_cex_engine::Store,
-        pending: &Pending,
-        release: &safe_cex_engine::request_context::HttpRelease,
-    ) -> Result<(), VenueError> {
-        self.partial_stop_release_veto(store, pending, release)
-    }
     fn managed_sockets() -> bool {
         true
     }

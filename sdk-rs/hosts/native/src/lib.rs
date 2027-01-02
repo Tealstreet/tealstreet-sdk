@@ -160,6 +160,7 @@ pub struct Host<V: Venue, T: Transport> {
     managed_http: managed_http::Requests,
     signing_tasks: HashMap<RequestId, managed_http::Task>,
     command_fences: HashMap<safe_cex_engine::CommandId, CommandFence>,
+    command_guards: HashMap<safe_cex_engine::CommandId, managed_http::WriteGuard>,
     clock: fn() -> f64,
     terminal: Option<VenueError>,
     terminal_reported: bool,
@@ -235,6 +236,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             managed_http: Default::default(),
             signing_tasks: HashMap::new(),
             command_fences: HashMap::new(),
+            command_guards: HashMap::new(),
             clock: now_ms,
             terminal: None,
             terminal_reported: false,
@@ -614,10 +616,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             HostEvent::HttpBudgetRefused(request) => {
                 engine.legacy_http_budget_refused(now, request, transport::REQUEST_BUDGET_MESSAGE)
             }
-            HostEvent::HttpNotSent(request, refusal) => {
-                let (reason, error) = refusal.into_parts();
-                engine.http_not_sent(now, request, reason, error)
-            }
+            HostEvent::HttpNotSent(request, refusal) => self.settle_not_sent(now, request, refusal),
             HostEvent::HttpFailed(request, error) => engine.handle(
                 now,
                 Event::HttpFailed {
