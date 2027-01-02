@@ -1093,6 +1093,8 @@ impl Splits {
         let Some(at) = self.sweeps.iter().position(|own| own.command == command) else {
             return Terminal::Ends(result);
         };
+        // The venue ends the kept copy of a row that it cancelled, which moves no revision.
+        self.looked = None;
         self.catch_up(store, locks);
         let own = &mut self.sweeps[at];
         own.look(store);

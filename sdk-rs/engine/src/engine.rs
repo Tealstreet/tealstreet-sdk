@@ -13494,6 +13494,46 @@ mod streaming_tests {
         }
     }
 
+    /// Its own request may have reached an order whose row a list left out: the exchange then ends the
+    /// kept copy, and nothing asks for that order again.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_again_for_a_dropped_row_it_cancelled() {
+        let limit = r#""type":"limit","side":"buy""#;
+        for reached in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            engine.venue.names_accepted = true;
+            let rows = engine.store.orders().to_vec();
+            place(&mut engine, 1, limit);
+            answer(&mut engine, 1, "now 8");
+            list(&mut engine, "8", limit);
+            // Hosts take the actions after every event.
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(2., Event::WsMessage { socket, text });
+            ended(&mut engine);
+            engine.store.set_orders(rows);
+            engine.handle(3., Event::WsMessage { socket, text });
+            ended(&mut engine);
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["s2:A"]);
+            assert!(engine.store.lost_order("8").is_some());
+            if reached {
+                engine.store.forget_lost_orders(&["8"]);
+            }
+            answer(&mut engine, 2, "ok");
+            let all = ended(&mut engine);
+            if reached {
+                assert_eq!(all, [(2, "done".into())]);
+                assert!(sent(&mut engine).is_empty());
+            } else {
+                assert!(all.is_empty(), "{all:?}");
+                assert_eq!(sent(&mut engine), ["c2:8"]);
+            }
+        }
+    }
+
     /// An order that was listed and then filled, or was cancelled elsewhere, is no longer asked for,
     /// also where the exchange does not report its end. Hosts take the actions after every event.
     #[cfg(feature = "cancel-split")]
