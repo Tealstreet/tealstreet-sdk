@@ -1831,7 +1831,7 @@
     "linkedSellExits": false,
     "linksRestingExits": false,
     "closingOrdersOnlyClose": true,
-    "fencesCommandWrites": false,
+    "fencesCommandWrites": true,
     "referrer": false,
     "startup": true,
     "trading": true,

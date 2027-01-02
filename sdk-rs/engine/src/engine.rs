@@ -7729,7 +7729,7 @@ impl<V: Venue> Engine<V> {
     /// The venue's record with what the engine knows of it.
     fn capability_record(&self) -> Capabilities {
         Capabilities {
-            fences_command_writes: V::fences_command_writes(),
+            fences_command_writes: V::fences_command_writes() || V::names_command_writes(),
             ..self.venue.capabilities()
         }
     }

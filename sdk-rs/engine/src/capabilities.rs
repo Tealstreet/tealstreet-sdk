@@ -103,8 +103,8 @@ pub struct Capabilities {
     /// every position mode this account can use (TEAL-1409). Narrower than `enforces_reduce_only`:
     /// trailing stops and attached legs stay out. Cite the code and the venue's docs beside a `true`.
     pub closing_orders_only_close: bool,
-    /// `Venue::fences_command_writes`, which the engine fills in: venues leave it out. Only there can
-    /// a server run Auto SL by itself (TEAL-1617).
+    /// `Venue::fences_command_writes` or `Venue::names_command_writes`, which the engine fills in: venues leave it
+    /// out. Only there can a server run Auto SL by itself (TEAL-1617).
     pub fences_command_writes: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.

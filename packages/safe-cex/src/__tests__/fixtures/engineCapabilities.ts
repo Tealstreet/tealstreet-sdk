@@ -39,7 +39,6 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       'grvt',
       'kraken',
       'krakenspot',
-      'kucoin',
       'kucoinspot',
       'mexc',
       'kodiakfi',
