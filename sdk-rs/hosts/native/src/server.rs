@@ -21,6 +21,9 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
+#[path = "server_closes.rs"]
+mod closes;
+
 /// How often one notice code of one account reaches stderr while clients are attached.
 const MIRROR_EVERY: Duration = Duration::from_secs(60);
 const START_FAILED_CODE: &str = "hosted.start_failed";
@@ -1094,6 +1097,8 @@ struct Pending {
     /// Placement leg groups or an own fixed full-leg amend's price evidence.
     /// Other commands carry none.
     leg_kinds: Option<crate::own_placements::LegKinds>,
+    /// A close not yet sent again after a position read (`server_closes.rs`).
+    close: Option<Box<closes::HeldClose>>,
 }
 
 struct StartupFailure {
@@ -1160,6 +1165,7 @@ struct Account<V: Venue, T: Transport> {
     books: HashMap<String, usize>,
     candles: HashMap<(String, Interval), usize>,
     pending: HashMap<u32, Pending>,
+    closes: closes::HeldCloses,
     next_command: u32,
     /// Replayed to clients that join after startup failed, so none waits on it.
     startup_failure: Option<StartupFailure>,
@@ -1195,6 +1201,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             books: HashMap::new(),
             candles: HashMap::new(),
             pending: HashMap::new(),
+            closes: Default::default(),
             legs_revision: None,
             next_command: 0,
             startup_failure: None,
@@ -1473,9 +1480,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
         // Before this turn's completions settle the commands in flight.
         self.observe_legs(false);
         let mut completed = false;
+        let mut sent_again = false;
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
+                    if self.closes_read(command, Some(&result)) {
+                        sent_again = true;
+                        continue;
+                    }
                     self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
@@ -1517,6 +1529,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
+                    if self.closes_read(command, None) || self.hold_close(command, &error) {
+                        sent_again = true;
+                        continue;
+                    }
                     self.host.command_fences.remove(&command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
@@ -1807,6 +1823,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     );
                 }
             }
+        } else if sent_again {
+            self.execute();
         }
     }
 
@@ -2275,9 +2293,21 @@ impl<V: Venue, T: Transport> Account<V, T> {
     fn command_guarded(
         &mut self,
         client: u64,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) {
+        self.send_command(client, command, authority, fence, true);
+    }
+
+    /// `holds`: a close an unconfirmed order holds back may wait for a position read.
+    fn send_command(
+        &mut self,
+        client: u64,
         mut command: Command,
         authority: Option<safe_cex_engine::CommandAuthority>,
         fence: Option<CommandFence>,
+        holds: bool,
     ) {
         // TEAL-872: taken off the queue after its authority ended: nothing was sent
         if authority
@@ -2420,6 +2450,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.send(client, Outgoing::Text(self.bounded_done(command, text)));
             return;
         }
+        let close = (holds.then(|| self.close_to_hold(&command, &authority, &fence))).flatten();
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;
         let owned = self
@@ -2573,6 +2604,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 held,
                 joinable,
                 leg_kinds,
+                close,
             },
         );
         self.handle(command);
@@ -6193,3 +6225,7 @@ mod tests {
 #[cfg(test)]
 #[path = "server_ledger_tests.rs"]
 mod ledger_tests;
+
+#[cfg(test)]
+#[path = "server_closes_tests.rs"]
+mod closes_tests;

@@ -26,6 +26,9 @@ struct OpenRow<'a> {
     symbol: &'a str,
     side: PositionSide,
     contracts: f64,
+    /// On an inverse market, whose orders are sized by it: what the position is worth.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notional: Option<f64>,
 }
 
 #[derive(Default)]
@@ -127,6 +130,9 @@ impl FreshPositions {
                     symbol: &position.symbol,
                     side: position.side,
                     contracts: position.contracts,
+                    notional: (cx.store.market(&position.symbol))
+                        .is_some_and(|market| market.is_inverse == Some(true))
+                        .then_some(position.notional),
                 })
                 .collect();
             let body = serde_json::to_string(&FreshAnswer {

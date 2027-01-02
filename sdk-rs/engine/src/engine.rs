@@ -7625,6 +7625,26 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// Like `positions_read` when no read came: what is listed now, for a position's first stop
+    /// alone. A stop of the wrong size beats a position with none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_listed(&mut self, _now: f64) {
+        #[cfg(feature = "order-locks")]
+        {
+            let listed = close_read::PositionsRead::listed(&self.store, _now);
+            self.io.core.close_reads.last = Some(listed);
+        }
+    }
+
+    /// Closes held from now on need a new read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn forget_positions_read(&mut self) {
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.close_reads.last = None;
+        }
+    }
+
     /// End each carried hold whose time is up. One a newer fence sealed again stands.
     #[cfg(feature = "order-locks")]
     fn end_carried_holds(&mut self, now: f64) {

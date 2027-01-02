@@ -174,28 +174,32 @@ fn a_flat_read_beside_an_entry_that_may_still_fill_says_nothing() {
     );
 }
 
+fn position(mode: MarginType) -> crate::model::Position {
+    crate::model::Position {
+        id: "XRP".into(),
+        symbol: "XRP".into(),
+        side: PositionSide::Long,
+        entry_price: 1.,
+        notional: 5.,
+        leverage: 1.,
+        margin_type: Some(mode),
+        position_mode: None,
+        unrealized_pnl: 0.,
+        realized_pnl: None,
+        contracts: 5.,
+        liquidation_price: 0.,
+        margin_size: None,
+        last_update: None,
+    }
+}
+
 /// A venue can keep a cross and an isolated position on one side and list one of them. When that
 /// one closes, the other takes its place, and a close meant for the first must not hit it.
 #[test]
 fn a_close_never_reaches_the_position_that_took_its_place() {
     let listed = |mode: MarginType| {
         let mut store = store();
-        store.set_positions(vec![crate::model::Position {
-            id: "XRP".into(),
-            symbol: "XRP".into(),
-            side: PositionSide::Long,
-            entry_price: 1.,
-            notional: 5.,
-            leverage: 1.,
-            margin_type: Some(mode),
-            position_mode: None,
-            unrealized_pnl: 0.,
-            realized_pnl: None,
-            contracts: 5.,
-            liquidation_price: 0.,
-            margin_size: None,
-            last_update: None,
-        }]);
+        store.set_positions(vec![position(mode)]);
         store
     };
     let found = |mode: &str| {
@@ -329,13 +333,73 @@ fn an_order_sent_or_answered_after_the_read_was_asked_for_ends_what_it_says() {
 }
 
 #[test]
-fn an_inverse_close_is_never_cut_to_its_size_in_coins() {
+fn an_inverse_close_is_sized_by_what_the_position_is_worth() {
     // 0.01 coins are worth ten contracts of 100 dollars here, not a fraction of one
     let coins = read(900., &[("INV", "long", 0.01)], &[]);
     assert_eq!(
         ask(&opening("INV"), vec![close("INV", 10.)], &coins),
-        (Beside::Fenced, vec![10.])
+        (Beside::Fenced, vec![10.]),
+        "an older engine does not say what it is worth"
     );
+    let row = r#"{"symbol":"INV","side":"long","contracts":0.01,"notional":1000}"#;
+    let body = format!(r#"{{"skipped":[],"open":[{row}]}}"#);
+    let worth = PositionsRead::parse(900., &body).unwrap();
+    for (asked, sent) in [(12., 10.), (10., 10.), (4., 4.)] {
+        assert_eq!(
+            ask(&opening("INV"), vec![close("INV", asked)], &worth),
+            (Beside::Closes, vec![sent])
+        );
+    }
+}
+
+#[test]
+fn what_is_only_listed_lets_out_a_first_stop_alone() {
+    let mut store = store();
+    store.set_positions(vec![position(MarginType::Cross)]);
+    let listed = PositionsRead::listed(&store, 900.);
+    let locks = opening("XRP");
+    let say = |store: &Store, order: PlaceOrderOpts| {
+        let mut command = place(9, vec![order]);
+        let mut reads = Reads {
+            last: Some(listed.clone()),
+            ..Reads::default()
+        };
+        let said = beside(store, &locks, &mut command, &mut reads, 1_000.);
+        let Command::PlaceOrders { orders, .. } = command else {
+            unreachable!()
+        };
+        (said, orders[0].amount)
+    };
+    assert_eq!(say(&store, stop("XRP", 8.)), (Beside::Closes, 5.));
+    assert_eq!(say(&store, close("XRP", 5.)).0, Beside::Fenced);
+    let take_profit = order("XRP", "take_profit_market", "sell", 5., true);
+    assert_eq!(say(&store, take_profit).0, Beside::Fenced);
+    store.set_orders(vec![resting_stop()]);
+    assert_eq!(say(&store, stop("XRP", 5.)).0, Beside::Fenced, "it has one");
+}
+
+fn resting_stop() -> crate::model::Order {
+    crate::model::Order {
+        id: "1".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "XRP".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        price: 1.,
+        amount: 5.,
+        filled: 0.,
+        remaining: 5.,
+        reduce_only: true,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }
 }
 
 #[test]

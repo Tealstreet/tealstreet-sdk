@@ -1,0 +1,158 @@
+//! Closes the engine holds back beside an order without an answer, on a server: nobody is there to
+//! press again. The account reads what is open now, hands the answer to the engine and sends the
+//! close once more; the engine then lets it out with no more than that (`close_read.rs`).
+use super::*;
+use safe_cex_engine::error::ErrorCause;
+use safe_cex_engine::model::OrderType;
+use safe_cex_engine::{CommandAuthority, VenueAction};
+
+/// How long one read may take.
+const READ_MS: u32 = 2_000;
+/// Reads a stop waits for. After these a position's first stop goes out with the size last listed.
+const STOP_READS: u8 = 2;
+
+/// What is sent again, as its client gave it.
+pub(super) struct HeldClose {
+    command: Command,
+    authority: Option<CommandAuthority>,
+    fence: Option<CommandFence>,
+}
+
+#[derive(Default)]
+pub(super) struct HeldCloses {
+    /// The internal ids of the commands that wait.
+    waiting: Vec<u32>,
+    /// The running read's internal id, and when it was asked for.
+    read: Option<(u32, f64)>,
+    /// Reads that failed while the same stop waited.
+    failed: u8,
+}
+
+impl<V: Venue, T: Transport> Account<V, T> {
+    /// A copy of `command`, if it can only close and the venue can be asked what is open.
+    pub(super) fn close_to_hold(
+        &self,
+        command: &Command,
+        authority: &Option<CommandAuthority>,
+        fence: &Option<CommandFence>,
+    ) -> Option<Box<HeldClose>> {
+        let Command::PlaceOrders { orders, .. } = command else {
+            return None;
+        };
+        let closes = !orders.is_empty()
+            && (orders.iter())
+                .all(|order| order.reduce_only == Some(true) || order.close == Some(true));
+        (closes && self.host.engine.capabilities().fresh_positions).then(|| {
+            Box::new(HeldClose {
+                command: command.clone(),
+                authority: authority.clone(),
+                fence: fence.clone(),
+            })
+        })
+    }
+
+    /// Whether `command`, refused with `error`, waits for a position read instead of ending.
+    pub(super) fn hold_close(&mut self, command: u32, error: &VenueError) -> bool {
+        let fenced = error.cause_code == Some(ErrorCause::OrderFenced);
+        let held = |pending: &Pending| pending.close.is_some();
+        if !fenced || !self.pending.get(&command).is_some_and(held) {
+            return false;
+        }
+        self.closes.waiting.push(command);
+        if self.closes.read.is_none() {
+            self.closes.failed = 0;
+            self.read_for_closes();
+        }
+        true
+    }
+
+    fn read_for_closes(&mut self) {
+        let now = (self.host.clock)();
+        let Some(id) = self.next_command.checked_add(1) else {
+            return self.closes_unread();
+        };
+        self.next_command = id;
+        self.closes.read = Some((id, now));
+        let read = Command::Venue {
+            command: id,
+            action: VenueAction::ReadPositions,
+        };
+        let asked = (self.host).turn(|host| host.engine.handle_command(now, read, Some(READ_MS)));
+        if !matches!(asked, Some(Ok(()))) {
+            self.closes.read = None;
+            self.closes_unread();
+        }
+    }
+
+    /// Whether `command` was the read, which ended with `answer`; `None`: it failed.
+    pub(super) fn closes_read(&mut self, command: u32, answer: Option<&str>) -> bool {
+        let Some((_, asked_at)) = self.closes.read.take_if(|(id, _)| *id == command) else {
+            return false;
+        };
+        if answer.is_some_and(|body| self.host.engine.positions_read(asked_at, body)) {
+            let waiting = std::mem::take(&mut self.closes.waiting);
+            self.send_closes(waiting);
+        } else {
+            self.closes_unread();
+        }
+        true
+    }
+
+    /// No read: a close is sent again only to be refused with its reason. A stop gets another read,
+    /// and then goes out with the size last listed if its position has none.
+    fn closes_unread(&mut self) {
+        self.closes.failed += 1;
+        let again = self.closes.failed < STOP_READS;
+        let waiting = std::mem::take(&mut self.closes.waiting);
+        let (stops, closes) = (waiting.into_iter()).partition::<Vec<_>, _>(|id| self.is_stop(*id));
+        self.send_closes(closes);
+        if stops.is_empty() {
+            return;
+        }
+        if again {
+            self.closes.waiting = stops;
+            return self.read_for_closes();
+        }
+        let now = (self.host.clock)();
+        self.host.engine.positions_listed(now);
+        self.send_closes(stops);
+        self.host.engine.forget_positions_read();
+    }
+
+    fn is_stop(&self, command: u32) -> bool {
+        let close = (self.pending.get(&command)).and_then(|pending| pending.close.as_ref());
+        close.is_some_and(|close| {
+            matches!(&close.command, Command::PlaceOrders { orders, .. }
+                if orders.iter().all(|order| order.kind == OrderType::StopLoss))
+        })
+    }
+
+    /// Each goes the whole way again, its authority and limits included, and is not held twice.
+    fn send_closes(&mut self, commands: Vec<u32>) {
+        for id in commands {
+            self.host.command_fences.remove(&id);
+            self.host.engine.clear_command_authority(id);
+            let Some(pending) = self.pending.remove(&id) else {
+                continue;
+            };
+            if let Some(symbols) = &pending.own {
+                crate::own_placements::lock(&self.placements).settle(
+                    symbols,
+                    None,
+                    &[],
+                    None,
+                    &self.pending_joinable(),
+                    &pending.join_command,
+                );
+            }
+            if let (Some(client), Some(close)) = (pending.client, pending.close) {
+                let HeldClose {
+                    command,
+                    authority,
+                    fence,
+                } = *close;
+                self.send_command(client, command, authority, fence, false);
+            }
+        }
+    }
+}

@@ -2,7 +2,9 @@
 //! symbol until a complete order read, which may take long or never come. An order that can only
 //! close needs no order read: a fresh position read says how much is open, so it goes out with no
 //! more than that. The host reads, hands the answer to `Engine::positions_read` and sends again.
-use crate::model::{MarginType, Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
+use crate::model::{
+    MarginType, Market, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide,
+};
 use crate::order_locks::OrderLocks;
 use crate::{Command, Store, num, order_minimum};
 use serde::Deserialize;
@@ -20,6 +22,8 @@ pub(crate) const NOTHING_OPEN: &str =
 pub(crate) struct PositionsRead {
     asked_at: f64,
     answer: Answer,
+    /// No read: what the store last listed. Only a position's first stop may rely on it.
+    listed: bool,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +41,8 @@ struct Open {
     symbol: String,
     side: PositionSide,
     contracts: f64,
-    /// Older engines do not name it.
+    /// What an inverse position is worth. Older engines name neither this nor the next.
+    notional: Option<f64>,
     margin_type: Option<MarginType>,
 }
 
@@ -54,16 +59,50 @@ pub(crate) enum Beside {
 impl PositionsRead {
     pub(crate) fn parse(asked_at: f64, body: &str) -> Option<Self> {
         let answer = serde_json::from_str(body).ok()?;
-        Some(Self { asked_at, answer })
+        Some(Self {
+            asked_at,
+            answer,
+            listed: false,
+        })
     }
 
-    /// What an order like `order` can close, in coins; `None` when this read cannot tell.
-    fn open(&self, locks: &OrderLocks, order: &PlaceOrderOpts) -> Option<f64> {
+    /// What `store` lists, for when no read came.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn listed(store: &Store, now: f64) -> Self {
+        let open = (store.positions().iter())
+            .filter(|row| row.contracts != 0.)
+            .map(|row| Open {
+                symbol: row.symbol.clone(),
+                side: row.side,
+                contracts: row.contracts,
+                notional: Some(row.notional),
+                margin_type: row.margin_type,
+            })
+            .collect();
+        Self {
+            asked_at: now,
+            answer: Answer {
+                skipped: Vec::new(),
+                open,
+            },
+            listed: true,
+        }
+    }
+
+    /// What an order like `order` can close, in the unit it is sized in; `None` when this read
+    /// cannot tell.
+    fn open(&self, locks: &OrderLocks, market: &Market, order: &PlaceOrderOpts) -> Option<f64> {
         let symbol = &order.symbol;
         if self.answer.skipped.contains(symbol) || locks.wrote_after(symbol, self.asked_at) {
             return None;
         }
-        Some(self.rows(order).map(|row| row.contracts.abs()).sum())
+        let inverse = market.is_inverse == Some(true);
+        let worth = |row: &Open| match inverse {
+            true => row.notional.map(f64::abs),
+            false => Some(row.contracts.abs()),
+        };
+        let open: Option<f64> = self.rows(order).map(worth).sum();
+        open.map(|open| order_minimum::per_contract(market, open))
     }
 
     /// The positions `order` closes.
@@ -161,16 +200,12 @@ fn sizes(
     let read = reads.last.as_ref().filter(fresh).ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
     for order in orders {
-        // An inverse order is sized from the position's value, which the read does not carry.
-        let sized =
-            |market: &&Market| market.is_spot != Some(true) && market.is_inverse != Some(true);
-        let market = store.market(&order.symbol).filter(sized);
+        let market = (store.market(&order.symbol)).filter(|market| market.is_spot != Some(true));
         let market = market.ok_or(Beside::Fenced)?;
-        let open = read.open(locks, order).ok_or(Beside::Fenced)?;
-        if reads.replaced(read, order) {
+        let mut open = (read.open(locks, market, order)).ok_or(Beside::Fenced)?;
+        if reads.replaced(read, order) || read.listed && !first_stop(store, order) {
             return Err(Beside::Fenced);
         }
-        let mut open = order_minimum::per_contract(market, open);
         // A stop waits beside the closes; a market or limit order takes its part now.
         if open > 0. && trades_now(order) {
             if !locks.never_trades(&order.symbol, order.side) {
@@ -200,9 +235,25 @@ fn sizes(
             });
         }
         // Zero is a whole-position stop's own size.
-        sizes.push(order.amount.min(open));
+        sizes.push(if order.amount <= open {
+            order.amount
+        } else {
+            let whole = num::floor_to_step(open, market.precision.amount);
+            if whole > 0. { whole } else { open }
+        });
     }
     Ok(sizes)
+}
+
+/// `order` is a stop, and none rests on its side yet.
+fn first_stop(store: &Store, order: &PlaceOrderOpts) -> bool {
+    order.kind == OrderType::StopLoss
+        && !(store.orders().iter()).any(|own| {
+            own.kind == OrderType::StopLoss
+                && own.status == OrderStatus::Open
+                && own.symbol == order.symbol
+                && own.side == order.side
+        })
 }
 
 fn trades_now(order: &PlaceOrderOpts) -> bool {
