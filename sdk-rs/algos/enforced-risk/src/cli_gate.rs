@@ -27,7 +27,7 @@ use crate::port::{StoreExtras, TradeRead, read_trade};
 use crate::reservations::{
     NewReservation, ReservationBaseline, ReservationLeg, ReservationLegPositions, Reservations,
     RestingOptions, absorb_fills, confirm_landed, no_reservations, on_trade, open_fill_journal,
-    reserve_resting_entries, reserve_send, with_reservations, without_sends,
+    reserve_gone_entries, reserve_resting_entries, reserve_send, with_reservations, without_sends,
 };
 use crate::settings::{
     AccountPolicy, EnforcedPolicy, MaxLoss, ModeSettings, PlannedStops, planned_stop_for,
@@ -713,22 +713,13 @@ fn read_book(scene: &CliScene, governed: &Governed, ledger: &CliLedger, at: f64)
     )
 }
 
-/// The book with rows the store no longer lists, their sizes native: reserved from it, each counts on its own terms.
-fn with_unlisted(book: &Book, rows: Vec<Rc<Order>>) -> Book {
-    let mut listed = book.clone();
-    if rows.is_empty() {
-        return listed;
+/// A book of rows the store no longer lists, their sizes native: reserved from it, each counts on its own terms.
+fn unlisted_book(book: &Book, rows: Vec<Rc<Order>>) -> Book {
+    Book {
+        orders: rows,
+        native_remaining: Rc::new(|order: &Rc<Order>| order.remaining),
+        ..book.clone()
     }
-    listed.orders.extend(rows.iter().cloned());
-    let native_remaining = Rc::clone(&book.native_remaining);
-    listed.native_remaining = Rc::new(move |order: &Rc<Order>| {
-        if rows.iter().any(|row| Rc::ptr_eq(row, order)) {
-            order.remaining
-        } else {
-            native_remaining(order)
-        }
-    });
-    listed
 }
 
 /// The book of a host that knows only the account's store and its running algos: the
@@ -793,9 +784,10 @@ fn reserved_book(
     );
     let hedged = is_hedged_trade(&trade.positions, symbol, state, trade.account_hedged);
     let options = RestingOptions { at, hedged };
-    let listed = with_unlisted(&base, landed.map_or_else(Vec::new, |l| l.unlisted(symbol)));
-    let mut state = reserve_resting_entries(state, &listed, account, symbol, &options);
+    let mut state = reserve_resting_entries(state, &base, account, symbol, &options);
     if let Some(landed) = landed {
+        let gone = unlisted_book(&base, landed.unlisted(symbol));
+        state = reserve_gone_entries(&state, &gone, account, symbol, &options);
         for send in &mut state.sends {
             let held: f64 = send
                 .venue_order_ids

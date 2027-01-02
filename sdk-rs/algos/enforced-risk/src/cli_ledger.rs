@@ -2,7 +2,7 @@
 //! step, so this has no TypeScript twin. The rules are `landed_fills`', over reservations:
 //! - the way from the last list to the next proves nothing ([`positions_gap`]);
 //! - an opening row that leaves in that time may have filled unheard, so its unfilled part stays counted on its last
-//!   terms ([`hold_unlisted`]);
+//!   terms ([`hold_unlisted`]), and where its size could not be read nothing new opens beside it;
 //! - the first current list settles each leg it shows by itself, and proves only what was heard before the gap
 //!   ([`current_list`]).
 
@@ -15,7 +15,7 @@ use crate::port::TradeRead;
 use crate::reservations::{
     Reservation, ReservationLeg, ReservationLegPositions, Reservations, RestingOptions,
     credit_sends, drop_settled_journals, ids_of_order, is_order_of, known_position, on_trade,
-    own_fills, release_absorbed, reserve_resting_entries, resync_journal, without_sends,
+    own_fills, release_absorbed, reserve_gone_entries, resync_journal, without_sends,
 };
 use crate::settings::AccountPolicy;
 use crate::types::{Order, PerSide};
@@ -77,7 +77,7 @@ pub fn hold_unlisted(
         Vec::new(),
     );
     book.orders = gone;
-    reserve_resting_entries(
+    reserve_gone_entries(
         &state,
         &book,
         account,

@@ -105,7 +105,8 @@ whether the position holds a lot, it counts beside it: twice puts the stop too n
   **An out-of-date positions list settles nothing (TEAL-1099)**, though it still reads complete and however long it
   lasts: no 15 s, no credit, no known start. What an order filled keeps counting when it leaves the list, and
   `count_may_be_low` holds every side. Its unfilled part counts too, on its last terms: it may have filled unheard,
-  and a row that reads cancelled does not say what filled. The first current list proves what showed before it was asked for.
+  and a row that reads cancelled does not say what filled. One whose size could not be read counts as not a number
+  (`reserve_gone_entries`, TEAL-1304), so what its row refused stays refused. The first current list proves what showed before it was asked for.
   Each leg ends its own wait: a row proves it, complete list or not; a missing row only on a list that covers its market, or once the
   exchange's own answer says flat (`ask_due`, `note_read`).
   What a list proves can change with no row changed, and `observe` has to see that too (`list_moved`).

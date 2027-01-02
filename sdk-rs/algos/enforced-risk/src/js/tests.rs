@@ -2112,6 +2112,75 @@ fn an_answer_a_held_order_caused_names_it() {
     assert!(!named(&whole), "{whole}");
 }
 
+/// TEAL-1304: while it shows, an opening order of unreadable size refuses every new opening. Gone during a lost
+/// connection it goes on doing so, until the list shows the position it may have filled.
+#[test]
+fn a_row_of_unreadable_size_that_leaves_in_a_gap_refuses_openings_until_its_leg_is_listed() {
+    let empty = json!({ "sends": [], "journals": [] });
+    for (remaining, holds) in [
+        (json!({ "$f": "NaN" }), true),
+        (json!(-1.0), true),
+        (json!(0.0), false),
+    ] {
+        let mut row = order("e1", "limit", "buy", 60_000.0, 0.05, false);
+        row["stopLoss"] = json!(58_000.0);
+        row["remaining"] = remaining.clone();
+        let held = hold_unlisted(&empty, vec![row.clone()], vec![], false);
+        let sends = held["sends"].as_array().unwrap();
+        assert_eq!(sends.len(), usize::from(holds), "{remaining}");
+        let ids: Vec<&str> = sends
+            .iter()
+            .map(|r| r["sendId"].as_str().unwrap())
+            .collect();
+        let answer = |ledger: &Value, rows: Vec<Value>, reduce_only: bool| {
+            let side = if reduce_only { "sell" } else { "buy" };
+            let order = json!({
+                "symbol": "BTCUSDT", "side": side, "type": "market", "amount": 0.001, "reduceOnly": reduce_only,
+            });
+            let mut input = admit_input(order, rows);
+            if !reduce_only {
+                input["trade"]["positions"] = json!([]);
+            }
+            input["ledger"] = ledger.clone();
+            input["held"] = json!(ids);
+            let answer: Value =
+                serde_json::from_str(&maintainer().admit_order(&input.to_string()).unwrap())
+                    .unwrap();
+            answer
+        };
+        let gone = answer(&held, vec![], false);
+        assert_eq!(gone["kind"] == "refused", holds, "{remaining}: {gone}");
+        if !holds {
+            continue;
+        }
+        assert!(
+            gone.to_string()
+                .contains("disappeared while the connection"),
+            "{gone}"
+        );
+        let listed = answer(&empty, vec![row.clone()], false);
+        assert_eq!(listed["kind"], "refused", "{listed}");
+        assert_ne!(answer(&held, vec![], true)["kind"], "refused", "a close");
+        // a second look, and a fill of it, leave it held; its row back speaks for itself
+        assert_eq!(hold_unlisted(&held, vec![row.clone()], vec![], false), held);
+        let filled = journaled(&held, "net", "buy", 0.01, 0.0, T0);
+        assert_eq!(answer(&filled, vec![], false)["kind"], "refused");
+        assert!(
+            hold_unlisted(&held, vec![], vec![row], false)["sends"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        // a list that does not show the leg settles nothing
+        let unknown = json!({ "long": null, "short": null, "net": null });
+        let still = current_list(&held, T0, unknown, ids.clone());
+        assert_eq!(answer(&still, vec![], false)["kind"], "refused");
+        let shown = json!({ "long": 0.0, "short": 0.0, "net": 0.0 });
+        let settled = current_list(&held, T0, shown, ids.clone());
+        assert_eq!(answer(&settled, vec![], false)["kind"], "admitted");
+    }
+}
+
 /// What Auto SL says it is waiting for, asked beside its rounds.
 fn waits(m: &Maintainer, view: Value) -> Value {
     let input = json!({ "account": "main", "view": view, "now": T0 + 100.0 });

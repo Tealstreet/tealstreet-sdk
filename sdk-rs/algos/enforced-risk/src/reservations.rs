@@ -1516,6 +1516,29 @@ pub fn reserve_resting_entries(
     symbol: &str,
     options: &RestingOptions,
 ) -> Reservations {
+    reserve_rows(state, book, account, symbol, options, false)
+}
+
+/// The same for opening rows that left during a lost connection, which the host's book no longer lists. No row refuses
+/// for one whose remaining size could not be read, so its send does, of a size that is not a number (TEAL-1304).
+pub(crate) fn reserve_gone_entries(
+    state: &Reservations,
+    gone: &Book,
+    account: &str,
+    symbol: &str,
+    options: &RestingOptions,
+) -> Reservations {
+    reserve_rows(state, gone, account, symbol, options, true)
+}
+
+fn reserve_rows(
+    state: &Reservations,
+    book: &Book,
+    account: &str,
+    symbol: &str,
+    options: &RestingOptions,
+    gone: bool,
+) -> Reservations {
     let mut next = state.clone();
     for order in &book.orders {
         if order.status == OrderStatus::Creating
@@ -1537,10 +1560,13 @@ pub fn reserve_resting_entries(
         if holder.is_some() || id_taken(&next, &send_id) {
             continue;
         }
-        let remaining = (book.native_remaining)(order);
+        let mut remaining = (book.native_remaining)(order);
         // an unreadable remaining refuses every opening while its row shows; one with nothing left adds nothing
         if !valid_size(remaining) || remaining == 0.0 {
-            continue;
+            if !gone || remaining == 0.0 {
+                continue;
+            }
+            remaining = f64::NAN;
         }
         let conditional =
             order.order_type != OrderType::Limit && order.order_type != OrderType::Market;
@@ -1565,7 +1591,9 @@ pub fn reserve_resting_entries(
             },
         };
         // native units scale with the row's own, so the row's filled converts by its remaining
-        let filled = if order.remaining > 0.0 && order.filled.is_finite() && order.filled > 0.0 {
+        let filled = if remaining.is_nan() {
+            0.0
+        } else if order.remaining > 0.0 && order.filled.is_finite() && order.filled > 0.0 {
             (remaining * order.filled) / order.remaining
         } else {
             0.0
@@ -2400,7 +2428,9 @@ pub fn with_reservations(book: &Book, state: &Reservations, account: &str, symbo
                 && valid_size(row_remaining);
             let covered = entry_remaining + if row_covers { row_remaining } else { 0.0 };
             let pending = layer.native_size - filled - covered;
-            if pending > noise(layer.native_size) {
+            // a send of unknown size refuses what its row did, unless that row is back and does so itself
+            let unknown = layer.native_size.is_nan() && row.is_none();
+            if unknown || pending > noise(layer.native_size) {
                 let priced = priced_at(r.side, layer, prior.as_ref());
                 // the settled terms are the first layer: the order may still rest at older ones instead
                 let latest_rest = if i == 0 { r.older_rest } else { None };

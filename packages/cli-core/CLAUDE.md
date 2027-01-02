@@ -349,7 +349,8 @@ wasm package from cli-core source (the web worker shares it): the standalone CLI
 - **A stream gap settles nothing (TEAL-1099, the box's `LandedFills` rules).** `noteCliStore` watches each tracked
   account's store, and runs before anything reads the ledger; a drop between two looks shows in
   `socketHealth.privateCloseCountTotal`. From the last current list to the next, no move proves a fill (`positionsGap`),
-  an opening row that leaves stays counted for its unfilled part (`holdUnlisted`), and a read's answer proves nothing if it
+  an opening row that leaves stays counted for its unfilled part (`holdUnlisted`; one of unreadable size goes on refusing
+  new openings, TEAL-1304), and a read's answer proves nothing if it
   was asked for before both lists were current again. The first current positions list settles each leg it shows by itself
   (`currentList`), for the fills heard before the gap. **An order is let go only once the orders list and the positions
   list have both been read since the gap and are current** (`bothSince`; loaded and not `ordersStale`/`positionsStale`):

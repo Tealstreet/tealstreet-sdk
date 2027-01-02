@@ -333,7 +333,8 @@ impl Leg {
     }
 }
 
-/// An opening order as its row last showed it resting, its whole size in native units.
+/// An opening order as its row last showed it resting, its whole size in native units: not a number where the row's
+/// remaining could not be read.
 #[derive(Clone, Debug)]
 struct Rested {
     order: Rc<Order>,
@@ -579,7 +580,17 @@ impl LandedFills {
                     && !order.reduce_only
                     && order.close != Some(true);
                 let left = remaining(&order);
-                if !opens || !(left.is_finite() && left > 0.0) {
+                if !opens || left == 0.0 {
+                    continue;
+                }
+                let key = (symbol.to_owned(), order.id.clone());
+                if !(left.is_finite() && left > 0.0) {
+                    let row = Rested {
+                        order,
+                        native_size: f64::NAN,
+                        filled: 0.0,
+                    };
+                    resting.insert(key, row);
                     continue;
                 }
                 let filled = if order.remaining > 0.0 && order.filled > 0.0 {
@@ -588,7 +599,6 @@ impl LandedFills {
                     0.0
                 };
                 let native_size = left + if filled.is_finite() { filled } else { 0.0 };
-                let key = (symbol.to_owned(), order.id.clone());
                 let filled = native_size - left;
                 resting.insert(
                     key,
@@ -623,14 +633,15 @@ impl LandedFills {
     }
 
     /// The opening orders that left the rows while the positions are out of date, as rows of what is not known to have
-    /// filled: any of it may have, unheard. What did fill counts through `heard_lots`.
+    /// filled: any of it may have, unheard. What did fill counts through `heard_lots`. One whose size could not be read
+    /// has a remaining that is not a number, and refuses what its row did (TEAL-1304).
     pub(crate) fn unlisted(&self, symbol: &str) -> Vec<Rc<Order>> {
         self.unlisted
             .iter()
             .filter(|((of, _), _)| of == symbol)
             .filter_map(|(_, gone)| {
                 let left = gone.native_size - gone.filled;
-                (left > noise(gone.native_size)).then(|| {
+                (left.is_nan() || left > noise(gone.native_size)).then(|| {
                     Rc::new(Order {
                         status: OrderStatus::Open,
                         amount: left,
