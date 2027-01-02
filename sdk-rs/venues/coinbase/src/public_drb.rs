@@ -435,7 +435,7 @@ impl Coinbase {
                             .ticker_time
                             .insert(t.symbol.clone(), timestamp);
                         cx.store.ensure_ticker(&t.symbol);
-                        cx.store.update_ticker(&t.symbol.clone(), |old| *old = t);
+                        cx.store.update_ticker(&t.symbol, |old| old.clone_from(&t));
                     }
                 }
                 self.public.retry.succeeded(cx, &None);
@@ -699,7 +699,7 @@ impl Coinbase {
                     .ticker_time
                     .insert(t.symbol.clone(), timestamp);
                 cx.store.ensure_ticker(&t.symbol);
-                cx.store.update_ticker(&t.symbol.clone(), |old| *old = t);
+                cx.store.update_ticker(&t.symbol, |old| old.clone_from(&t));
             } else {
                 return;
             }

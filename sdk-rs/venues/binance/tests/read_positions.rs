@@ -335,7 +335,7 @@ fn usdm_and_pm_commit_a_row_on_an_unknown_market_rather_than_dropping_it() {
         assert_eq!(
             h.result(72),
             Some(&Ok(
-                r#"{"skipped":[],"open":[{"symbol":"DOGEUSDT","side":"long","contracts":0.01}]}"#
+                r#"{"skipped":[],"open":[{"symbol":"DOGEUSDT","side":"long","contracts":0.01,"marginType":"cross"}]}"#
                     .to_owned()
             )),
             "{name}"
