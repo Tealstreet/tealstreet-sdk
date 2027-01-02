@@ -2674,6 +2674,37 @@ fn a_clear_refusal_never_holds_back_the_next_order() {
     }
 }
 
+/// The other direction: no code of the documented ranges outside `REFUSED` proves a refusal.
+#[test]
+fn no_code_outside_the_list_is_called_refused() {
+    let documented = [
+        10_001..=10_005,
+        11_001..=11_160,
+        19_999..=20_010,
+        39_990..=39_999,
+    ];
+    for code in documented.into_iter().flatten() {
+        if REFUSED.iter().any(|refused| refused.contains(&code)) {
+            continue;
+        }
+        let mut e = rejection_engine(vec![]);
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![opts("unproven-caller")],
+            },
+        );
+        let create = writes(&a)[0].clone();
+        let a = respond(&mut e, &create, json!({"code":code,"msg":"x","data":null}));
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{code}"
+        );
+    }
+}
+
 // An unlisted code stays unknown, but the fence must not wait out the signature's expiry.
 #[test]
 fn an_answered_unknown_code_reads_orders_at_once() {

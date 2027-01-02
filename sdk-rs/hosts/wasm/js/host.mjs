@@ -740,6 +740,9 @@ export class EngineHost {
       if (assertCurrent !== undefined && typeof assertCurrent !== 'function') throw new TypeError('Command owner check must be a function');
       beforeSend = options?.beforeSend;
       if (beforeSend !== undefined && typeof beforeSend !== 'function') throw new TypeError('Command send check must be a function');
+      if (options?.anyway && !this.takesAnyway) {
+        throw new ExchangeError('Engine predates closes sent anyway; update the SDK/WASM', { kind: 'unsupported', outcome: 'notSent' });
+      }
       if (assertCurrent !== undefined || beforeSend !== undefined) {
         if (typeof this.engine.httpCommandOwner !== 'function') {
           throw new ExchangeError('Engine predates command ownership checks; update the SDK/WASM', { kind: 'unsupported', outcome: 'notSent' });
@@ -776,6 +779,7 @@ export class EngineHost {
       // Reply commands carry the caller's effective wait; the engine bounds
       // work that should not outlive it (RUST_COMMAND_TIMEOUT.md).
       const json = JSON.stringify(reply === undefined ? command : { ...command, command: reply, timeoutMs });
+      if (options?.anyway && reply !== undefined) this.invoke(this.engine.closesAnyway, reply);
       const actions = this.invoke(this.engine.command, json, startedAt);
       this.stage(reply, 'accepted');
       this.runFor(reply, actions);
@@ -1005,6 +1009,17 @@ export class EngineHost {
     this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now, apart.join(',')));
     return true;
   }
+
+  /** Hand over a `readPositions` answer asked for at `askedAt`, on the host clock: for a moment it lets
+   * a close or a stop out that an unconfirmed order holds back, no larger than what that read left open.
+   * `false`, changing nothing, for an unusable answer, an older build or a disposed engine. */
+  positionsRead(askedAt, read) {
+    if (this.disposed || typeof this.engine.positionsRead !== 'function') return false;
+    return this.invoke(this.engine.positionsRead, askedAt, JSON.stringify(read)) === true;
+  }
+
+  /** Whether `command` takes `anyway`; not on an older build or a disposed engine. */
+  get takesAnyway() { return !this.disposed && typeof this.engine.closesAnyway === 'function'; }
 
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
