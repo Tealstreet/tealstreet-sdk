@@ -2597,9 +2597,7 @@ fn cancel_all_after_create_result(value: impl FnOnce(&HttpRequest) -> Value) -> 
 
 #[test]
 fn a_duplicate_id_or_routing_code_is_never_called_refused() {
-    for code in [
-        10001, 11016, 11025, 11033, 11069, 11085, 11107, 19999,
-    ] {
+    for code in [10001, 11016, 11025, 11033, 11069, 11085, 11107, 19999] {
         let mut e = rejection_engine(vec![]);
         let a = command(
             &mut e,
