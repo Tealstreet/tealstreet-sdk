@@ -80,6 +80,6 @@ it('shows exactly the warnings the engine lists', () => {
   const codes = readFileSync(path.resolve(__dirname, '../../../../../sdk-rs/engine/src/log.rs'), 'utf8');
   const list = /SHOWN: \[&str; \d+\] = \[([^\]]*)\]/.exec(codes)![1]!;
   const shown = [...list.matchAll(/\w+/g)].map(([name]) => new RegExp(`${name}: &str = "([^"]+)"`).exec(codes)![1]!);
-  expect(shown).toHaveLength(5);
+  expect(shown).toHaveLength(6);
   for (const code of shown) expect(receive(true, {}, code).warning, code).toHaveBeenCalledOnce();
 });
