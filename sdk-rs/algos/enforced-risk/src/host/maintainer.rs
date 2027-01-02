@@ -2903,8 +2903,7 @@ impl MaintainerState {
         // a clock set back does not hold it longer
         if !(0.0..WHOLE_PENDING_MS).contains(&since)
             || ids.iter().any(accounted_for)
-            || (self.arrivals_by_id
-                && (view.orders_read)(self.last_read) != OrdersRead::Unprovable)
+            || (self.arrivals_by_id && (view.orders_read)(self.last_read) != OrdersRead::Unprovable)
         {
             return 0.0;
         }
