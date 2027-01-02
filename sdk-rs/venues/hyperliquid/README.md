@@ -180,8 +180,8 @@ device or server finds nothing and the old ID still reads cancelled. The client 
   nothing and its status is `canceled`, the dex's open orders are read once, for at most 2 s, before
   the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
   ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
-  "may still be open". It is never cancelled on that match: several orders can share the time. An entry with a
-  filled part and a whole-stop move say the same without the list.
+  "may still be open". It is never cancelled on that match: several orders can share the time. An entry
+  with a filled part is looked for the same way; a whole-stop move says it without the list.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only

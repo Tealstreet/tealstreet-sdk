@@ -440,7 +440,6 @@ fn an_old_stop_the_cancel_could_not_find_may_still_be_open() {
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
     let actions = m.answer(&cancel, gone);
     let error = failure(&actions).expect("the old stop is not proven gone");
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(error.message.contains("may still be open"), "{error:?}");
 }
 

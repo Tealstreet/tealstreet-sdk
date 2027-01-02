@@ -648,8 +648,11 @@ fn an_entry_its_cancel_could_not_find_may_still_be_open() {
     let (mut run, actions) = bare(GONE);
     let last = read(&actions, "orderStatus").unwrap();
     let actions = run.answer(&last, &ended("canceled", "2.9"));
+    let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+    let edited = json!([entry(12, "2.9", &legs())]);
+    let actions = run.answer(&list, &edited.to_string());
     let error = failure(&actions).expect("never called cancelled");
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(results(&error), ["unknown"]);
     assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
@@ -1320,6 +1323,8 @@ fn an_entry_already_closed_with_a_part_filled_is_not_called_cancelled_by_this() 
     ] {
         let last = read(&actions, "orderStatus").unwrap();
         let actions = run.answer(&last, &ended("canceled", open));
+        let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+        let actions = run.answer(&list, "[]");
         assert!(done(&actions), "{actions:?}");
         let told = said(&actions);
         for text in ["was already closed after", stop] {
