@@ -340,9 +340,14 @@ the box verifies `Cf-Access-Jwt-Assertion`: RS256 signature against
 `https://<host>`, the configured AUD in `aud`, and unexpired `exp` (no leeway).
 It checks `nbf` when present. Team config accepts only a bare single-label team
 host under `cloudflareaccess.com`; URLs, paths, userinfo and ports are refused.
-JWKS has a five-minute TTL, a 256 KiB/64-key bound, a two-second HTTPS deadline,
-no redirects and a single-flight refresh; unknown-kid refresh is limited to
-once per 30 seconds. An expired or unavailable key set fails closed. Invalid
+JWKS is refreshed after five minutes, beside the requests, with a 256 KiB/64-key bound,
+a two-second HTTPS deadline, no redirects and one fetch at a time. Only a request that can't be
+checked without new keys waits for it. **A failed refresh refuses
+nobody:** the keys at hand stay in use for up to an hour, and it is tried again every
+5 seconds. Every lease renewal passes here. Until January 2027 the keys ended after five
+minutes, and one failed fetch refused every renewal for 30 seconds, where two in a row are
+longer than a user's lease. An unknown kid asks at most once per 30 seconds. Keys older than an
+hour, or none, fail closed. Invalid
 JWTs get 403 without logging tokens. Proof requests allow a burst of 40 then
 10/second per direct peer IP, with at most 1024 active source entries; all calls
 through one cloudflared peer share that limit. Responses have `Cache-Control:
@@ -356,6 +361,18 @@ installed throughout the placement decision; do not race cancel against apply.
 After destination ownership is confirmed, the router's same-owner reconnect
 path needs no transfer proof. The NX consumer is PR #8936. No endpoint transfers
 algo state or replays writes, and no server deployment is performed by this PR.
+
+### Stopping everything of one user
+
+`POST /proof/user-stop {userId}` ends every chase, TWAP, grid and DELEGATED resident of that user on this box,
+closes their sockets and answers `{stopped:boolean}`. It is the forced user drain under a latch of its own, which
+is removed once their sockets have left, so the user can connect again. The answer does not wait for that. A drain
+started meanwhile takes the latch over and keeps it. Resting orders and positions follow the
+forced drain's rules. `stopped:false` means something still ran at the deadline: new starts stay refused while their
+sockets are open, and a repeat goes on with the same stop. 409 means that the stop is still running or that another
+latch is installed. Ask again in both cases; a repeat with nothing left answers true. A caller that disconnects does not abort it.
+It uses the same Access verifier, request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public
+router must return 404 for it.
 
 ### Lazy owner moves and idle-release lease
 

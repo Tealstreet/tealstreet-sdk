@@ -190,6 +190,20 @@ fn serial_call() -> SerialCall {
         pacing: None,
     }
 }
+/// Phemex's documented refusals of an order for what it asks, for the account's state or for an
+/// order that already stands there (11084, a second whole-position stop): nothing was placed.
+/// Left out, since the order may exist: duplicate ids (10001, 11033, 11085, 19999), a wrong route
+/// (11016, 11025, 11069, 11070) and internal errors (11107).
+/// https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
+fn nothing_placed(code: i64) -> bool {
+    // 11085 is the one row of the table that proves nothing about our order.
+    code != 11085
+        && REFUSALS.rows.iter().any(|row| match row.key {
+            Key::Int(refused) => refused == code,
+            Key::Range(low, high) => (low..=high).contains(&code),
+            _ => false,
+        })
+}
 const REFUSALS: CodeTable = CodeTable {
     rows: &[
         Row {
@@ -198,7 +212,42 @@ const REFUSALS: CodeTable = CodeTable {
             only: None,
         },
         Row {
-            key: Key::Int(11038),
+            key: Key::Range(11013, 11014),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11022, 11024),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11034, 11060),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11074, 11084),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11086, 11096),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11105, 11106),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Int(11112),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Range(11114, 11115),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
@@ -214,52 +263,7 @@ const REFUSALS: CodeTable = CodeTable {
             only: None,
         },
         Row {
-            key: Key::Range(11034, 11036),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11053),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Range(11055, 11056),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11058),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Range(11081, 11082),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
             key: Key::Int(11011),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11041),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11043),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11044),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11048),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
@@ -2752,39 +2756,13 @@ impl PhemexPerpetuals {
                 return Ok(());
             }
             if code != 0 {
-                // Only documented balance/parameter/risk rejects with no order data
-                // prove no placement. Duplicate/routing/internal errors stay unknown.
-                // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
+                // Only `nothing_placed` with no order data proves no placement.
                 let call = &request.call;
                 self.trading.answered = true;
                 // Only the documented code counts: the abort's text under another code
                 // (19999 is REQUEST_IS_DUPLICATED) proves nothing and stays unknown.
                 let reduce_only = code == 11011;
-                let listed = matches!(
-                    code,
-                    11001
-                        | 11011
-                        | 11027
-                        | 11031
-                        | 11032
-                        | 11034
-                        | 11035
-                        | 11036
-                        | 11038
-                        | 11041
-                        | 11043
-                        | 11044
-                        | 11048
-                        | 11053
-                        | 11055
-                        | 11056
-                        | 11058
-                        | 11081
-                        | 11082
-                        | 11150
-                        | 20004
-                        | 39999
-                );
+                let listed = nothing_placed(code);
                 if let Call::Amend { before, .. } = call
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
                     && listed

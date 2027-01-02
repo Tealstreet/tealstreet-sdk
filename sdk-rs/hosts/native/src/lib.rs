@@ -12,6 +12,7 @@ mod how_pool;
 mod how_sign_in;
 mod managed_http;
 pub mod own_placements;
+mod price_sockets;
 pub mod report;
 mod routing;
 mod server;
@@ -51,6 +52,7 @@ pub use transport::{
 pub use transport::{DrainFuture, Drained};
 
 use safe_cex_engine::socket_lifecycle::{InterestObservation, InterestObserver};
+use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{
     Action, Command, Engine, Event, Notice, RequestId, SocketId, TimerId, Venue, VenueError,
 };
@@ -468,6 +470,13 @@ impl<V: Venue, T: Transport> Host<V, T> {
         }
     }
 
+    /// A silent connection looks like a quiet market, so its coins' prices end with it.
+    fn end_silent_prices(&mut self) {
+        for socket in self.socket_health.gone_silent() {
+            self.engine.quotes_ended(socket);
+        }
+    }
+
     fn dispatch(&mut self, event: HostEvent) {
         self.turn(|host| host.dispatch_inner(event));
     }
@@ -498,24 +507,32 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 engine.handle(now, Event::WsOpened { socket })
             }
             HostEvent::WsBinary(socket, data) => {
-                self.socket_health.received(socket, data.len());
+                if self.socket_health.received(socket, data.len()) {
+                    engine.quotes_ended(socket);
+                }
+                engine.quotes_come_from(self.socket_health.quote_source(socket));
                 engine.handle(
                     now,
                     Event::WsBinary {
                         socket,
                         data: &data,
                     },
-                )
+                );
+                engine.quotes_come_from(QuoteSource::Read);
             }
             HostEvent::WsMessage(socket, text) => {
-                self.socket_health.received(socket, text.len());
+                if self.socket_health.received(socket, text.len()) {
+                    engine.quotes_ended(socket);
+                }
+                engine.quotes_come_from(self.socket_health.quote_source(socket));
                 engine.handle(
                     now,
                     Event::WsMessage {
                         socket,
                         text: &text,
                     },
-                )
+                );
+                engine.quotes_come_from(QuoteSource::Read);
             }
             HostEvent::WsClosed(socket, code) => {
                 if let Some(writer) = self.socket_writers.remove(&socket) {
@@ -525,7 +542,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 if let Some(observer) = &self.legacy_interest_observer {
                     observer.observe(InterestObservation::TransportClosed { socket });
                 }
-                self.socket_health.closed(socket, Some(code));
+                if self.socket_health.closed(socket, Some(code)) {
+                    engine.quotes_ended(socket);
+                }
                 engine.handle(now, Event::WsClosed { socket, code })
             }
             HostEvent::WsRouteExhausted(socket) => {
@@ -536,7 +555,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 if let Some(observer) = &self.legacy_interest_observer {
                     observer.observe(InterestObservation::TransportClosed { socket });
                 }
-                self.socket_health.closed(socket, None);
+                if self.socket_health.closed(socket, None) {
+                    engine.quotes_ended(socket);
+                }
                 engine.handle(now, Event::WsRouteExhausted { socket })
             }
             HostEvent::HttpStart {
@@ -649,7 +670,9 @@ impl<V: Venue, T: Transport> Host<V, T> {
                     if let Some(observer) = &self.legacy_interest_observer {
                         observer.observe(InterestObservation::TransportClosed { socket });
                     }
-                    self.socket_health.closed(socket, None);
+                    if self.socket_health.closed(socket, None) {
+                        self.engine.quotes_ended(socket);
+                    }
                 }
                 Action::Http(request) => self.execute_legacy_http(request, None),
                 Action::BoundedHttp {

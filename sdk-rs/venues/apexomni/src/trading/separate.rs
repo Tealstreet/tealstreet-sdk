@@ -220,13 +220,16 @@ impl Trading {
     pub(super) fn forget(&mut self, client: &str) {
         self.separate.retain(|k| k.leg.client != client);
     }
-    /// A separate stop placed outside an edit counts like the edit's own.
-    pub(super) fn adopt_stop(&mut self, stop: &Order, entry: &str, base: String) {
+    /// A separate stop placed outside an edit counts like the edit's own. False when the list is full.
+    pub(super) fn adopt_stop(&mut self, stop: &Order, entry: &str, base: String) -> bool {
         let Some(client) = stop.client_order_id.clone() else {
-            return;
+            return true;
         };
-        if self.kept_mut(&client).is_some() || self.separate.len() >= KEPT {
-            return;
+        if self.kept_mut(&client).is_some() {
+            return true;
+        }
+        if self.separate.len() >= KEPT {
+            return false;
         }
         self.separate.push_back(Kept {
             leg: Separate {
@@ -244,6 +247,7 @@ impl Trading {
             known: Known::Resting,
             sent_at: 0.0,
         });
+        true
     }
     /// Recorded before it is sent: an answer may be lost. A full list drops a leg whose state is
     /// known first; one never confirmed goes only when there is no other, and its text is returned.

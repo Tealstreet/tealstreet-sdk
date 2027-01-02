@@ -538,7 +538,7 @@ impl World {
                 }
                 // a read, not a write
                 Command::Venue {
-                    action: VenueAction::RefreshOrders { .. },
+                    action: VenueAction::RefreshOrders { .. } | VenueAction::ReadTicker { .. },
                     ..
                 } => None,
                 _ => Some("amend"),
@@ -1952,6 +1952,143 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
+/// Whether the symbol has a current price. It was quoted a minute ago, and is once `set(true)`.
+struct PriceIs(Rc<Venue>);
+
+impl PriceIs {
+    fn old(world: &World) -> Self {
+        let mut store = world.venue.store.borrow_mut();
+        store.price_link = safe_cex_algos::PriceLink::new(|| safe_cex_algos::PriceState::Up);
+        drop(store);
+        let price = Self(world.venue.clone());
+        price.set(false);
+        price
+    }
+
+    fn set(&self, current: bool) {
+        let at = if current {
+            940_000.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut store = self.0.store.borrow_mut();
+        store.quoted_at.insert(SYMBOL.into(), at);
+    }
+}
+
+// TEAL-1577: a side without a stop asks for its price once, then gets its stop whatever came back
+#[tokio::test]
+async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for answered in [true, false] {
+        let mut world = world();
+        let _price = PriceIs::old(&world);
+        if !answered {
+            *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+                Command::Venue { .. } => Err(refusal(Some(Outcome::NotSent), &[])),
+                _ => Ok(r#"["auto-1"]"#.to_owned()),
+            }));
+        }
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        let reads = |world: &World| {
+            let sent = world.venue.sent.borrow();
+            let read = |command: &&Command| {
+                matches!(
+                    command,
+                    Command::Venue {
+                        action: VenueAction::ReadTicker { .. },
+                        ..
+                    }
+                )
+            };
+            sent.iter().filter(read).count()
+        };
+        assert_eq!((reads(&world), world.placed().len()), (1, 0));
+        assert!(world.resident.rechecks.contains_key(PRICE_RECHECK));
+        clock.set(1_000_100.0);
+        world.round(true).await;
+        assert_eq!((reads(&world), world.placed().len()), (1, 1));
+        clock.set(1_000_000.0);
+    }
+}
+
+// TEAL-1577: a resting stop stays where it is until the price is current, however long, and the trader is told once
+#[tokio::test]
+async fn a_resting_stop_moves_only_on_a_current_price() {
+    let clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    let price = PriceIs::old(&world);
+    world.resident.deliver(&delivery(1, true));
+    for second in 0..600 {
+        let now = 1_000_000.0 + 1_000.0 * f64::from(second);
+        clock.set(now);
+        world.round(true).await;
+        assert_eq!(world.writes(), [""; 0]);
+        let next = world.resident.rechecks.values().copied();
+        assert!(
+            next.fold(f64::MAX, f64::min) <= now + 1_100.0,
+            "it looks again"
+        );
+    }
+    let told = world.venue.warned.borrow().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("can't move your stop"), "{told:?}");
+    price.set(true);
+    world.round(true).await;
+    assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+}
+
+// TEAL-1577: where a stop is moved by placing the new one first, that one waits too
+#[tokio::test]
+async fn a_move_that_places_first_waits_for_a_current_price_and_then_cancels_the_old_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        clock.set(1_000_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        let row = |id: &str, at: f64| {
+            let mut row = if venue == "bitrue" {
+                resting_stop(id)
+            } else {
+                full_stop_at(id, at)
+            };
+            row.price = at;
+            row
+        };
+        world.venue.store.borrow_mut().orders = vec![row("auto-1", trigger)];
+        world.settle_shown();
+        let first = world.placed()[0].clone();
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }));
+        let price = PriceIs::old(&world);
+        for at in [1_200_000.0, 1_201_000.0, 1_400_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"], "{venue}: it stays where it is");
+        }
+        price.set(true);
+        clock.set(1_401_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place"], "{venue}");
+        let moved = world.placed()[1].clone();
+        assert!(
+            moved.trigger_price.unwrap() < trigger,
+            "{venue}: for the new entry price"
+        );
+        assert_eq!(moved.amount, first.amount, "{venue}");
+        let mut shown = row("auto-2", moved.trigger_price.unwrap());
+        shown.client_order_id = moved.client_order_id.clone();
+        world.venue.store.borrow_mut().orders.push(shown);
+        clock.set(1_601_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place", "cancel"], "{venue}");
+    }
+}
+
 // TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was
 #[tokio::test]
 async fn a_refused_move_is_retried_without_a_frame() {
@@ -2544,6 +2681,52 @@ async fn a_restarted_resident_asks_the_exchange_about_a_trade_it_never_saw() {
     let other = stop_after(r#"{"symbol":"BTCUSDT","side":"short","contracts":0.1}"#).await;
     assert_eq!(flat, other, "only the long's own row keeps it");
     assert!(open > flat, "25 stops closer than the 100 set now");
+}
+
+// TEAL-1571: one left resting would close the next position at the old price. BloFin itself must say the side is flat.
+#[tokio::test]
+async fn a_blofin_stop_left_after_a_close_goes_once_the_exchange_says_flat() {
+    let open = r#"{"symbol":"BTCUSDT","side":"long","contracts":0.1}"#;
+    for (answer, goes) in [
+        (Some(""), true),
+        (Some(open), false),
+        // no such read
+        (None, false),
+    ] {
+        let clock = ClockGuard::at(1_000_000.0);
+        let mut world = world();
+        world.venue.store.borrow_mut().venue = "blofin".into();
+        world.resident.deliver(&delivery(1, true));
+        world.round(true).await;
+        let trigger = world.placed()[0].trigger_price.unwrap();
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1__stop_loss", trigger)];
+        world.settle_shown();
+        world.round(true).await;
+        world.venue.fresh_positions.set(answer.is_some());
+        let reply = format!(
+            r#"{{"skipped":[],"open":[{}]}}"#,
+            answer.unwrap_or_default()
+        );
+        *world.venue.answer.borrow_mut() = Some(Box::new(move |command| {
+            Ok(match command {
+                Command::Venue {
+                    action: VenueAction::ReadPositions,
+                    ..
+                } => reply.clone(),
+                _ => "null".to_owned(),
+            })
+        }));
+        world.venue.close();
+        world.venue.sent.borrow_mut().clear();
+        world.round(true).await;
+        assert!(world.writes().is_empty(), "it waits first");
+        clock.set(1_004_000.0);
+        world.round(true).await;
+        assert_eq!(world.venue.asked(), usize::from(answer.is_some()));
+        let writes = world.writes();
+        let cancelled = writes.iter().filter(|write| **write == "cancel").count();
+        assert_eq!(cancelled, usize::from(goes), "{answer:?}");
+    }
 }
 
 // TEAL-1071: a restarted box holds the settings before its engine has read a list. Where the exchange has no

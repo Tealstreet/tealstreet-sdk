@@ -2574,7 +2574,7 @@ fn a_futures_read_reports_what_is_open_in_the_store_unit() {
     s.reply(r, 200, &CFM_POSITIONS.replace("SHORT", "LONG"));
     assert_eq!(
         s.settled(71).expect("answered").unwrap(),
-        r#"{"skipped":[],"open":[{"symbol":"BTC-CDE","side":"long","contracts":0.02}]}"#
+        r#"{"skipped":[],"open":[{"symbol":"BTC-CDE","side":"long","contracts":0.02,"marginType":"cross"}]}"#
     );
 }
 

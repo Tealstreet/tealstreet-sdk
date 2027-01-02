@@ -74,6 +74,38 @@ fn a_refused_replace_leaves_the_order_and_is_rejected() {
 }
 
 #[test]
+fn every_clear_refusal_of_an_edit_says_the_order_was_not_changed() {
+    let unproven = UNPROVEN.map(|code| (code, false));
+    for (code, refused) in (REFUSED.into_iter().flatten())
+        .map(|code| (code, true))
+        .chain(unproven)
+    {
+        let mut e = engine();
+        plain(&mut e);
+        let a = amend(&mut e, Some(67900.), None);
+        let sent = writes(&a)[0].clone();
+        let a = respond(&mut e, &sent, json!({"code":code,"msg":"x","data":null}));
+        assert!(writes(&a).is_empty(), "{code}: nothing follows");
+        let error = failure(&a);
+        let outcome = if refused {
+            safe_cex_engine::Outcome::Rejected
+        } else {
+            safe_cex_engine::Outcome::Unknown
+        };
+        assert_eq!(error.outcome, Some(outcome), "{code}");
+        assert_eq!(
+            error.message.contains("limit order was not changed"),
+            refused,
+            "{code}: {}",
+            error.message
+        );
+        if refused {
+            assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
 fn an_edit_refused_by_a_full_market_says_so() {
     let mut e = engine();
     plain(&mut e);
