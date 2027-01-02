@@ -4485,6 +4485,11 @@ impl Resident {
             let k = format!("{}\0{}\0{symbol}\0{side_name}", self.owner, self.account);
             self.maintainer
                 .note_stop_replaced(&k, &target, ids.iter().cloned());
+            if uncertain {
+                let ids = ids.iter().cloned().collect();
+                self.maintainer
+                    .note_old_stop_unconfirmed(&k, &target, ids, now);
+            }
             let token = ours[&key];
             self.hold(key, token, Unresolved::new(&symbol, side, ids));
         } else if uncertain {

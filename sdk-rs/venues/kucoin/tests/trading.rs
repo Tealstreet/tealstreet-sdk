@@ -4429,7 +4429,6 @@ fn a_closing_stop_edit_places_the_new_one_before_it_cancels_the_old_one() {
         } else {
             assert_sized(&body, "6");
         }
-        h.pace();
         assert!(
             writes(&h).is_empty(),
             "no cancel before the answer: {:?}",
@@ -4573,6 +4572,10 @@ fn an_unconfirmed_cancel_names_the_new_stop_and_says_the_old_one_may_rest() {
                     break;
                 }
                 old_reads(&mut h, OLD_RESTS);
+                // the last look ends the edit, so no timer follows it
+                if !h.failures.is_empty() {
+                    break;
+                }
                 h.advance(100.0);
             }
         }

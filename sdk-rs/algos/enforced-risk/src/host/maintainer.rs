@@ -2193,6 +2193,19 @@ impl MaintainerState {
         self.telemetry.stop_replaced(k, old, ids);
     }
 
+    /// The new stops (`ids`) of an amend were accepted, but not the cancel of `old` (KuCoin, TEAL-1543): `old` is never
+    /// moved, which would place one more, and is cancelled if a list still shows it after the wait every write has.
+    pub fn note_old_stop_unconfirmed(&mut self, k: &str, old: &str, ids: Vec<String>, now: f64) {
+        let key = side_entry(k, old);
+        self.replacement_ids.insert(key.clone(), ids);
+        let sent = Unneeded {
+            delay: MOVE_RETRY_MS / 2.0,
+            retry_at: now + WHOLE_PENDING_MS,
+            ..Unneeded::default()
+        };
+        self.set_unneeded(&key, sent);
+    }
+
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
     /// once per window. The host calls it from its own timer ([`Self::next_unprotected_overdue`]).
     pub fn check_unprotected(&mut self, now: f64) {

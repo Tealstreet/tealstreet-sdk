@@ -5269,7 +5269,11 @@ async fn a_shown_stop_turning_transitional_or_orders_unloading_places_nothing() 
 /// The fixture with its own stop `auto-1` shown at its trigger and the plan since moved, so the
 /// next round writes to it; `answer` answers every write but a placement.
 async fn own_stop_to_move(answer: Answer) -> World {
-    let (mut world, trigger) = placed_auto_1("bybit").await;
+    own_stop_to_move_on("bybit", answer).await
+}
+
+async fn own_stop_to_move_on(venue: &str, answer: Answer) -> World {
+    let (mut world, trigger) = placed_auto_1(venue).await;
     world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
     world.settle_shown();
     assert!(world.resident.held().is_empty());
@@ -6932,6 +6936,96 @@ async fn a_stop_an_unclear_amend_placed_is_the_residents_own() {
         assert_eq!(world.resident.held().is_empty(), named_new);
         if named_new {
             assert_eq!(named(&world.joined_record().await), ["auto-2"]);
+        }
+    }
+}
+
+// TEAL-1543: KuCoin took the new stop but never answered the old one's cancel, so both rest. The old one is never
+// moved, which would place a third; it is cancelled after the wait, and only while the new one covers the side.
+#[tokio::test]
+async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_one() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Stays,
+        PlanMovesBack,
+        NewOneGone,
+    }
+    let whole = |id: &str, trigger: f64| engine::Order {
+        close: Some(true),
+        ..full_stop_at(id, trigger)
+    };
+    for entry in [59_500.0, 60_500.0] {
+        for then in [Then::Stays, Then::PlanMovesBack, Then::NewOneGone] {
+            let case = format!("{entry} {then:?}");
+            let clock = ClockGuard::at(1_200_000.0);
+            let mut world = own_stop_to_move_on(
+                "kucoin",
+                Box::new(|command| match command {
+                    Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+                    Command::AmendOrder { id, .. } if id == "auto-1" => {
+                        Err(refusal(Some(Outcome::Unknown), &["auto-2"]))
+                    }
+                    Command::AmendOrder { .. } => Ok(r#"["auto-3"]"#.to_owned()),
+                    _ => Ok("null".to_owned()),
+                }),
+            )
+            .await;
+            let first = world.placed()[0].trigger_price.unwrap();
+            world.venue.store.borrow_mut().positions[0].entry_price = entry;
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place", "amend"], "{case}");
+            let amended = |world: &World| match world.venue.sent.borrow().last() {
+                Some(Command::AmendOrder { id, price, .. }) => (id.clone(), price.unwrap()),
+                other => panic!("{case}: {other:?}"),
+            };
+            let (id, moved) = amended(&world);
+            assert_eq!(id, "auto-1", "{case}");
+
+            rest(&world, vec![whole("auto-1", first), whole("auto-2", moved)]);
+            for at in [1_201_000.0, 1_205_000.0] {
+                clock.set(at);
+                world.round(true).await;
+            }
+            assert_eq!(world.writes(), ["place", "amend"], "{case}: both rest");
+
+            match then {
+                Then::Stays => {}
+                Then::PlanMovesBack => {
+                    world.venue.store.borrow_mut().positions[0].entry_price = 60_000.0;
+                    for at in [1_206_000.0, 1_230_000.0] {
+                        clock.set(at);
+                        world.round(true).await;
+                        if world.writes().last() == Some(&"amend") && world.writes().len() == 3 {
+                            let (id, back) = amended(&world);
+                            assert_eq!((id.as_str(), back), ("auto-2", first), "{case}");
+                            rest(&world, vec![whole("auto-1", first), whole("auto-3", back)]);
+                        }
+                    }
+                }
+                Then::NewOneGone => rest(&world, vec![whole("auto-1", first)]),
+            }
+            for at in [1_240_000.0, 1_241_000.0] {
+                clock.set(at);
+                world.round(true).await;
+            }
+            let sent = world.venue.sent.borrow();
+            let cancelled: Vec<String> = sent
+                .iter()
+                .flat_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => ids.clone(),
+                    Command::CancelOrdersWithSymbols { orders, .. } => {
+                        orders.iter().map(|order| order.id.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                })
+                .collect();
+            let expected: &[&str] = match then {
+                Then::NewOneGone => &[],
+                _ => &["auto-1"],
+            };
+            assert_eq!(cancelled, expected, "{case}: {sent:?}");
+            drop(sent);
+            assert_eq!(world.placed().len(), 1, "{case}: no stop beside the two");
         }
     }
 }
