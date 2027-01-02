@@ -6342,6 +6342,71 @@ async fn the_page_keeps_auto_sl_where_the_engine_cannot_fence_the_residents_writ
     }
 }
 
+// TEAL-1617: a page takes over during a move on KuCoin, before its first order left or after, and leaves again. Either
+// way one stop rests all the time, and neither side places a second one or cancels it.
+#[tokio::test]
+async fn a_page_taking_over_during_a_move_finds_one_stop_and_leaves_one() {
+    for left in [false, true] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ => Ok(r#"["auto-2"]"#.to_owned()),
+        }))
+        .await;
+        world.venue.store.borrow_mut().venue = "kucoin".into();
+        let attached = {
+            let (held, holds) = (world.held.clone(), world.maintaining_holds.clone());
+            move || {
+                held.set(true);
+                holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        if left {
+            *world.venue.after_send.borrow_mut() = Some(Box::new(attached));
+        } else {
+            world.resident.gate.authority = Arc::new(|_, _| Some(Arc::new(|| None)));
+        }
+        world.round(true).await;
+        let moved = world.writes();
+        assert_eq!(
+            moved,
+            if left {
+                vec!["place", "amend"]
+            } else {
+                vec!["place"]
+            }
+        );
+        if left {
+            *world.venue.after_send.borrow_mut() = None;
+            let price = match &world.venue.sent.borrow()[1] {
+                Command::AmendOrder { price, .. } => price.unwrap(),
+                other => panic!("{other:?}"),
+            };
+            world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-2", price)];
+        } else {
+            world.held.set(true);
+            world
+                .maintaining_holds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // the page has it: the server sends nothing
+        for at in [1_230_000.0, 1_260_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), moved, "{left}");
+        assert_eq!(world.writers().last(), Some(&json!("client")));
+        // the page is gone: the one stop is moved if it still has to be, never replaced by a second
+        world.resident.gate.authority = crate::resident_auto_stop::authorizing();
+        world.held.set(false);
+        for at in [1_300_000.0, 1_330_000.0, 1_360_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "amend"], "{left}");
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_maintains_leaves_no_coinbase_refusal_to_log() {
     let capture = crate::state::log_capture::capture();

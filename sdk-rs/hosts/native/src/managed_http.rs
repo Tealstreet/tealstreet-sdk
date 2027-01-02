@@ -99,7 +99,7 @@ impl WriteGuard {
     }
 
     /// `request` never left, so nothing of the command has begun with it.
-    fn not_sent(&self, request: RequestId) {
+    pub(super) fn not_sent(&self, request: RequestId) {
         let _ =
             self.begun
                 .compare_exchange(request.0, NONE_BEGUN, Ordering::AcqRel, Ordering::Acquire);

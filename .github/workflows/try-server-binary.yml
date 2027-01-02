@@ -20,3 +20,20 @@ jobs:
           name: exchange-server-debug
           path: sdk-rs/target/debug/exchange-server
           retention-days: 3
+  mytests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - '-p safe-cex-native --lib managed_http'
+          - '-p safe-cex-venue-kucoin --test trading'
+          - '-p safe-cex-exchange-server --lib -- resident_auto_stop --test-threads=2'
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0
+      - run: cargo test --locked --manifest-path sdk-rs/Cargo.toml ${{ matrix.run }}
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          RUST_MIN_STACK: 8388608
