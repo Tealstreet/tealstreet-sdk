@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::PositionSide;
+use crate::model::{Balance, CurrencyBalance, PositionSide};
 use crate::whole_stop::tests::{market, order, stop, store as held};
 
 /// A long of 30 coins, one coin to a contract, in a position list that is loaded.
@@ -243,4 +243,48 @@ fn a_close_goes_first_and_has_the_last_free_place() {
     assert_eq!(next(&[&one, &two, &three, &other], &[&shut]), None);
     assert_eq!(next(&[&one], &[&opening()]), None);
     assert_eq!(next(&[], &[&opening()]), Some(0));
+}
+
+/// A Spot account that shows 30 coins.
+fn holding() -> Store {
+    let mut store = Store::default();
+    let mut markets = held(None, &[]).markets().to_vec();
+    markets[0].is_spot = Some(true);
+    store.set_markets(markets);
+    store.set_currency_balances(vec![CurrencyBalance {
+        currency: "XRP".into(),
+        balance: Balance {
+            total: 30.,
+            ..Balance::default()
+        },
+    }]);
+    store
+}
+
+#[test]
+fn a_spot_sell_at_market_or_as_a_stop_closes_what_is_held() {
+    let store = holding();
+    let asks = |order| {
+        let command = Command::PlaceOrders {
+            command: 1,
+            orders: vec![order],
+        };
+        Work::of(&command, &store, &|_| false)
+    };
+    let buy = asks(market("buy", 5., false));
+    for order in [
+        market("sell", 30., false),
+        market("sell", 30., true),
+        stop(30.),
+    ] {
+        let work = asks(order);
+        assert_eq!(work.kind, Kind::Closes);
+        assert!(passes(&work, &buy, &store), "{work:?}");
+        assert!(!passes(&work, &buy, &Store::default()), "{work:?}");
+    }
+    assert!(!passes(&asks(market("sell", 31., false)), &buy, &store));
+    let limit = r#"{"symbol":"XRPUSDT","type":"limit","side":"sell","amount":5,"price":2}"#;
+    for opens in [market("buy", 5., false), order(limit)] {
+        assert_eq!(asks(opens).kind, Kind::Ordinary);
+    }
 }

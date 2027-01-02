@@ -97,8 +97,12 @@ impl Work {
                 for order in orders {
                     // A stop without a size is for the whole position.
                     let whole = is_trigger(order.kind) && order.amount == 0.;
-                    let closes = order.reduce_only == Some(true) || whole;
-                    work.places(order, closes, enforced(order));
+                    let holding = sells_holding(store, order);
+                    let closes = order.reduce_only == Some(true) || whole || holding;
+                    work.places(order, closes, enforced(order) || holding);
+                    if let Some(placed) = work.orders.last_mut() {
+                        placed.holding = holding;
+                    }
                     work.ids.extend(order.replaces_order_id.clone());
                 }
                 if !orders.is_empty() && work.orders.iter().all(|order| order.closes) {
@@ -177,6 +181,7 @@ impl Work {
             amount: order.amount,
             closes,
             enforced,
+            holding: false,
             grids_stop: order.kind == OrderType::StopLoss && client_id.is_some_and(is_from_grid),
         });
     }
@@ -196,6 +201,7 @@ impl Work {
             amount,
             closes: order.reduce_only || order.close == Some(true),
             enforced: false,
+            holding: false,
             grids_stop: false,
         });
     }
@@ -223,7 +229,9 @@ impl Work {
         self.names_row(store, id, symbol);
         if let Some(order) = row(store, id) {
             self.sent(order, store);
-            if is_trigger(order.kind) && self.orders.iter().all(|order| order.closes) {
+            let sells = is_spot(store, &order.symbol) && order.side == OrderSide::Sell;
+            let closes = sells || self.orders.iter().all(|order| order.closes);
+            if is_trigger(order.kind) && closes {
                 self.kind = Kind::Moves;
             }
         }
@@ -291,8 +299,14 @@ impl Work {
         if !others.clone().any(|other| other.concerns(&order.symbol)) {
             return true;
         }
-        let open = whole_stop::closable(store, &[], &order.symbol, order.side, 0.);
-        if !store.loaded().positions || open <= 0. {
+        let open = if order.holding {
+            held(store, &order.symbol)
+        } else if store.loaded().positions {
+            whole_stop::closable(store, &[], &order.symbol, order.side, 0.)
+        } else {
+            0.
+        };
+        if open <= 0. {
             return false;
         }
         if order.enforced {
@@ -310,6 +324,32 @@ impl Work {
         let left = open - takes(&self.orders[..index]) - under_way;
         left > open * 1e-9 && order.amount <= left + open * 1e-9
     }
+}
+
+fn is_spot(store: &Store, symbol: &str) -> bool {
+    (store.market(symbol)).is_some_and(|market| market.is_spot == Some(true))
+}
+
+/// A Spot order that only sells coins already held: at market, as a stop or a take profit, or
+/// marked as a close. Spot holds no short, so the exchange never sells more than there is.
+fn sells_holding(store: &Store, order: &PlaceOrderOpts) -> bool {
+    let marked = order.reduce_only == Some(true) || order.close == Some(true);
+    is_spot(store, &order.symbol)
+        && order.side == OrderSide::Sell
+        && !order.has_attached_legs()
+        && (marked || order.kind == OrderType::Market || is_trigger(order.kind))
+}
+
+/// The coins of a Spot market that the account shows, in the order's own unit. 0 when unknown.
+fn held(store: &Store, symbol: &str) -> f64 {
+    let Some(market) = store.market(symbol) else {
+        return 0.;
+    };
+    (store.currency_balances().into_iter().flatten())
+        .find(|own| own.currency == market.base)
+        .map_or(0., |own| {
+            order_minimum::per_contract(market, own.balance.total)
+        })
 }
 
 /// The queued command to send next beside those under way: the first close or stop that may pass

@@ -2,6 +2,7 @@ use super::{
     KrakenSpot, Pending,
     account::{Kind, order_kind},
 };
+use safe_cex_engine::beside::{self, Work};
 use safe_cex_engine::history::{Completion, HistoryRows};
 use safe_cex_engine::request_context::Operation;
 use safe_cex_engine::{
@@ -31,25 +32,32 @@ pub enum Step {
     /// Every open order on the account; only a nuke asks for it.
     CancelAll,
 }
+/// A step that was sent, and the command it belongs to.
+#[derive(Clone)]
+pub struct Write {
+    pub command: CommandId,
+    pub step: Step,
+}
 #[derive(Default)]
 pub struct Trading {
     queue: VecDeque<Job>,
-    active: Option<Job>,
-    /// A long placement that lets a queued job run between two of its orders.
-    paused: Option<Job>,
-    waiting: bool,
+    /// The jobs under way. A long placement stays here between two of its orders.
+    jobs: Vec<Job>,
     /// The next order of a long placement waits for its turn (`order_limit`).
     turn: Option<TimerId>,
     /// The accepted orders' (symbol, id)s whose rows can still be on their way.
     placed: Vec<(String, String)>,
 }
 impl Trading {
-    pub(super) fn command(&self) -> Option<CommandId> {
-        self.active.as_ref().map(|job| job.command)
+    fn job(&mut self, command: CommandId) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|job| job.command == command)
     }
 }
 struct Job {
     command: CommandId,
+    work: Work,
+    /// Its last request has no answer yet.
+    waiting: bool,
     steps: VecDeque<Step>,
     ids: Vec<String>,
     cancel: bool,
@@ -267,25 +275,18 @@ impl KrakenSpot {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
+        work: Work,
         steps: VecDeque<Step>,
-        cancel: bool,
-    ) {
-        self.enqueue_job(cx, command, steps, cancel, false)
-    }
-    fn enqueue_job(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        command: CommandId,
-        steps: VecDeque<Step>,
-        cancel: bool,
         sweep: bool,
     ) {
         self.trading.queue.push_back(Job {
             command,
+            waiting: false,
             orders: steps.len(),
             steps,
             ids: vec![],
-            cancel,
+            cancel: matches!(work.kind, beside::Kind::Cancels | beside::Kind::CancelsAll),
+            work,
             sweep,
             ladder: cx.is_ladder(command),
             unsent: None,
@@ -297,8 +298,8 @@ impl KrakenSpot {
         self.trade_next(cx)
     }
     /// Refuses the queued jobs whose caller stopped waiting, and the long placements a cancel
-    /// covers, then picks the next job: a long placement goes on only when nothing else waits.
-    fn pick_job(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// covers.
+    fn refuse_ended(&mut self, cx: &mut Cx<'_, Pending>) {
         self.trading.queue.retain(|job| {
             let error = if job.deadline.is_some_and(|at| cx.now >= at) {
                 not_sent("This wasn’t sent because time ran out.").kind(ErrorKind::Timeout)
@@ -310,93 +311,112 @@ impl KrakenSpot {
             fail_job(cx, job, error);
             false
         });
-        if self.trading.active.as_ref().is_none_or(|job| job.ladder)
-            && let Some(at) = self.trading.queue.iter().position(|job| !job.ladder)
-        {
-            let next = self.trading.queue.remove(at);
-            if let Some(ladder) = std::mem::replace(&mut self.trading.active, next) {
-                self.trading.paused = Some(ladder);
-            }
+    }
+    /// The job to send the next request of. What may pass the writes without an answer goes at
+    /// once (`beside`); a long placement goes on only when nothing else waits.
+    fn next_job(&mut self, cx: &Cx<'_, Pending>) -> Option<usize> {
+        let Trading {
+            jobs, queue, turn, ..
+        } = &mut self.trading;
+        if let Some(index) = jobs.iter().position(|job| !job.waiting && !job.ladder) {
+            return Some(index);
         }
-        if self.trading.active.is_none() {
-            let paused = self.trading.paused.take();
-            self.trading.active = paused.or_else(|| self.trading.queue.pop_front());
+        for job in jobs.iter_mut() {
+            job.work.more = !job.steps.is_empty() && cx.placement_over(job.command).is_none();
         }
+        let under_way: Vec<_> = (jobs.iter().filter(|job| job.waiting))
+            .map(|job| &job.work)
+            .collect();
+        let (places, queued): (Vec<_>, Vec<_>) = (queue.iter().enumerate())
+            .filter(|(_, job)| !job.ladder)
+            .map(|(place, job)| (place, &job.work))
+            .unzip();
+        let place = match beside::next(&under_way, &queued, cx.store, true) {
+            Some(index) => places[index],
+            None if !under_way.is_empty() => return None,
+            None => match jobs.iter().position(|job| job.ladder) {
+                Some(index) => return turn.is_none().then_some(index),
+                None => 0,
+            },
+        };
+        jobs.push(queue.remove(place)?);
+        Some(jobs.len() - 1)
     }
     fn trade_next(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.waiting {
-            return;
-        }
-        self.pick_job(cx);
-        let Some(job) = self.trading.active.as_mut() else {
-            return;
-        };
-        if job.ladder && self.trading.turn.is_some() {
-            return;
-        }
-        if !job.steps.is_empty() {
-            match cx.order_turn(job.command) {
-                OrderTurn::Go => {}
-                OrderTurn::Wait(timer) => {
-                    self.trading.turn = Some(timer);
-                    return;
+        loop {
+            self.refuse_ended(cx);
+            let Some(index) = self.next_job(cx) else {
+                return;
+            };
+            let job = &mut self.trading.jobs[index];
+            let command = job.command;
+            if !job.steps.is_empty() {
+                match cx.order_turn(command) {
+                    OrderTurn::Go => {}
+                    OrderTurn::Wait(timer) => {
+                        self.trading.turn = Some(timer);
+                        return;
+                    }
+                    OrderTurn::Stop(reason) => job.stop(reason),
                 }
-                OrderTurn::Stop(reason) => job.stop(reason),
             }
-        }
-        let Some(mut step) = job.steps.pop_front() else {
-            let job = self.trading.active.take().unwrap();
-            if let Some((unsent, reason)) = job.unsent {
-                // Every order it did send was answered.
-                cx.placement_resolved(job.command);
-                let placed = job.ids.len();
-                let error = safe_cex_engine::stopped_early(placed, job.orders, unsent, reason);
-                fail_job(cx, &job, error.partial_ids(&job.ids));
-            } else {
-                cx.done(
-                    job.command,
-                    if job.cancel {
-                        "null".into()
-                    } else {
-                        serde_json::to_string(&job.ids).unwrap()
-                    },
+            let Some(mut step) = job.steps.pop_front() else {
+                let job = self.trading.jobs.swap_remove(index);
+                if let Some((unsent, reason)) = job.unsent {
+                    // Every order it did send was answered.
+                    cx.placement_resolved(command);
+                    let placed = job.ids.len();
+                    let error = safe_cex_engine::stopped_early(placed, job.orders, unsent, reason);
+                    fail_job(cx, &job, error.partial_ids(&job.ids));
+                } else {
+                    cx.done(
+                        job.command,
+                        if job.cancel {
+                            "null".into()
+                        } else {
+                            serde_json::to_string(&job.ids).unwrap()
+                        },
+                    );
+                }
+                continue;
+            };
+            // A queued edit can become terminal before it is sent.
+            if let Step::Amend {
+                id, native_kind, ..
+            } = &step
+                && (self.account.terminal.contains(id)
+                    || self.account.provenance.get(id) != Some(native_kind)
+                    || !cx.store.order(id).is_some_and(|o| {
+                        o.status == OrderStatus::Open
+                            && Some(o.kind) == order_kind(native_kind)
+                            && o.time_in_force != Some(TimeInForce::ImmediateOrCancel)
+                    }))
+            {
+                self.end_job(
+                    cx,
+                    command,
+                    not_sent("Kraken Spot order closed before amend"),
                 );
+                continue;
             }
-            self.trade_next(cx);
-            return;
-        };
-        // A queued edit can become terminal before it is sent.
-        if let Step::Amend {
-            id, native_kind, ..
-        } = &step
-            && (self.account.terminal.contains(id)
-                || self.account.provenance.get(id) != Some(native_kind)
-                || !cx.store.order(id).is_some_and(|o| {
-                    o.status == OrderStatus::Open
-                        && Some(o.kind) == order_kind(native_kind)
-                        && o.time_in_force != Some(TimeInForce::ImmediateOrCancel)
-                }))
-        {
-            self.trade_failed(cx, not_sent("Kraken Spot order closed before amend"));
-            return;
+            // A frame landing while the amend waited is older than the amend sent now.
+            if let Step::Amend { id, observed, .. } = &mut step
+                && let Some(row) = cx.store.order(id)
+            {
+                *observed = (row.price, row.amount);
+            }
+            let (path, params) = match &step {
+                Step::Place { params, .. } => ("/0/private/AddOrder", params.clone()),
+                Step::Amend { params, .. } => ("/0/private/AmendOrder", params.clone()),
+                Step::Cancel { id } => ("/0/private/CancelOrder", vec![("txid", id.clone())]),
+                Step::CancelAll => ("/0/private/CancelAll", vec![]),
+            };
+            job.waiting = true;
+            if let Step::Place { receipt, .. } = &step {
+                cx.command_progress(command, vec![receipt.clone()]);
+            }
+            self.request_private(cx, path, params, Kind::Trade(Write { command, step }));
         }
-        // A frame landing while the amend waited is older than the amend sent now.
-        if let Step::Amend { id, observed, .. } = &mut step
-            && let Some(row) = cx.store.order(id)
-        {
-            *observed = (row.price, row.amount);
-        }
-        let (path, params) = match &step {
-            Step::Place { params, .. } => ("/0/private/AddOrder", params.clone()),
-            Step::Amend { params, .. } => ("/0/private/AmendOrder", params.clone()),
-            Step::Cancel { id } => ("/0/private/CancelOrder", vec![("txid", id.clone())]),
-            Step::CancelAll => ("/0/private/CancelAll", vec![]),
-        };
-        self.trading.waiting = true;
-        if let Step::Place { receipt, .. } = &step {
-            cx.command_progress(job.command, vec![receipt.clone()]);
-        }
-        self.request_private(cx, path, params, Kind::Trade(step));
     }
     pub(super) fn trade_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         let due = self.trading.turn == Some(timer);
@@ -406,8 +426,8 @@ impl KrakenSpot {
         }
         due
     }
-    pub(super) fn trade_response(&mut self, cx: &mut Cx<'_, Pending>, step: Step, text: &str) {
-        self.trading.waiting = false;
+    pub(super) fn trade_response(&mut self, cx: &mut Cx<'_, Pending>, write: Write, text: &str) {
+        let Write { command, step } = write;
         let proven = match &step {
             Step::Amend {
                 id,
@@ -418,9 +438,11 @@ impl KrakenSpot {
             _ => None,
         };
         let r = (|| {
-            let Some(job) = self.trading.active.as_mut() else {
+            let Some(job) = (self.trading.jobs.iter_mut()).find(|job| job.command == command)
+            else {
                 return Err(unproven("Kraken Spot unexpected trade reply"));
             };
+            job.waiting = false;
             match step {
                 Step::Place { receipt, .. } => {
                     let r: Placed = serde_json::from_str(text)
@@ -470,50 +492,82 @@ impl KrakenSpot {
                 self.account.revision += 1;
                 self.trade_next(cx)
             }
-            Err(e) => self.trade_failed(cx, e),
+            Err(e) => self.trade_failed(cx, command, e),
         }
     }
-    pub(super) fn note_trade_request(&mut self, request: safe_cex_engine::RequestId) {
-        if let Some(job) = self.trading.active.as_mut() {
+    pub(super) fn note_trade_request(
+        &mut self,
+        command: CommandId,
+        request: safe_cex_engine::RequestId,
+    ) {
+        if let Some(job) = self.trading.job(command) {
             job.telemetry_request = Some(request);
             job.telemetry_status = None;
         }
     }
-    pub(super) fn note_trade_status(&mut self, status: u16) {
-        if let Some(job) = self.trading.active.as_mut() {
+    pub(super) fn note_trade_status(&mut self, command: CommandId, status: u16) {
+        if let Some(job) = self.trading.job(command) {
             job.telemetry_status = Some(status);
         }
     }
-    pub(super) fn trade_refused(&self, cx: &mut Cx<'_, Pending>) {
-        if let Some(job) = self.trading.active.as_ref().filter(|job| !job.effective) {
-            cx.placement_resolved(job.command);
+    pub(super) fn trade_refused(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if self.trading.job(command).is_some_and(|job| !job.effective) {
+            cx.placement_resolved(command);
+        }
+    }
+    /// Whether a write that Kraken refused for its signature or nonce is signed and sent once more.
+    /// Writes sent close together can arrive in another order than their nonces. An opening is not
+    /// sent again for that, nor after the trader cancelled everything.
+    pub(super) fn signs_again(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        command: CommandId,
+        code: Option<&str>,
+    ) -> bool {
+        let closes =
+            (self.trading.job(command)).is_some_and(|job| job.work.kind != beside::Kind::Ordinary);
+        match code {
+            Some("EAPI:Invalid signature") => cx.placement_dropped(command).is_none(),
+            Some("EAPI:Invalid nonce") => closes && cx.placement_dropped(command).is_none(),
+            _ => false,
         }
     }
     /// A symbol's cancel goes on past an order Kraken says is already gone.
-    pub(super) fn sweep_goes_on(&mut self, cx: &mut Cx<'_, Pending>, error: &VenueError) -> bool {
+    pub(super) fn sweep_goes_on(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        error: &VenueError,
+    ) -> bool {
         let gone = error.outcome == Some(Outcome::Rejected)
-            && error.venue_code.as_deref() == Some("EOrder:Unknown order")
-            && self.trading.active.as_ref().is_some_and(|job| job.sweep);
-        if gone {
-            self.trading.waiting = false;
-            self.trade_next(cx);
-        }
-        gone
+            && error.venue_code.as_deref() == Some("EOrder:Unknown order");
+        let Some(job) = self.trading.job(command).filter(|job| gone && job.sweep) else {
+            return false;
+        };
+        job.waiting = false;
+        self.trade_next(cx);
+        true
     }
     /// A cancel of one of a long placement's orders ends it.
     fn stop_cancelled_ladder(&mut self, ids: &[&String]) {
-        let mut jobs = [&mut self.trading.active, &mut self.trading.paused].into_iter();
-        let Some(job) = jobs
-            .find_map(|job| job.as_mut().filter(|job| job.ladder))
-            .filter(|job| job.ids.iter().any(|id| ids.contains(&id)))
-        else {
-            return;
-        };
-        job.stop("you cancelled the orders");
+        let ladder = (self.trading.jobs.iter_mut())
+            .find(|job| job.ladder && job.ids.iter().any(|id| ids.contains(&id)));
+        if let Some(job) = ladder {
+            job.stop("you cancelled the orders");
+        }
     }
-    pub(super) fn trade_failed(&mut self, cx: &mut Cx<'_, Pending>, mut error: VenueError) {
-        self.trading.waiting = false;
-        if let Some(job) = self.trading.active.take() {
+    pub(super) fn trade_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        error: VenueError,
+    ) {
+        self.end_job(cx, command, error);
+        self.trade_next(cx);
+    }
+    fn end_job(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId, mut error: VenueError) {
+        let index = (self.trading.jobs.iter()).position(|job| job.command == command);
+        if let Some(job) = index.map(|index| self.trading.jobs.swap_remove(index)) {
             error = error.partial_ids(&job.ids);
             if job.effective || !job.ids.is_empty() {
                 error.outcome = Some(Outcome::Unknown);
@@ -532,9 +586,12 @@ impl KrakenSpot {
             fail_job(cx, &job, error);
             if unknown {
                 // Queued mutations were admitted before this uncertainty.
-                // Refuse them without replay; cancellation can still proceed.
+                // Refuse them without replay; cancels, closes and stops can still proceed.
                 self.trading.queue.retain(|queued| {
-                    if queued.cancel {
+                    if queued.cancel
+                        || queued.work.kind == beside::Kind::Closes
+                        || (queued.work).may_pass(std::iter::once(&job.work), cx.store, true)
+                    {
                         return true;
                     }
                     fail_job(
@@ -546,16 +603,19 @@ impl KrakenSpot {
                 });
             }
         }
-        self.trade_next(cx);
     }
-    /// A nuke's account-wide cancel, queued behind the trading in flight.
+    /// A nuke's account-wide cancel. It waits only for a job that would still place after it.
     pub(super) fn cancel_account_orders(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
-        self.enqueue(cx, command, VecDeque::from([Step::CancelAll]), true)
+        let mut work = Work::new(beside::Kind::CancelsAll);
+        work.every_market = true;
+        self.enqueue(cx, command, work, VecDeque::from([Step::CancelAll]), false)
     }
     pub(super) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: &Command) -> bool {
+        // Kraken Spot has no reduce-only order; `Work` holds a sell to the coins on the account.
+        let work = Work::of(command, cx.store, &|_| false);
         match command {
             Command::PlaceOrders { command, orders } => match self.prepare_batch(cx, orders) {
-                Ok(steps) => self.enqueue(cx, *command, steps, false),
+                Ok(steps) => self.enqueue(cx, *command, work, steps, false),
                 Err(e) => crate::public_context::local(cx, Operation::Mutation, Err(not_sent(e))),
             },
             Command::AmendOrder {
@@ -564,7 +624,7 @@ impl KrakenSpot {
                 price,
                 amount,
             } => match self.amend(cx, id, *price, *amount) {
-                Ok(s) => self.enqueue(cx, *command, VecDeque::from([s]), false),
+                Ok(s) => self.enqueue(cx, *command, work, VecDeque::from([s]), false),
                 Err(e) => crate::public_context::local(cx, Operation::Mutation, Err(not_sent(e))),
             },
             Command::CancelOrders { command, ids } => {
@@ -579,10 +639,11 @@ impl KrakenSpot {
                     self.enqueue(
                         cx,
                         *command,
+                        work,
                         ids.iter()
                             .map(|id| Step::Cancel { id: id.clone() })
                             .collect(),
-                        true,
+                        false,
                     )
                 }
             }
@@ -617,11 +678,12 @@ impl KrakenSpot {
                     self.enqueue(
                         cx,
                         *command,
+                        work,
                         orders
                             .iter()
                             .map(|o| Step::Cancel { id: o.id.clone() })
                             .collect(),
-                        true,
+                        false,
                     )
                 }
             }
@@ -637,7 +699,7 @@ impl KrakenSpot {
                     .chain(unseen.map(|(_, id)| id))
                     .map(|id| Step::Cancel { id: id.clone() })
                     .collect();
-                self.enqueue_job(cx, *command, steps, true, true)
+                self.enqueue(cx, *command, work, steps, true)
             }
             // FetchAccount is refused by the engine (AccountLookup::Unsupported).
             Command::FetchAccount { .. } => {}

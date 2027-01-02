@@ -896,14 +896,16 @@ and OKX have it.
 An adapter that sends one command at a time keeps the order of an account's writes, but a close, a
 stop, a target or a cancel never waits there for an opening that nobody answered. `engine/src/beside.rs`
 is the one copy of that rule: the adapter describes each command as a `Work` and asks `next` which one
-may go. Hyperliquid, Bitget, BloFin and Kraken Futures use it. What an adapter keeps itself is how it finds the command an answer
-belongs to, and its own pacing and nonces.
+may go. Hyperliquid, Bitget, BloFin and Kraken (Futures and Spot) use it. What an adapter keeps itself is how it
+finds the command an answer belongs to, and its own pacing and nonces.
 
 - **Another market**: closing orders, moves of closing-only stops and cancels pass.
 - **The same market**: a new closing order passes only for a position the store already shows, and never
   beside an unanswered order of the same kind on the same side, which could make it a second copy. Where
   the exchange does not itself hold a closing order to what is open, closes already on their way are
   subtracted first. A cancel passes there too, unless the adapter says otherwise.
+- **Spot**: a sell at market, a stop, a take profit, or any sell marked `reduceOnly` or `close` counts as a
+  closing order, up to the coins the account shows. A plain limit sell does not.
 - **Never**: an opening, a leverage, margin or mode change, and anything that names an order a command
   before it also names.
 - At most four commands are under way, and the last free place is kept for a close or a stop. Nothing is

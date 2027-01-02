@@ -280,7 +280,7 @@ fn trigger_amend_uses_trigger_price_and_unsafe_types_reject_without_cancel() {
     }
 }
 #[test]
-fn queues_serialize_batches_and_independent_commands() {
+fn a_batch_goes_one_by_one_and_a_cancel_does_not_wait_for_it() {
     let (mut e, _, _) = ready(false);
     e.handle(
         NOW,
@@ -301,7 +301,8 @@ fn queues_serialize_batches_and_independent_commands() {
             ids: vec!["O-100".into()],
         }),
     );
-    assert!(requests(&mut e).is_empty());
+    let cancel = requests(&mut e).pop().unwrap();
+    assert!(cancel.url.ends_with("CancelOrder"));
     reply(
         &mut e,
         &first,
@@ -315,11 +316,6 @@ fn queues_serialize_batches_and_independent_commands() {
     reply(&mut e, &tp, r#"{"error":[],"result":{"txid":["TP"]}}"#);
     let actions = e.drain_plain().collect::<Vec<_>>();
     assert!(actions.iter().any(|a|matches!(a,Action::Notice(Notice::CommandDone{command:6,result:ids})if ids.contains("ENTRY")&&ids.contains("STOP")&&ids.contains("TP"))));
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a,Action::Http(r)if r.url.ends_with("CancelOrder")))
-    );
 }
 #[test]
 fn uncertain_write_is_never_replayed_but_signature_rejection_resigns_once() {
@@ -2134,7 +2130,19 @@ fn unknown_or_partial_write_refuses_queued_mutations_but_keeps_cancels() {
             e.handle(NOW, Event::Command(command));
         }
         let queued = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
-        assert!(!queued.iter().any(|a| matches!(a, Action::Http(_))));
+        let writes: Vec<_> = queued
+            .iter()
+            .filter_map(|a| match a {
+                Action::Http(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes.len(),
+            1,
+            "the cancel does not wait for the placement"
+        );
+        assert!(writes[0].url.ends_with("CancelOrder"));
         if partial {
             reply(
                 &mut e,
@@ -2178,21 +2186,8 @@ fn unknown_or_partial_write_refuses_queued_mutations_but_keeps_cancels() {
                 Action::Notice(Notice::CommandFailed { command, error })
                     if *command == expected && error.outcome == Some(Outcome::NotSent))));
         }
-        let writes: Vec<_> = settled
-            .iter()
-            .filter_map(|a| match a {
-                Action::Http(r)
-                    if r.url.ends_with("AddOrder")
-                        || r.url.ends_with("AmendOrder")
-                        || r.url.ends_with("CancelOrder") =>
-                {
-                    Some(r)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(writes.len(), 1);
-        assert!(writes[0].url.ends_with("CancelOrder"));
+        assert!(!settled.iter().any(|a| matches!(a, Action::Http(r)
+            if r.url.ends_with("AddOrder") || r.url.ends_with("AmendOrder"))));
         reply(&mut e, writes[0], r#"{"error":[],"result":{"count":1}}"#);
         let after_cancel = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
         assert!(
