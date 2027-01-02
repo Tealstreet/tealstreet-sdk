@@ -230,12 +230,8 @@ impl PolicyReads {
         )
     }
 
-    fn count(&self, failed: Option<&'static str>) {
-        let count = if failed.is_some() {
-            &self.failed
-        } else {
-            &self.done
-        };
+    fn count(&self, answered: bool) {
+        let count = if answered { &self.done } else { &self.failed };
         count.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -406,21 +402,51 @@ impl PolicyReads {
         }
     }
 
-    async fn read(&self, user: &str, names: Vec<String>) -> Result<Answer, &'static str> {
+    async fn read(&self, user: &str, names: Vec<String>) -> Result<Answer, Failed> {
         let transport = self.transport.as_ref().ok_or("off")?;
         let body = json!({ "userId": user, "accounts": names });
         let send = transport(body.to_string().into_bytes(), READ_TIMEOUT);
         let (status, body) = (tokio::time::timeout(READ_TIMEOUT, send).await)
             .map_err(|_| "timeout")?
             .map_err(|()| "transport")?;
+        if status == 429 {
+            return Err(Failed::Limited(limited_for(user, &body)));
+        }
         if status != 200 {
-            return Err("status");
+            return Err("status".into());
         }
         let answer: Answer = serde_json::from_slice(&body).map_err(|_| "malformed")?;
         (answer.revision <= MAX_REVISION)
             .then_some(answer)
-            .ok_or("malformed")
+            .ok_or("malformed".into())
     }
+}
+
+/// Why a read brought nothing.
+#[derive(Clone, Copy)]
+enum Failed {
+    /// As the log names it.
+    Why(&'static str),
+    /// The web app takes no more reads of this server until then.
+    Limited(Duration),
+}
+
+impl From<&'static str> for Failed {
+    fn from(why: &'static str) -> Self {
+        Self::Why(why)
+    }
+}
+
+/// A minute where a 429 does not say, and never longer, as the trader is told by then. Every user of a server
+/// is refused at once, so each comes back at its own moment of the next few seconds.
+fn limited_for(user: &str, retry_after: &[u8]) -> Duration {
+    let seconds = std::str::from_utf8(retry_after).ok();
+    let seconds = seconds.and_then(|text| text.trim().parse().ok());
+    let after = seconds.map_or(OUTAGE_RETRY, Duration::from_secs);
+    let spread = user.bytes().fold(0u64, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(byte.into())
+    });
+    after.min(OUTAGE_RETRY) + Duration::from_millis(spread % 5_000)
 }
 
 impl User {
@@ -499,7 +525,7 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
         };
         let names: BTreeSet<String> = accounts.iter().map(|(_, label)| label.clone()).collect();
         let answer = reads.read(&user, names.into_iter().collect()).await;
-        reads.count(answer.as_ref().err().copied());
+        reads.count(answer.is_ok());
         let now = Instant::now();
         let pause = {
             let mut users = reads.users.lock().unwrap();
@@ -519,7 +545,11 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
                 }
                 Err(why) => {
                     let all = accounts.iter().map(|(account, _)| account.registry_name());
-                    (all.map(str::to_owned).collect(), *why)
+                    let why = match why {
+                        Failed::Why(why) => why,
+                        Failed::Limited(_) => "limit",
+                    };
+                    (all.map(str::to_owned).collect(), why)
                 }
             };
             state.failed = !failed.is_empty();
@@ -568,6 +598,11 @@ async fn read_until_settled(registry: Weak<Registry>, user: String, wake: Arc<No
         };
         drop(accounts);
         drop(registry);
+        if let Err(Failed::Limited(after)) = answer {
+            // Whatever comes up meanwhile would be refused as well; it is read right after.
+            tokio::time::sleep(after).await;
+            continue;
+        }
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             () = wake.notified() => {}

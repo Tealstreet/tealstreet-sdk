@@ -383,9 +383,17 @@ pub(crate) fn http_transport(
             // The error is never logged: it can carry the URL.
             let mut response = request.send().await.map_err(|_| ())?;
             let status = response.status().as_u16();
-            // Only an acknowledgement's body is read; any other status already refuses.
+            // Only an acknowledgement's body is read; any other status already refuses. A 429 says
+            // instead when to come back: its `Retry-After`, as it was sent.
             if status != 200 {
-                return Ok((status, Vec::new()));
+                let after = response.headers().get(reqwest::header::RETRY_AFTER);
+                let after = after.filter(|_| status == 429);
+                return Ok((
+                    status,
+                    after
+                        .map(|after| after.as_bytes().to_vec())
+                        .unwrap_or_default(),
+                ));
             }
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| ())? {

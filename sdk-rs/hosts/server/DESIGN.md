@@ -1973,6 +1973,7 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
   with records that are missing, no objects or unparsable counts as nothing usable, since it could place a stop on a side
   the trader excluded; the account is never given the mode without them, which would hand Auto SL to a client that is not
   there. Off needs no records. An outage is then tried again every minute; bad records only for the next reason to read.
+  A 429 is a failed read too, and nothing is asked until its `Retry-After` is over (at most a minute).
 - **Whose records:** an account is read by the name its last client used. Where another account's client used the same name
   later, it is that one's, and the first takes the mode alone, asked for under a name no settings hold.
 - **A read overtaken by a new reason is dropped** before any account sees it, and another follows.

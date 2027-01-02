@@ -200,6 +200,32 @@ async fn reads_that_fail_for_a_minute_are_told_until_one_works() {
     .await;
 }
 
+/// A 429 says when to come back. Nothing is asked before, whatever comes up, and then at once.
+#[tokio::test(start_paused = true)]
+async fn a_limit_is_waited_out_as_long_as_it_says() {
+    run(async || {
+        for (after, seconds) in [(json!(20), 20), (json!("soon"), 60), (json!(86_400), 60)] {
+            let says = after.clone();
+            let route = route(move |asked| match asked {
+                0 => Ok((429, says.clone())),
+                _ => policy(6, false),
+            });
+            let (_account, mut inbox) = resident_with_identity(&route.registry, "A", Some("key"));
+            let reads = &route.registry.policy_reads;
+            reads.ask(&route.registry, "A", Some(6));
+            tokio::time::sleep(Duration::from_secs(seconds - 1)).await;
+            reads.ask(&route.registry, "A", Some(6));
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            assert_eq!(route.asked.lock().unwrap().len(), 1, "{after}");
+            assert!(taken(&mut inbox).0.is_empty(), "no empty policy meanwhile");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(revisions(&taken(&mut inbox).0), [(6, false)], "{after}");
+            assert_eq!(route.asked.lock().unwrap().len(), 2, "{after}");
+        }
+    })
+    .await;
+}
+
 /// Turned away by a firewall (403) or a limit (429), a read is a failed one: the account keeps the
 /// settings it has and hears so after a minute, and the next read that works counts.
 #[tokio::test(start_paused = true)]
@@ -209,7 +235,7 @@ async fn a_read_that_is_turned_away_keeps_the_last_settings() {
             let refused = Arc::new(AtomicBool::new(false));
             let refuses = refused.clone();
             let route = route(move |asked| match refuses.load(Ordering::Relaxed) {
-                true => Ok((status, json!({"revision": 9, "accounts": {}}))),
+                true => Ok((status, json!(5))),
                 false => policy(if asked == 0 { 5 } else { 6 }, asked == 0),
             });
             let (account, mut inbox) = resident_with_identity(&route.registry, "A", Some("key"));
