@@ -359,6 +359,17 @@ impl TradingPages {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AccountRead {
+    /// Answered, or this engine never asks: frame-fed, public, and Hyro, which has one mode.
+    #[default]
+    Settled,
+    /// The first read is on its way.
+    Reading,
+    /// The last read got no usable answer, and another one follows.
+    Unread,
+}
+
 /// The lists startup waits for before markets and tickers go into the store.
 #[derive(Default)]
 struct Startup {
@@ -377,6 +388,10 @@ struct Startup {
     fees_in_flight: bool,
     tickers_in_flight: bool,
     account_info: bool,
+    /// Whether the account's margin mode and type have been read.
+    account_read: AccountRead,
+    /// Leverage answers waiting for the account's margin mode.
+    held_leverage: Vec<leverage::Held>,
     option_tickers_pending: HashSet<String>,
     option_tickers: HashMap<String, Vec<Ticker>>,
     backoff: safe_cex_engine::startup::Backoff<()>,
@@ -627,6 +642,23 @@ pub(crate) fn venue_error(response: &Response<'_>) -> Option<(i64, String)> {
             format!("HTTP {}", response.status),
         )),
     }
+}
+
+/// How long to wait at least before asking again, for a reply that refuses nothing: Bybit's
+/// servers failed (a 5xx that names no reason, 10000, 10016) or it limits our requests (10006,
+/// 10018, 429, and 403 without a code, its ten-minute IP ban). `None` when the reply is final.
+/// https://bybit-exchange.github.io/docs/v5/error
+pub(crate) fn unanswered_pause_ms(response: &Response<'_>, now: f64) -> Option<f64> {
+    let code = serde_json::from_str::<Status>(response.body)
+        .ok()
+        .and_then(|status| status.ret_code);
+    let least = match code {
+        Some(10018) => 10_000.0,
+        Some(10000 | 10006 | 10016) => 0.0,
+        None | Some(0) if matches!(response.status, 403 | 418 | 429 | 500..=599) => 0.0,
+        _ => return None,
+    };
+    Some(venue_rate_limit_pause_ms(response, now).max(least))
 }
 
 pub(crate) fn venue_rate_limit_pause_ms(response: &Response<'_>, now: f64) -> f64 {
@@ -4331,6 +4363,10 @@ impl Venue for BybitLinear {
         if let Some(read) = read {
             let _ = cx.finish_http_context(&read);
         }
+    }
+
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_held_leverage(cx);
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {

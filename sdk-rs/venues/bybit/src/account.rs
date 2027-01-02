@@ -4,7 +4,10 @@
 use crate::sign::Query;
 use crate::venue_state::category_code;
 use crate::wire::*;
-use crate::{BybitLinear, Category, Channel, Pending, Rest, Then, venue_error};
+use crate::{
+    AccountRead, BybitLinear, Category, Channel, Pending, Rest, Then, leverage,
+    unanswered_pause_ms, venue_error,
+};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::Level;
 use safe_cex_engine::coverage::{RowAdmission, RowRepeat, RowReports, row_skipped};
@@ -20,8 +23,10 @@ use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Cx, ErrorKind, Fill, Response, SocketId, Store, TimerId, VenueError, num};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Account info that got no answer is read again after this wait, doubling to the cap.
+/// Account info that got no answer (`unanswered_pause_ms`) is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
+/// Orders can still be sent and cancelled while the account is unread, so the trader must know.
+const ROWS_MAY_BE_MISSING: &str = "Your positions and open orders may be missing until this works.";
 /// Code-less auth refusals in a row after which the stream is reported at error,
 /// as the key's only for unrecognised words: a private stream is never silent.
 const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
@@ -452,6 +457,8 @@ pub struct AccountState {
     /// The wait before reading account info again after it got no answer; 0 when answered.
     info_retry_ms: f64,
     info_retry_timer: Option<TimerId>,
+    /// Whether the trader was told that the account can't be read, until it is answered.
+    info_told: bool,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
     /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
@@ -2121,34 +2128,28 @@ impl BybitLinear {
         self.account.margin_type.unwrap_or(MarginType::Cross)
     }
 
-    /// Reads made on an assumed mode went to the wrong wallet and settle coins.
-    fn account_mode_corrected(&mut self, cx: &mut Cx<'_, Pending>) {
-        let margin = self.margin_type();
-        cx.store.update_positions(|p| p.margin_type = Some(margin));
-        let category = self.category;
-        for other in self.categories() {
-            self.select_category(other);
-            self.account.wallet_follow_up |= self.account.wallet_in_flight;
-            self.account.orders_follow_up |= self.account.orders.is_some();
-            self.account.positions_follow_up |= self.account.positions.is_some();
-            self.fetch_wallet(cx);
-            self.fetch_orders(cx);
-            self.fetch_positions(cx);
-        }
-        self.select_category(category);
-    }
-
     pub(crate) fn request_account_info(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.variant.is_hyro() {
             self.account.margin_type = Some(MarginType::Cross);
             self.startup.account_info = true;
             return;
         }
+        // A read after a failed one leaves it Unread, so nothing starts to wait on it again.
+        if self.startup.account_read == AccountRead::Settled {
+            self.set_account_read(AccountRead::Reading);
+        }
         self.send_read(
             cx,
             Rest::get("/v5/account/info", Query::new()).signed(),
             Then::Account(Request::AccountInfo),
         );
+    }
+
+    fn set_account_read(&mut self, read: AccountRead) {
+        self.startup.account_read = read;
+        for state in &mut self.products {
+            state.startup.account_read = read;
+        }
     }
 
     pub(crate) fn try_start_account(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -2596,6 +2597,9 @@ impl BybitLinear {
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
+            return;
+        }
+        if self.expire_held_leverage(cx, timer) {
             return;
         }
         if self.account.info_retry_timer == Some(timer) {
@@ -3740,8 +3744,6 @@ impl BybitLinear {
                 }
             }
             Request::AccountInfo => {
-                let assumed = (self.account.classic, self.margin_type());
-                let reread = self.account.info_retry_ms > 0.0;
                 match outcome {
                     Ok(body) => {
                         if let Ok(info) = serde_json::from_str::<AccountInfoEnvelope>(body)
@@ -3767,26 +3769,45 @@ impl BybitLinear {
                             // expiry): fail visibly instead of loading empty account data.
                             Some((code, venue_message)) => {
                                 self.reject_credentials(cx, code, &venue_message);
+                                self.release_leverage(cx, &Err(failed(venue_message)));
                             }
                             // Public data still loads; the private failure is an Error.
                             // No answer is not a refusal, and markets may still be loading.
                             None => {
-                                let lost = response.is_err();
-                                if lost {
-                                    let told = reread;
-                                    let wait = (self.account.info_retry_ms * 2.0).clamp(
+                                let pause = match &response {
+                                    Ok(response) => {
+                                        unanswered_pause_ms(response, cx.protocol_now())
+                                    }
+                                    Err(_) => Some(0.0),
+                                };
+                                if let Some(pause) = pause {
+                                    // Nothing of the account loads until its margin mode and
+                                    // type are read: an assumed one names the wrong wallet.
+                                    let backoff = (self.account.info_retry_ms * 2.0).clamp(
                                         ACCOUNT_INFO_RETRY_MIN_MS,
                                         ACCOUNT_INFO_RETRY_MAX_MS,
                                     );
-                                    self.account.info_retry_ms = wait;
-                                    self.account.info_retry_timer = Some(cx.set_timer(wait));
-                                    if told {
-                                        return;
+                                    self.account.info_retry_ms = backoff;
+                                    // Asking during Bybit's IP ban can prolong it.
+                                    self.account.info_retry_timer =
+                                        Some(cx.set_timer(backoff.max(pause)));
+                                    self.set_account_read(AccountRead::Unread);
+                                    self.release_leverage(cx, &Err(leverage::unread()));
+                                    // Once per outage, whatever fails during it. An answer ends it.
+                                    if !std::mem::replace(&mut self.account.info_told, true) {
+                                        let reason = message.trim_end_matches(['.', '!']);
+                                        let text = format!(
+                                            "Bybit could not read this account: {reason}. {ROWS_MAY_BE_MISSING}"
+                                        );
+                                        cx.notice_error(
+                                            Level::Error,
+                                            code::REQUEST_FAILED,
+                                            &failed(text),
+                                        );
                                     }
+                                    return;
                                 }
-                                let text = if lost {
-                                    format!("Bybit could not read this account: {message}")
-                                } else if cx.store.loaded().markets {
+                                let text = if cx.store.loaded().markets {
                                     format!(
                                         "Bybit market data is ready, but the private API was rejected ({message}) — trading is unavailable"
                                     )
@@ -3800,6 +3821,9 @@ impl BybitLinear {
                         }
                     }
                 }
+                self.account.info_retry_ms = 0.0;
+                self.account.info_told = false;
+                self.set_account_read(AccountRead::Settled);
                 self.startup.account_info = true;
                 let classic = self.account.classic;
                 let margin_type = self.account.margin_type;
@@ -3814,12 +3838,7 @@ impl BybitLinear {
                     self.try_start_account(cx);
                 }
                 self.select_category(category);
-                if reread && self.account.info_retry_timer.is_none() {
-                    self.account.info_retry_ms = 0.0;
-                    if assumed != (classic, self.margin_type()) {
-                        self.account_mode_corrected(cx);
-                    }
-                }
+                self.release_leverage(cx, &Ok(()));
             }
             Request::Orders {
                 generation,
