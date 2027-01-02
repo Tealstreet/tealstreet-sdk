@@ -146,8 +146,10 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   cancel KuCoin refuses because the old one is already cancelled reads the open stops (at least four looks, 100 ms
   apart). If another stop of the same side and kind was placed less than 10 s before its own and covers the whole
   position, it cancels its own new one by ID and says that the stop was changed elsewhere. The first of several never
-  goes, so they cannot all be taken back. If the other one came later, may not cover everything, or the list or the
-  positions cannot be read, both stay and the trader is told after eleven looks. An older stop plays no part.
+  goes, so they cannot all be taken back. Beside a whole-position stop only another whole-position one covers
+  everything, because a stop with a size does not grow with the position. If the other one came later, may not cover
+  everything, or the list or the positions cannot be read, both stay and the trader is told after eleven looks. An older
+  stop plays no part.
 - Measured 2027-01-02, two reduce-only stops with a size on one position, in both modes: when the first closes the
   position, KuCoin cancels the second and nothing opens. Two that each cover only a part both fill when both are
   reached, so they close the sum of their sizes; if the second is larger than the rest, it is cancelled whole.
