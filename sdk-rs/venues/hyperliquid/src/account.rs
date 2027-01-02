@@ -287,6 +287,17 @@ impl QueuedRead {
                     ReadContinuation::Account(Request::Orders { .. })
                 ))
     }
+    /// A read that an order being moved or cancelled waits for.
+    fn changes_order(&self) -> bool {
+        let ReadContinuation::Account(request) = &self.continuation else {
+            return false;
+        };
+        request.amend_read().is_some()
+            || matches!(
+                request,
+                Request::CancelCheck { .. } | Request::CancelList { .. }
+            )
+    }
     fn needs_shared_issuance(&self) -> bool {
         // Priority is re-read because a live placement promotes a queued startup builder.
         self.priority != ReadPriority::Foreground
@@ -301,6 +312,9 @@ impl QueuedRead {
     }
     fn capacity(&self) -> u32 {
         match self.priority {
+            // An order being changed has read room of its own beside a start or a census, within
+            // Hyperliquid's 1,200: a move that has to wait ends unconfirmed (TEAL-1600).
+            ReadPriority::Foreground if self.changes_order() => 1100,
             ReadPriority::Foreground | ReadPriority::Core | ReadPriority::Financial => 1000,
             // A stop's own check (20 at most) always fits beside it.
             ReadPriority::Settlement => 980,
@@ -662,7 +676,7 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
-            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // At the start these fit in the 100 of Hyperliquid's 1,200 a minute that this budget never
             // hands out, so they take nothing from the reads an order waits on.
             Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
             Request::Owner => 60,
@@ -835,7 +849,7 @@ impl Hyperliquid {
                         || !read.occupies_account_slot())
                     && !(issuance_waiting && read.needs_shared_issuance())
             })
-            .min_by_key(|(_, read)| read.priority)
+            .min_by_key(|(_, read)| (read.priority, !read.changes_order()))
             .map(|(index, _)| index)
         {
             let read = &self.account.reads[index];
@@ -4477,7 +4491,9 @@ impl Hyperliquid {
                 order.price = old.price;
                 order.time_in_force = order.time_in_force.or(old.time_in_force);
             } else if row.reduce_only == Some(true) && !row.is_trigger && !row.coin.contains(':') {
-                self.schedule_orders(cx);
+                // Only its own exchange can list it. Every one cost 200 of the 1,000 a minute, and a
+                // trader moving an order a few times had no reads left (TEAL-1600).
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
                 return;
             } else if let Some(record) = self.match_preplacement(
                 &symbol,
@@ -4492,14 +4508,14 @@ impl Hyperliquid {
                 order.time_in_force = record.order.time_in_force;
             } else if row.coin.contains(':') {
                 order.status = OrderStatus::Creating;
-                self.schedule_orders(cx);
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
             }
         }
         order.time_in_force = order
             .time_in_force
             .or_else(|| cx.store.order(&id).and_then(|o| o.time_in_force));
         if order.kind == OrderType::Limit && order.time_in_force.is_none() {
-            self.schedule_orders(cx);
+            self.schedule_dex_orders(cx, coin_dex(&row.coin));
         }
         cx.store.upsert_order(order);
     }
