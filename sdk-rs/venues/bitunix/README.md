@@ -212,6 +212,8 @@ README, "While the entry still rests".
 - **Not tested live:** 20 small orders on 2026-12-31 filled whole or not at all, never in part.
 - The rules for a stop that was refused, lost or cancelled, and for one too many, are the shared ones (Hyperliquid README, same
   section). A stop of ours that is gone is looked up in the TP/SL history, at most once a minute per entry.
+- After one that fired, a price older than 5 s is read again from `/market/tickers` (TEAL-1630). Unusable answers are
+  asked for three times, then the price counts as unknown; a call that fails outright ends the command, which is asked again.
 - Once the entry has ended, whole or cancelled in part, and its own stop is listed for the filled size, ours is cancelled.
 - These reads ask both lists for 100 rows, the most Bitunix gives. A full page proves nothing about what it leaves out: an
   entry missing from it has not ended, and a lost stop missing from it may still be open.

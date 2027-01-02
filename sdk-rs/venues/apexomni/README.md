@@ -250,7 +250,10 @@ engine's (`sdk-rs/engine/src/cover.rs`, shared with Hyperliquid, BloFin and Bitu
 2. For one that filled whole, the stop ApeX makes of it, by client ID. No list of orders shows that one.
 3. `/v3/history-orders` of the market, when a separate stop is gone: one the trader cancelled is not put back, and
    one that fired without closing its part is placed once more. Unreadable, it is skipped.
-4. `/v3/account`, for how much is still held. It is read again while it lags a fill of the last 5 s.
+4. `/v3/ticker`, only after a separate stop fired and when the last price seen is older than 5 s (TEAL-1630). It takes
+   the symbol without its dash. Unread after three tries, the price counts as unknown: nothing is placed again, and
+   the trader is told.
+5. `/v3/account`, for how much is still held. It is read again while it lags a fill of the last 5 s.
 
 The stop is a `STOP_MARKET` with the attached stop's trigger price and source. ApeX answers `PENDING`, so it is read until it
 is `UNTRIGGERED`, `OPEN` or `FILLED`; `CANCELED` there is a refusal. One without an answer is never sent

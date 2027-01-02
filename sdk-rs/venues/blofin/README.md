@@ -433,7 +433,8 @@ hosted resident or the web page.
   apart. BloFin refuses a request signed longer ago (152405), and a full page of 100 may leave a stop out.
 - One of ours that **fired** is looked at again: it can meet the rest of the trader's own order, which counts as
   filled while the position stays. What it left open gets one more stop, once, and only while the price has not
-  reached it; otherwise the trader is told what is still open without a stop.
+  reached it; otherwise the trader is told what is still open without a stop. The price follows the Hyperliquid
+  README's rule (TEAL-1630); the read is `/market/tickers` of the instrument, whose `last` is the mark here too.
 - Extra stops, a closed position and a stop that goes right after an extra one follow the Hyperliquid README's rules too.
 - A whole-position stop on the list means nothing is placed.
 - Once the entry has filled whole and BloFin lists its own stop (`sourceOrderId`), the separate ones are cancelled.

@@ -21,6 +21,8 @@ const READ_EVERY: u32 = 10;
 const PAST_ORDERS: usize = 2_000;
 /// A cancelled order can still read `open` for seconds (live 2026-12-27).
 const FINAL_RETRY_MS: f64 = 200.0;
+/// How often a price is asked for before it counts as missing.
+const PRICE_READS: u8 = 3;
 /// Auto stop loss's own client ID namespace.
 const AUTO_STOP_TAG: &str = "0x74736173";
 /// Hyperliquid lists a stop under $10 and rejects it when it fires (`minTradeNtlRejected`, live
@@ -51,6 +53,8 @@ pub enum CoverRead {
     State(String),
     /// Every recent order, for separate stops that have ended.
     History,
+    /// A symbol's mark price, before a stop is placed again after one that fired.
+    Price(String),
     /// The ended entry's own final status.
     Final,
 }
@@ -80,6 +84,8 @@ pub(super) struct Cover {
     reading: Option<CoverRead>,
     /// When that read was asked for.
     asked: f64,
+    /// Price reads that failed.
+    price_failures: u8,
 }
 
 /// An end that comes before the entry was looked for says that it may still be open.
@@ -229,6 +235,7 @@ impl Hyperliquid {
                 wait: None,
                 reading: None,
                 asked: 0.,
+                price_failures: 0,
             })
         });
         (steps, cover)
@@ -266,6 +273,7 @@ impl Hyperliquid {
             wait: None,
             reading: None,
             asked: 0.,
+            price_failures: 0,
         }))
     }
 
@@ -377,6 +385,8 @@ impl Hyperliquid {
                         CoverRead::Orders(dex)
                     } else if cover.plan.wants_history(stops, cx.now) {
                         CoverRead::History
+                    } else if let Some(symbol) = cover.plan.wants_price(stops, cx.store, cx.now) {
+                        CoverRead::Price(symbol)
                     } else {
                         CoverRead::State(dex)
                     }
@@ -468,6 +478,15 @@ impl Hyperliquid {
         // Looked for once.
         if !self.trading.amend_issuing && self.cover_look_unread(cx) {
             return;
+        }
+        if !self.trading.amend_issuing
+            && let Some(cover) = self.cover()
+            && matches!(cover.reading, Some(CoverRead::Price(_)))
+        {
+            cover.price_failures += 1;
+            if cover.price_failures >= PRICE_READS {
+                return self.cover_price_read(cx, None);
+            }
         }
         // A read refused inside another's callback can be asked again once that returns.
         let wait = if std::mem::take(&mut self.trading.amend_issuing) {
@@ -665,6 +684,12 @@ impl Hyperliquid {
         }
         self.read_judgement(cx);
     }
+    pub(crate) fn cover_price_read(&mut self, cx: &mut Cx<'_, Pending>, price: Option<f64>) {
+        if let Some(cover) = self.cover() {
+            cover.plan.price(price, cover.asked);
+        }
+        self.read_judgement(cx);
+    }
     /// How much of each filled part is still held, so no stop is larger than what it protects.
     pub(crate) fn cover_state_read(&mut self, cx: &mut Cx<'_, Pending>, raw: &str) {
         #[derive(Deserialize)]
@@ -703,7 +728,9 @@ impl Hyperliquid {
                 .fold(0., f64::max);
             let step = lot(cx, &part.entry);
             if let Some((cover, stops)) = self.cover_and_stops() {
-                cover.plan.measure(part, read, cx.store, step, stops);
+                cover
+                    .plan
+                    .measure(part, read, cx.store, step, stops, cx.now);
             }
         }
         if let Some(cover) = self.cover() {

@@ -352,6 +352,16 @@ type SpotHolding = (String, f64, f64, Option<f64>);
 /// Entries whose attached orders are remembered.
 const KEPT_ATTACHED_ENTRIES: usize = 1_000;
 
+/// The mark price in an `activeAssetData` answer.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadMark<'a> {
+    #[serde(borrow)]
+    coin: std::borrow::Cow<'a, str>,
+    #[serde(deserialize_with = "crate::wire::number")]
+    mark_px: f64,
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AttachedOrder {
@@ -1428,6 +1438,10 @@ impl Hyperliquid {
             CoverRead::Orders(_) => serde_json::json!({"type": "frontendOpenOrders", "user": user}),
             CoverRead::State(_) => serde_json::json!({"type": "clearinghouseState", "user": user}),
             CoverRead::History => serde_json::json!({"type": "historicalOrders", "user": user}),
+            CoverRead::Price(symbol) => {
+                let coin = self.coin(cx, symbol);
+                serde_json::json!({"type": "activeAssetData", "user": user, "coin": coin})
+            }
             CoverRead::Final => {
                 let oid = entry.and_then(|id| id.parse::<u64>().ok());
                 serde_json::json!({"type": "orderStatus", "user": user, "oid": oid})
@@ -1456,6 +1470,12 @@ impl Hyperliquid {
             }
             CoverRead::Orders(dex) => self.cover_orders_read(cx, &dex, raw),
             CoverRead::History => self.cover_history_read(cx, raw),
+            CoverRead::Price(symbol) => match serde_json::from_str::<ReadMark>(raw) {
+                Ok(row) if self.symbol(&row.coin) == Some(symbol.as_str()) => {
+                    self.cover_price_read(cx, Some(row.mark_px));
+                }
+                _ => self.cover_read_failed(cx, "the mark read was unreadable"),
+            },
             CoverRead::State(_) => self.cover_state_read(cx, raw),
             CoverRead::Final => {
                 #[derive(serde::Deserialize)]
@@ -2309,15 +2329,7 @@ impl Hyperliquid {
                 if !self.amend_read_pending(cx, &id, amend) {
                     return;
                 }
-                #[derive(serde::Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Mark<'a> {
-                    #[serde(borrow)]
-                    coin: std::borrow::Cow<'a, str>,
-                    #[serde(deserialize_with = "crate::wire::number")]
-                    mark_px: f64,
-                }
-                let read = serde_json::from_str::<Mark>(raw)
+                let read = serde_json::from_str::<ReadMark>(raw)
                     .ok()
                     .filter(|row| self.symbol(&row.coin) == Some(symbol.as_str()))
                     .map(|row| (row.mark_px, issued_at))

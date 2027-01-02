@@ -879,6 +879,10 @@ fn the_filled_part_beside_a_smaller_position_waits_for_the_history() {
             if let Some(rows) = history {
                 run.read("orders-tpsl-history?", &list(rows));
             }
+            // Asked for once a stop has fired. This one would let another be placed.
+            if run.h.pending.iter().any(|r| r.url.contains(PRICE)) {
+                run.read(PRICE, &price("56000"));
+            }
             run.read("account/positions?", &position("4"));
         };
         look(&mut run, 1_000., Some(&[]));
@@ -1051,4 +1055,62 @@ fn a_stop_edit_moves_the_separate_stop_with_it() {
     assert!(restore.url.ends_with("/batch-orders"), "{}", restore.url);
     let body: Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
     assert_eq!(body[0]["slTriggerPrice"], "55000");
+}
+
+/// A separate stop for 4 that fired against the rest of its own order, looked at `age` after the last price,
+/// up to the read after the history.
+fn fired(stored: f64, age: f64) -> Run {
+    let mut run = resting();
+    let client = kept(&mut run);
+    let store = run.h.e.store_mut();
+    store.update_ticker("BTCUSDT", |t| (t.mark, t.last) = (stored, stored));
+    store.observe_ticker_fields("BTCUSDT", (1 << 2) | (1 << 3));
+    run.h.now += age;
+    let mut over = ours("50", "4", &client);
+    over["state"] = "effective".into();
+    keep(&mut run);
+    run.read(
+        "orders-pending?",
+        &list(&[entry("13", "8", "partially_filled")]),
+    );
+    run.read("orders-tpsl-pending?", &list(&[]));
+    run.read("orders-tpsl-history?", &list(&[over]));
+    run
+}
+const PRICE: &str = "market/tickers?instId=BTC-USDT";
+fn price(last: &str) -> String {
+    list(&[json!({"instId":"BTC-USDT","last":last})])
+}
+
+#[test]
+fn a_fired_stop_is_placed_again_by_a_price_just_read_never_by_an_old_one() {
+    for (stored, now, placed) in [(54000., "56000", true), (56000., "54000", false)] {
+        let mut run = fired(stored, 10_000.);
+        run.read(PRICE, &price(now));
+        run.read("account/positions?", &position("4"));
+        if placed {
+            assert_eq!(run.placed("51")["size"], "4");
+        } else {
+            assert!(run.done(), "{:?}", run.failure());
+            assert_eq!(run.posts(), 1, "only the first one");
+            let said = run.said();
+            assert!(said.contains("still open without a stop"), "{said}");
+        }
+    }
+    let mut run = fired(56000., 1_000.);
+    run.read("account/positions?", &position("4"));
+    assert_eq!(run.placed("51")["size"], "4", "seen just now");
+}
+
+#[test]
+fn without_a_price_a_fired_stop_is_not_placed_again_and_that_is_told() {
+    let mut run = fired(56000., 10_000.);
+    run.lose_read(PRICE);
+    run.read(PRICE, &list(&[]));
+    run.read(PRICE, &price("0"));
+    run.read("account/positions?", &position("4"));
+    assert!(run.done(), "{:?}", run.failure());
+    assert_eq!(run.posts(), 1);
+    let said = run.said();
+    assert!(said.contains("still open without a stop"), "{said}");
 }
