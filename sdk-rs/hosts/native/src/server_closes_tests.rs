@@ -18,8 +18,12 @@ struct Script {
     sent: Rc<RefCell<Vec<PlaceOrderOpts>>>,
     answers: Rc<RefCell<VecDeque<Option<&'static str>>>>,
     reads: Rc<RefCell<u32>>,
+    /// `Capabilities::closing_stops_only_close`.
+    stops_only_close: Rc<RefCell<bool>>,
     /// A right to trade that ends while the next read runs.
     ends_with_read: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Orders that only reduce get no answer yet.
+    is_slow: Rc<std::cell::Cell<bool>>,
 }
 
 impl Venue for Script {
@@ -33,6 +37,7 @@ impl Venue for Script {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             fresh_positions: true,
+            closing_stops_only_close: *self.stops_only_close.borrow(),
             ..Capabilities::BASE
         }
     }
@@ -51,7 +56,7 @@ impl Venue for Script {
         self.sent.borrow_mut().extend(orders);
         if opens {
             cx.fail(command, VenueError::new("lost").outcome(Outcome::Unknown));
-        } else {
+        } else if !self.is_slow.get() {
             cx.done(command, r#"["1"]"#.into());
         }
     }
@@ -163,7 +168,7 @@ impl Rig {
             "reduceOnly": reduce_only
         }));
         let mut order: PlaceOrderOpts = order.unwrap();
-        if kind == "stop_market" {
+        if matches!(kind, "stop_market" | "take_profit_market") {
             order.trigger_price = order.price;
         }
         let orders = vec![order];
@@ -278,6 +283,29 @@ async fn a_first_stop_goes_out_after_two_reads_failed() {
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "notSent");
 }
 
+/// Where a stop or take profit can only close, a read that fails, or an entry that may still add
+/// to the position, sends it as it was asked for; it never leaves the position without one.
+#[tokio::test]
+async fn a_stop_that_only_closes_goes_out_whatever_the_read_says() {
+    for (kind, answers, reads) in [
+        ("stop_market", vec![None, None], 2),
+        ("stop_market", vec![Some(OPEN)], 1),
+        ("take_profit_market", vec![None], 1),
+        ("take_profit_market", vec![Some(OPEN)], 1),
+    ] {
+        let mut rig = rig(&answers);
+        *rig.script.stops_only_close.borrow_mut() = true;
+        rig.send(2, kind, "sell", true, None);
+        let case = format!("{kind} {answers:?}");
+        assert_eq!(*rig.script.reads.borrow(), reads, "{case}");
+        assert_eq!(rig.sent(), [8.], "{case}");
+        assert_eq!(rig.answers().len(), 1, "{case}");
+        // A close never goes out on that.
+        rig.send(3, "market", "sell", true, None);
+        assert_eq!(rig.sent(), [8.], "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_stop_goes_out_once_a_second_read_lands() {
     // no more than is open; a larger one waits, since the entry may still add to the position
@@ -327,6 +355,8 @@ async fn a_client_that_left_hears_later_why_its_order_was_not_sent() {
         message.starts_with("Your XRP order from before you disconnected: "),
         "{message}"
     );
+    // the engine's own reason, not that something changed
+    assert!(message.contains("hasn’t been confirmed"), "{message}");
     assert!(rig.rejoin().is_empty(), "told once");
 }
 
@@ -340,4 +370,47 @@ async fn a_held_order_whose_right_to_trade_ended_is_not_sent_and_says_so() {
     assert_eq!(*rig.script.reads.borrow(), 1, "it was held");
     assert!(rig.actor.pending.is_empty());
     assert_eq!(rig.rejoin().len(), 1);
+}
+
+/// The trader hears nothing for some seconds and presses again: one stop goes out, whether or not the
+/// exchange has answered it when the other one is judged.
+#[tokio::test]
+async fn of_two_held_stops_one_goes_out_after_two_failed_reads() {
+    for (slow, left) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut rig = rig(&[None, None]);
+        rig.script.is_slow.set(slow);
+        for id in [2, 3] {
+            let order = serde_json::json!({
+                "symbol": "XRP", "type": "stop_market", "side": "sell", "amount": 8, "price": 1,
+                "triggerPrice": 1, "reduceOnly": true
+            });
+            let command = Command::PlaceOrders {
+                command: id,
+                orders: vec![serde_json::from_value(order).unwrap()],
+            };
+            rig.actor.command_guarded(CLIENT, command, None, None);
+        }
+        if left {
+            rig.actor.leave(CLIENT);
+        }
+        rig.actor.execute();
+        assert_eq!(rig.sent(), [8.], "slow {slow}, left {left}");
+        let refusal = if left {
+            let told = rig.rejoin();
+            assert_eq!(told.len(), 1, "{told:?}");
+            told[0]["message"].as_str().unwrap().to_owned()
+        } else {
+            let told = rig.answers();
+            let refused: Vec<_> = (told.iter())
+                .filter(|done| !done["error"].is_null())
+                .collect();
+            assert_eq!(
+                (refused.len(), &refused[0]["command"]),
+                (1, &3.into()),
+                "{told:?}"
+            );
+            refused[0]["error"].as_str().unwrap().to_owned()
+        };
+        assert!(refusal.contains("hasn’t been confirmed"), "{refusal}");
+    }
 }

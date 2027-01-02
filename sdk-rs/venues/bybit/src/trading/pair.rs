@@ -7,6 +7,37 @@ use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::model::{Order, OrderStatus, OrderType};
 use safe_cex_engine::{CommandId, Cx};
 
+pub(super) fn name(kind: OrderType) -> &'static str {
+    names(kind).0
+}
+
+/// Why an order dragged across the price is unchanged: what it should become was not set.
+pub(super) fn not_added(symbol: &str, was: OrderType, unknown: bool) -> String {
+    let (this, other) = names(was);
+    if unknown {
+        format!(
+            "Your {symbol} {this} was not cancelled, because Bybit didn’t confirm the new {other}. Check your open orders for a new {other}."
+        )
+    } else {
+        format!("Your {symbol} {this} is unchanged, because the new {other} was not set.")
+    }
+}
+
+/// The new one is set and the old one could not be cancelled: both stay.
+pub(super) fn old_one_stays(order: &Order, unknown: bool) -> String {
+    let (this, other) = names(order.kind);
+    let symbol = &order.symbol;
+    if unknown {
+        format!(
+            "Your new {symbol} {other} is set, but Bybit didn’t confirm that the old {this} is cancelled. Check your open orders and cancel it if it is still there."
+        )
+    } else {
+        format!(
+            "Your new {symbol} {other} is set, but Bybit didn’t cancel the old {this}. Both are open now. Cancel the one you don’t want."
+        )
+    }
+}
+
 /// What an order of `kind` is called, and the other half of its pair.
 fn names(kind: OrderType) -> (&'static str, &'static str) {
     if kind == OrderType::TakeProfit {

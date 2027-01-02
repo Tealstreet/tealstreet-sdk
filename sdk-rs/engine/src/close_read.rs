@@ -91,11 +91,12 @@ impl PositionsRead {
 
     /// What `store` lists, for when no read came: for a position's first stop.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn for_first_stop(store: &Store, now: f64) -> Self {
-        Self::listed(store, now, Trust::FirstStop)
+    pub(crate) fn for_first_stop(store: &Store, now: f64, writes: u64) -> Self {
+        Self::listed(store, now, writes, Trust::FirstStop)
     }
 
-    fn listed(store: &Store, now: f64, trust: Trust) -> Self {
+    /// `writes`: how many have ended by now, as the store knows of them.
+    fn listed(store: &Store, now: f64, writes: u64, trust: Trust) -> Self {
         let open = (store.positions().iter())
             .filter(|row| row.contracts != 0.)
             .map(|row| Open {
@@ -108,7 +109,7 @@ impl PositionsRead {
             .collect();
         Self {
             asked_at: now,
-            writes: None,
+            writes: Some(writes),
             answer: Answer {
                 skipped: Vec::new(),
                 open,
@@ -122,7 +123,7 @@ impl PositionsRead {
     fn open(&self, locks: &OrderLocks, market: &Market, order: &PlaceOrderOpts) -> Option<f64> {
         let symbol = &order.symbol;
         if self.answer.skipped.contains(symbol)
-            || (!self.is_listed() && locks.wrote_after(symbol, self.asked_at, self.writes))
+            || locks.wrote_after(symbol, self.asked_at, self.writes)
         {
             return None;
         }
@@ -157,6 +158,8 @@ impl PositionsRead {
 #[derive(Default)]
 pub(crate) struct Reads {
     pub last: Option<PositionsRead>,
+    /// Until when a stop that can only close goes out as it was asked for: a read was tried for it.
+    tried_until: Option<f64>,
     meant: Vec<Meant>,
     /// When each read was asked for, and how many writes had ended by then.
     asked: Vec<(f64, u64)>,
@@ -207,7 +210,8 @@ struct Meant {
 
 /// No held close waits longer for its reads.
 const WAIT_MS: f64 = 5_000.;
-/// A close is sent again after one read, which takes `FRESH_MS` at most.
+/// How long every close or stop held while nothing was listed for it stays meant for that: it is sent
+/// again after one read, which takes `FRESH_MS` at most.
 const RESENT_MS: f64 = FRESH_MS + 500.;
 
 impl Meant {
@@ -226,12 +230,24 @@ impl Reads {
     }
 
     /// The answer to the read a host asked for at `asked_at` or just after.
-    pub(crate) fn answered(&mut self, read: Option<PositionsRead>) {
+    pub(crate) fn answered(&mut self, asked_at: f64, read: Option<PositionsRead>) {
+        let waits = if read.is_some() { RESENT_MS } else { WAIT_MS };
+        self.tried_until = Some(asked_at + waits);
         self.last = read.map(|mut read| {
             let asked = self.asked.iter().find(|(at, _)| *at >= read.asked_at);
             read.writes = asked.map(|(_, writes)| *writes);
             read
         });
+    }
+
+    /// Whether a read was tried for the stops going out now.
+    pub(crate) fn tried(&self, now: f64) -> bool {
+        self.tried_until.is_some_and(|until| now <= until)
+    }
+
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+        self.tried_until = None;
     }
 
     /// The last read, while it speaks for what is open.
@@ -442,7 +458,7 @@ fn sizes(
     now: f64,
     anyway: bool,
 ) -> Result<Vec<f64>, Beside> {
-    let listed = anyway.then(|| PositionsRead::listed(store, now, Trust::Anyway));
+    let listed = anyway.then(|| PositionsRead::listed(store, now, locks.writes, Trust::Anyway));
     let read = listed.as_ref().or_else(|| reads.fresh(now));
     let read = read.ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());

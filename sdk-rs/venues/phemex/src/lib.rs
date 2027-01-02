@@ -604,8 +604,8 @@ impl Venue for PhemexPerpetuals {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             // Every stop and take profit goes out with `closeOnTrigger=true` and its `posSide`.
-            // Phemex: closeOnTrigger is "implicitly reduceOnly"
-            // (https://phemex-docs.github.io/#place-order-http-put-prefered).
+            // closeOnTrigger is "implicitly reduceOnly" (https://phemex-docs.github.io/#place-order-http-put-prefered);
+            // live check 2027-01-02 in both position modes, see CLAUDE.md.
             closing_stops_only_close: true,
             cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
             client_order_lookup: true,

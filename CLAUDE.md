@@ -128,7 +128,8 @@ account can use; trailing stops, `conditional` orders and attached legs still ne
 an order only when it names its size: one of amount 0, for the whole position, stays out; its helper reads true
 for any of the four. The uncertain-placement fence admits a
 reduce-only order only on `Capabilities::reduce_only_enforced`, these four flags on a known non-spot market,
-so the fence and what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the
+so the fence and what hosts read cannot disagree (TEAL-488). A stop admitted on bit 8 or 9 alone waits for one
+position read first, which cuts it to what is open; it goes out as asked when that read fails or cannot tell. Venues have no separate fence hook; widen the
 fence only by proving a capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional

@@ -872,7 +872,9 @@ fn uncertain_placement<V: Venue>(
     };
     let adds = venue
         .capabilities()
-        .plain_stops_enforced(store, &order.symbol);
+        .plain_stops_enforced(store, &order.symbol)
+        // A venue may take one whole-position stop a side.
+        && order.amount > 0.0;
     kept_stop(order.kind, adds)
 }
 
@@ -5856,6 +5858,19 @@ pub trait Venue {
         false
     }
 
+    /// Whether every order write names its command, as a context's owner or through
+    /// [`Self::http_write_command`], on a venue that leaves [`Self::fences_command_writes`] false.
+    /// A host then asks a command's send authority itself, as the write leaves (TEAL-1617). Every other
+    /// request that is not a read must say `Some(false)` in `http_budget_write_owned`. Set it only after
+    /// a live check.
+    #[inline]
+    fn names_command_writes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// The fee this account's orders add to the market's maker and taker rates, as a fraction of
     /// notional: a builder fee. Fixed at construction.
     fn added_fee_rate(&self) -> f64 {
@@ -7658,12 +7673,13 @@ impl<V: Venue> Engine<V> {
 
     /// A `readPositions` answer, `body`, that the host asked for at `asked_at`: for
     /// `close_read::FRESH_MS` from then, a close or a stop an unconfirmed order holds back goes out
-    /// with no more than that read left open. False when it is no such answer.
+    /// with no more than that read left open. False when it is no such answer; a host passes an empty
+    /// `body` for a read that failed, as a stop that can only close then goes out unsized.
     pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
         #[cfg(feature = "order-locks")]
         {
             let read = close_read::PositionsRead::parse(asked_at, body);
-            self.io.core.close_reads.answered(read);
+            self.io.core.close_reads.answered(asked_at, read);
             self.io.core.close_reads.last.is_some()
         }
         #[cfg(not(feature = "order-locks"))]
@@ -7679,7 +7695,11 @@ impl<V: Venue> Engine<V> {
     pub fn positions_listed(&mut self, _now: f64) {
         #[cfg(feature = "order-locks")]
         {
-            let listed = close_read::PositionsRead::for_first_stop(&self.store, _now);
+            let listed = close_read::PositionsRead::for_first_stop(
+                &self.store,
+                _now,
+                self.io.core.order_locks.writes,
+            );
             self.io.core.close_reads.last = Some(listed);
         }
     }
@@ -7702,7 +7722,7 @@ impl<V: Venue> Engine<V> {
     pub fn forget_positions_read(&mut self) {
         #[cfg(feature = "order-locks")]
         {
-            self.io.core.close_reads.last = None;
+            self.io.core.close_reads.forget();
         }
     }
 
@@ -9414,7 +9434,9 @@ impl<V: Venue> Engine<V> {
                 #[cfg(feature = "order-locks")]
                 let enforced = enforced_close(&self.venue, cx.store, &command);
                 #[cfg(feature = "order-locks")]
-                let beside = if enforced {
+                let reads_first = enforced && self.venue.capabilities().reads_before_stops();
+                #[cfg(feature = "order-locks")]
+                let beside = if enforced && !reads_first {
                     Beside::Fenced
                 } else {
                     let core = &mut cx.io.core;
@@ -9451,6 +9473,9 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "order-locks")]
                 let told = std::mem::take(&mut cx.io.core.close_reads.told);
+                // No read could size it, or none came: such a stop goes out as it was asked for.
+                #[cfg(feature = "order-locks")]
+                let enforced = enforced && (!reads_first || cx.io.core.close_reads.tried(now));
                 #[cfg(feature = "order-locks")]
                 let admission = crate::order_locks::Admission {
                     only_closes: enforced
@@ -12419,6 +12444,7 @@ mod streaming_tests {
         closing_orders_only_close: bool,
         closing_stops_only_close: bool,
         closing_sized_stops_only_close: bool,
+        fresh_positions: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         needs_stored: bool,
@@ -12589,6 +12615,7 @@ mod streaming_tests {
                 closing_orders_only_close: self.closing_orders_only_close,
                 closing_stops_only_close: self.closing_stops_only_close,
                 closing_sized_stops_only_close: self.closing_sized_stops_only_close,
+                fresh_positions: self.fresh_positions,
                 ..Capabilities::BASE
             }
         }
@@ -15562,6 +15589,121 @@ mod streaming_tests {
         }
     }
 
+    /// An exchange may take one whole-position stop a side, so no second one is offered.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_refused_whole_position_stop_move_offers_no_second_stop() {
+        let mut engine = engine_with_stop(|stop| stop.amount = 0.0);
+        engine.venue.moves_in_place = false;
+        engine.venue.closing_stops_only_close = true;
+        lose(&mut engine, held_place(1, "A"));
+        assert_eq!(
+            move_stop(&mut engine, "one", None).unwrap(),
+            "Your stop wasn’t moved, because another order on this coin is still being confirmed. The old stop is still active."
+        );
+    }
+
+    /// Sends a sell `wire` of `amount` on `A`; how much of it went out, or the refusal.
+    #[cfg(feature = "order-locks")]
+    fn closing_sell(
+        engine: &mut Engine<StreamVenue>,
+        command: u32,
+        now: f64,
+        wire: &str,
+        amount: f64,
+    ) -> Result<f64, String> {
+        let order = serde_json::from_value(serde_json::json!({
+            "symbol": "A", "type": wire, "side": "sell", "amount": amount,
+            "triggerPrice": 90, "reduceOnly": true
+        }))
+        .unwrap();
+        let sent = engine.venue.commands.len();
+        let orders = vec![order];
+        engine.handle(
+            now,
+            Event::Command(Command::PlaceOrders { command, orders }),
+        );
+        let refused = engine.drain_actions().find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: id, error }) if id == command => {
+                assert_eq!(error.outcome, Some(crate::Outcome::NotSent));
+                Some(error.legacy_text().to_string())
+            }
+            _ => None,
+        });
+        match (refused, engine.venue.commands.get(sent)) {
+            (Some(refused), None) => Err(refused),
+            (None, Some(Command::PlaceOrders { orders, .. })) => Ok(orders[0].amount),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An exchange that refuses a stop above the open size would leave the position without one, so
+    /// the stop waits for what is open and is cut to it. No read never leaves it without a stop.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_stop_beside_an_unconfirmed_order_is_cut_to_what_is_open() {
+        const OPEN: &str = r#"{"skipped":[],"open":[{"symbol":"A","side":"long","contracts":5}]}"#;
+        const NONE: &str = r#"{"skipped":[],"open":[]}"#;
+        let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+            "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
+            "isSpot": false, "precision": {"amount": 1, "price": 1},
+            "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+        }))
+        .unwrap();
+        // An unconfirmed close cannot add to the position; a limit buy still may.
+        let close = || {
+            let Command::PlaceOrders {
+                command,
+                mut orders,
+            } = held_place(1, "A")
+            else {
+                unreachable!()
+            };
+            orders[0].side = crate::model::OrderSide::Sell;
+            orders[0].reduce_only = Some(true);
+            Command::PlaceOrders { command, orders }
+        };
+        let nothing = Err(close_read::NOTHING_OPEN.to_string());
+        for (wire, what) in [
+            ("stop_market", "stop"),
+            ("take_profit_market", "take profit"),
+        ] {
+            let held = Err(format!(
+                "Your {what} wasn’t placed, because an earlier A order is still being confirmed. Check your open orders, then try again."
+            ));
+            for (case, lost, read, amount, expected) in [
+                ("fits", close(), OPEN, 3., Ok(3.)),
+                ("too large", close(), OPEN, 8., Ok(5.)),
+                ("no position", close(), NONE, 8., nothing.clone()),
+                ("the read failed", close(), "", 8., Ok(8.)),
+                ("may still add", held_place(1, "A"), OPEN, 8., Ok(8.)),
+            ]
+            .into_iter()
+            .flat_map(|row| [(false, row.clone()), (true, row)])
+            .map(|(sized, (case, lost, read, amount, expected))| {
+                (sized, case, lost, read, amount, expected)
+            }) {
+                let case = format!("{what}, {case}, sized ones only: {sized}");
+                let mut engine = frame_engine();
+                engine.venue.closing_stops_only_close = !sized;
+                engine.venue.closing_sized_stops_only_close = sized;
+                engine.venue.fresh_positions = true;
+                engine.store.set_markets(vec![market.clone()]);
+                lose(&mut engine, lost);
+                engine.drain_actions().for_each(drop);
+                let first = closing_sell(&mut engine, 2, 10., wire, amount);
+                assert_eq!(first, held, "{case}: first asks what is open");
+                let usable = engine.positions_read(10., read);
+                assert_eq!(usable, !read.is_empty(), "{case}");
+                let again = closing_sell(&mut engine, 3, 20., wire, amount);
+                assert_eq!(again, expected, "{case}");
+                // The next one asks again.
+                let later = closing_sell(&mut engine, 4, 10_000., wire, amount);
+                assert_eq!(later, held, "{case}: later");
+            }
+        }
+    }
+
     #[cfg(feature = "order-locks")]
     #[test]
     fn complete_known_partial_outcome_does_not_poison_or_clear_older_uncertainty() {
@@ -15891,6 +16033,7 @@ mod streaming_tests {
             closing_orders_only_close: false,
             closing_stops_only_close: false,
             closing_sized_stops_only_close: false,
+            fresh_positions: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
@@ -15937,6 +16080,7 @@ mod streaming_tests {
             closing_orders_only_close: false,
             closing_stops_only_close: false,
             closing_sized_stops_only_close: false,
+            fresh_positions: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,

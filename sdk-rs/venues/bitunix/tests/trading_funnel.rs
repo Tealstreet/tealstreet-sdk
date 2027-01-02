@@ -672,9 +672,15 @@ fn a_sized_closing_stop_goes_out_beside_an_unconfirmed_order() {
             "symbol": "BTCUSDT", "type": kind, "side": "buy", "price": price,
             "amount": amount, "reduceOnly": reduce_only
         });
-        e.handle(3.0, place(212, close));
-        let actions = prepared(&mut e, 3.0);
         let case = format!("{kind} {amount} {reduce_only}");
+        e.handle(3.0, place(212, close.clone()));
+        let first = prepared(&mut e, 3.0);
+        assert_eq!(writes_of(&first, "place_order"), 0, "{case}");
+        assert!(failure(&first, 212).is_some(), "{case}");
+        // The host's position read gave no answer, so the next attempt goes out as asked.
+        e.positions_read(3.0, "");
+        e.handle(3.0, place(213, close));
+        let actions = prepared(&mut e, 3.0);
         assert_eq!(
             writes_of(&actions, "place_order"),
             usize::from(sent),
@@ -686,7 +692,7 @@ fn a_sized_closing_stop_goes_out_beside_an_unconfirmed_order() {
             assert!(body.contains(r#""positionId":"position-1""#), "{body}");
             assert!(body.contains(r#"Qty":"0.005""#), "{body}");
         } else {
-            let held = failure(&actions, 212).expect("a refusal");
+            let held = failure(&actions, 213).expect("a refusal");
             assert_eq!(held.outcome, Some(Outcome::NotSent), "{case}");
             assert!(held.legacy_text().contains("confirmed"), "{case}");
         }

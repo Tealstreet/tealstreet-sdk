@@ -977,7 +977,7 @@ describe('Rust native current-account reads', () => {
       const r = fixture(name);
       await r.start();
       const plain = r.native.command;
-      const given = vi.fn((_askedAt: number, _body: string) => true);
+      const given = vi.fn((_askedAt: number, body: string) => body !== 'null');
       let anyway: number | undefined;
       const closesAnyway = vi.fn((command: number) => void (anyway = command));
       Object.assign(r.native, { positionsRead: given, closesAnyway });
@@ -1023,8 +1023,18 @@ describe('Rust native current-account reads', () => {
       const late = expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
       await vi.advanceTimersByTimeAsync(2_000);
       await late;
-      expect(r.given).not.toHaveBeenCalled();
+      expect(r.given.mock.calls.map(([, body]) => body)).toEqual(['null', 'null', 'null']);
       expect(r.placed).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([OrderType.StopLoss, OrderType.TakeProfit])('sends a %s once more when the read fails too', async (type) => {
+      const r = await held();
+      r.read.mockRejectedValueOnce(new Error('rate limited'));
+      const stop = { ...close, type, price: 90 };
+      await expect(r.exchange.placeOrders([stop])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      expect(r.placed).toHaveBeenCalledTimes(2);
+      expect(r.offers).toHaveLength(1);
+      await expect(r.exchange.placeOrders([stop])).resolves.toEqual(['order-1']);
     });
 
     const offered = async (r: Awaited<ReturnType<typeof held>>) => {
@@ -1058,6 +1068,21 @@ describe('Rust native current-account reads', () => {
       const [first, second] = [await offered(r), await offered(r)];
       await expect(first.closeAnyway(first.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
       await expect(second.closeAnyway(second.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.closesAnyway).toHaveBeenCalledOnce();
+    });
+
+    it('never answers for a different batch that shares a side with the one sent', async () => {
+      const r = await held();
+      const first = await offered(r);
+      const limit = { ...close, type: OrderType.Limit, price: 110, amount: 3 };
+      const stop = { ...close, type: OrderType.StopLoss, price: 90 };
+      await expect(r.exchange.placeOrders([limit, stop])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      const batch = r.offers.at(-1)!;
+      const sending = first.closeAnyway(first.sizes);
+      const notSent = { outcome: 'notSent', causeCode: 'ORDER_FENCED' };
+      await expect(batch.closeAnyway(batch.sizes)).rejects.toMatchObject(notSent);
+      await expect(sending).resolves.toEqual({ orderIds: ['order-1'] });
+      await expect(batch.closeAnyway(batch.sizes)).rejects.toMatchObject(notSent);
       expect(r.closesAnyway).toHaveBeenCalledOnce();
     });
 

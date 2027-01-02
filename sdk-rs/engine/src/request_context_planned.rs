@@ -1219,8 +1219,8 @@ impl<P> Cx<'_, P> {
     }
 
     /// The Plan form of `http_write_protection_cancel_leg`: an amend's cancel
-    /// leg of a position-bound cancel-then-recreate, declared before the leg's
-    /// journal registration. Never declare it for any other replacement.
+    /// leg of a position-bound replacement, sent before or after the new order,
+    /// declared before the leg's journal registration. Never declare it for any other replacement.
     pub fn plan_protection_cancel_leg_context(
         &mut self,
         plan: &Plan,

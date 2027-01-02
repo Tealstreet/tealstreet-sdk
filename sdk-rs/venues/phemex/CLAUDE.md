@@ -182,4 +182,8 @@ routing or internal code: that order may exist.
 
 Phemex declares `closing_stops_only_close` (TEAL-1409): every stop and take profit it sends carries
 `closeOnTrigger=true`, which Phemex documents as implicitly reduce-only. Keep that parameter on every new stop shape.
-Market and limit closes are not declared.
+Market and limit closes are not declared. Live check 2027-01-02, USDT perpetual, one-way and hedge: closing the position
+removes its stops and take profits, and a new one is refused without a position (11059 one-way, 11011 hedge) or on the
+side of the open one (11060, 11011). One for twice the position is accepted in one-way mode and closes only what is
+open; hedge mode refuses it (11011), so the engine reads the position and cuts a stop before it goes out beside an
+unconfirmed order.

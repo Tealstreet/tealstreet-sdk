@@ -69,7 +69,9 @@ Never cancel a TP/SL order to drop one leg: edit it to name only the leg that st
 pending list; see [`README.md`](README.md#cancelling-one-leg-of-a-tpsl-teal-1104).
 
 Bitunix declares `closing_sized_stops_only_close` (TEAL-1409): a reduce-only stop or take profit with a size goes
-out beside an unconfirmed order, because `payloads` always names its position's ID. Live on 2027-01-02, in one-way
-and hedge mode, closing the position removed the stop, and a new one was refused without the position (30004) and
-above its size (30038). One of amount 0 covers the whole position and stays held: whether it takes the place of a
-whole stop that is already there was not checked.
+out beside an unconfirmed order even when the position read failed or that order may still add, because `payloads`
+always names its position's ID. Live on 2027-01-02, in one-way and hedge mode, closing the position removed the
+stop, and a new one was refused without the position (30004) and above its size (30038). The engine therefore reads
+positions first and cuts the stop to what is open; without a usable read it goes out as asked, and a 30038 reaches
+the trader. One of amount 0 covers the whole position and goes out only once a read shows the position open: whether
+it takes the place of a whole stop that is already there was not checked.
