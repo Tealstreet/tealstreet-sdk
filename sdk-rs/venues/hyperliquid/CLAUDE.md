@@ -88,6 +88,9 @@ A plain cancel answered "never placed, already canceled, or filled" reads the or
 `orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
 with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
 README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+A cancel goes by client ID wherever the order has one of its own (TEAL-1596): an edit changes the order ID, and the
+old one then reads `canceled` though the order rests. README "A cancel names the client ID". Tests name
+the cancelled orders with `support::cancelled_oids`.
 
 **Hold an account's writes only on proof that its signer is not the main wallet's (TEAL-1487).** Before the first clear
 answer, an unclear one blocks nothing; after a confirmed mismatch, an unclear one unblocks nothing. README "Every engine

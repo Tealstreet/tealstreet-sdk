@@ -153,12 +153,11 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
 
 fn unknown_cancel_batch(unknown_index: usize) -> Vec<Action> {
     let (mut e, socket) = ready("disabled");
-    open_order(&mut e, socket, 1500.);
     message(
         &mut e,
         socket,
         1501.,
-        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":10,"cloid":"0x11111111111111111111111111111111","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":11,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"cloid":"0x99999999999999999999999999999999","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":10,"cloid":"0x11111111111111111111111111111111","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":11,"cloid":"0x22222222222222222222222222222222","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
     );
     e.drain_plain().for_each(drop);
     e.handle(
@@ -170,10 +169,8 @@ fn unknown_cancel_batch(unknown_index: usize) -> Vec<Action> {
     );
     let request = write(&mut e);
     assert_eq!(
-        body(&request)["action"],
-        serde_json::json!({"type":"cancel","cancels":[
-            {"a":0,"o":9},{"a":0,"o":10},{"a":0,"o":11}
-        ]})
+        support::cancelled_oids(&body(&request)["action"]),
+        [9, 10, 11]
     );
     let mut statuses = vec![serde_json::json!("success"); 3];
     statuses[unknown_index] = serde_json::json!({"error":"unclassified cancel result"});
@@ -351,7 +348,8 @@ fn confirmed_cancel_does_not_emit_unknown_guidance_or_diagnostics() {
         if status != "success" {
             let read = cancel_after_fill::status_read(&actions).expect("its final status");
             support::answer_final(&mut e, &read, "canceled", 1., 1.);
-            actions.extend(e.drain_plain());
+            let last = e.drain_plain().collect::<Vec<_>>();
+            actions.extend(support::answer_open_orders(&mut e, &last, &[]));
         }
         assert_eq!(
             actions

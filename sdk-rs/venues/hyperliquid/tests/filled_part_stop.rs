@@ -63,10 +63,7 @@ fn action(r: &HttpRequest) -> Value {
     serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap()["action"].clone()
 }
 fn cancelled_ids(r: &HttpRequest) -> Vec<u64> {
-    let action = action(r);
-    assert_eq!(action["type"], "cancel", "{action}");
-    let rows = action["cancels"].as_array().unwrap();
-    rows.iter().map(|c| c["o"].as_u64().unwrap()).collect()
+    cancelled_oids(&action(r))
 }
 fn read(actions: &[Action], name: &str) -> Option<HttpRequest> {
     actions.iter().find_map(|a| match a {
@@ -645,6 +642,88 @@ fn a_small_part_that_grows_during_the_cancel_gets_one_stop_for_all_of_it() {
     );
 }
 
+/// Without a client ID an edit elsewhere leaves the same answers, and the order rests (TEAL-1596).
+#[test]
+fn an_entry_its_cancel_could_not_find_may_still_be_open() {
+    let (mut run, actions) = bare(GONE);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2.9"));
+    let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+    let edited = json!([entry(12, "2.9", &legs())]);
+    let actions = run.answer(&list, &edited.to_string());
+    let error = failure(&actions).expect("never called cancelled");
+    assert_eq!(results(&error), ["unknown"]);
+    assert!(error.message.contains("may still be open"), "{error:?}");
+}
+
+/// What filled is known, so its stop goes out before the entry is looked for, whatever that says.
+#[test]
+fn the_stop_for_what_filled_never_waits_for_the_open_orders() {
+    for answer in [Some("unreadable"), Some("[]"), None] {
+        let (mut run, actions) = bare(GONE);
+        let last = read(&actions, "orderStatus").unwrap();
+        let actions = run.answer(&last, &ended("canceled", "2"));
+        assert!(read(&actions, "frontendOpenOrders").is_none());
+        let (place, _) = run.separate(&actions, "1");
+        let actions = run.answer(&place, RESTING);
+        let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+        let actions = match answer {
+            Some(body) => run.answer(&list, body),
+            None => run.later(2_000.),
+        };
+        assert!(writes(&actions).is_empty());
+        assert!(
+            read(&actions, "frontendOpenOrders").is_none(),
+            "looked for once"
+        );
+        if answer == Some("[]") {
+            assert!(done(&actions), "{actions:?}");
+            continue;
+        }
+        let error = failure(&actions).expect("never called cancelled");
+        assert!(error.message.contains("may still be open"), "{error:?}");
+        assert_eq!(results(&error), ["unknown"]);
+    }
+}
+
+/// The stop itself fails: both that and the entry that may still be open are told.
+#[test]
+fn a_refused_stop_for_what_filled_does_not_hide_an_entry_that_may_be_open() {
+    let (mut run, actions) = bare(GONE);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2"));
+    let (place, _) = run.separate(&actions, "1");
+    let actions = run.answer(&place, &refused("Invalid TP/SL price. asset=0"));
+    let error = failure(&actions).expect("never called cancelled");
+    assert!(
+        error.message.contains("may still be open"),
+        "{} | {}",
+        error.message,
+        said(&actions)
+    );
+    let told = said(&actions);
+    assert!(told.contains("was refused by Hyperliquid"), "{told}");
+}
+
+/// Edited elsewhere and filled in part since: only the order that was read may be cancelled, or the
+/// new one would go with its stop and leave the filled part without one.
+#[test]
+fn an_entry_listed_under_a_new_id_with_fills_is_not_cancelled_unread() {
+    let named = |mut row: Value| {
+        row["cloid"] = TRADERS.into();
+        row
+    };
+    let mut run = Run::new(&[
+        named(entry(9, "3", &[stop(10, "80", "3", "")])),
+        stop(10, "80", "3", ""),
+    ]);
+    let actions = run.cancel(&["9"]);
+    let edited = named(entry(12, "2", &[stop(10, "80", "3", "")]));
+    let actions = run.judge(&actions, &[edited, stop(10, "80", "3", "")], "2");
+    let sent = writes(&actions);
+    assert_eq!(action(&sent[0])["cancels"], json!([{"a":0,"o":9}]));
+}
+
 #[test]
 fn a_small_part_that_stays_small_names_all_that_has_no_stop() {
     let (mut run, actions) = bare(CANCELLED);
@@ -935,7 +1014,7 @@ fn an_unread_end_of_a_gone_entry_is_not_reported_cancelled() {
     let actions = run.later(8_000.);
     assert!(!done(&actions));
     let error = failure(&actions).expect("nothing proves it was cancelled");
-    let text = "whether it filled is not confirmed yet";
+    let text = "may still be open";
     assert!(error.message.contains(text), "{}", error.message);
     let told = said(&actions);
     assert!(told.contains("separate stop at 80"), "{told}");
@@ -1311,7 +1390,9 @@ fn an_entry_already_closed_with_a_part_filled_is_not_called_cancelled_by_this() 
         (bare_run, bare, "2.9", "That is too small for a stop"),
     ] {
         let last = read(&actions, "orderStatus").unwrap();
-        let actions = run.answer(&last, &ended("canceled", open));
+        let mut actions = run.answer(&last, &ended("canceled", open));
+        let list = read(&actions, "frontendOpenOrders").expect("it is looked for");
+        actions.extend(run.answer(&list, "[]"));
         assert!(done(&actions), "{actions:?}");
         let told = said(&actions);
         for text in ["was already closed after", stop] {
@@ -1358,7 +1439,7 @@ fn second_cancelled(size: &str, open: &str, filled: &str, held: &str) -> (Run, V
     assert!(said(&actions).contains("cancelled after 1 filled"));
     let sent = writes(&actions);
     assert_eq!(sent.len(), 1, "{actions:?}");
-    let cancel = if action(&sent[0])["type"] == "cancel" {
+    let cancel = if action(&sent[0]).get("cancels").is_some() {
         sent[0].clone()
     } else {
         let (place, cloid) = run.separate(&actions, filled);
@@ -1890,7 +1971,7 @@ fn looks(run: &mut Run, rows: &[Value], history: &[Value]) -> (Option<String>, V
         assert!(done(&actions), "{actions:?}");
         return (None, Vec::new());
     };
-    if action(&sent)["type"] == "cancel" {
+    if action(&sent).get("cancels").is_some() {
         let ids = cancelled_ids(&sent);
         let ok = vec!["success"; ids.len()];
         let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});
@@ -2413,4 +2494,94 @@ fn a_filled_part_is_due_until_its_stop_is_asked_for() {
     assert_eq!(due, Some(soon));
     keep(&mut run);
     assert_eq!(parts_due(&mut run, 84)["due"], none, "one is being placed");
+}
+
+/// Whatever read never gets its answer, a cancel ends once, and soon.
+#[test]
+fn every_cancel_ends_though_a_read_is_never_answered() {
+    const READS: [&str; 5] = [
+        "",
+        "frontendOpenOrders",
+        "clearinghouseState",
+        "orderStatus",
+        "historicalOrders",
+    ];
+    let mut wrong: Vec<String> = vec![];
+    // Open when the cancel starts, and open when the entry ends.
+    for (open, last) in [
+        ("3", "3"),
+        ("2.9", "2.9"),
+        ("2.9", "2"),
+        ("2", "2"),
+        ("2", "1"),
+    ] {
+        for answer in [CANCELLED, GONE] {
+            for (silent, first) in READS
+                .iter()
+                .flat_map(|read| [(*read, true), (*read, false)])
+            {
+                let case = format!(
+                    "{open} then {last} open, {silent} silent from the start: {first}, {answer}"
+                );
+                let mut run = started();
+                let now = |run: &Run| safe_cex_engine::test_support::dispatch_now(&run.e);
+                let began = now(&run);
+                let mut actions = run.cancel(&["9"]);
+                let mut ends = 0;
+                let mut cancelled = false;
+                let mut clock = began;
+                while clock < began + 30_000. {
+                    let ended_now =
+                        usize::from(done(&actions)) + usize::from(failure(&actions).is_some());
+                    ends += ended_now;
+                    let asked: Vec<HttpRequest> = (actions.iter())
+                        .filter_map(|a| match a {
+                            Action::Http(r) => Some(r.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut next = vec![];
+                    for request in asked {
+                        if request.url.ends_with("/exchange") {
+                            if action(&request).get("cancels").is_some() {
+                                cancelled = true;
+                                next.extend(run.answer(&request, answer));
+                                continue;
+                            }
+                            let order = action(&request)["orders"][0].clone();
+                            let (cloid, size) = (order["c"].as_str(), order["s"].as_str());
+                            next.extend(run.answer(&request, RESTING));
+                            let row = stop(50, "80", size.unwrap(), cloid.unwrap());
+                            next.extend(run.show(&row));
+                            continue;
+                        }
+                        let wanted = kind(&request);
+                        if wanted == silent && (first || cancelled) {
+                            continue;
+                        }
+                        let rows = json!([entry(9, open, &legs()), legs()[0]]).to_string();
+                        let body = match wanted.as_str() {
+                            "frontendOpenOrders" if cancelled => "[]".to_owned(),
+                            "frontendOpenOrders" => rows,
+                            "clearinghouseState" => STATE.to_owned(),
+                            "orderStatus" => ended("canceled", last),
+                            "historicalOrders" => "[]".to_owned(),
+                            _ => continue,
+                        };
+                        next.extend(run.answer(&request, &body));
+                    }
+                    if next.is_empty() {
+                        // Engine time moves only with a timer, so the test keeps its own.
+                        clock = clock.max(now(&run)) + 250.;
+                        next = run.run(clock);
+                    }
+                    actions = next;
+                }
+                if ends != 1 {
+                    wrong.push(format!("{ends} ends: {case}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
