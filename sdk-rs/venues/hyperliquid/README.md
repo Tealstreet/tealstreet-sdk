@@ -387,6 +387,9 @@ the position would close as it opens. The stream does not say which entry a leg 
 a coin where an entry waits first reads the open orders, once: `entry_of_leg` then keeps the link. Without that read
 a waiting leg beside an open position would be replaced by a stop of that position. A resized leg, a limit leg, and
 one whose entry has filled in part still refuse with `LINKED_LEG`.
+After an entry or its leg was moved, `orderStatus` of the entry lists no children, or the leg from before, while
+`frontendOpenOrders` lists the right ones (live 2027-01-02). So the status is believed only until a parent is known, and
+the list a limit edit reads anyway decides for an entry moved elsewhere. Before, such an entry could be moved once only.
 
 The other: A price-only native modify of an unfilled entry keeps its
 children: verified live 2026-12-09 on BTC, HL rested the new oid (ALO) with the

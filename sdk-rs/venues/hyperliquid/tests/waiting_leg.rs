@@ -214,3 +214,191 @@ fn a_refused_move_leaves_the_waiting_stop_as_it_was() {
     assert!(error.message.contains("was not changed"), "{error:?}");
     assert_eq!(e.store().order("10").unwrap().price, 80.);
 }
+
+/// What the stream says of an edit: the old order ID ended, the new one rests. No client ID is
+/// dropped and nothing says which entry a leg belongs to.
+fn edited(
+    e: &mut Engine<Hyperliquid>,
+    socket: safe_cex_engine::SocketId,
+    old: &Value,
+    new: &Value,
+) {
+    let at = safe_cex_engine::test_support::dispatch_now(e);
+    let frame = json!({"channel":"orderUpdates","data":[
+        {"order":old,"status":"canceled"},{"order":new,"status":"open"}]});
+    message(e, socket, at, &frame.to_string());
+}
+
+/// Moving the order and then its stop, as often as the trader likes. After a move Hyperliquid's own
+/// status of the order lists no stop under it, or the one from before (live 2027-01-02).
+#[test]
+fn an_order_and_its_stop_can_be_moved_again_and_again() {
+    answer_listing_by_hand();
+    for told_first in [false, true] {
+        let (mut entry_row, mut leg_row) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+        let (mut e, socket) = waiting(&entry_row, &leg_row);
+        let mut at = 2_000.;
+        let mut named_by_status = json!([leg_row]);
+        for (step, (of_entry, price)) in [
+            (true, 89.),
+            (false, 79.),
+            (false, 78.),
+            (true, 88.),
+            (false, 77.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case = format!("step {step}, stream first: {told_first}");
+            let command = 100 + step as u32;
+            let row = if of_entry { &entry_row } else { &leg_row };
+            let id = row["oid"].to_string();
+            at += 5_000.;
+            e.handle(
+                at,
+                Event::Command(Command::AmendOrder {
+                    command,
+                    id,
+                    price: Some(price),
+                    amount: None,
+                }),
+            );
+            let mut actions = prepared_now(&mut e);
+            let mut parent = entry_row.clone();
+            parent["children"] = json!([leg_row]);
+            let mut sent = None;
+            for _ in 0..8 {
+                if let Some(request) = write(&actions) {
+                    sent = Some(request);
+                    break;
+                }
+                let refused = actions.iter().find_map(|a| match a {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        Some(error.message.clone())
+                    }
+                    _ => None,
+                });
+                assert_eq!(refused, None, "{case}");
+                let quote = json!({"coin":"BTC","time":at,"levels":[
+                    [{"px":"99","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]});
+                let own = if of_entry {
+                    let mut own = entry_row.clone();
+                    own["children"] = named_by_status.clone();
+                    own
+                } else {
+                    leg_row.clone()
+                };
+                let mut next = vec![];
+                for (wanted, body) in [
+                    ("frontendOpenOrders", json!([parent, leg_row])),
+                    (
+                        "orderStatus",
+                        json!({"status":"order","order":{"order":own,"status":"open"}}),
+                    ),
+                    ("l2Book", quote),
+                ] {
+                    if let Some(request) = read(&actions, wanted) {
+                        reply(&mut e, &request, 200, &body.to_string());
+                        next.extend(prepared_now(&mut e));
+                    }
+                }
+                actions = next;
+            }
+            let sent = sent.unwrap_or_else(|| panic!("{case}: nothing was sent"));
+            let old = row.clone();
+            let mut new = old.clone();
+            new["oid"] = json!(20 + step);
+            new[if of_entry { "limitPx" } else { "triggerPx" }] = json!(price.to_string());
+            if told_first {
+                edited(&mut e, socket, &old, &new);
+            }
+            let answer = json!({"status":"ok","response":{"type":"order","data":{"statuses":[
+                {"resting":{"oid":new["oid"],"cloid":new["cloid"]}}]}}});
+            reply(&mut e, &sent, 200, &answer.to_string());
+            let mut actions = prepared_now(&mut e);
+            if !told_first {
+                edited(&mut e, socket, &old, &new);
+                actions.extend(prepared_now(&mut e));
+            }
+            if let Some(last) = read(&actions, "orderStatus") {
+                let body = json!({"status":"order","order":{"order":old,"status":"canceled"}});
+                reply(&mut e, &last, 200, &body.to_string());
+                prepared_now(&mut e);
+            }
+            if of_entry {
+                entry_row = new
+            } else {
+                leg_row = new
+            }
+            if of_entry {
+                named_by_status = json!([]);
+            }
+            let (own, parent) = (leg_row["oid"].to_string(), entry_row["oid"].to_string());
+            let listed = e
+                .store()
+                .order(&own)
+                .unwrap_or_else(|| panic!("{case}: stop gone"));
+            assert_eq!(listed.parent_id.as_ref(), Some(&parent), "{case}");
+        }
+    }
+}
+
+/// Moved elsewhere before this engine saw it: its status names no stop, the open orders list does.
+#[test]
+fn an_order_whose_status_names_no_stop_keeps_the_one_the_list_shows() {
+    answer_listing_by_hand();
+    for (amount, sends) in [(None, true), (Some(0.5), false)] {
+        let (mut entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+        let (mut e, socket) = waiting(&entry, &leg);
+        let book = json!({"channel":"l2Book","data":{"coin":"BTC","time":2_000,"levels":[
+            [{"px":"99","sz":"1","n":1}],[{"px":"101","sz":"1","n":1}]]}});
+        message(&mut e, socket, 1_950., &book.to_string());
+        let (id, price) = ("9".into(), Some(89.));
+        e.handle(
+            2_000.,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id,
+                price,
+                amount,
+            }),
+        );
+        let mut actions = prepared_now(&mut e);
+        entry["children"] = json!([]);
+        let status = json!({"status":"order","order":{"order":entry,"status":"open"}});
+        let mut parent = entry.clone();
+        parent["children"] = json!([leg]);
+        for _ in 0..6 {
+            let mut next = vec![];
+            for (wanted, body) in [
+                ("orderStatus", status.clone()),
+                ("frontendOpenOrders", json!([parent, leg])),
+                ("l2Book", book["data"].clone()),
+            ] {
+                if let Some(request) = read(&actions, wanted) {
+                    reply(&mut e, &request, 200, &body.to_string());
+                    next.extend(prepared_now(&mut e));
+                }
+            }
+            if write(&actions).is_some() || failure(&actions).is_some() {
+                break;
+            }
+            actions = next;
+        }
+        if sends {
+            let sent = write(&actions).unwrap_or_else(|| panic!("{:?}", failure(&actions)));
+            assert!(sent.body.as_deref().unwrap().contains("batchModify"));
+            continue;
+        }
+        assert!(
+            write(&actions).is_none(),
+            "a new size would leave its stop behind"
+        );
+        let error = failure(&actions).expect("refused");
+        assert!(
+            error.message.contains("With TP/SL attached"),
+            "{}",
+            error.message
+        );
+    }
+}

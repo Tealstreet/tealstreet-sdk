@@ -2210,6 +2210,11 @@ impl Hyperliquid {
                             .find(|row| row.oid == Some(oid))
                             .and_then(|row| Some((row.orig_sz?, row.sz?)));
                         self.set_amend_fills(listed);
+                        let rows = serde_json::from_str::<Vec<OrderRow>>(raw).unwrap_or_default();
+                        if let Err(error) = self.admit_listed_entry(&rows, &id) {
+                            self.amend_source_read(cx, &id, amend, Err(error));
+                            return;
+                        }
                         match self.amend_status_held() {
                             Some((total, left)) => {
                                 self.amend_source_read(cx, &id, amend, Ok(("open", total, left)))

@@ -39,7 +39,11 @@ impl Hyperliquid {
         id: &str,
         row: &OrderRow<'_>,
     ) -> Result<(), String> {
-        self.observe_order_links(row);
+        // Once it or its TP/SL was moved, HL's status lists none or the old ones; only the open
+        // orders list stays right (live 2027-01-02). So the status is believed only the first time.
+        if !self.account.native_linked_parents.contains(id) {
+            self.observe_order_links(row);
+        }
         let old = cx.store.order(id).ok_or(crate::trading::SOURCE_ENDED)?;
         if row.oid.to_string() != id
             || self.coin(cx, &old.symbol) != Some(row.coin.as_ref())
@@ -278,8 +282,8 @@ impl Hyperliquid {
     /// A price-only native modify of an unfilled entry keeps its TP/SL children: HL
     /// rests the new oid with the same children (live 2026-12-09). Anything else refuses.
     fn admit_linked_entry(&mut self, row: &OrderRow<'_>) -> Result<(), String> {
-        let parent = row.children.as_ref().is_some_and(|c| !c.is_empty());
-        if !parent {
+        let known = |id| self.account.native_linked_parents.contains(&id);
+        if row.children.as_ref().is_none_or(Vec::is_empty) && !known(row.oid.to_string()) {
             return Err(LINKED_LEG.into());
         }
         let job = self
@@ -294,6 +298,24 @@ impl Hyperliquid {
         }
         job.linked_entry = true;
         Ok(())
+    }
+    /// The open orders list shows TP/SL under a limit whose own status named none.
+    pub(crate) fn admit_listed_entry(
+        &mut self,
+        rows: &[OrderRow<'_>],
+        id: &str,
+    ) -> Result<(), String> {
+        let listed = rows.iter().find(|row| row.oid.to_string() == id);
+        let Some(row) = listed.filter(|row| row.children.iter().flatten().next().is_some()) else {
+            return Ok(());
+        };
+        self.observe_order_links(row);
+        let limit = (self.trading.active.as_ref())
+            .is_some_and(|job| job.fills.is_some() && !job.linked_entry);
+        match limit {
+            true => self.admit_linked_entry(row),
+            false => Ok(()),
+        }
     }
     /// The protected symbol, when its mark must be re-read before the cancel.
     pub(super) fn protective_mark_unfresh(
