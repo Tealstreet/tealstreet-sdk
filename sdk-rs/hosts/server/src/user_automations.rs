@@ -102,6 +102,51 @@ impl UserAutomations {
 mod tests {
     use super::*;
 
+    /// The router's own file: its headers, body and the answer it waits for.
+    #[test]
+    fn the_routers_messages_are_understood() {
+        let file = include_str!("../tests/data/user-automations.json");
+        let file: serde_json::Value = serde_json::from_str(file).unwrap();
+        let header = |name: &str| Told::parse(file["headers"][name].as_str().unwrap());
+        assert_eq!(header("none"), told(false, 0));
+        assert_eq!(header("some"), told(true, 3));
+        let unreadable = Told {
+            present: true,
+            revision: None,
+        };
+        assert_eq!(header("unreadable"), Some(unreadable));
+        assert_eq!(file["headerName"], "X-Tealstreet-Automations");
+        assert_eq!(file["noticePath"], "/proof/user-automations");
+        let notice: Notice = serde_json::from_value(file["notice"].clone()).unwrap();
+        let answer = UserAutomations::default().notice(&notice);
+        assert_eq!(serde_json::to_value(answer).unwrap(), file["answer"]);
+        for (name, steps) in sequences(&file) {
+            let users = UserAutomations::default();
+            for step in steps {
+                if let Some(header) = step.get("header") {
+                    users.heard("u", header.as_str().and_then(Told::parse));
+                }
+                if let Some(notice) = step.get("notice") {
+                    let notice: Notice = serde_json::from_value(notice.clone()).unwrap();
+                    let answer = users.notice(&notice);
+                    assert_eq!(step["answers"], answer.revision, "{name}: {step}");
+                }
+                assert_eq!(step["present"], users.present("u"), "{name}: {step}");
+            }
+        }
+    }
+
+    fn sequences(file: &serde_json::Value) -> Vec<(&str, &Vec<serde_json::Value>)> {
+        let all: Vec<_> = (file["sequences"].as_array().expect("sequences").iter())
+            .map(|sequence| {
+                let steps = sequence["steps"].as_array().expect("steps");
+                (sequence["name"].as_str().expect("a name"), steps)
+            })
+            .collect();
+        assert!(all.len() >= 4);
+        all
+    }
+
     fn told(present: bool, revision: u64) -> Option<Told> {
         Some(Told {
             present,

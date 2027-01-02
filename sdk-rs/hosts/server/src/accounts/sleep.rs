@@ -58,6 +58,44 @@ impl Job {
 
 pub type Jobs = BTreeSet<Job>;
 
+/// The jobs the account's own lists show; `None` while one is not loaded or out of date. `covers`:
+/// the server gives filled parts their stop on this venue.
+fn jobs_in(store: &safe_cex_engine::Store, covers: bool) -> Option<Jobs> {
+    let loaded = store.loaded();
+    if !(loaded.orders && loaded.positions) || loaded.orders_stale || loaded.positions_stale {
+        return None;
+    }
+    let working = |status| matches!(status, OrderStatus::Open | OrderStatus::Updating);
+    let exposed = store.orders().iter().any(|order| working(order.status))
+        || (store.positions().iter())
+            .any(|position| position.contracts != 0.0 || position.notional != 0.0);
+    let mut jobs = Jobs::new();
+    jobs.extend(exposed.then_some(Job::FillNotice));
+    jobs.extend((covers && safe_cex_engine::may_need_cover(store)).then_some(Job::FilledPart));
+    Some(jobs)
+}
+
+/// Whether a user gets messages of their fills while no page is open, as the gateway says it. An
+/// answer that is missing or has run out means yes.
+#[derive(Default)]
+pub struct FillNotices(Mutex<HashMap<String, (bool, Instant)>>);
+
+impl FillNotices {
+    pub fn heard(&self, user: &str, wanted: bool, lease: Duration) {
+        let now = Instant::now();
+        let mut users = self.0.lock().unwrap();
+        users.retain(|_, (_, until)| *until > now);
+        users.insert(user.to_owned(), (wanted, now + lease));
+    }
+
+    fn wanted(&self, user: &str) -> bool {
+        let users = self.0.lock().unwrap();
+        users
+            .get(user)
+            .is_none_or(|(wanted, until)| *wanted || *until <= Instant::now())
+    }
+}
+
 impl Registry {
     /// Every job the server has for this account now.
     pub async fn jobs(&self, account: &Account) -> Jobs {
@@ -66,27 +104,15 @@ impl Registry {
             .handle
             .capabilities()
             .attached_stop_starts_when_whole;
-        let read = account.handle.read(move |store| {
-            let loaded = store.loaded();
-            if !(loaded.orders && loaded.positions) || loaded.orders_stale || loaded.positions_stale
-            {
-                return None;
-            }
-            let working = |status| matches!(status, OrderStatus::Open | OrderStatus::Updating);
-            let exposed = store.orders().iter().any(|order| working(order.status))
-                || (store.positions().iter())
-                    .any(|position| position.contracts != 0.0 || position.notional != 0.0);
-            Some((exposed, covers && safe_cex_engine::may_need_cover(store)))
-        });
+        let read = account.handle.read(move |store| jobs_in(store, covers));
         match read.await.flatten() {
-            Some((exposed, covers)) => {
-                // Until the gateway says who gets fill messages, everybody may.
-                jobs.extend(exposed.then_some(Job::FillNotice));
-                jobs.extend(covers.then_some(Job::FilledPart));
-            }
+            Some(listed) => jobs.extend(listed),
             None => {
                 jobs.insert(Job::Unread);
             }
+        }
+        if !self.fill_notices.wanted(&account.user) {
+            jobs.remove(&Job::FillNotice);
         }
         match account.handle.open_writes().await {
             Some(open) => jobs.extend((open.in_flight || open.unknown).then_some(Job::OpenWrite)),
@@ -237,3 +263,7 @@ impl Sleeping {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sleep_tests.rs"]
+mod tests;

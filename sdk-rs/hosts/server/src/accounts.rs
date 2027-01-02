@@ -1615,6 +1615,7 @@ impl Drop for InitAttempt<'_> {
 pub struct Registry {
     pub user_automations: crate::user_automations::UserAutomations,
     sleeping: sleep::Sleeping,
+    pub fill_notices: sleep::FillNotices,
     pub public_topics: Arc<crate::public_topics::PublicTopics>,
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
@@ -2265,6 +2266,7 @@ impl Registry {
         Self {
             user_automations: Default::default(),
             sleeping: Default::default(),
+            fill_notices: Default::default(),
             public_topics: Arc::default(),
             user_drains: crate::user_drain::Users::default(),
             router_leases: Arc::new(crate::router_lease::Users::new(Default::default())),
@@ -7427,13 +7429,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn registry() -> Arc<Registry> {
+        Arc::new(registry_value())
+    }
+
+    pub(crate) fn registry_value() -> Registry {
         let mut registry = Registry::new(
             EngineThreads::start(1).unwrap(),
             Duration::from_millis(1),
             Duration::from_secs(60),
         );
         testing::set_join_admission(&mut registry, false);
-        Arc::new(registry)
+        registry
     }
 
     #[tokio::test]
