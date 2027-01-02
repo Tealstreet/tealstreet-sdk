@@ -158,6 +158,9 @@ const FAILED_MOVE_READS_MS: f64 = 2_000.0;
 /// For this long after the move; then the pause doubles up to `FAILED_MOVE_SLOWEST_MS`.
 const FAILED_MOVE_FAST_MS: f64 = 30_000.0;
 const FAILED_MOVE_SLOWEST_MS: f64 = 60_000.0;
+const MOVE_READS_KEPT: usize = 4;
+/// Numbers of the reads a failed move asks for, apart from the maintainer's own.
+const MOVE_READS_FROM: u64 = 1 << 40;
 
 /// The `rechecks` key of the look for a replaced stop that still rests on side `key` (TEAL-1122).
 fn both_rest_key(key: &str) -> String {
@@ -1041,6 +1044,8 @@ pub(crate) struct Resident {
     readvertise: bool,
     /// Positions reads not answered yet (TEAL-1071).
     side_reads: FuturesUnordered<SideRead>,
+    /// The last read asked for after a failed move.
+    move_reads: u64,
     /// What the account's trades were last followed on.
     followed: Option<Followed>,
     /// That refusal was logged for this account.
@@ -1128,11 +1133,17 @@ pub struct Unresolved {
     failed_move: Option<FailedMove>,
 }
 
+fn f64_max(latest: Option<f64>, at: f64) -> Option<f64> {
+    Some(latest.map_or(at, |latest| latest.max(at)))
+}
+
 /// What the lists asked for since a move of unknown outcome ended have shown.
 struct FailedMove {
     ended: f64,
     /// When the first list that showed no stop on the side was asked for.
     none_at: Option<f64>,
+    /// The latest reads asked for, by the token that proves one, and when.
+    reads: Vec<(String, f64)>,
     /// When the next lists are asked for, and how long after that the ones after them: a list that stays out of date
     /// is asked for less often.
     ask_at: f64,
@@ -1278,7 +1289,14 @@ impl Unresolved {
             None => failed.ended,
         };
         let new = |asked: &f64| *asked >= from;
-        let Some(asked) = store.account_orders_read_at.filter(new) else {
+        let proven = failed.reads.iter().filter(|(token, _)| {
+            let covers =
+                |cover: &OrdersReadCover| cover.token == *token && cover.covers(&self.symbol);
+            store.orders_read_covers.iter().any(covers)
+        });
+        let latest = proven.map(|(_, asked)| *asked).fold(None, f64_max);
+        let Some(asked) = f64_max(latest, store.account_orders_read_at.unwrap_or(0.0)).filter(new)
+        else {
             return false;
         };
         if !store.positions_requested_at.as_ref().is_some_and(new) {
@@ -1928,6 +1946,7 @@ impl Resident {
             maintaining_seen: Some(0),
             readvertise: false,
             side_reads: FuturesUnordered::new(),
+            move_reads: MOVE_READS_FROM,
             followed: None,
             venue_refusal_logged: false,
             inputs: None,
@@ -4840,6 +4859,7 @@ impl Resident {
                 hold.failed_move = Some(FailedMove {
                     ended: now,
                     none_at: None,
+                    reads: Vec::new(),
                     ask_at: now,
                     delay: FAILED_MOVE_READS_MS,
                 });
@@ -4856,7 +4876,7 @@ impl Resident {
             return;
         }
         let now = executor::now_ms();
-        let (mut asks, mut without) = (false, Vec::new());
+        let (mut asks, mut without) = (Vec::new(), Vec::new());
         {
             let store = self.port.store();
             let mut held = self
@@ -4873,7 +4893,7 @@ impl Resident {
                     if now - failed.ended >= FAILED_MOVE_FAST_MS {
                         failed.delay = (failed.delay * 2.0).min(FAILED_MOVE_SLOWEST_MS);
                     }
-                    asks = true;
+                    asks.push((key.clone(), hold.symbol.clone()));
                 }
                 self.rechecks.insert(unlisted_key(key), failed.ask_at);
                 if none {
@@ -4886,12 +4906,31 @@ impl Resident {
                 }
             }
         }
-        if asks {
-            // the whole account's: only that list is dated (`account_orders_read_at`)
-            drop(self.port.command(Command::Venue {
-                command: self.port.next_command_id(),
-                action: VenueAction::RefreshOrders { symbols: None },
-            }));
+        for (key, symbol) in &asks {
+            let provable = !self.unprovable.contains(symbol);
+            if let Some(namespace) = self.read_namespace.as_deref().filter(|_| provable) {
+                self.move_reads += 1;
+                let read = self.move_reads;
+                let token = read_token(namespace, read);
+                if let Some(failed) = (self.held().iter_mut())
+                    .find_map(|(held, hold)| (held == key).then_some(hold.failed_move.as_mut())?)
+                {
+                    failed.reads.push((token, now));
+                    let surplus = failed.reads.len().saturating_sub(MOVE_READS_KEPT);
+                    failed.reads.drain(..surplus);
+                }
+                self.read_orders(symbol.clone(), read);
+            } else {
+                // no cover proves its reads, so only the date of its own lists can (`account_orders_read_at`)
+                drop(self.port.command(Command::Venue {
+                    command: self.port.next_command_id(),
+                    action: VenueAction::RefreshOrders {
+                        symbols: Some(vec![symbol.clone()]),
+                    },
+                }));
+            }
+        }
+        if !asks.is_empty() {
             if self.port.capabilities().fresh_positions {
                 let read = self.read_positions();
                 self.side_reads
