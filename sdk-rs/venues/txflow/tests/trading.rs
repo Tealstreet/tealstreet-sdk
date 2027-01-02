@@ -345,6 +345,25 @@ fn listed_named_cancel_uses_stored_asset_for_either_caller() {
     }
 }
 
+/// An answer that proves nothing keeps TxFlow's own code and text (TEAL-1221).
+#[test]
+fn an_unconfirmed_order_names_what_txflow_said() {
+    let mut e = engine();
+    place(&mut e, 709, vec![limit("busy")]);
+    let r = write(&mut e);
+    let body = r#"{"status":"ok","code":17,"message":"Queue is full"}"#;
+    ack(&mut e, &r, 200, body);
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(
+        error
+            .message
+            .contains("confirm this change: the exchange said \"Queue is full\" (17)"),
+        "{}",
+        error.message
+    );
+}
+
 // An algo's own rowless cancel retains the venue's unknown-order refusal.
 #[test]
 fn a_rowless_named_cancels_unknown_order_answer_is_rejected_never_cancelled() {

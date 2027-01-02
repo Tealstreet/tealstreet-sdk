@@ -1455,6 +1455,13 @@ fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
         h.respond_status(request, status, &body.to_string());
         let error = h.failures.last().unwrap();
         assert_eq!(error.outcome, Some(Outcome::Unknown), "{status} {body}");
+        // What BloFin said stays, though it proves nothing (TEAL-1221). A quoted code is unreadable.
+        assert!(
+            error.message.contains("confirm this change: ")
+                || body.to_string().contains(r#"\"102114"#),
+            "{status} {body}: {}",
+            error.message
+        );
         let elements = error.elements.as_deref().unwrap();
         assert_eq!(elements.len(), 1);
         assert!(matches!(elements[0].result, ElementResult::Unknown { .. }));

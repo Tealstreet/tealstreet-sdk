@@ -862,9 +862,15 @@ impl TxFlow {
                     );
                 }
             } else {
-                error.message = format!("{}; reconcile before any resubmission", error.message);
+                // A sentence that already says what to do ends there.
+                if safe_cex_engine::error::split_action(&error.message)
+                    .1
+                    .is_none()
+                {
+                    error.message = format!("{}; reconcile before any resubmission", error.message);
+                }
                 if response.is_ok() {
-                    let _ = cx.http_write_unproven(&request.context, &error.message);
+                    record_unproven(cx, &request.context, &error);
                 }
             }
             self.acknowledge_write(cx);
@@ -1124,6 +1130,34 @@ enum Status {
     Text(String),
     Error { error: String },
 }
+/// An answer that proves nothing, with the code and text TxFlow gave, if any.
+fn record_unproven(
+    cx: &mut Cx<'_, Pending>,
+    context: &safe_cex_engine::request_context::Context,
+    error: &VenueError,
+) {
+    use safe_cex_engine::classify::{CodeTable, Native, NativeCode, Verdict, WriteFact};
+    const TABLE: CodeTable = CodeTable {
+        rows: &[],
+        success: &[],
+        unlisted: Verdict::Unknown(Some(ErrorKind::Internal)),
+        status: &[],
+    };
+    let native = Native {
+        code: (error.venue_code.as_deref()).map_or(NativeCode::None, NativeCode::Text),
+        message: error.venue_message.as_deref().unwrap_or_default(),
+    };
+    let message = error.message.as_str();
+    if let Ok(fact) = cx.classify_write(context, &TABLE, Some(&native), message) {
+        let failed = WriteFact::Failed {
+            fact: fact.unproven(),
+            known_effects: false,
+        };
+        let _ = cx.http_write_fact(context, failed, None);
+    } else {
+        let _ = cx.http_write_unproven(context, message);
+    }
+}
 fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError> {
     if response.status != 200 {
         return Err(unknown(format!(
@@ -1142,9 +1176,14 @@ fn parse_reply(response: Response<'_>, expected: &str) -> Result<(), VenueError>
     }
     if reply.status != "ok" || reply.code != Some(0) || reply.confirm.as_deref() != Some("executed")
     {
-        return Err(unknown(
+        let mut error = unknown(
             "TxFlow didn’t confirm this change. Check your open orders before trying again.",
-        ));
+        );
+        error.venue_code = (reply.code)
+            .filter(|code| *code != 0)
+            .map(|code| code.to_string());
+        error.venue_message = reply.message.or(reply.response).map(Into::into);
+        return Err(error);
     }
     let data = reply
         .data
