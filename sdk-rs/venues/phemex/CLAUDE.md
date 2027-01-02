@@ -5,6 +5,12 @@ pause retain `rateLimited` and `retryAfterMs`, for credentialed and public-only
 sources. The SDK candle caller logs those refusals as warnings and owns retry
 backoff; it still receives a rejection rather than a successful empty history.
 
+**A candle opens at the previous close (TEAL-1389).** Kline rows are `[time, interval, lastClose, open, ...]`
+and `open` is the period's first trade, often seconds in. Live 2026-12-29, 1000 BTCUSDT 1m bars: 94% opened
+away from the previous close (15% by over 3 bp) with no bar missing, which users report as "gaps"; Bybit
+and Bitget had none. `CandleRow::candle` opens at `lastClose` when it is above 0, widening the high or low
+to reach it, for REST and socket alike. The candle cache key has `-prevclose` so older stored bars are dropped.
+
 Kline `to` is exclusive: a candle opening exactly at `to` is left out (live 2026-12-29). Callers and the
 candle cache count it as included, so `kline_window` asks for one second more. Without it, each page read
 beside stored candles lost its newest candle, and no reload brought it back (TEAL-1389). Phemex also

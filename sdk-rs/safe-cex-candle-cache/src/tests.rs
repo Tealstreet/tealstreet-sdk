@@ -148,6 +148,10 @@ fn keys_cleaning_and_reset() {
         );
     }
     assert_eq!(
+        get_candle_cache_key(&ExchangeName::Phemex, "BTCUSDT", &timeframe("1m"), None),
+        "phemex-BTCUSDT-1m-prevclose"
+    );
+    assert_eq!(
         get_candle_cache_key(&ExchangeName::Bybit, "BTCUSDT", &timeframe("1M"), None),
         "bybit-BTCUSDT-1M-cal"
     );

@@ -487,6 +487,7 @@ fn expired_rate_limit_reply_cannot_pause_a_new_read() {
 }
 
 /// Live REST rows carry the symbol as a tenth column; socket `kline_p` rows stop at nine.
+/// Both open at the row's previous close (TEAL-1389), which widens the high or low to reach it.
 #[test]
 fn rows_with_and_without_the_symbol_column_decode_on_both_read_paths() {
     let body = r#"{"code":0,"msg":"OK","data":{"total":-1,"rows":[[1793399940,60,"76923.7","76915.6","76915.8","76915.6","76915.7","0.144","11075.8629","BTCUSDT"],[1793399880,60,"76900","76901","76902","76899","76900.5","0.2","15380"]]}}"#;
@@ -523,8 +524,8 @@ fn rows_with_and_without_the_symbol_column_decode_on_both_read_paths() {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(result).unwrap(),
             serde_json::json!([
-                {"timestamp":1793399880.0,"open":76901.0,"high":76902.0,"low":76899.0,"close":76900.5,"volume":0.2},
-                {"timestamp":1793399940.0,"open":76915.6,"high":76915.8,"low":76915.6,"close":76915.7,"volume":0.144}
+                {"timestamp":1793399880.0,"open":76900.0,"high":76902.0,"low":76899.0,"close":76900.5,"volume":0.2},
+                {"timestamp":1793399940.0,"open":76923.7,"high":76923.7,"low":76915.6,"close":76915.7,"volume":0.144}
             ]),
             "signed={signed}"
         );

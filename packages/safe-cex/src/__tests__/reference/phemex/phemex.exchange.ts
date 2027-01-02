@@ -893,12 +893,13 @@ export class PhemexExchange extends BaseExchange {
         },
       });
 
-      const candles: Candle[] = rows.map(([time, , , open, high, low, close, volume]) => {
+      const candles: Candle[] = rows.map(([time, , lastClose, firstTrade, high, low, close, volume]) => {
+        const open = parseFloat(lastClose) > 0 ? parseFloat(lastClose) : parseFloat(firstTrade);
         return {
           timestamp: time,
-          open: parseFloat(open),
-          high: parseFloat(high),
-          low: parseFloat(low),
+          open,
+          high: Math.max(parseFloat(high), open),
+          low: Math.min(parseFloat(low), open),
           close: parseFloat(close),
           volume: parseFloat(volume),
         };
