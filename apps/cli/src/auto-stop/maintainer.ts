@@ -539,7 +539,7 @@ const runViewOf: typeof storeViewOf = (account, exchange, plannedStops, extra) =
   return storeViewOf(account, exchange, plannedStops, extra);
 };
 
-type AutoStopWrite = Exclude<AutoStopAction, { readonly kind: 'pause' | 'readOrders' }>;
+type AutoStopWrite = Exclude<AutoStopAction, { readonly kind: 'pause' | 'readOrders' | 'readPosition' }>;
 
 const describe = (action: AutoStopWrite): string => {
   switch (action.kind) {
@@ -550,6 +550,18 @@ const describe = (action: AutoStopWrite): string => {
     case 'cancel':
       return `cancelled ${action.orders.length} extra stop${action.orders.length === 1 ? '' : 's'}`;
   }
+};
+
+type PositionsRead = Awaited<ReturnType<NonNullable<ExchangeLike['readPositions']>>>;
+/** One side of a fresh positions read; undefined where no answer came in time, or a malformed one: it says nothing. */
+const sidePositionIn = (
+  read: PositionsRead | undefined,
+  symbol: string,
+  side: string,
+): 'flat' | 'open' | 'unlisted' | undefined => {
+  if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return undefined;
+  if (read.skipped.includes(symbol)) return 'unlisted';
+  return read.open.some((p) => p.symbol === symbol && p.side === side && p.contracts !== 0) ? 'open' : 'flat';
 };
 
 type SendStep = Extract<AutoStopStep, { readonly send: AutoStopAction }>;
@@ -1234,6 +1246,14 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
         ? { kind: 'done', ids: [] }
         : { kind: 'failed', message: 'the open orders could not be read again', mayHaveTakenEffect: false };
     }
+    if (action.kind === 'readPosition') {
+      const asked = hasFreshPositionsRead(exchange) ? answered(exchange.readPositions!(), READ_LIMIT_MS) : undefined;
+      const read = await asked?.catch(() => undefined);
+      if (!target.current()) return { kind: 'accountChanged' };
+      return sidePositionIn(read, action.symbol, action.side) === 'flat'
+        ? { kind: 'done', ids: [] }
+        : { kind: 'failed', message: 'nothing proves the side flat', mayHaveTakenEffect: false };
+    }
     try {
       let ids: string[] = [];
       if (action.kind === 'placeStop') {
@@ -1570,16 +1590,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       .then(
         (read) => {
           if (core !== asking || tracked.get(name) !== entry) return;
-          // no answer in time, or a malformed one, says nothing about any side
-          if (!Array.isArray(read?.open) || !Array.isArray(read.skipped)) return;
           let ended = false;
           for (const ask of noted.asks) {
-            const position = read.skipped.includes(ask.symbol)
-              ? 'unlisted'
-              : read.open.some((p) => p.symbol === ask.symbol && p.side === ask.side && p.contracts !== 0)
-                ? 'open'
-                : 'flat';
-            if (core.noteSideAnswer({ account: name, ...ask, position })) ended = true;
+            const position = sidePositionIn(read, ask.symbol, ask.side);
+            if (position !== undefined && core.noteSideAnswer({ account: name, ...ask, position })) ended = true;
           }
           if (ended) scheduleRound(name);
         },
