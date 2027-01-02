@@ -210,13 +210,11 @@ impl Trading {
 }
 
 impl Kucoin {
-    /// Whether the list of positions is newer than every fill, or than `since` once that is long ago.
-    fn fit_known(&self, store: &Store, now: f64, symbol: &str, since: f64) -> bool {
+    /// Whether the list of positions is recent and was asked for well after the last fill.
+    fn fit_known(&self, store: &Store, now: f64, symbol: &str) -> bool {
         let moved = self.trading.entry_stops.moved.get(symbol);
         self.positions_asked(store).is_some_and(|asked| {
-            now - asked <= LISTED_MS
-                && (moved.is_none_or(|at| asked >= at + SETTLE_MS)
-                    || now >= since + LONGEST_MS && asked > since)
+            now - asked <= LISTED_MS && moved.is_none_or(|at| asked >= at + SETTLE_MS)
         })
     }
 
@@ -282,7 +280,7 @@ impl Kucoin {
             if at > now {
                 next = next.min(at);
             } else if self.trading.protective.editing(&stop.id)
-                || !self.fit_known(store, now, &stop.symbol, since)
+                || !self.fit_known(store, now, &stop.symbol)
             {
                 next = next.min(now + 1_000.0);
             } else {
@@ -307,10 +305,7 @@ impl Kucoin {
             .order(id)
             .filter(|stop| sized_stop(stop))
             .zip(row)
-            .filter(|(stop, row)| {
-                let since = row.since.unwrap_or(f64::INFINITY);
-                self.fit_known(store, now, &stop.symbol, since)
-            })
+            .filter(|(stop, _)| self.fit_known(store, now, &stop.symbol))
             .and_then(|(stop, row)| smaller(store, stop, row))
             .ok_or_else(|| "This stop does not need a smaller size now".into())
     }
@@ -318,11 +313,8 @@ impl Kucoin {
     /// Whether a smaller stop of `size` lots still fits the position, so that `old` can go. An
     /// unknown position does not. An `old` that no longer rests is only asked about.
     pub(super) fn fit_holds(&self, store: &Store, now: f64, old: &Order, size: f64) -> bool {
-        let mut watched = self.trading.fit_stops.watched.iter();
-        let row = watched.find(|row| row.id == old.id);
-        let since = row.and_then(|row| row.since).unwrap_or(f64::INFINITY);
         !store.order(&old.id).is_some_and(sized_stop)
-            || self.fit_known(store, now, &old.symbol, since)
+            || self.fit_known(store, now, &old.symbol)
                 && open_lots(store, &old.symbol, old.side) <= size
     }
 

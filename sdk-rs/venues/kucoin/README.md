@@ -241,8 +241,8 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
   cancel of the old one was refused, as with two edits at the same moment. If the first one's cancel was refused, both
   stay and the trader is told. Each has the position's size, so the first to fire ends the other.
 - A stop is due once the position has not changed for 3 s, or 30 s after the stop became too large if it keeps changing.
-  The position list must be current and asked at least 3 s after the last fill. After 30 s, one asked since then is
-  enough. A stop first seen or edited in the last 10 s is left alone.
+  The position list must be current and asked at least 3 s after the last fill, however long that takes: on an older
+  one the old stop is never cancelled. A stop first seen or edited in the last 10 s is left alone.
 - The new stop has the position's size and the old one's trigger and price. It goes out first; the old one is cancelled
   by its ID once the new one is accepted. The trader gets one `ENTRY_STOP` notice with both sizes.
   Because the trigger stays and the new stop goes first, a missing or old price does not hold it up, as it does an edit
