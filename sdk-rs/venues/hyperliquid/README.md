@@ -904,8 +904,9 @@ list it (TEAL-1600).
 A reconnect and an unconfirmed write still re-read every exchange at once.
 
 **An order being changed has its own read room (TEAL-1600).** Routine reads stop at 1,000 of the account's allowance; the
-few reads of an order being moved or cancelled may go to 1,100 and go before a queued census. Without that a start or a
-busy account left a move waiting its 5 s, which ended in "the order read did not answer", or after an accepted move in the
+few reads of an order being moved or cancelled may go to 1,100 and go before a queued census. The list a moved stop waits
+for is one of them, and is read only on the stop's own exchange: reading all eleven every 2.5 s took from the allowance
+that the one list needed. Without that room a start or a busy account left a move waiting its 5 s, which ended in "the order read did not answer", or after an accepted move in the
 warning that more than asked may be open.
 
 The SDK has no active-account signal. Active-account-first scheduling would need

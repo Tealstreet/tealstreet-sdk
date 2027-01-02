@@ -95,8 +95,10 @@ struct Moving {
     place: HttpRequest,
 }
 fn moving(cloid: &Value) -> Moving {
+    moving_on(ready("disabled"), cloid)
+}
+fn moving_on((mut e, s): (Engine<Hyperliquid>, SocketId), cloid: &Value) -> Moving {
     let row = stop(9, "80", "0", cloid);
-    let (mut e, s) = ready("disabled");
     let mut clock = Clock(Vec::new());
     clock.0.extend(stream(&mut e, s, &row, "open"));
     e.handle(
@@ -297,6 +299,43 @@ fn an_unknown_answer_or_a_stop_never_listed_keeps_the_old_one() {
         assert!(writes(&m.until(30_000.)).is_empty(), "lost={lost}");
         assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
     }
+}
+
+/// Live 2027-01-02: accepted in a second, then told as unconfirmed 10 s later. Every look read the
+/// open orders of all eleven exchanges, out of an allowance that was used up (TEAL-1600).
+#[test]
+fn a_moved_stop_is_looked_for_on_its_own_exchange_though_the_routine_reads_are_used_up() {
+    let mut m = moving_on(
+        ready_with_builder_exchanges(&["xyz", "flx"]),
+        &json!(TRADERS),
+    );
+    use_up_routine_reads(&mut m.e);
+    let place = m.place.clone();
+    let mut seen = m.answer(&place, WAITING);
+    m.clock.0.extend(seen.iter().cloned());
+    seen.extend(m.until(4000.));
+    let lists: Vec<HttpRequest> = (seen.iter())
+        .filter_map(|a| match a {
+            Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    let [list] = lists.as_slice() else {
+        panic!("one list, of the stop's own exchange: {lists:?}");
+    };
+    let body: Value = serde_json::from_str(list.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["dex"].as_str().unwrap_or_default(), "");
+
+    let rows = json!([
+        stop(9, "80", "0", &json!(TRADERS)),
+        stop(12, "75", "0", &m.cloid())
+    ]);
+    let actions = m.answer(list, &rows.to_string());
+    m.clock.0.extend(actions);
+    let actions = m.until(5000.);
+    let sent = writes(&actions);
+    assert_eq!(sent.len(), 1, "{actions:?}");
+    assert_eq!(cancelled_oids(&action(sent[0])), [9]);
 }
 
 #[test]

@@ -79,6 +79,8 @@ pub enum Request {
         seen: HashSet<String>,
         valid: bool,
         coverage: SnapshotCoverage<String>,
+        /// A moved stop waits for this list to show it.
+        for_move: bool,
     },
     Spot {
         revision: u64,
@@ -295,7 +297,9 @@ impl QueuedRead {
         request.amend_read().is_some()
             || matches!(
                 request,
-                Request::CancelCheck { .. } | Request::CancelList { .. }
+                Request::CancelCheck { .. }
+                    | Request::CancelList { .. }
+                    | Request::Orders { for_move: true, .. }
             )
     }
     fn needs_shared_issuance(&self) -> bool {
@@ -1730,21 +1734,35 @@ impl Hyperliquid {
             .chain(self.dex_names.iter().cloned())
             .collect();
         for dex in dexes {
-            if self.account.inflight.contains(&format!("orders:{dex}")) {
-                if !cx.reconcile_reask() {
-                    self.account.orders_refresh_due.insert(dex.clone());
-                    if let Some(read) = self.account.reads.iter_mut().find(|read| matches!(&read.continuation,
-                        ReadContinuation::Account(Request::Orders { dex: queued, .. }) if queued == &dex)) {
+            self.reconcile_orders_of(cx, &dex);
+        }
+    }
+    /// A fence read of one exchange's orders, or one more once the read already out has answered.
+    fn reconcile_orders_of(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
+        if self.account.inflight.contains(&format!("orders:{dex}")) {
+            if !cx.reconcile_reask() {
+                self.account.orders_refresh_due.insert(dex.to_owned());
+                let moving = self.stop_move_waits_on(cx, dex);
+                for read in &mut self.account.reads {
+                    if let ReadContinuation::Account(Request::Orders {
+                        dex: queued,
+                        for_move,
+                        ..
+                    }) = &mut read.continuation
+                        && queued == dex
+                    {
                         // Promotion preserves the census epoch captured before the uncertain write.
                         read.priority = ReadPriority::Foreground;
+                        *for_move |= moving;
+                        break;
                     }
-                    self.pump_reads(cx);
                 }
-            } else {
-                self.account.fence_read = true;
-                self.refresh_orders_scope(cx, &dex);
-                self.account.fence_read = false;
+                self.pump_reads(cx);
             }
+        } else {
+            self.account.fence_read = true;
+            self.refresh_orders_scope(cx, dex);
+            self.account.fence_read = false;
         }
     }
     fn refresh_owed_orders(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
@@ -1759,6 +1777,7 @@ impl Hyperliquid {
             return;
         }
         let revision = *self.account.orders_revision.get(dex).unwrap_or(&0);
+        let for_move = self.stop_move_waits_on(cx, dex);
         self.account_read(
             cx,
             "frontendOpenOrders",
@@ -1771,6 +1790,7 @@ impl Hyperliquid {
                 seen: HashSet::new(),
                 valid: true,
                 coverage: SnapshotCoverage::default(),
+                for_move,
             },
             true,
         );
@@ -1804,13 +1824,15 @@ impl Hyperliquid {
             );
         }
     }
-    /// An order write waits on this list. On perps it is a fence read, critical and unstaged, so
-    /// it never waits behind background reads or history (TEAL-797); spot keeps its own refresh.
-    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// A moved stop waits on this list. On perps it is a fence read, critical and unstaged, so it
+    /// never waits behind background reads or history (TEAL-797), and only of `symbol`'s exchange:
+    /// no other can list the stop (TEAL-1600). Spot keeps its own refresh.
+    pub(crate) fn read_orders_for_move(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         if self.spot {
             self.schedule_orders(cx);
         } else {
-            self.reconcile_order_scopes(cx, None);
+            let dex = self.dex_of(cx, symbol).to_owned();
+            self.reconcile_orders_of(cx, &dex);
         }
     }
     pub(crate) fn schedule_position_refresh(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
@@ -2411,6 +2433,7 @@ impl Hyperliquid {
                 seen,
                 valid,
                 coverage,
+                ..
             } => {
                 self.account.inflight.remove(&format!("orders:{dex}"));
                 if !valid {
@@ -5036,6 +5059,7 @@ mod read_class_tests {
             seen: HashSet::new(),
             valid: true,
             coverage: SnapshotCoverage::default(),
+            for_move: false,
         };
         let id = || "1".to_string();
         let rows: Vec<(Request, ReadPriority, bool)> = vec![
@@ -5128,6 +5152,15 @@ mod read_class_tests {
                 staged,
                 "{kind}"
             );
+        }
+        // The list a moved stop waits for has the room of an order being changed, a census has not.
+        for for_move in [true, false] {
+            let mut list = orders("xyz");
+            if let Request::Orders { for_move: own, .. } = &mut list {
+                *own = for_move;
+            }
+            let room = if for_move { 1100 } else { 1000 };
+            assert_eq!(queued(list, Foreground).capacity(), room);
         }
         // A fence promotes a staged read to Foreground, which never waits for issuance.
         for request in [orders(""), orders("xyz"), state(""), Request::Mode] {

@@ -444,25 +444,6 @@ fn a_stop_s_own_check_still_goes_out_beside_every_fills_read() {
     assert_eq!(e.http_read_class(check.id), HttpReadClass::Critical);
 }
 
-/// Takes every routine read there is, to the last unit: until not even a read of 2 leaves any more.
-fn use_up_routine_reads(e: &mut Engine<Hyperliquid>) {
-    let now = safe_cex_engine::test_support::dispatch_now(e).max(2000.);
-    for command in 100..160 {
-        e.handle(now, Event::Command(settle(command, "1")));
-    }
-    prepared_now(e);
-    for command in 200..400 {
-        let query = Query::OrderByClientId {
-            symbol: "BTC-PERP".into(),
-            client_order_id: format!("0x{command:032x}"),
-        };
-        e.handle(now, Event::Command(Command::Query { command, query }));
-        if !prepared_now(e).iter().any(|a| matches!(a, Action::Http(_))) {
-            return;
-        }
-    }
-    panic!("the routine reads stop somewhere");
-}
 /// The next request the move of order 9 sends, and when. It may wait for the order pacing, which wins
 /// back not even one read.
 fn next_of_move(e: &mut Engine<Hyperliquid>, what: &str) -> (HttpRequest, f64) {
