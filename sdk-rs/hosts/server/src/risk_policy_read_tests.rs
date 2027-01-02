@@ -200,6 +200,41 @@ async fn reads_that_fail_for_a_minute_are_told_until_one_works() {
     .await;
 }
 
+/// Turned away by a firewall (403) or a limit (429), a read is a failed one: the account keeps the
+/// settings it has and hears so after a minute, and the next read that works counts.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_is_turned_away_keeps_the_last_settings() {
+    run(async || {
+        for status in [403, 429] {
+            let refused = Arc::new(AtomicBool::new(false));
+            let refuses = refused.clone();
+            let route = route(move |asked| match refuses.load(Ordering::Relaxed) {
+                true => Ok((status, json!({"revision": 9, "accounts": {}}))),
+                false => policy(if asked == 0 { 5 } else { 6 }, asked == 0),
+            });
+            let (account, mut inbox) = resident_with_identity(&route.registry, "A", Some("key"));
+            let reads = &route.registry.policy_reads;
+            reads.ask(&route.registry, "A", Some(5));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(revisions(&taken(&mut inbox).0), [(5, true)]);
+
+            refused.store(true, Ordering::Relaxed);
+            let told = confirm(&route, &mut inbox, 6).await;
+            assert!(!told.applied && told.revision == 5, "{status}: {told:?}");
+            tokio::time::sleep(MINUTE + Duration::from_secs(15)).await;
+            let (policies, unread) = taken(&mut inbox);
+            assert!(policies.is_empty(), "{status}: nothing replaces the last");
+            assert_eq!(unread, [true], "{status}");
+            assert_eq!(account.running.risk_revision(), 5, "{status}");
+
+            refused.store(false, Ordering::Relaxed);
+            tokio::time::sleep(MINUTE).await;
+            assert_eq!(revisions(&taken(&mut inbox).0), [(6, false)], "{status}");
+        }
+    })
+    .await;
+}
+
 /// Reads work and never show the revision: the stored policy stays, nobody is alarmed, and it is
 /// looked at once more.
 #[tokio::test(start_paused = true)]
