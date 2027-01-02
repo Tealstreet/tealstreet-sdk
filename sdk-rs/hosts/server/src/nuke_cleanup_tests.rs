@@ -27,6 +27,7 @@ impl Transport for Quiet {
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let _ = events.send(HostEvent::WsOpened(socket));
+        let _ = events.send(HostEvent::WsMessage(socket, "price".into()));
         mpsc::unbounded_channel().0
     }
     fn request(&self, _: HttpRequest, _: Events) {}
@@ -220,7 +221,9 @@ impl Venue for SlowVenue {
         cx.connect("test");
     }
     fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
-    fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+    fn on_message(&mut self, cx: &mut Cx<'_, ()>, _: SocketId, _: &str) {
+        cx.store.observe_ticker_fields("BTCUSDT", 0b111);
+    }
     fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
     fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}

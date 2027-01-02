@@ -89,8 +89,7 @@ fn unknown_then(e: &mut Engine<Hyperliquid>, actions: &[Action], rows: &[Value])
 }
 fn assert_cancels(actions: &[Action], oid: u64) -> HttpRequest {
     let cancel = one(actions, "write");
-    let expected = json!({"type":"cancel","cancels":[{"a":0,"o":oid}]});
-    assert_eq!(body(&cancel)["action"], expected);
+    assert_eq!(cancelled_oids(&body(&cancel)["action"]), [oid]);
     cancel
 }
 fn assert_not_sent(actions: &[Action], text: &str) {
@@ -150,7 +149,12 @@ fn a_whole_stop_the_lookup_does_not_know_is_moved_from_the_open_orders() {
         let actions = unknown_then(&mut e, &actions, &[row]);
         let actions = new_stop_listed(&mut e, socket, &actions, 60, 82.);
         let cancel = assert_cancels(&actions, 50);
-        let actions = answer(&mut e, &cancel, answered);
+        let mut actions = answer(&mut e, &cancel, answered);
+        if answered == MISSED {
+            answer_final(&mut e, &one(&actions, "orderStatus"), "canceled", 0., 0.);
+            actions = run(&mut e);
+            actions = answer_open_orders(&mut e, &actions, &[]);
+        }
         assert!(done(&actions), "{answered}: {:?}", failure(&actions));
         assert!(requests(&actions, "write").is_empty(), "one replacement");
         assert!(e.store().order("50").is_none());
