@@ -61,7 +61,7 @@ const hostTightened = (
   book: EnforcedRiskBook,
   side: PositionSide,
   price: number,
-  ownsEntry: (entry: Order) => boolean = () => true,
+  { stopOrderId, ownsStop = () => true, ownsEntryBracket: ownsEntry = () => true }: Options = {},
 ): EnforcedRiskBook => {
   const sell = side === Long;
   const lossStop = (o: Order) =>
@@ -90,10 +90,15 @@ const hostTightened = (
     !book.bracketUnreadOf?.(o) &&
     !book.worstFillOf?.(o) &&
     [o.stopLoss, book.bracketStopOf?.(o), ...(book.knownStopsOf?.(o) ?? [])].some(looserAt);
+  // the trader's stops, and the attached stop of an entry that keeps its own bracket, rest where they are (TEAL-693)
+  const parentOf = (o: Order) => book.orders.find((e) => e !== o && e.id === o.parentId);
+  const ownStop = (o: Order) =>
+    o.id === stopOrderId || (ownsStop(o) && (parentOf(o) === undefined || ownsEntry(parentOf(o)!)));
   const originals = new Map<Order, Order>();
   const movedEntries = new Set<Order>();
   const orders = book.orders.map((o) => {
-    const moved = lossStop(o) && looser(o) ? { ...o, price } : movesBracket(o) ? { ...o, stopLoss: price } : o;
+    const moved =
+      lossStop(o) && looser(o) && ownStop(o) ? { ...o, price } : movesBracket(o) ? { ...o, stopLoss: price } : o;
     if (moved !== o) originals.set(moved, o);
     if (moved !== o && !lossStop(o)) movedEntries.add(moved);
     return moved;
@@ -177,9 +182,9 @@ const gateOf = (
 ) => {
   const auto = autoStopOpening(book, side, legs, options);
   if (auto.kind === 'none') return { auto };
-  const held = hostTightened(book, side, auto.price, options.ownsEntryBracket);
+  const held = hostTightened(book, side, auto.price, options);
   // the core's book is the host's, so a host may decide its previews on it
-  expectHostBook(autoStopBook(book, side, auto.price, options.ownsEntryBracket), held);
+  expectHostBook(autoStopBook(book, side, auto.price, options), held);
   const candidate = candidateOf(side, options, auto.kind === 'price' ? auto.legs : legs, auto.price);
   return {
     auto,
@@ -267,6 +272,29 @@ describe('autoStopOpening is what the gate sends (TEAL-621)', () => {
         orders: [stopOrder(Long, 58_000, 0, { id: 'whole' }), limitEntry(Long, 59_000, 0.05, { stopLoss: 50_000 })],
       });
       expectSentUnchanged(gateOf(book, Long, marketAt(60_000, 0.05), { stopOrderId: 'whole', ...tradersEntry }));
+    });
+
+    it("prices an add with the trader's looser stop where it rests, and refuses one past the max loss (TEAL-693)", () => {
+      const withTradersStop = (at: number) =>
+        enforcedRiskBook({
+          maxLoss: { kind: 'amount', value: 1_000 },
+          positions: [openPosition(Long, 0.05, 60_000)],
+          orders: [stopOrder(Long, at, 0.05, { id: 'theirs' })],
+        });
+      const add = marketAt(60_000, 0.05);
+      const theirs = { ownsStop: () => false };
+      // the trade's own half exits at the trader's stop, the add's at the price
+      const lossAt = (at: number, price: number) => 0.05 * (60_000 - at) + 0.05 * (60_000 - price);
+      const book = withTradersStop(45_000);
+      const result = gateOf(book, Long, add, theirs);
+      expectSentUnchanged(result);
+      const { price } = result.auto as { price: number };
+      expect(price).toBeGreaterThan(45_000);
+      expect(lossAt(45_000, price)).toBeLessThanOrEqual(1_000);
+      // assumed moved, the same add is priced past the max loss on the book as it rests
+      const blind = autoStopOpening(book, Long, add);
+      expect(blind.kind === 'price' && lossAt(45_000, blind.price)).toBeGreaterThan(1_000);
+      expect(autoStopOpening(withTradersStop(39_000), Long, add, theirs).kind).not.toBe('price');
     });
 
     it('prices an entry whose bracket was never read at the side record, as the gate does', () => {

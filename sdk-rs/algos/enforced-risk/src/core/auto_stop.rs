@@ -21,8 +21,8 @@ use crate::types::{
     AutoStopAt, AutoStopBlock, AutoStopBlockKind, AutoStopNone, AutoStopNoneReason,
     AutoStopOpening, AutoStopOpeningAt, AutoStopOpeningOptions, AutoStopOptions, AutoStopOrRefused,
     AutoStopRefused, Book, BracketEntry, Candidate, Decision, EntryHook, GateMode, HostFn, Leg,
-    Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType,
-    OwnsEntryBracket, OwnsStop, PositionSide, Refusal, ReservationRef, WorkingEntry,
+    Order, OrderExtra, OrderHook, OrderSide, OrderStatus, OrderStopScope, OrderType, OwnsStop,
+    PositionSide, Refusal, ReservationRef, WorkingEntry,
 };
 
 /// The order id `autoStopPrice` gives the whole-position stop it walks when the side has none yet.
@@ -368,17 +368,14 @@ pub(crate) fn search_auto_stop(
     }
     let decisions: RefCell<Vec<(f64, Decision)>> = RefCell::new(Vec::new());
     let unknown_at: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-    let fits_with = |price: f64,
-                     owns_stop: Option<&OwnsStop>,
-                     owns_entry_bracket: Option<&OwnsEntryBracket>|
-     -> (bool, Option<Decision>, bool) {
+    let fits_with = |price: f64, owners: &AutoStopOptions| -> (bool, Option<Decision>, bool) {
         if let Some(candidate) = &candidate {
             let priced = Candidate {
                 attached_stop: Some(price),
                 ..candidate.clone()
             };
             let decision = decide_with_bracket_only(
-                &auto_stop_book(book, side, price, owns_entry_bracket),
+                &auto_stop_book(book, side, price, owners),
                 &priced,
                 GateMode::Cap,
                 true,
@@ -388,13 +385,20 @@ pub(crate) fn search_auto_stop(
             return (fits, Some(decision), false);
         }
         let model = model_trade(
-            &auto_stop_held(book, side, price, stop_order_id, open, owns_stop),
+            &auto_stop_held(
+                book,
+                side,
+                price,
+                stop_order_id,
+                open,
+                owners.owns_stop.as_ref(),
+            ),
             side,
             policy,
             &position,
             &ModelOptions {
                 entry_brackets_at: Some(price),
-                entry_brackets_for: owns_entry_bracket.cloned(),
+                entry_brackets_for: owners.owns_entry_bracket.clone(),
                 ..ModelOptions::default()
             },
         );
@@ -404,11 +408,7 @@ pub(crate) fn search_auto_stop(
         (fits, None, model.unknown.is_some())
     };
     let fits_at = |price: f64| -> bool {
-        let (fits, decision, unknown) = fits_with(
-            price,
-            options.owns_stop.as_ref(),
-            options.owns_entry_bracket.as_ref(),
-        );
+        let (fits, decision, unknown) = fits_with(price, options);
         if let Some(decision) = decision {
             let mut decisions = decisions.borrow_mut();
             match decisions.iter_mut().find(|(at, _)| same_key(*at, price)) {
@@ -440,7 +440,7 @@ pub(crate) fn search_auto_stop(
     // Where that fits, a stop or bracket left where it rests binds.
     let fits_with_every_bracket = |price: f64| -> bool {
         let Some(candidate) = &candidate else {
-            return fits_with(price, None, None).0;
+            return fits_with(price, &AutoStopOptions::default()).0;
         };
         let priced = Candidate {
             attached_stop: Some(price),
@@ -493,7 +493,7 @@ pub(crate) fn search_auto_stop(
             }) as EntryHook<Option<ReservationRef>>
         });
         let decision = decide_with_bracket_only(
-            &auto_stop_book_with(&diagnostic, side, price, None, true),
+            &auto_stop_book_with(&diagnostic, side, price, &AutoStopOptions::default(), true),
             &priced,
             GateMode::Cap,
             true,
@@ -927,14 +927,45 @@ fn hooks_by_row(book: &Book, original: &OriginalOf) -> Book {
     }
 }
 
+/// TS: autoStopMoves. The stops the host's tighten moves: its whole stop, and every other one
+/// `ownsStop` accepts unless it is the attached stop of an entry, working or reserved, that keeps
+/// its own bracket (TEAL-693).
+fn auto_stop_moves(book: &Book, options: &AutoStopOptions, order: &Order) -> bool {
+    if options.stop_order_id.as_deref() == Some(order.id.as_str()) {
+        return true;
+    }
+    if options
+        .owns_stop
+        .as_ref()
+        .is_some_and(|owns| !(owns.0)(order))
+    {
+        return false;
+    }
+    let (Some(owns), Some(parent_id)) = (
+        options.owns_entry_bracket.as_ref(),
+        order.parent_id.as_ref().filter(|id| **id != order.id),
+    ) else {
+        return true;
+    };
+    // an entry and its reserved layers share its id: one refused keeps the bracket
+    let mut entries = book.extra_entries.iter().flatten();
+    book.orders
+        .iter()
+        .all(|entry| entry.id != *parent_id || (owns.0)(BracketEntry::Order(entry)))
+        && entries.all(|entry| {
+            entry.id.as_ref() != Some(parent_id) || (owns.0)(BracketEntry::Entry(entry))
+        })
+}
+
 /// TS: autoStopTightened.
 pub(crate) fn auto_stop_tightened(
     book: &Book,
     side: PositionSide,
     price: f64,
-    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    options: &AutoStopOptions,
     every_entry: bool,
 ) -> Book {
+    let owns_entry_bracket = options.owns_entry_bracket.as_ref();
     let is_long = side == PositionSide::Long;
     let looser = |order: &Order| {
         !valid_price(Some(order.price))
@@ -956,7 +987,7 @@ pub(crate) fn auto_stop_tightened(
             if &order.symbol != symbol {
                 return order.clone();
             }
-            if guards_side(order, side) && looser(order) {
+            if guards_side(order, side) && looser(order) && auto_stop_moves(book, options, order) {
                 let moved = Rc::new(Order {
                     price,
                     ..Order::clone(order)
@@ -1034,13 +1065,14 @@ pub(crate) fn auto_stop_tightened(
 }
 
 /// TS: autoStopBook. The book an opening is priced on once the host's tighten has landed (TEAL-621).
+/// Only the stops `options` say the host owns move; the trader's stay where they rest (TEAL-693).
 pub fn auto_stop_book(
     book: &Book,
     side: PositionSide,
     price: f64,
-    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    options: &AutoStopOptions,
 ) -> Book {
-    auto_stop_book_with(book, side, price, owns_entry_bracket, false)
+    auto_stop_book_with(book, side, price, options, false)
 }
 
 /// TS: autoStopBookWith.
@@ -1050,10 +1082,10 @@ fn auto_stop_book_with(
     book: &Book,
     side: PositionSide,
     price: f64,
-    owns_entry_bracket: Option<&OwnsEntryBracket>,
+    options: &AutoStopOptions,
     every_entry: bool,
 ) -> Book {
-    let tightened = auto_stop_tightened(book, side, price, owns_entry_bracket, every_entry);
+    let tightened = auto_stop_tightened(book, side, price, options, every_entry);
     let Some(position) = side_position(book, side).filter(|position| position.native_size > 0.0)
     else {
         return tightened;
@@ -1177,6 +1209,10 @@ pub(crate) fn liquidation_after(
         math_min(liquidation, moved)
     }
 }
+
+#[cfg(test)]
+#[path = "auto_stop_tests.rs"]
+mod tests;
 
 /// `autoStopOpening`'s probes: the largest size found and the legs it was priced with.
 struct Sized {
