@@ -13,6 +13,8 @@ pub use crate::ControlFrame;
 use crate::book::{Book, BookSide};
 use crate::builder_fee::BuilderFee;
 use crate::capabilities::{AccountLookup, Capabilities};
+#[cfg(feature = "order-locks")]
+use crate::close_read::{self, Beside};
 use crate::error::{ErrorKind, VenueError};
 use crate::json::{ArrayAt, ArraySplitter, ItemCheck};
 use crate::log::{Health, Level, LogEvent, Value, code as log_code};
@@ -2485,6 +2487,8 @@ struct IoCore {
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
     held_openings: crate::held_openings::HeldOpenings,
+    #[cfg(feature = "order-locks")]
+    close_reads: crate::close_read::Reads,
     untold_sizes: crate::order_size::UntoldSizes,
     /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
     #[cfg(feature = "command-referrer")]
@@ -2822,6 +2826,8 @@ impl Default for IoCore {
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
             held_openings: Default::default(),
+            #[cfg(feature = "order-locks")]
+            close_reads: Default::default(),
             untold_sizes: Default::default(),
             #[cfg(feature = "command-referrer")]
             background_writes: Default::default(),
@@ -5209,6 +5215,8 @@ impl crate::engine::CoreCx<'_> {
         self.store.metadata_write_finished(command);
         #[cfg(feature = "order-locks")]
         {
+            // A write can end on a path that no event stamped.
+            self.io.core.order_locks.clock = self.now;
             if write_sealed
                 && result
                     .as_ref()
@@ -6240,6 +6248,16 @@ pub trait Venue {
     fn fence_uncertain_placements(&self) -> bool {
         false
     }
+    /// One coin and side can hold a cross and an isolated position at once here. Only read where
+    /// placements are fenced.
+    fn holds_both_margin_modes(&self) -> bool {
+        false
+    }
+    /// A Spot sell here can only sell coins the account has: it never borrows, whatever the
+    /// account's settings. Only where that is known.
+    fn spot_sells_own_coins(&self) -> bool {
+        false
+    }
 
     /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
     fn display_name(&self) -> Option<&str> {
@@ -7107,6 +7125,10 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         self.end_carried_holds(now);
         self.store.set_clock(now);
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.order_locks.clock = now;
+        }
         let parsed = match crate::ingest::parse(frame) {
             Ok(parsed) => parsed,
             Err(error) => {
@@ -7582,6 +7604,7 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         if self.io.core.frame_fed {
             let locks = &mut self.io.core.order_locks;
+            locks.clock = now;
             let standing = (locks.uncertain_epochs())
                 .find(|(name, _)| *name == symbol)
                 .map(|(_, epoch)| epoch);
@@ -7601,6 +7624,60 @@ impl<V: Venue> Engine<V> {
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = (now, symbol, lands_by, ends_at, apart);
+    }
+
+    /// A `readPositions` answer, `body`, that the host asked for at `asked_at`: for
+    /// `close_read::FRESH_MS` from then, a close or a stop an unconfirmed order holds back goes out
+    /// with no more than that read left open. False when it is no such answer.
+    pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        #[cfg(feature = "order-locks")]
+        {
+            let read = close_read::PositionsRead::parse(asked_at, body);
+            self.io.core.close_reads.answered(read);
+            self.io.core.close_reads.last.is_some()
+        }
+        #[cfg(not(feature = "order-locks"))]
+        {
+            let _ = (asked_at, body);
+            false
+        }
+    }
+
+    /// Like `positions_read` when no read came: what is listed now, for a position's first stop
+    /// alone. A stop of the wrong size beats a position with none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn positions_listed(&mut self, _now: f64) {
+        #[cfg(feature = "order-locks")]
+        {
+            let listed = close_read::PositionsRead::for_first_stop(
+                &self.store,
+                _now,
+                self.io.core.order_locks.writes,
+            );
+            self.io.core.close_reads.last = Some(listed);
+        }
+    }
+
+    /// The trader sends a held close anyway, as `command` and as no other: it goes out with what is listed
+    /// then. Neither the size nor what the unconfirmed order will do is known.
+    pub fn closes_anyway(&mut self, _command: CommandId) {
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.close_reads.anyway = Some(_command);
+        }
+    }
+
+    /// `Venue::spot_sells_own_coins`: a held Spot sell may be sent anyway.
+    pub fn spot_sells_own_coins(&self) -> bool {
+        self.venue.spot_sells_own_coins()
+    }
+
+    /// Closes held from now on need a new read.
+    pub fn forget_positions_read(&mut self) {
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.close_reads.last = None;
+        }
     }
 
     /// End each carried hold whose time is up. One a newer fence sealed again stands.
@@ -7798,7 +7875,10 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         #[cfg(feature = "order-locks")]
-        self.end_carried_holds(now);
+        {
+            self.io.core.order_locks.clock = now;
+            self.end_carried_holds(now);
+        }
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
@@ -8450,6 +8530,10 @@ impl<V: Venue> Engine<V> {
 
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.order_locks.clock = now;
+        }
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
         // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
@@ -9293,8 +9377,58 @@ impl<V: Venue> Engine<V> {
                     }
                 };
                 #[cfg(feature = "order-locks")]
+                if let Command::Venue {
+                    action: VenueAction::ReadPositions,
+                    ..
+                } = &command
+                {
+                    let core = &mut cx.io.core;
+                    (core.close_reads).asking(now, core.order_locks.writes);
+                }
+                #[cfg(feature = "order-locks")]
+                let enforced = enforced_close(&self.venue, cx.store, &command);
+                #[cfg(feature = "order-locks")]
+                let beside = if enforced {
+                    Beside::Fenced
+                } else {
+                    let core = &mut cx.io.core;
+                    let reads = &mut core.close_reads;
+                    reads.both_modes = self.venue.holds_both_margin_modes();
+                    // Only where that holds, as it uses up what the trader approved.
+                    let spot = (self.venue.spot_sells_own_coins())
+                        .then(|| {
+                            close_read::spot_sells(cx.store, &core.order_locks, &command, reads)
+                        })
+                        .flatten();
+                    match spot {
+                        Some(said) => said,
+                        None => close_read::beside(
+                            cx.store,
+                            &core.order_locks,
+                            &mut command,
+                            reads,
+                            now,
+                        ),
+                    }
+                };
+                #[cfg(feature = "order-locks")]
+                if let Some(refused) = match beside {
+                    Beside::Fenced | Beside::Closes => None,
+                    Beside::EarlierClose => Some(fence_refusal(close_read::EARLIER_CLOSE, None)),
+                    Beside::NotListed => Some(fence_refusal(close_read::NOT_LISTED, None)),
+                    Beside::NothingOpen => Some(
+                        VenueError::new(close_read::NOTHING_OPEN).outcome(crate::Outcome::NotSent),
+                    ),
+                } {
+                    cx.refuse_before_entry(command.completion_id().unwrap_or_default(), refused);
+                    return;
+                }
+                #[cfg(feature = "order-locks")]
+                let told = std::mem::take(&mut cx.io.core.close_reads.told);
+                #[cfg(feature = "order-locks")]
                 let admission = crate::order_locks::Admission {
-                    only_closes: enforced_close(&self.venue, cx.store, &command)
+                    only_closes: enforced
+                        || beside == Beside::Closes
                         || closing_stop_move(
                             &self.venue,
                             cx.store,
@@ -9448,6 +9582,10 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "cancel-split")]
                 cx.io.core.cancel_splits.admitted(&command, cx.store);
+                #[cfg(feature = "order-locks")]
+                for told in told {
+                    tell_close(&mut cx, told);
+                }
                 cx.io.begin_command_entry(command.completion_id());
                 let core = &mut cx.io.core;
                 tell_sent_sizes(
@@ -11673,6 +11811,36 @@ fn tell_rounded_sizes(
             ],
         };
         push_event(actions, health, min_level, event);
+    }
+}
+
+/// What a close let out beside an unconfirmed order has to say.
+#[cfg(feature = "order-locks")]
+#[inline(never)]
+fn tell_close<P>(cx: &mut Cx<'_, P>, told: close_read::Told) {
+    let symbol = told.symbol;
+    if let Some((asked, sent, unit)) = told.reduced {
+        cx.event(
+            Level::Info,
+            log_code::CLOSE_REDUCED,
+            format!("Your {symbol} order was reduced to {sent} {unit}, which is all that is open."),
+            vec![
+                ("symbol", symbol.as_str().into()),
+                ("asked", asked.into()),
+                ("sent", sent.into()),
+                ("unit", unit.into()),
+            ],
+        );
+    }
+    if told.may_grow {
+        cx.event(
+            Level::Info,
+            log_code::CLOSE_MAY_GROW,
+            format!(
+                "Your {symbol} close was sent. An earlier order isn’t confirmed yet and may still add to this position."
+            ),
+            vec![("symbol", symbol.into())],
+        );
     }
 }
 
@@ -14508,6 +14676,93 @@ mod streaming_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A close the venue does not keep from opening waits for the unconfirmed opening, until the
+    /// host hands over a position read asked for after it.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_fresh_position_read_lets_a_close_out_beside_an_unconfirmed_opening() {
+        for scoped in [false, true] {
+            let mut engine = frame_engine();
+            engine.venue.scoped = scoped;
+            let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+                "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
+                "isSpot": false, "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap();
+            engine.store.set_markets(vec![market]);
+            let close = |command: u32| {
+                let order = serde_json::from_value(serde_json::json!({
+                    "symbol": "A", "type": "market", "side": "sell", "amount": 9, "reduceOnly": true
+                }));
+                Command::PlaceOrders {
+                    command,
+                    orders: vec![order.unwrap()],
+                }
+            };
+            let refusal = |engine: &mut Engine<StreamVenue>| {
+                engine.drain_actions().find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => {
+                        assert_eq!(error.outcome, Some(crate::Outcome::NotSent));
+                        Some((error.cause_code, error.legacy_text().to_string()))
+                    }
+                    _ => None,
+                })
+            };
+            engine.handle(0., Event::Command(held_place(1, "A")));
+            engine.handle(
+                1.,
+                Event::WsMessage {
+                    socket: SocketId(1),
+                    text: "complete:1:unknown",
+                },
+            );
+            engine.drain_actions().for_each(drop);
+            let fenced = Some(crate::ErrorCause::OrderFenced);
+            engine.handle(2., Event::Command(close(2)));
+            assert_eq!(refusal(&mut engine).unwrap().0, fenced, "scoped {scoped}");
+
+            let open = r#"{"skipped":[],"open":[{"symbol":"A","side":"long","contracts":5}]}"#;
+            assert!(!engine.positions_read(2., "[]"));
+            assert!(engine.positions_read(2., open));
+            let sent = engine.venue.commands.len();
+            engine.handle(3., Event::Command(close(3)));
+            let told: Vec<_> = (engine.drain_actions())
+                .filter_map(|action| match action {
+                    Action::Notice(Notice::Event(event)) => Some(event.code),
+                    Action::Notice(Notice::CommandFailed { .. }) => panic!("scoped {scoped}"),
+                    _ => None,
+                })
+                .filter(|code| code.starts_with("close."))
+                .collect();
+            assert_eq!(told, [log_code::CLOSE_REDUCED, log_code::CLOSE_MAY_GROW]);
+            assert!(matches!(&engine.venue.commands[sent..],
+                [Command::PlaceOrders { command: 3, orders }] if orders[0].amount == 5.));
+            assert!(
+                engine.io.core.order_locks.uncertain("A"),
+                "openings stay held"
+            );
+
+            // that read is spent, and a newer one cannot say what the close in flight will do
+            engine.handle(4., Event::Command(close(4)));
+            assert_eq!(refusal(&mut engine).unwrap().0, fenced);
+            assert!(engine.positions_read(4., open));
+            engine.handle(5., Event::Command(close(5)));
+            let (cause, text) = refusal(&mut engine).unwrap();
+            assert_eq!((cause, text.as_str()), (fenced, close_read::EARLIER_CLOSE));
+
+            complete_held(&mut engine, 3, false);
+            assert!(engine.positions_read(6., r#"{"skipped":[],"open":[]}"#));
+            engine.handle(7., Event::Command(close(6)));
+            let (cause, text) = refusal(&mut engine).unwrap();
+            assert_eq!(cause, fenced, "the unconfirmed order may still open it");
+            assert_ne!(text, close_read::NOTHING_OPEN);
+            engine.handle(8., Event::Command(held_place(7, "A")));
+            assert_eq!(refusal(&mut engine).unwrap().0, fenced, "an opening waits");
+            assert_eq!(engine.venue.commands.len(), sent + 1);
         }
     }
 

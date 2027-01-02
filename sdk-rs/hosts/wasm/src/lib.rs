@@ -227,6 +227,16 @@ trait AnyEngine {
         _apart: &str,
     ) {
     }
+    /// `Engine::positions_read`: a position read a held close is sized from.
+    fn positions_read(&mut self, _asked_at: f64, _body: &str) -> bool {
+        false
+    }
+    /// `Engine::spot_sells_own_coins`.
+    fn spot_sells_own_coins(&self) -> bool {
+        false
+    }
+    /// `Engine::closes_anyway`, for the one `command`.
+    fn closes_anyway(&mut self, _command: CommandId) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -485,6 +495,15 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64, apart: &str) {
         Engine::hold_orders(self, now, symbol, lands_by, ends_at, apart);
+    }
+    fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        Engine::positions_read(self, asked_at, body)
+    }
+    fn spot_sells_own_coins(&self) -> bool {
+        Engine::spot_sells_own_coins(self)
+    }
+    fn closes_anyway(&mut self, command: CommandId) {
+        Engine::closes_anyway(self, command);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1678,6 +1697,27 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = stopsApart)]
     pub fn stops_apart(&self, symbol: &str) -> String {
         self.inner.stops_apart(symbol)
+    }
+
+    /// A `readPositions` answer as JSON, asked for at `askedAt` on the host clock: for a moment it
+    /// lets a close or a stop out that an unconfirmed order holds back. False when unusable.
+    #[wasm_bindgen(js_name = positionsRead)]
+    pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        self.inner.positions_read(asked_at, body)
+    }
+
+    /// Whether a Spot sell can only sell coins the account has, so one an unconfirmed order holds
+    /// back may be sent anyway.
+    #[wasm_bindgen(js_name = spotSellsOwnCoins)]
+    pub fn spot_sells_own_coins(&self) -> bool {
+        self.inner.spot_sells_own_coins()
+    }
+
+    /// The close that comes as `command` goes out with the size listed then, though an unconfirmed
+    /// order holds it back. No other one does.
+    #[wasm_bindgen(js_name = closesAnyway)]
+    pub fn closes_anyway(&mut self, command: u32) {
+        self.inner.closes_anyway(command);
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine

@@ -1626,6 +1626,11 @@ impl Venue for BinanceFutures {
             cx.venue_state_unreadable("Unreadable Binance venue state from the data source");
         }
     }
+    /// Spot orders have no borrowing option; margin orders have a route of their own.
+    fn spot_sells_own_coins(&self) -> bool {
+        self.is_spot()
+    }
+
     fn fence_uncertain_placements(&self) -> bool {
         true
     }

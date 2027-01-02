@@ -91,3 +91,48 @@ test('an older engine names nothing and takes no hold', () => {
   assert.equal(rig({}).unansweredOrders(), undefined);
   assert.equal(rig({}).holdOrders('BTCUSDT', 0, 0), false);
 });
+
+test('a position read reaches the engine as JSON, and an older or disposed engine takes none', () => {
+  const calls = [];
+  const positionsRead = (...args) => {
+    calls.push(args);
+    return true;
+  };
+  const host = rig({ positionsRead });
+  const read = { skipped: [], open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 2 }] };
+  assert.equal(host.positionsRead(7, read), true);
+  assert.deepEqual(calls, [[7, JSON.stringify(read)]]);
+  host.dispose();
+  assert.equal(host.positionsRead(7, read), false);
+  assert.equal(rig({}).positionsRead(7, read), false);
+});
+
+test('a close is sent anyway under its own command, and no other one is', async () => {
+  const calls = [];
+  const done = (json) => JSON.stringify([{ op: 'done', command: JSON.parse(json).command, result: '[]' }]);
+  const engine = {
+    closesAnyway: (command) => calls.push(['anyway', command]),
+    command: (json) => {
+      calls.push(['command', JSON.parse(json).command]);
+      return done(json);
+    },
+  };
+  const host = rig(engine);
+  const place = { op: 'placeOrders', orders: [] };
+  await host.command(place, { anyway: true });
+  await host.command(place);
+  const [[, first]] = calls;
+  assert.deepEqual(calls, [['anyway', first], ['command', first], ['command', first + 1]]);
+  assert.equal(host.takesAnyway, true);
+  host.dispose();
+  assert.equal(host.takesAnyway, false);
+  const older = rig({});
+  assert.equal(older.takesAnyway, false);
+  await assert.rejects(older.command(place, { anyway: true }), { outcome: 'notSent' });
+});
+
+test('a Spot sell may be sent anyway only where the engine says so', () => {
+  assert.equal(rig({ spotSellsOwnCoins: () => true }).spotSellsOwnCoins(), true);
+  assert.equal(rig({ spotSellsOwnCoins: () => false }).spotSellsOwnCoins(), false);
+  assert.equal(rig({}).spotSellsOwnCoins(), false);
+});

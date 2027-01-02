@@ -27,6 +27,9 @@ use wasm_bindgen::prelude::*;
 
 use crate::{AnyEngine, WasmEngine};
 
+#[path = "algo_closes.rs"]
+mod closes;
+
 /// Algo command ids. The JS host numbers its own commands up from 1, so it
 /// would need two billion of them in one engine's life to reach this range.
 const FIRST_COMMAND_ID: CommandId = 0x8000_0000;
@@ -75,6 +78,7 @@ struct Port {
     pending: RefCell<HashMap<CommandId, oneshot::Sender<Result<String, VenueError>>>>,
     /// Commands algos sent since the engine last took them.
     queued: RefCell<Vec<Command>>,
+    closes: RefCell<closes::HeldCloses>,
     emits: Emits,
     capabilities: safe_cex_engine::Capabilities,
     store_inputs: Rc<RefCell<safe_cex_store_frames::Inputs>>,
@@ -120,6 +124,9 @@ impl AccountPort for Port {
         let (tx, rx) = oneshot::channel();
         if let Some(id) = id {
             self.pending.borrow_mut().insert(id, tx);
+        }
+        if self.capabilities.fresh_positions {
+            self.closes.borrow_mut().note(&command);
         }
         self.queued.borrow_mut().push(command);
         Box::pin(async move {
@@ -201,7 +208,42 @@ impl Port {
         }
     }
 
+    /// What the closes the engine held back need before the next commands go out: its answer if a
+    /// read ended, a new read if one is owed.
+    fn read_for_closes(&self, engine: &mut dyn AnyEngine, now_ms: f64) {
+        let answer = self.closes.borrow_mut().take_answer();
+        if let Some((asked_at, body)) = answer {
+            engine.positions_read(asked_at, &body);
+        }
+        if !self.closes.borrow().owes_read() {
+            return;
+        }
+        let command = self.next_command_id();
+        self.closes.borrow_mut().reading(command, now_ms);
+        let action = safe_cex_engine::engine::VenueAction::ReadPositions;
+        let read = Command::Venue { command, action };
+        if (engine.handle_command(now_ms, read, Some(closes::READ_MS))).is_err() {
+            self.settle(command, Err(VenueError::new("positions read not accepted")));
+        }
+    }
+
     fn settle(&self, command: CommandId, result: Result<String, VenueError>) {
+        let mut again = Vec::new();
+        let ended = (self.closes.borrow_mut()).ended(command, result, &mut again);
+        // One whose algo was stopped while it waited is not sent again.
+        again.retain(|close| {
+            let pending = self.pending.borrow();
+            let waiter = close.completion_id().and_then(|id| pending.get(&id));
+            waiter.is_some_and(|waiter| !waiter.is_closed())
+        });
+        // The refusal ended the algo's watch over its order; the one sent again needs it.
+        for close in &again {
+            self.manages(close);
+        }
+        self.queued.borrow_mut().append(&mut again);
+        let Some(result) = ended else {
+            return;
+        };
         if let Some(waiter) = self.pending.borrow_mut().remove(&command) {
             let _ = waiter.send(result);
         }
@@ -287,6 +329,7 @@ impl Algos {
             next: Cell::new(FIRST_COMMAND_ID - 1),
             pending: RefCell::default(),
             queued: RefCell::default(),
+            closes: RefCell::default(),
             emits,
             capabilities: engine.capabilities(),
             store_inputs,
@@ -499,8 +542,10 @@ impl Algos {
             self.port.refresh(engine, now_ms, Vec::new());
             self.executor.advance(now_ms, wall_ms);
             for _ in 0..MAX_ROUNDS {
+                let reads = self.port.closes.borrow().owes_read();
+                self.port.read_for_closes(engine, now_ms);
                 let queued = std::mem::take(&mut *self.port.queued.borrow_mut());
-                if queued.is_empty() && !self.executor.has_ready_tasks() {
+                if queued.is_empty() && !reads && !self.executor.has_ready_tasks() {
                     break;
                 }
                 for command in queued {
@@ -783,7 +828,10 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = algoDeadline)]
     pub fn algo_deadline(&self) -> Option<f64> {
         let algos = self.algos.running.as_ref()?;
-        if algos.executor.has_ready_tasks() || !algos.port.queued.borrow().is_empty() {
+        if algos.executor.has_ready_tasks()
+            || !algos.port.queued.borrow().is_empty()
+            || algos.port.closes.borrow().owes_read()
+        {
             return Some(algos.executor.monotonic_ms());
         }
         algos.executor.next_deadline()

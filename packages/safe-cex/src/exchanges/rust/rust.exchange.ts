@@ -1,4 +1,3 @@
-import type { SecondPosition } from '../../store/secondPosition';
 import type {
   AccountAuthResult,
   AlgoStopAllResult,
@@ -15,11 +14,12 @@ import type {
   VenueErrorDetail,
   WasmEngineLike,
 } from '@tealstreet/safe-cex-wasm/host';
+import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
-import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { BybitEvidence } from '../../journal/bybit.evidence';
 import type { VenuePositionHistory } from '../../journal/venueRecords';
+import type { SecondPosition } from '../../store/secondPosition';
 import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
@@ -50,12 +50,13 @@ import type {
   Position,
   PositionMode,
   PublicTrade,
-  Ticker,
   RemoteSignerRequest,
   RemoteSignerResponse,
+  Ticker,
   UpdateOrderOpts,
   ValidateAccountResult,
 } from '../../types';
+import type { UnconfirmedOrders } from '../../unconfirmedOrders';
 import type { TwapOwner } from '../../webworker/twap/TwapOwner';
 import type { WorkerMethodArguments } from '../../webworker/workerMethodArguments';
 import type { AsterDEXPlaceOrderOpts, AsterDEXStpMode } from '../asterdex/asterdex.types';
@@ -73,6 +74,7 @@ import type { LighterAccountTier } from '../lighter/lighter.account-tier';
 import type { AccountDataSource } from './accountDataGate';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
+import type { HeldWrite } from './heldOrders';
 import type { PageCandleLease } from './pageCandleSources';
 import type { RustPublicFeedPort } from './publicFeed';
 import type { BracketLinkFacts, RestartRestore } from './restartState';
@@ -115,11 +117,14 @@ import { withReadProgress } from '../../transport/readProgress';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
+import { mergeUnconfirmedOrders, readUnconfirmedOrders, UNCONFIRMED_AFTER_CANCEL_ALL } from '../../unconfirmedOrders';
 import { algoActionLabel } from '../../utils/algoActionLabel';
 import { withBookSizes } from '../../utils/bookSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
+import { adjust } from '../../utils/safe-math';
 import { shownReason } from '../../utils/shownReason';
+import { nativeToBase, nativeToQuote } from '../../utils/sizing';
 import { subscribeTickIntervalMultipliers } from '../../utils/tickIntervalOverride';
 import { uuid } from '../../utils/uuid';
 import { virtualClock } from '../../utils/virtualClock';
@@ -167,10 +172,10 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
-import { createAwakeClock } from './awakeClock';
 import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
+import { createAwakeClock } from './awakeClock';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
 import {
   deriveBridgeConstruction,
@@ -182,6 +187,7 @@ import {
 } from './construction';
 import { DelegatedSignerSetup, selectDelegatedSigningMode, withoutDelegatedSigning } from './delegatedSignerSetup';
 import { snapshotDelegatedSigningOptions, withoutDelegatedSigningSnapshot } from './delegatedSigningSnapshot';
+import { heldOrdersAccount, HeldOrdersKeeper, WHOLE_ACCOUNT } from './heldOrders';
 import { mapHyperliquidSignerSetup } from './hyperliquidSignerSetup';
 import { signHostedHttp, signHostedWsAuth } from './legacySigning';
 import { LocalSignerSetup, readCredentialsValidity, withoutSigningCredentials } from './localSignerSetup';
@@ -208,13 +214,6 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import {
-  mergeUnconfirmedOrders,
-  readUnconfirmedOrders,
-  UNCONFIRMED_AFTER_CANCEL_ALL,
-  type UnconfirmedOrders,
-} from '../../unconfirmedOrders';
-import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
@@ -230,6 +229,7 @@ const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
   'order.stop_too_small',
   'order.without_stop',
   'account.updates_missing',
+  'close.after_leave',
 ]);
 
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
@@ -254,8 +254,7 @@ const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
         '$1xK',
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: (opts) =>
-      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
+    isHonorableShape: (opts) => (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);
@@ -485,6 +484,44 @@ const NUKE_FLAT_SETTLE_MS = 2_000;
 const NUKE_READ_SETTLE_MS = 500;
 /** How long a nuke waits for the read a held close is sized from. */
 const NUKE_HELD_READ_MS = 10_000;
+/** A `close-held` event: a close or a stop an unconfirmed order still holds back. */
+export type HeldClose = {
+  orders: readonly PlaceOrderOpts[];
+  /** What each order would close, for the trader to see before deciding. */
+  sizes: readonly CloseSize[];
+  reason: string;
+  /**
+   * Sends the sizes the trader was `shown`, at most once. Sends nothing when the position changed since: show what is
+   * `changed` and ask again. It can open the other side if the unconfirmed order closed the position.
+   */
+  closeAnyway: (shown: readonly CloseSize[]) => Promise<CloseAnyway>;
+};
+/** `size` in coins, or in quote on an inverse market; zero when nothing is listed to close. */
+export type CloseSize = {
+  symbol: string;
+  side: OrderSide;
+  size: number;
+  unit: string;
+  /** A Spot sell: no position stands behind it, and the risk is to sell twice. */
+  isSpot?: true;
+};
+export type CloseAnyway = { orderIds: string[] } | { changed: readonly CloseSize[] };
+/** A close the trader sent anyway. */
+type SentAnyway = {
+  /** What went out, to tell a second press of the same close from another close. */
+  orders: string;
+  answer: Promise<CloseAnyway>;
+  began: number;
+  /** Infinity until it was answered. */
+  ended: number;
+  /** What was listed on each side when it went out. */
+  listed: ReadonlyMap<string, number>;
+};
+/** The engine's own words (`close_read::EARLIER_CLOSE`), which the web translates. */
+const EARLIER_CLOSE_UNCONFIRMED =
+  'Your earlier close isn’t confirmed yet. Check your open orders before closing again.';
+/** How long a close held back by an unconfirmed order waits for the read it is sized from. */
+const HELD_CLOSE_READ_MS = 2_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
@@ -1325,10 +1362,7 @@ export class RustEngineExchange extends BaseExchange {
     for (const field of new Set([...numbers.keys(), ...unknownCapabilityFields(capabilities)])) {
       this.unknownCapabilities.add(field);
       const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
-      this.log(
-        `The server's ${field}${number} is newer than this app, which can't use it`,
-        LogSeverity.Warning,
-      );
+      this.log(`The server's ${field}${number} is newer than this app, which can't use it`, LogSeverity.Warning);
     }
     if (!capabilities.fillHistory)
       this.fetchHistoricalFills = markBaseCapabilityFallback('fetchHistoricalFills', async () => []);
@@ -4171,6 +4205,7 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent,
       beforeSend,
       cancelRequestId,
+      anyway = false,
     }: {
       report?: boolean;
       timing?: WriteTiming;
@@ -4178,6 +4213,8 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent?: () => void;
       beforeSend?: () => void;
       cancelRequestId?: string;
+      /** The trader sends this held close anyway. */
+      anyway?: boolean;
     } = {},
   ): Promise<T> => {
     // The admitted op: eligibility and reporting never re-read a caller-owned object.
@@ -4226,6 +4263,7 @@ export class RustEngineExchange extends BaseExchange {
       const options = {
         ...(assertCurrent ? { assertCurrent } : {}),
         ...(beforeSend ? { beforeSend } : {}),
+        ...(anyway ? { anyway } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
         ...(waitMs !== undefined ? { timeoutMs: waitMs } : {}),
       };
@@ -4417,6 +4455,7 @@ export class RustEngineExchange extends BaseExchange {
     assertCurrent?: () => void,
     cancelRequestId?: string,
     beforeSend?: () => void,
+    anyway = false,
   ): Promise<T> => {
     try {
       if (command.op === 'placeOrders' || command.op === 'amendOrder' || command.op === 'amendOrderWithSymbol') {
@@ -4427,6 +4466,7 @@ export class RustEngineExchange extends BaseExchange {
         assertCurrent,
         beforeSend,
         cancelRequestId,
+        anyway,
       });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
@@ -4509,10 +4549,195 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    const send = () =>
-      this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
+    const sendTimed = (claimed: typeof timing, anyway = false) =>
+      this.writeCommand<string[]>(
+        claimed,
+        { op: 'placeOrders', orders },
+        undefined,
+        undefined,
+        assertCurrentData,
+        anyway,
+      );
     const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
-    return isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send, assertCurrent) : send();
+    const confirm = (deliver: () => Promise<string[]>) =>
+      isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, deliver, assertCurrent) : deliver();
+    // Long after this call returned, so it waits for the exchange's decision itself.
+    const sendAnyway = async () => {
+      assertCurrent();
+      return confirm(() => sendTimed(claimWriteTiming('placeOrders'), true));
+    };
+    const onlyCloses = orders.length > 0 && orders.every((order) => order.reduceOnly || order.close);
+    const send = async () => {
+      try {
+        return await sendTimed(timing);
+      } catch (error) {
+        if (!isOrderFenced(error)) throw error;
+        // Nothing went out before: the engine refused it, and then sends no more than is open.
+        const sendAgain = () => {
+          assertCurrent();
+          return sendTimed(claimWriteTiming('placeOrders'));
+        };
+        // A Spot sell closes too, but nothing needs reading: what is held may be sold twice, never short.
+        if (orders.length > 0 && orders.every(this.isSpotSell) && this.host?.spotSellsOwnCoins?.()) {
+          this.offerCloseAnyway(orders, error, sendAnyway);
+          throw error;
+        }
+        if (!onlyCloses || !capabilities.freshPositions) throw error;
+        if (!(await this.readForHeldClose())) {
+          this.offerCloseAnyway(orders, error, sendAnyway);
+          throw error;
+        }
+        return sendAgain().catch((refusal: unknown) => {
+          if (isOrderFenced(refusal)) this.offerCloseAnyway(orders, refusal, sendAnyway);
+          throw refusal;
+        });
+      }
+    };
+    return confirm(send);
+  };
+
+  private heldCloseRead: Promise<boolean> | undefined;
+
+  /**
+   * An unconfirmed order holds back every new one on its coin. A close needs no order list: what is open is
+   * read afresh and handed to this engine, which then lets a close or a stop of that size out. Closes that
+   * wait together share one read. False when nothing usable came in time.
+   */
+  private readForHeldClose = (): Promise<boolean> => {
+    if (this.heldCloseRead) return this.heldCloseRead;
+    const askedAt = this.engineNow();
+    const step = ++this.closeSteps;
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      limit = setTimeout(() => resolve(undefined), HELD_CLOSE_READ_MS);
+    });
+    const read = Promise.race([this.readPositions(), late])
+      .then(
+        (answer) => {
+          const isUsable = isFreshPositionsRead(answer) && (this.host?.positionsRead?.(askedAt, answer) ?? false);
+          if (isUsable) this.lastCloseRead = step;
+          return isUsable;
+        },
+        (error: unknown) => {
+          this.log(`${this.name} could not read positions for a close: ${errorMessage(error)}`, LogSeverity.Warning);
+          return false;
+        },
+      )
+      .finally(() => {
+        clearTimeout(limit);
+        this.heldCloseRead = undefined;
+      });
+    this.heldCloseRead = read;
+    return read;
+  };
+
+  private isSpotSell = ({ symbol, side }: PlaceOrderOpts): boolean =>
+    side === OrderSide.Sell && this.store.marketsBySymbol[symbol]?.isSpot === true;
+
+  /** What each order would close now, as the position is listed: coins, or quote on an inverse market. As the
+   * engine does it (`close_read.rs`): market and limit orders share what is open, and a cut size fits the lot. */
+  private closeSizes = (orders: readonly PlaceOrderOpts[]): CloseSize[] => {
+    const taken = new Map<string, number>();
+    return orders.map(({ symbol, side, amount, type }) => {
+      const market = this.store.marketsBySymbol[symbol];
+      if (market?.isSpot) return { symbol, side, size: nativeToBase(amount, market), unit: market.base, isSpot: true };
+      const closes = side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+      const position = this.store.positions.find((row) => row.symbol === symbol && row.side === closes);
+      const key = `${symbol}:${side}`;
+      const shares = type === OrderType.Market || type === OrderType.Limit;
+      const listed = (market && position && nativePositionSize(position, market)) || 0;
+      const open = shares ? Math.max(0, listed - (taken.get(key) ?? 0)) : listed;
+      const step = market?.precision.amount ?? 0;
+      const whole = step > 0 ? adjust(Math.floor(open / step + 1e-9) * step, step) : open;
+      // Zero is a whole-position stop's own size.
+      const native = amount > 0 && amount <= open ? amount : amount > 0 && whole > 0 ? whole : open;
+      if (shares) taken.set(key, (taken.get(key) ?? 0) + native);
+      const size = market?.isInverse ? nativeToQuote(native, market) : market ? nativeToBase(native, market) : 0;
+      return { symbol, side, size, unit: (market?.isInverse ? market.quote : market?.base) ?? '' };
+    });
+  };
+
+  /** Numbers the steps below in the order they happen; a page's clock can stand still between two. */
+  private closeSteps = 0;
+  /** The step at which the last usable read for a held close was asked for. */
+  private lastCloseRead = 0;
+  /** The last close sent anyway by coin and side. */
+  private closesSentAnyway = new Map<string, SentAnyway>();
+
+  /** What is open for a close of that coin and side, as listed. */
+  private listedOpen = (symbol: string, side: OrderSide): number => {
+    const closes = side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
+    return this.store.positions.find((row) => row.symbol === symbol && row.side === closes)?.contracts ?? 0;
+  };
+
+  /**
+   * Nobody knows what is open, or whether the unconfirmed order is a close itself, so only the trader can decide.
+   * `close-held` carries `closeAnyway`, which sends the sizes the trader saw, or says what they are now. Of all the
+   * offers for one coin and side that are open when one is sent, only that one goes out: a second press of the same
+   * close gives its answer, and any other close is refused, as part of it may never have been sent.
+   * A later one waits until the list shows that the earlier close took effect, or a read was asked for after it.
+   */
+  private offerCloseAnyway = (orders: PlaceOrderOpts[], refusal: unknown, sendAnyway: () => Promise<string[]>) => {
+    if (!this.host?.takesAnyway) return;
+    const offered = ++this.closeSteps;
+    const sides = orders.map(({ symbol, side, type, price, triggerPrice }) => {
+      const closesNow = type === OrderType.Market || type === OrderType.Limit;
+      // A stop or take profit only waits, so each stands for itself.
+      const key = [symbol, side, ...(closesNow ? [] : [type, price, triggerPrice])].join(':');
+      return { key, symbol, side, closesNow };
+    });
+    const same = JSON.stringify(orders.map((order) => ({ ...order, clientOrderId: undefined })));
+    let sent: SentAnyway | undefined;
+    const send = (): Promise<CloseAnyway> => {
+      const listed = new Map(sides.map(({ key, symbol, side }) => [key, this.listedOpen(symbol, side)]));
+      const sending: SentAnyway = {
+        orders: same,
+        began: ++this.closeSteps,
+        ended: Infinity,
+        listed,
+        answer: sendAnyway().then(
+          (orderIds) => {
+            sending.ended = ++this.closeSteps;
+            return { orderIds };
+          },
+          (error: unknown) => {
+            sending.ended = ++this.closeSteps;
+            const outcome = classifiedError(error)?.outcome;
+            // Nothing is out there, so it may be pressed again.
+            if (outcome === 'notSent' || outcome === 'rejected') {
+              if (sent === sending) sent = undefined;
+              for (const { key } of sides)
+                if (this.closesSentAnyway.get(key) === sending) this.closesSentAnyway.delete(key);
+            }
+            throw error;
+          },
+        ),
+      };
+      sent = sending;
+      for (const { key } of sides) this.closesSentAnyway.set(key, sending);
+      return sending.answer;
+    };
+    const closeAnyway = (shown: readonly CloseSize[]): Promise<CloseAnyway> => {
+      if (sent) return sent.answer;
+      for (const { key, symbol, side, closesNow } of sides) {
+        const last = this.closesSentAnyway.get(key);
+        if (!last) continue;
+        const wasOpen = offered < last.began || last.ended === Infinity;
+        if (wasOpen && last.orders === same) return last.answer;
+        const isSeen = last.listed.get(key) !== this.listedOpen(symbol, side) || this.lastCloseRead > last.ended;
+        if (wasOpen || (closesNow && !isSeen && !this.store.marketsBySymbol[symbol]?.isSpot)) {
+          const message = EARLIER_CLOSE_UNCONFIRMED;
+          return Promise.reject(new ExchangeError(message, { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' }));
+        }
+      }
+      const sizes = this.closeSizes(orders);
+      const isSame = ({ size }: CloseSize, index: number) =>
+        Math.abs(size - (shown[index]?.size ?? NaN)) <= Math.abs(size) * 1e-9;
+      if (!sizes.every(isSame)) return Promise.resolve({ changed: sizes });
+      return send();
+    };
+    const held: HeldClose = { orders, sizes: this.closeSizes(orders), reason: errorMessage(refusal), closeAnyway };
+    this.emitter.emit('close-held', held);
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
@@ -4644,7 +4869,8 @@ export class RustEngineExchange extends BaseExchange {
    * The partly filled entries due a stop of their own, where the attached one starts only once the entry
    * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292). Only the holder of the account's Auto SL lease asks.
    */
-  filledPartsDue = (): Promise<FilledPartsDue> => this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
+  filledPartsDue = (): Promise<FilledPartsDue> =>
+    this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
 
   /**
    * Gives one entry's filled part that stop. The engine reads the venue again first and may place nothing.

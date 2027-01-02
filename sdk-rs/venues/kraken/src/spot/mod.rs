@@ -486,6 +486,11 @@ impl Venue for KrakenSpot {
     fn guard_pending_placements(&self) -> bool {
         true
     }
+    /// Margin needs `leverage`, which is never sent.
+    fn spot_sells_own_coins(&self) -> bool {
+        true
+    }
+
     fn fence_uncertain_placements(&self) -> bool {
         true
     }

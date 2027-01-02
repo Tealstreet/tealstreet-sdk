@@ -240,10 +240,18 @@ pub mod code {
     /// `symbol`, and `entered` and `rounded` in order-amount units (TEAL-1400). Hosts put it on
     /// the command's answer, so it passes every log level.
     pub const ORDER_SIZE_ROUNDED: &str = "order.size_rounded";
+    /// An order that only closes went out smaller than asked: `sent` of `asked`, in `unit`, is all
+    /// that is open.
+    pub const CLOSE_REDUCED: &str = "close.reduced";
+    /// A close went out beside an unconfirmed order that may still add to the position.
+    pub const CLOSE_MAY_GROW: &str = "close.position_may_grow";
     /// What an order sized in coins or dollars goes out as, with its `command`, `index` in it,
     /// `symbol`, `unit` (`base` or `quote`), `sent` and, unless it is the whole position,
     /// `entered` (TEAL-1400). Part of the command's answer, like `ORDER_SIZE_ROUNDED`.
     pub const ORDER_SIZE_SENT: &str = "order.size_sent";
+    /// An order that was held back did not go out after its client had left. Hosts show it to the user;
+    /// a server keeps it for the next client.
+    pub const CLOSE_AFTER_LEAVE: &str = "close.after_leave";
     /// A resting stop now closes only part of the position and is worth too little to be carried out
     /// when it fires. Hosts show it to the user. `smallestSize` is absent when only the whole position works.
     pub const STOP_TOO_SMALL: &str = "order.stop_too_small";
@@ -257,11 +265,12 @@ pub mod code {
     pub const ACCOUNT_UPDATES_BACK: &str = "account.updates_back";
     /// Warnings a host passes on as text for its user; any other warning reaches only the log.
     /// `rust.exchange.ts` holds the same list for a page's own engine.
-    pub const SHOWN: [&str; 4] = [
+    pub const SHOWN: [&str; 5] = [
         ORDER_PART_UNPROTECTED,
         STOP_TOO_SMALL,
         ORDER_WITHOUT_STOP,
         ACCOUNT_UPDATES_MISSING,
+        CLOSE_AFTER_LEAVE,
     ];
     /// One leg of a multi-order command (bracket, close, replace) failed.
     pub const CHILD_LEG_FAILED: &str = "child_leg.failed";
