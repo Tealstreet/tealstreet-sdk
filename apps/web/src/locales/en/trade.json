@@ -3027,6 +3027,7 @@
     "notifications-delegated-fills": "Fills",
     "notifications-delegated-rejected": "Rejected algo orders",
     "notifications-delegated-algo-stopped": "Algos stopped",
+    "notifications-delegated-auto-stop-details": "On by default. Sent when a position has no working stop loss, or one past your max loss. Also sent to your linked Telegram account.",
     "notifications-delegated-telegram": "Also send to Telegram",
     "notifications-delegated-telegram-details": "Uses the Telegram account linked in Tealstreet on the web. Sent only while no Tealstreet app is connected to the account.",
     "notifications-break-focus": "Break through Focus",
