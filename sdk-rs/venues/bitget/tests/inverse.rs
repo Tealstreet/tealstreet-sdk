@@ -535,7 +535,10 @@ fn inverse_native_amend_keeps_remaining_in_display_units_and_native_extra_curren
     for resolve_identity in [false, true] {
         let mut h = ready();
         h.login();
-        ws_order(&mut h, order("old-amend", "50000"));
+        let mut row = order("old-amend", "50000");
+        row["presetStopLossPrice"] = "".into();
+        row["presetStopSurplusPrice"] = "".into();
+        ws_order(&mut h, row);
         h.command(Command::AmendOrder {
             command: 99,
             id: "old-amend".into(),

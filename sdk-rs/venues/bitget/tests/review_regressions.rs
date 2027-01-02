@@ -31,7 +31,8 @@ fn hedge_close_cancel_replace_preserves_close_intent_for_both_sides_and_aliases(
                     "orderId": "review-close", "symbol": "BTCUSDT", "size": "2",
                     "baseVolume": "1", "price": "110", "side": venue_side,
                     "tradeSide": trade_side, "posMode": "hedge_mode",
-                    "orderType": "limit", "status": "live"
+                    "orderType": "limit", "status": "live",
+                    "presetStopLossPrice": "", "presetStopSurplusPrice": ""
                 });
                 if let Some(reduce_only) = reduce_only {
                     row["reduceOnly"] = json!(reduce_only);

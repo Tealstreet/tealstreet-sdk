@@ -1,7 +1,7 @@
 use crate::account::{clean, first, is_algo, is_hedged, is_preset_child, margin, plan_type};
 use crate::gone_order::{Book, Target};
 use crate::wire::{Envelope, Identifier, Number, PositionRow, SymbolConfig, UtaSettings};
-use crate::{BitgetFutures, Pending, paths, sign};
+use crate::{BitgetFutures, Pending, paths, presets, sign};
 use safe_cex_engine::Level;
 use safe_cex_engine::cancel_split::CancelGroup;
 use safe_cex_engine::classify::{
@@ -39,6 +39,8 @@ mod protective_quote_tests;
 const CANCEL_BATCH_LIMIT: usize = 50;
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 const CALL_MS: u32 = 20_000;
+/// An edit waits for this read.
+const PRESET_READ_MS: u32 = 2_000;
 /// Native wait for Classic/UTA account detection (scoped engine condition wait).
 const DETECTION_MS: u32 = 10_000;
 const DETECTION: &str = "Bitget account detection did not complete";
@@ -310,6 +312,8 @@ struct Job {
     positions_checked: bool,
     /// A Classic TP/SL amend already read its plan row for the execution price.
     execution_checked: bool,
+    /// Entries whose presets this command read, so each is asked for once.
+    presets_read: Vec<String>,
     planned: bool,
     calls: VecDeque<Planned>,
     fallback: Option<VecDeque<Planned>>,
@@ -438,6 +442,8 @@ enum Effect {
     },
     /// Before a Classic TP/SL amend with no recorded execution price: its plan row.
     ExecutionRead(Box<Order>),
+    /// An entry's own row of the open-orders list, before a change that depends on its presets.
+    PresetRead(Box<Order>),
     /// After Bitget refused to take one leg off a pair larger than the position (25157): that position's
     /// size, which `edit` then carries. Read from Bitget, as a stale one would leave the rest uncovered.
     HeldSize {
@@ -1037,6 +1043,7 @@ impl BitgetFutures {
             waiting_positions: false,
             positions_checked: false,
             execution_checked: false,
+            presets_read: Vec::new(),
             planned: false,
             calls: VecDeque::new(),
             fallback: None,
@@ -1122,6 +1129,17 @@ impl BitgetFutures {
                     },
                 );
             }
+            if let Some(entry) = self.untold_entry(cx, &job.intent, &job.presets_read) {
+                job.presets_read.push(entry.id.clone());
+                return self.call_step(
+                    cx,
+                    Planned {
+                        path: paths::ORDERS,
+                        payload: Payload::default(),
+                        effect: Effect::PresetRead(Box::new(entry)),
+                    },
+                );
+            }
             if let Err(error) = self.plan_job(cx, job) {
                 return Step::Fail(error.outcome(Outcome::NotSent));
             }
@@ -1193,6 +1211,13 @@ impl BitgetFutures {
                 self.product(),
                 sign::encode(&native_id(order))
             ),
+            Effect::PresetRead(entry) => format!(
+                "{}?symbol={}&productType={}&orderId={}",
+                paths::ORDERS,
+                sign::encode(&entry.symbol),
+                self.product(),
+                sign::encode(&entry.id)
+            ),
             Effect::ConfirmPlanGone {
                 order, plan_type, ..
             } => format!(
@@ -1245,7 +1270,10 @@ impl BitgetFutures {
         };
         match self.next_step(cx, &mut job) {
             Step::Call(outgoing) => {
-                let next = serial(outgoing.call.operation());
+                let mut next = serial(outgoing.call.operation());
+                if matches!(outgoing.call.effect, Effect::PresetRead(_)) {
+                    next.timeout_ms = PRESET_READ_MS;
+                }
                 let slot = match at {
                     At::Entry => {
                         let Some(credential) = self.primary_credential() else {
@@ -1872,7 +1900,7 @@ impl BitgetFutures {
 
     /// The row `id` names now: once one half of a TP/SL pair is gone, the other is listed under the
     /// order's own id, and a second cancel can still name it as it was.
-    fn row_now<'a>(&self, store: &safe_cex_engine::Store, id: &'a str) -> &'a str {
+    pub(crate) fn row_now<'a>(&self, store: &safe_cex_engine::Store, id: &'a str) -> &'a str {
         if store.order(id).is_some() {
             return id;
         }
@@ -2009,7 +2037,7 @@ impl BitgetFutures {
             payload.order_id = Some(parent.id.clone());
             payload.new_client_oid = Some(mint(cx)?);
             // Classic drops a preset the request omits, so a live sibling is restated.
-            let mut unproven = false;
+            let mut unproven = self.presets_unread(&parent.id);
             let mut restated = |cleared: bool, kind: OrderType| {
                 if cleared {
                     return Some("0".into());
@@ -3576,6 +3604,9 @@ impl BitgetFutures {
         ) {
             return Err("Bitget order is terminal or canceling; refresh before amending".into());
         }
+        if self.presets_unread(&native_id(&order)) {
+            return Err(not_sent(presets::UNREAD));
+        }
         let m = cx.store.market(&order.symbol).ok_or("unknown market")?;
         let next_price = num::adjust(price.unwrap_or(order.price), m.precision.price);
         let next_amount = num::adjust(amount.unwrap_or(order.amount), m.precision.amount);
@@ -4139,6 +4170,7 @@ impl BitgetFutures {
                 job.planned = false;
                 job.positions_checked = false;
                 job.execution_checked = false;
+                job.presets_read.clear();
                 job.waiting_positions = false;
                 job.metadata = symbols(cx, &job.intent).into();
                 job.fallback = None;
@@ -4247,6 +4279,13 @@ impl BitgetFutures {
                 self.account
                     .execution_prices
                     .insert(order.id.clone(), price);
+            }
+            return self.drive(cx, job, At::Data(&request.slot, &request.context));
+        }
+        if let Effect::PresetRead(entry) = &request.call.effect {
+            // Planning refuses what this leaves unknown.
+            if response.status == 200 && self.order_revision(&entry.id) <= request.stream_revision {
+                self.take_presets(cx, entry, response.body);
             }
             return self.drive(cx, job, At::Data(&request.slot, &request.context));
         }
@@ -4771,6 +4810,22 @@ impl BitgetFutures {
                     }
                     if closes.len() == 1 && ids.len() == 1 {
                         self.bind_close_identity(&closes[0].client, &ids[0]);
+                    }
+                    if let (Some(data), Some(sent)) = (data, &request.call.payload.order_list) {
+                        for item in &data.success_list {
+                            let Some(ReplyClientId::Known(client)) = &item.client_oid else {
+                                continue;
+                            };
+                            let client = client.text();
+                            let plain = |order: &&Payload| {
+                                order.client_oid.as_deref() == Some(client.as_ref())
+                                    && order.preset_stop_loss_price.is_none()
+                                    && order.preset_stop_surplus_price.is_none()
+                            };
+                            if sent.iter().any(|order| plain(&order)) {
+                                self.presets_none(cx.store, cx.now, item.order_id.text().as_ref());
+                            }
+                        }
                     }
                     self.acknowledge(cx, &request, data, &ids);
                     self.note_write(cx);
@@ -5796,7 +5851,8 @@ impl BitgetFutures {
         }
         let plan = job.plan.clone().expect("live Plan");
         if request.call.read() {
-            if released && request.read_retries < 3 {
+            let once = matches!(&request.call.effect, Effect::PresetRead(_));
+            if released && !once && request.read_retries < 3 {
                 let delay = 250 * (u32::from(request.read_retries) + 1);
                 if cx
                     .continue_serial_plan_after(
@@ -5837,6 +5893,10 @@ impl BitgetFutures {
             }
             if matches!(request.call.effect, Effect::ExecutionRead(_)) {
                 return self.end(cx, job, None, execution_unavailable());
+            }
+            // Planning keeps what depends on it. Another order of the same cancel does not.
+            if let Effect::PresetRead(_) = request.call.effect {
+                return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             let resolve = request.call.is_resolve();
             let error = if resolve {
@@ -6138,6 +6198,15 @@ impl BitgetFutures {
         {
             return;
         }
+        // An entry that had neither has neither after its edit.
+        if original.as_ref().is_some_and(|order| {
+            order.kind == OrderType::Limit
+                && order.stop_loss.is_none()
+                && order.take_profit.is_none()
+        }) && !self.presets_unread(old)
+        {
+            self.presets_none(cx.store, cx.now, next);
+        }
         if let Some(mut order) = original {
             if old != next && cx.store.order(next).is_some() {
                 return;
@@ -6371,7 +6440,7 @@ impl BitgetFutures {
             })
     }
 }
-fn native_id(order: &Order) -> String {
+pub(crate) fn native_id(order: &Order) -> String {
     order.parent_id.clone().unwrap_or_else(|| order.id.clone())
 }
 /// One result for each order the cancel names, in its order; none when the call lacks one.
@@ -7245,6 +7314,7 @@ impl Planned {
                 | Effect::ProtectiveQuote(_)
                 | Effect::PriceRead(_)
                 | Effect::ExecutionRead(_)
+                | Effect::PresetRead(_)
                 | Effect::HeldSize { .. }
                 | Effect::ConfirmStopSize { .. }
                 | Effect::ResolveAmend { .. }
@@ -7266,6 +7336,7 @@ impl Planned {
             | Effect::ProtectiveQuote(_)
             | Effect::PriceRead(_)
             | Effect::ExecutionRead(_)
+            | Effect::PresetRead(_)
             | Effect::HeldSize { .. }
             | Effect::ConfirmStopSize { .. }
             | Effect::ResolveAmend { .. }

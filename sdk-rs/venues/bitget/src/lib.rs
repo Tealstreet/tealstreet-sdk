@@ -8,6 +8,7 @@ mod history;
 mod identity;
 mod leverage;
 mod paths;
+mod presets;
 mod protective;
 mod sign;
 mod telemetry;
@@ -1089,6 +1090,7 @@ impl Venue for BitgetFutures {
             &self.account.trailing,
             &self.account.execution_prices,
             &self.account.closing,
+            &self.account.presets_unread,
         );
         if let Some(streams) = self.streamed_tickers(store) {
             venue_state::encode_streams(&mut state, &streams);
@@ -1111,6 +1113,7 @@ impl Venue for BitgetFutures {
         self.account.trailing = state.trailing;
         self.account.execution_prices = state.execution_prices;
         self.account.closing = state.closing;
+        self.account.presets_unread = state.presets_unread;
         cx.store.set_source_streams(state.streams);
         // Writes waiting on detection may now plan.
         self.wake_trading(cx);

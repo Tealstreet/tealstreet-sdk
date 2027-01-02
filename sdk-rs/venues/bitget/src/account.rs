@@ -81,6 +81,7 @@ pub struct OrderSnapshot {
     plans: Vec<(String, String)>,
     trailing: Vec<(String, (String, f64))>,
     execution_prices: Vec<(String, f64)>,
+    presets: Vec<crate::presets::Named>,
     started: f64,
     stream_revision: u64,
     virtual_only: bool,
@@ -235,6 +236,10 @@ pub struct Account {
     pub execution_prices: HashMap<String, f64>,
     /// UTA stops and take profits whose own row says they can only close. An order's life never changes that.
     pub closing: HashSet<String>,
+    /// Classic entries whose rows have not said which stop loss and take profit they carry.
+    pub presets_unread: HashSet<String>,
+    /// Classic entries this engine placed or moved itself with neither, and when, until their first message.
+    pub plain_entries: HashMap<String, f64>,
     ws_order_clock: u64,
     ws_order_revisions: HashMap<String, u64>,
     executed: HashSet<String>,
@@ -886,6 +891,7 @@ impl BitgetFutures {
                 plans: vec![],
                 trailing: vec![],
                 execution_prices: vec![],
+                presets: vec![],
                 started: cx.now,
                 stream_revision: self.order_revision_clock(),
                 virtual_only,
@@ -1032,6 +1038,10 @@ impl BitgetFutures {
                         }
                         let orders = self.map_order(cx, &row)?;
                         self.observe_close_bookings(cx, &orders, snapshot.started);
+                        if let Some(named) = self.named_presets(&row, &orders, true) {
+                            self.presets_untold(cx.store, &named);
+                            snapshot.presets.push(named);
+                        }
                         if let Some(price) = execution_price(&row, !self.account.uta) {
                             for order in &orders {
                                 snapshot.execution_prices.push((order.id.clone(), price));
@@ -1511,6 +1521,9 @@ impl BitgetFutures {
                                     ),
                                 ],
                             );
+                        }
+                        for named in &snapshot.presets {
+                            self.presets_told(cx.store, named);
                         }
                         cx.store.set_orders_loaded();
                         if !snapshot.virtual_only {
@@ -2773,6 +2786,10 @@ impl BitgetFutures {
                         continue;
                     };
                     self.observe_close_bookings(cx, &orders, cx.now);
+                    let named = self.named_presets(&raw, &orders, false);
+                    if let Some(named) = &named {
+                        self.presets_untold(cx.store, named);
+                    }
                     let Some(order) = orders.first() else {
                         continue;
                     };
@@ -2873,6 +2890,9 @@ impl BitgetFutures {
                             }
                             _ => {}
                         }
+                    }
+                    if let Some(named) = &named {
+                        self.presets_told(cx.store, named);
                     }
                     if explicit_fill {
                         if self.account.balance_timer.is_none() {
@@ -3340,6 +3360,12 @@ impl BitgetFutures {
             self.account
                 .closing
                 .retain(|id| cx.store.order(id).is_some());
+            self.account
+                .presets_unread
+                .retain(|id| cx.store.order(id).is_some());
+            self.account
+                .plain_entries
+                .retain(|id, at| cx.now - *at < 60_000.0 || cx.store.order(id).is_some());
             self.account.ws_order_revisions.retain(|id, _| {
                 cx.store.order(id).is_some() || self.account.terminal.contains_key(id)
             });
@@ -3703,15 +3729,15 @@ impl BitgetFutures {
         ])
         .unwrap_or(0.0);
         let tp = first(&[
-            raw.preset_stop_surplus_price,
-            raw.stop_surplus_trigger_price,
-            raw.preset_take_profit_price,
+            raw.preset_stop_surplus_price.price,
+            raw.stop_surplus_trigger_price.price,
+            raw.preset_take_profit_price.price,
             raw.take_profit,
         ])
         .filter(|v| *v > 0.0);
         let sl = first(&[
-            raw.preset_stoploss_price,
-            raw.stoploss_trigger_price,
+            raw.preset_stoploss_price.price,
+            raw.stoploss_trigger_price.price,
             raw.stoploss,
         ])
         .filter(|v| *v > 0.0);

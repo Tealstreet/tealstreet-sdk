@@ -17,6 +17,18 @@ fn position_quantity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Number, D
     safe_cex_engine::de::optional_number_or_blank(d).map(Number)
 }
 
+/// An attached stop loss or take profit price. Named but blank says the order has none.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Preset {
+    pub named: bool,
+    pub price: Number,
+}
+impl<'de> Deserialize<'de> for Preset {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Number::deserialize(d).map(|price| Self { named: true, price })
+    }
+}
+
 // Bitget sends "" or null for values that do not apply; both stay absent.
 impl<'de> Deserialize<'de> for Number {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -663,17 +675,17 @@ pub struct OrderRow<'a> {
     #[serde(default, rename = "triggerPx")]
     pub trigger_px: Number,
     #[serde(default, rename = "presetStopLossPrice")]
-    pub preset_stoploss_price: Number,
+    pub preset_stoploss_price: Preset,
     #[serde(default, rename = "stopLossTriggerPrice")]
-    pub stoploss_trigger_price: Number,
+    pub stoploss_trigger_price: Preset,
     #[serde(default, rename = "stopLoss", alias = "stoploss")]
     pub stoploss: Number,
     #[serde(default, rename = "presetStopSurplusPrice")]
-    pub preset_stop_surplus_price: Number,
+    pub preset_stop_surplus_price: Preset,
     #[serde(default, rename = "stopSurplusTriggerPrice")]
-    pub stop_surplus_trigger_price: Number,
+    pub stop_surplus_trigger_price: Preset,
     #[serde(default, rename = "presetTakeProfitPrice")]
-    pub preset_take_profit_price: Number,
+    pub preset_take_profit_price: Preset,
     #[serde(default, rename = "takeProfit", alias = "takeprofit")]
     pub take_profit: Number,
     #[serde(default, rename = "priceAvg")]
@@ -1014,6 +1026,16 @@ impl<'de> Deserialize<'de> for PublicMessage<'de> {
             }
         }
         d.deserialize_map(Public)
+    }
+}
+
+impl OrderRow<'_> {
+    /// Whether the row says which stop loss and take profit a classic entry carries, or none.
+    pub fn names_presets(&self) -> bool {
+        (self.preset_stoploss_price.named || self.stoploss_trigger_price.named)
+            && (self.preset_stop_surplus_price.named
+                || self.stop_surplus_trigger_price.named
+                || self.preset_take_profit_price.named)
     }
 }
 
