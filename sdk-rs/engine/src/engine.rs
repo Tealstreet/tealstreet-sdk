@@ -9307,7 +9307,7 @@ impl<V: Venue> Engine<V> {
                 let beside = if enforced {
                     Beside::Fenced
                 } else {
-                    let core = &mut *cx.io.core;
+                    let core = &mut cx.io.core;
                     let reads = &mut core.close_reads;
                     close_read::beside(cx.store, &core.order_locks, &mut command, reads, now)
                 };
