@@ -1,6 +1,7 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
 mod beside;
 mod cancel_check;
+pub(crate) use cancel_check::NEVER_KNOWN;
 mod cover;
 mod custody;
 mod modify;
@@ -91,6 +92,7 @@ pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     ]
     .iter()
     .any(|start| error.message.starts_with(start))
+        || error.message.contains(cancel_check::MAYBE_OPEN)
         || error.message.ends_with(safe_cex_engine::error::CANCEL_HELD)
     {
         return error.message.clone();
@@ -190,6 +192,8 @@ struct Job {
     /// The amend's cancel found its order already terminal: filled or cancelled, HL
     /// cannot say which, so a failed replacement must claim neither.
     cancel_missed: bool,
+    /// Its latest cancel went by client ID, which names an order through every edit of it.
+    cancel_by_cloid: bool,
     /// A plain cancel's orders HL called already gone, whose final status is being read.
     gone: Option<cancel_check::GoneCheck>,
     /// Only the open-orders list showed the source, and a list can be stale: when a cancel
@@ -599,7 +603,8 @@ enum Action {
     },
     #[serde(rename = "cancel")]
     Cancel { cancels: Vec<CancelWire> },
-    /// Of a grid's stop whose order ID the exchange never gave.
+    /// An edit gives an order a new ID and keeps its client ID, so this also ends one just edited
+    /// in another session (TEAL-1596).
     #[serde(rename = "cancelByCloid")]
     CancelByCloid { cancels: Vec<CancelByCloidWire> },
     /// Never carries `always_place` (`a`): it can place after a failed cancel, and HL
@@ -1063,6 +1068,7 @@ impl Hyperliquid {
                 amend_mark_read: false,
                 amend_filled: false,
                 cancel_missed: false,
+                cancel_by_cloid: false,
                 gone: None,
                 listed_only: false,
                 builder_read: ApprovalRead::NotAsked,
@@ -1555,6 +1561,7 @@ impl Hyperliquid {
         }
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.prepared(&effect);
+            job.cancel_by_cloid = matches!(action, Action::CancelByCloid { .. });
         }
         let changed = match &effect {
             Effect::Leverage { symbol, .. } => Some(symbol.clone()),
@@ -1876,36 +1883,46 @@ impl Hyperliquid {
                     },
                 ))
             }
-            // Only `names_unlisted_grid_order` gives a cancel an order whose ID is a client ID.
-            Step::Cancel(orders) if orders.iter().any(|order| valid_cloid(&order.id)) => {
-                let cancels = orders
-                    .iter()
-                    .map(|order| {
-                        if !valid_cloid(&order.id) {
-                            return Err("A cancel names either order IDs or client IDs".into());
-                        }
-                        Ok(CancelByCloidWire {
-                            asset: *self
-                                .assets
-                                .get(&order.symbol)
-                                .ok_or("Unknown cancel market")?,
-                            cloid: order.id.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok((Action::CancelByCloid { cancels }, Effect::Cancel(orders)))
-            }
             Step::Cancel(orders) => {
-                let cancels = orders
-                    .iter()
-                    .map(|o| {
-                        Ok(CancelWire {
-                            a: *self.assets.get(&o.symbol).ok_or("Unknown cancel market")?,
-                            o: o.id.parse().map_err(|_| "Invalid Hyperliquid order ID")?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok((Action::Cancel { cancels }, Effect::Cancel(orders)))
+                let asset = |order: &Order| {
+                    (self.assets.get(&order.symbol).copied()).ok_or("Unknown cancel market")
+                };
+                // A filled part is protected for the order that was read, so an edit of it since
+                // must not go with this cancel.
+                let as_read = (self.trading.active.as_ref())
+                    .and_then(|job| job.cover.as_ref())
+                    .is_some_and(|cover| cover.cancels_as_read(&orders));
+                let cloids: Option<Vec<_>> = (orders.iter())
+                    .map(|order| cancel_cloid(cx, order).filter(|_| !as_read))
+                    .collect();
+                let cloids = cloids.filter(|cloids| !cloids.is_empty());
+                let action = match cloids {
+                    Some(cloids) => Action::CancelByCloid {
+                        cancels: orders
+                            .iter()
+                            .zip(cloids)
+                            .map(|(order, cloid)| {
+                                Ok(CancelByCloidWire {
+                                    asset: asset(order)?,
+                                    cloid,
+                                })
+                            })
+                            .collect::<Result<_, String>>()?,
+                    },
+                    None => Action::Cancel {
+                        cancels: orders
+                            .iter()
+                            .map(|order| {
+                                Ok(CancelWire {
+                                    a: asset(order)?,
+                                    o: (order.id.parse())
+                                        .map_err(|_| "Invalid Hyperliquid order ID")?,
+                                })
+                            })
+                            .collect::<Result<_, String>>()?,
+                    },
+                };
+                Ok((action, Effect::Cancel(orders)))
             }
             Step::Leverage {
                 symbol,
@@ -3287,6 +3304,21 @@ fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
             }
         });
     }
+}
+
+/// The client ID that names this order alone. With two open orders of one client ID Hyperliquid
+/// ends the newer, so those go by order ID. Algos supply their own IDs and HL returns only the ID,
+/// so one made here and one given to us are treated alike.
+fn cancel_cloid(cx: &Cx<'_, Pending>, order: &Order) -> Option<String> {
+    // Only `names_unlisted_grid_order` gives a cancel an order whose ID is a client ID.
+    if valid_cloid(&order.id) {
+        return Some(order.id.clone());
+    }
+    let cloid = (order.client_order_id.as_deref()).filter(|id| valid_cloid(id))?;
+    let other =
+        |open: &Order| open.id != order.id && open.client_order_id.as_deref() == Some(cloid);
+    let mut known = cx.store.orders().iter().chain(cx.store.lost_orders());
+    (!known.any(other)).then(|| cloid.to_owned())
 }
 
 /// Why a cancel of `id` with no row or kept copy is refused unsent.
