@@ -594,6 +594,20 @@ describe('what a partly filled resting row counts as filled', () => {
     expect(filledOf({ amount: 500, filled: 200, remaining: 300 }, 3)).toEqual([[3, 2]]);
   });
 
+  it('leaves a row that is in one unit as it is', () => {
+    expect(filledOf({ amount: 0.04, filled: 0.03, remaining: 0.01 }, 0.01)).toEqual([[0.01, 0.03]]);
+  });
+
+  it('takes the count the exchange itself gives', () => {
+    const row = { amount: 10, filled: 0.1, remaining: 0.2, extra: { filledInPlacementUnits: 3 } };
+    expect(filledOf(row, 7)).toEqual([[7, 3]]);
+  });
+
+  it('counts a row that does not add up too large, never as nothing', () => {
+    const [[, filled]] = filledOf({ amount: 1_001, filled: 100, remaining: 0.3 }, 900) as [[number, number]];
+    expect(filled).toBeCloseTo(300_000, 6);
+  });
+
   it('counts nothing for a row that has filled nothing', () => {
     expect(filledOf({ amount: 1_000, filled: 0, remaining: 0.3 }, 1_000)).toEqual([[1_000, 0]]);
   });

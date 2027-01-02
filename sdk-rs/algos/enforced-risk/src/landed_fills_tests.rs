@@ -389,6 +389,47 @@ fn a_row_first_seen_part_filled_counts_until_a_read_asked_for_after_it() {
     }
 }
 
+/// TEAL-1641: a row with its remaining size in coins beside contracts counts as the same row all in contracts,
+/// while it rests and once it vanished.
+#[test]
+fn a_row_with_its_remaining_size_in_coins_counts_the_same_contracts() {
+    for direction in DIRECTIONS {
+        let beside = |coins: bool| {
+            let mut host = Host::new(direction, HELD);
+            host.landed = LandedFills::default();
+            host.row("a", 59_900.0, 10.0, 4.0);
+            if coins {
+                let row = host.store.orders.last_mut().unwrap();
+                row.remaining = 0.0001;
+                row.extra = Some(engine::OrderExtra {
+                    remaining_native: Some(6.0),
+                    ..Default::default()
+                });
+            }
+            let count = |host: &Host| -> f64 {
+                let book = host.book_with(Some(&host.landed));
+                let entries = book.extra_entries.iter().flatten();
+                entries.map(|entry| entry.native_size).sum()
+            };
+            host.observe(&[]);
+            let resting = count(&host);
+            host.drop_stream();
+            host.store.orders.clear();
+            host.observe(&[]);
+            [resting, count(&host)]
+        };
+        let plain = beside(false);
+        assert!(plain[0] > 0.0 && plain[1] > plain[0], "{plain:?}");
+        for (coins, plain) in beside(true).into_iter().zip(plain) {
+            assert!(
+                (coins - plain).abs() < 1e-9,
+                "{}: {coins} {plain}",
+                direction.name
+            );
+        }
+    }
+}
+
 /// A read proves what showed before it was asked for, and nothing after.
 #[test]
 fn a_read_does_not_prove_a_later_fill() {
