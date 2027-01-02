@@ -1999,7 +1999,7 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
 - **Says what it places to pages it cannot see (TEAL-1248).** A LOCAL page on another device never attaches here, so
   neither side saw the other and an account could get two stops. A client's `risk.policy` may name the opaque `lease` key
   its pages claim the TEAL-648 lease by. While the resident is the writer and Auto SL is on, or where it gives filled parts their stop
-  (`filledPart`, TEAL-1292, Auto SL on or off), the event link repeats
+  (`filledPart`, TEAL-1292, whoever writes Auto SL), the event link repeats
   `writers {owner, lease, covers}` every 2 s (`event_link/writers.rs`); the hub shows it beside that lease and such a page
   leaves the covered stops to the server. `covers` names every kind of stop the resident places, so a new kind must be
   added in `say_cover`. Any end (a client takes over, Auto SL off, a stop, a drop or a panic) goes at once; a dead box or
@@ -2055,9 +2055,19 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
 - **Stops for filled parts (TEAL-1292).** Where `attachedStopStartsWhenWhole` is set (Hyperliquid
   perps, BloFin, Bitunix, ApeX), each round ends by asking the engine which partly filled entries are due a stop of
   their own (`VenueAction::FilledPartsDue`, `sdk-rs/engine/src/cover_due.rs`) and sends one
-  `CoverFilledPart` at a time, Auto SL on or off. It needs a delivered policy and goes out under the
-  same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the
-  account stops it. A failure is a `warning` to the clients. A refused or unknown one is told once
+  `CoverFilledPart` at a time. **This does not follow the Auto SL writer (TEAL-1563):** no client connected to the
+  box places these, so it also goes on while one writes Auto SL, and with the risk settings missing, incomplete or
+  too large to send. It goes out under `Gate::cover`: the
+  account is the registry's current one, not disposed, and the resident key signs. It always says so first
+  (`filledPart` in `say_cover`), also before any settings came: then under the key it works out from the init
+  (`Gate::lease`, `identity::page_lease`), since a phone names none. Once a client names another, everything is said and
+  asked under both (`CoverTeller::also_under`): a client's key hashes its own saved account, every page asks under this one. Whenever it starts saying so, the first stop waits
+  `TAKEOVER_SETTLE`. A page with Auto SL off holds no lease and is never named by the hub, so this wait always applies. Such a page
+  asks the hub before it places (`lease.read`, tealstreet-next `order/CLAUDE.md`); with no answer it places, since two stops beat
+  none. While the resident cannot place Auto SL's stops it still says `filledPart`, beside `asks`. Only lists out of date for
+  `COVER_KEPT_MS` end that: then a page that says it places them has them (`page_places_parts`), and otherwise the resident
+  tries again after `PAGE_TURN`, when any page has had its turn. Should two be placed after all, the engine takes the
+  surplus one back (`sdk-rs/engine/src/cover.rs`). A failure is a `warning` to the clients. A refused or unknown one is told once
   and tried again later; the command itself never sends a second stop while the first may still land. One
   that was not sent is only logged.
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`

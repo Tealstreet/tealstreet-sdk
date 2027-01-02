@@ -4186,6 +4186,8 @@ mod tests {
                         }),
                         delivered: Arc::new(|| 0),
                         authority: crate::resident_auto_stop::authorizing(),
+                        cover: crate::resident_auto_stop::covering(),
+                        lease: None,
                         holds: holds.clone(),
                     };
                     let resident = Resident::new(

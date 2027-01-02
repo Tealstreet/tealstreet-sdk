@@ -12,6 +12,59 @@ fn digest(init: &InitPayload) -> String {
         .unwrap_or_else(|| panic!("hosted private identity: {}", init.exchange_name))
 }
 
+// TEAL-1563: tealstreet-next pins the same keys in `order/autoStopMaintainerLease.test.ts`
+#[test]
+fn an_accounts_key_is_the_one_its_pages_work_out() {
+    let main = json!({
+        "accountName": "any label",
+        "exchangeName": "hyperliquid",
+        "key": "0x1111111111111111111111111111111111111111",
+        "applicationId": "0x2222222222222222222222222222222222222222",
+    });
+    let mut empty = main.clone();
+    for field in [
+        "vault",
+        "subaccount",
+        "apiKeyIndex",
+        "orderlyExchangeId",
+        "paradexAddress",
+        "grvtTradingAccountId",
+        "bybitSiteId",
+    ] {
+        empty[field] = json!("");
+    }
+    let mut vault = main.clone();
+    vault["vault"] = json!("0x3333333333333333333333333333333333333333");
+    let other = json!({
+        "accountName": "main",
+        "exchangeName": "bitunix",
+        "testnet": true,
+        "key": "synthetic \"key\" é",
+        "apiKeyIndex": "4",
+        "subaccount": "sub",
+    });
+    let mut number = other.clone();
+    number["apiKeyIndex"] = json!(4);
+    // neither side trims
+    let mut spaces = json!({ "accountName": "main", "exchangeName": "bitunix" });
+    spaces["key"] = json!(" 123 ");
+    spaces["subaccount"] = json!(" ");
+    let digits = json!({ "accountName": "main", "exchangeName": "bitunix", "key": 123 });
+    for (init, key) in [
+        (spaces, "asl:e5907ad241fd510c61910e6d1b37e5b9204cfa89"),
+        (digits, "asl:819bff2afbd148d36b134e994498bb1ae7841518"),
+        (empty, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
+        (number, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
+        (main, "asl:a74dcac18b4b24cfcf3789524d72e80fd0d2287a"),
+        (vault, "asl:4ef860a3dd2b2a2bfcaa2010d42bc47f6376fde1"),
+        (other, "asl:8a853d41b96ee28fc35d75c3fc3a3d29a13800ba"),
+    ] {
+        let init: InitPayload = serde_json::from_value(init).unwrap();
+        assert_eq!(identity::page_lease(&init).as_deref(), Some(key));
+    }
+    assert_eq!(identity::page_lease(&init("bitunix", "")), None);
+}
+
 #[test]
 fn hosted_identity_covers_each_declared_remote_venue() {
     let rules: Value = serde_json::from_str(include_str!(
