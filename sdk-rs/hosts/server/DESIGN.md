@@ -1941,9 +1941,9 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
   unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
   the rules exist once. `named: false` marks an account the stored settings do not know by that name, perhaps because it
   was renamed: the server takes the mode and keeps the records it has.
-- **Why it reads.** Not on a clock, but for the minute-by-minute tries during an outage. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
-  client that joins one, and a client whose report differs from the last read. One read at a time per user; a reason that
-  comes up during one starts another after it.
+- **Why it reads.** Not on a clock, but for the minute-by-minute tries during an outage. A read follows
+  `POST /proof/risk-policy` from the router, an account that starts, a client that joins one, and a client whose report
+  differs from the last read. One read at a time per user; a reason that comes up during one starts another after it.
 - **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. The router sends it
   after each save, with the revision where the save raised one; an exclusion, a planned stop and the ownership record
   raise none. Should the stored revision still be older, the server reads again after 0.25, 0.5, 1, 2 … 10 s, and never
