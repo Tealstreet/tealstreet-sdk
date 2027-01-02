@@ -79,6 +79,8 @@ pub enum Request {
         seen: HashSet<String>,
         valid: bool,
         coverage: SnapshotCoverage<String>,
+        /// A moved stop waits for this list to show it.
+        for_move: bool,
     },
     Spot {
         revision: u64,
@@ -287,6 +289,19 @@ impl QueuedRead {
                     ReadContinuation::Account(Request::Orders { .. })
                 ))
     }
+    /// A read that an order being moved or cancelled waits for.
+    fn changes_order(&self) -> bool {
+        let ReadContinuation::Account(request) = &self.continuation else {
+            return false;
+        };
+        request.amend_read().is_some()
+            || matches!(
+                request,
+                Request::CancelCheck { .. }
+                    | Request::CancelList { .. }
+                    | Request::Orders { for_move: true, .. }
+            )
+    }
     fn needs_shared_issuance(&self) -> bool {
         // Priority is re-read because a live placement promotes a queued startup builder.
         self.priority != ReadPriority::Foreground
@@ -301,6 +316,9 @@ impl QueuedRead {
     }
     fn capacity(&self) -> u32 {
         match self.priority {
+            // An order being changed has read room of its own beside a start or a census, within
+            // Hyperliquid's 1,200: a move that has to wait ends unconfirmed (TEAL-1600).
+            ReadPriority::Foreground if self.changes_order() => 1100,
             ReadPriority::Foreground | ReadPriority::Core | ReadPriority::Financial => 1000,
             // A stop's own check (20 at most) always fits beside it.
             ReadPriority::Settlement => 980,
@@ -662,7 +680,7 @@ impl Hyperliquid {
             }
         }
         let weight = match &account_request {
-            // At the start these fit in the 200 of Hyperliquid's 1,200 a minute that this budget never
+            // At the start these fit in the 100 of Hyperliquid's 1,200 a minute that this budget never
             // hands out, so they take nothing from the reads an order waits on.
             Request::Owner | Request::OwnerShared if !self.account.owner_again => 0,
             Request::Owner => 60,
@@ -835,7 +853,7 @@ impl Hyperliquid {
                         || !read.occupies_account_slot())
                     && !(issuance_waiting && read.needs_shared_issuance())
             })
-            .min_by_key(|(_, read)| read.priority)
+            .min_by_key(|(_, read)| (read.priority, !read.changes_order()))
             .map(|(index, _)| index)
         {
             let read = &self.account.reads[index];
@@ -1716,21 +1734,35 @@ impl Hyperliquid {
             .chain(self.dex_names.iter().cloned())
             .collect();
         for dex in dexes {
-            if self.account.inflight.contains(&format!("orders:{dex}")) {
-                if !cx.reconcile_reask() {
-                    self.account.orders_refresh_due.insert(dex.clone());
-                    if let Some(read) = self.account.reads.iter_mut().find(|read| matches!(&read.continuation,
-                        ReadContinuation::Account(Request::Orders { dex: queued, .. }) if queued == &dex)) {
+            self.reconcile_orders_of(cx, &dex);
+        }
+    }
+    /// A fence read of one exchange's orders, or one more once the read already out has answered.
+    fn reconcile_orders_of(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
+        if self.account.inflight.contains(&format!("orders:{dex}")) {
+            if !cx.reconcile_reask() {
+                self.account.orders_refresh_due.insert(dex.to_owned());
+                let moving = self.stop_move_waits_on(cx, dex);
+                for read in &mut self.account.reads {
+                    if let ReadContinuation::Account(Request::Orders {
+                        dex: queued,
+                        for_move,
+                        ..
+                    }) = &mut read.continuation
+                        && queued == dex
+                    {
                         // Promotion preserves the census epoch captured before the uncertain write.
                         read.priority = ReadPriority::Foreground;
+                        *for_move |= moving;
+                        break;
                     }
-                    self.pump_reads(cx);
                 }
-            } else {
-                self.account.fence_read = true;
-                self.refresh_orders_scope(cx, &dex);
-                self.account.fence_read = false;
+                self.pump_reads(cx);
             }
+        } else {
+            self.account.fence_read = true;
+            self.refresh_orders_scope(cx, dex);
+            self.account.fence_read = false;
         }
     }
     fn refresh_owed_orders(&mut self, cx: &mut Cx<'_, Pending>, dex: &str) {
@@ -1745,6 +1777,7 @@ impl Hyperliquid {
             return;
         }
         let revision = *self.account.orders_revision.get(dex).unwrap_or(&0);
+        let for_move = self.stop_move_waits_on(cx, dex);
         self.account_read(
             cx,
             "frontendOpenOrders",
@@ -1757,6 +1790,7 @@ impl Hyperliquid {
                 seen: HashSet::new(),
                 valid: true,
                 coverage: SnapshotCoverage::default(),
+                for_move,
             },
             true,
         );
@@ -1790,13 +1824,15 @@ impl Hyperliquid {
             );
         }
     }
-    /// An order write waits on this list. On perps it is a fence read, critical and unstaged, so
-    /// it never waits behind background reads or history (TEAL-797); spot keeps its own refresh.
-    pub(crate) fn read_orders_for_write(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// A moved stop waits on this list. On perps it is a fence read, critical and unstaged, so it
+    /// never waits behind background reads or history (TEAL-797), and only of `symbol`'s exchange:
+    /// no other can list the stop (TEAL-1600). Spot keeps its own refresh.
+    pub(crate) fn read_orders_for_move(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         if self.spot {
             self.schedule_orders(cx);
         } else {
-            self.reconcile_order_scopes(cx, None);
+            let dex = self.dex_of(cx, symbol).to_owned();
+            self.reconcile_orders_of(cx, &dex);
         }
     }
     pub(crate) fn schedule_position_refresh(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
@@ -2397,6 +2433,7 @@ impl Hyperliquid {
                 seen,
                 valid,
                 coverage,
+                ..
             } => {
                 self.account.inflight.remove(&format!("orders:{dex}"));
                 if !valid {
@@ -4477,7 +4514,9 @@ impl Hyperliquid {
                 order.price = old.price;
                 order.time_in_force = order.time_in_force.or(old.time_in_force);
             } else if row.reduce_only == Some(true) && !row.is_trigger && !row.coin.contains(':') {
-                self.schedule_orders(cx);
+                // Only its own exchange can list it. Every one cost 200 of the 1,000 a minute, and a
+                // trader moving an order a few times had no reads left (TEAL-1600).
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
                 return;
             } else if let Some(record) = self.match_preplacement(
                 &symbol,
@@ -4492,14 +4531,14 @@ impl Hyperliquid {
                 order.time_in_force = record.order.time_in_force;
             } else if row.coin.contains(':') {
                 order.status = OrderStatus::Creating;
-                self.schedule_orders(cx);
+                self.schedule_dex_orders(cx, coin_dex(&row.coin));
             }
         }
         order.time_in_force = order
             .time_in_force
             .or_else(|| cx.store.order(&id).and_then(|o| o.time_in_force));
         if order.kind == OrderType::Limit && order.time_in_force.is_none() {
-            self.schedule_orders(cx);
+            self.schedule_dex_orders(cx, coin_dex(&row.coin));
         }
         cx.store.upsert_order(order);
     }
@@ -5020,6 +5059,7 @@ mod read_class_tests {
             seen: HashSet::new(),
             valid: true,
             coverage: SnapshotCoverage::default(),
+            for_move: false,
         };
         let id = || "1".to_string();
         let rows: Vec<(Request, ReadPriority, bool)> = vec![
@@ -5112,6 +5152,15 @@ mod read_class_tests {
                 staged,
                 "{kind}"
             );
+        }
+        // The list a moved stop waits for has the room of an order being changed, a census has not.
+        for for_move in [true, false] {
+            let mut list = orders("xyz");
+            if let Request::Orders { for_move: own, .. } = &mut list {
+                *own = for_move;
+            }
+            let room = if for_move { 1100 } else { 1000 };
+            assert_eq!(queued(list, Foreground).capacity(), room);
         }
         // A fence promotes a staged read to Foreground, which never waits for issuance.
         for request in [orders(""), orders("xyz"), state(""), Request::Mode] {

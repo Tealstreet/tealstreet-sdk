@@ -899,7 +899,15 @@ caller history keeps its partial rows and the `history.incomplete` notice.
 ten builder exchanges costs 220 weight, 13 s of the allowance, and an account that kept filling
 asked for it about once a second. `schedule_dex_orders` reads one exchange and owes one read of
 every exchange within 60 s (`CENSUS_AFTER_MS`), which corrects an update missed elsewhere.
+The same goes for an order on the stream that says too little of itself, as after a move: only its own exchange can
+list it (TEAL-1600).
 A reconnect and an unconfirmed write still re-read every exchange at once.
+
+**An order being changed has its own read room (TEAL-1600).** Routine reads stop at 1,000 of the account's allowance; the
+few reads of an order being moved or cancelled may go to 1,100 and go before a queued census. The list a moved stop waits
+for is one of them, and is read only on the stop's own exchange: reading all eleven every 2.5 s took from the allowance
+that the one list needed. Without that room a start or a busy account left a move waiting its 5 s, which ended in "the order read did not answer", or after an accepted move in the
+warning that more than asked may be open.
 
 The SDK has no active-account signal. Active-account-first scheduling would need
 a caller-supplied hint; no such hint is introduced here.

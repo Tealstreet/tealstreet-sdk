@@ -926,3 +926,31 @@ pub fn coin(r: &HttpRequest) -> String {
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
     body["coin"].as_str().unwrap().to_owned()
 }
+/// Takes every routine read there is, to the last unit: until not even a read of 2 leaves any more.
+pub fn use_up_routine_reads(e: &mut Engine<Hyperliquid>) {
+    use safe_cex_engine::{Command, Query, test_support};
+    let now = test_support::dispatch_now(e).max(2000.);
+    for command in 100..160 {
+        let query = Query::Fills {
+            symbol: Some("BTC-PERP".into()),
+            order_id: Some("1".into()),
+            from_ms: Some(1.),
+            to_ms: None,
+            limit: None,
+        };
+        e.handle(now, Event::Command(Command::Query { command, query }));
+    }
+    test_support::prepared_now(e);
+    for command in 200..400 {
+        let query = Query::OrderByClientId {
+            symbol: "BTC-PERP".into(),
+            client_order_id: format!("0x{command:032x}"),
+        };
+        e.handle(now, Event::Command(Command::Query { command, query }));
+        let actions = test_support::prepared_now(e);
+        if !actions.iter().any(|a| matches!(a, Action::Http(_))) {
+            return;
+        }
+    }
+    panic!("the routine reads stop somewhere");
+}

@@ -208,15 +208,25 @@ impl Hyperliquid {
             return true;
         }
         let mut job = self.trading.active.take().unwrap();
-        job.stop_move.as_mut().unwrap().wait = Some(Wait {
+        let moving = job.stop_move.as_mut().unwrap();
+        let symbol = moving.old.symbol.clone();
+        moving.wait = Some(Wait {
             timer: cx.set_timer(LOOK_MS),
             until: cx.now + SHOWN_WAIT_MS,
             looks: 0,
             flat_read: None,
         });
         self.trading.queue.push_front(job);
-        self.read_orders_for_write(cx);
+        self.read_orders_for_move(cx, &symbol);
         true
+    }
+    /// Whether a moved stop waits for `dex`'s orders to show it.
+    pub(crate) fn stop_move_waits_on(&self, cx: &Cx<'_, Pending>, dex: &str) -> bool {
+        self.trading.queue.iter().any(|job| {
+            (job.stop_move.as_ref()).is_some_and(|moving| {
+                moving.waiting() && self.dex_of(cx, &moving.old.symbol) == dex
+            })
+        })
     }
     pub(super) fn look_for_new_stop(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         let Some(index) = self.trading.queue.iter().position(|job| {
@@ -270,11 +280,13 @@ impl Hyperliquid {
         }
         if cx.now < wait.until {
             wait.timer = cx.set_timer(LOOK_MS);
-            if wait.looks.is_multiple_of(READ_EVERY) {
-                self.read_orders_for_write(cx);
-            }
+            let again = wait.looks.is_multiple_of(READ_EVERY);
+            let symbol = moving.old.symbol.clone();
             moving.wait = Some(wait);
             self.trading.queue.insert(index, job);
+            if again {
+                self.read_orders_for_move(cx, &symbol);
+            }
             return;
         }
         let error = told(moving.unconfirmed()).partial_ids(&job.ids);
