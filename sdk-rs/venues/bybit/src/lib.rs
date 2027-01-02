@@ -450,6 +450,8 @@ pub struct BybitLinear {
     /// `minNotionalValue`/`minOrderAmt` by symbol. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
     wallet: Option<account::Wallet>,
+    /// The marks of the open positions when a shared feed last valued them.
+    fed_marks: Vec<(String, f64)>,
     /// Each position's mark and engine time when its unrealized PnL was read
     /// (`account::open_upnl`).
     valued_at: HashMap<String, (f64, f64)>,
@@ -737,6 +739,7 @@ impl BybitLinear {
             order_caps: HashMap::new(),
             min_order_value: HashMap::new(),
             wallet: None,
+            fed_marks: Vec::new(),
             valued_at: HashMap::new(),
             wallet_marks: HashMap::new(),
             wallet_arrived_at: f64::NEG_INFINITY,
@@ -4396,6 +4399,23 @@ impl Venue for BybitLinear {
         interest: safe_cex_engine::ticker_interest::TickerInterest,
     ) {
         self.set_ticker_interest(cx, interest);
+    }
+
+    /// On a connection of its own every ticker message does this (`on_public_frame`).
+    fn on_public_feed(&mut self, cx: &mut Cx<'_, Pending>) {
+        let open = (cx.store.positions().iter()).filter(|position| position.contracts > 0.0);
+        let marks: Vec<(String, f64)> = open
+            .filter_map(|position| {
+                let ticker = cx.store.ticker(&position.symbol)?;
+                Some((position.symbol.clone(), ticker.mark))
+            })
+            .collect();
+        if marks != self.fed_marks {
+            self.fed_marks = marks;
+            if let Some(symbol) = self.fed_marks.first().map(|(symbol, _)| symbol.clone()) {
+                self.on_mark(cx, &symbol);
+            }
+        }
     }
 
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {

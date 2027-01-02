@@ -150,7 +150,26 @@ impl SocketTracker {
     /// True when the prices read before it are too old (`PriceSockets::received`).
     pub(crate) fn feed_heard(&self) -> bool {
         let now = wall_ms();
+        self.with_feed_stats(|stats| {
+            (stats.open, stats.initialized) = (1, 1);
+            stats.last_received = now;
+            stats.close_streak = 0;
+        });
         self.with_feed(|prices| prices.received(SHARED_FEED, now))
+    }
+
+    /// The feed dropped or fell silent: a page shows the public connection as lost.
+    pub(crate) fn feed_ended(&self) {
+        self.with_feed_stats(|stats| {
+            stats.disconnects += stats.open;
+            stats.close_streak += stats.open;
+            (stats.open, stats.initialized) = (0, 0);
+        });
+    }
+
+    fn with_feed_stats(&self, update: impl FnOnce(&mut SocketStats)) {
+        let health = self.shared.lock();
+        update(&mut health.unwrap_or_else(|error| error.into_inner()).public);
     }
 
     fn with_feed<R>(&self, update: impl FnOnce(&mut PriceSockets) -> R) -> R {

@@ -481,12 +481,19 @@ impl<V: Venue, T: Transport> Host<V, T> {
         for socket in &silent {
             self.engine.quotes_ended(*socket);
         }
-        silent.contains(&SHARED_FEED)
+        let feed = silent.contains(&SHARED_FEED);
+        if feed {
+            self.socket_health.feed_ended();
+        }
+        feed
     }
 
     /// What the account read off the board it shares. Without a sign of life the source's silence
     /// goes on counting.
     fn take_shared(&mut self, taken: shared_feed::Taken) {
+        if taken.update.ended {
+            self.socket_health.feed_ended();
+        }
         if taken.alive && self.socket_health.feed_heard() {
             self.engine.quotes_ended(SHARED_FEED);
         }

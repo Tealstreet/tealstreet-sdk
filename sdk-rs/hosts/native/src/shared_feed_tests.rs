@@ -96,7 +96,9 @@ async fn books_and_candles_reach_those_who_need_them_and_go_with_the_last() {
     a.want_book("A", true);
     b.want_book("A", true);
     b.want_candles("A", Interval::M1, true);
+    a.name(BTreeSet::from(["OPTION".to_owned()]));
     let wanted = board.wanted();
+    assert_eq!(wanted.named, BTreeSet::from(["OPTION".to_owned()]));
     assert_eq!(wanted.books, BTreeSet::from(["A".to_owned()]));
     assert_eq!(wanted.candles.len(), 1);
     let bring = r#"{"books":[{"symbol":"A","bids":[[1,1]],"asks":[]},{"symbol":"B","bids":[],"asks":[]}],
@@ -112,6 +114,7 @@ async fn books_and_candles_reach_those_who_need_them_and_go_with_the_last() {
     source.publish(update(r#"{"endedBooks":["A"]}"#));
     assert_eq!(a.take().unwrap().update.ended_books, ["A"]);
     a.want_book("A", false);
+    a.name(BTreeSet::new());
     drop((b, c));
     assert_eq!((board.wanted(), board.readers()), (Topics::default(), 1));
 }

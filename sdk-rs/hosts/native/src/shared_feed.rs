@@ -24,6 +24,9 @@ pub const SILENT: Duration = Duration::from_secs(45);
 pub struct Topics {
     pub books: BTreeSet<String>,
     pub candles: BTreeSet<(String, Interval)>,
+    /// Coins a page or the account names one by one. Only where an exchange lists too many to stream
+    /// them all, as with Bybit's options, does the source need to be told.
+    pub named: BTreeSet<String>,
 }
 
 /// A row with the count at which it last changed; `None` once it is no longer current.
@@ -101,6 +104,7 @@ impl Board {
             heard: 0,
             again: false,
             prices: None,
+            named: BTreeSet::new(),
         }
     }
 
@@ -116,6 +120,7 @@ impl Board {
         for topics in state.wanted.values() {
             all.books.extend(topics.books.iter().cloned());
             all.candles.extend(topics.candles.iter().cloned());
+            all.named.extend(topics.named.iter().cloned());
         }
         all
     }
@@ -230,6 +235,8 @@ pub struct Reader {
     again: bool,
     /// The only coins whose prices the account needs; `None` for all.
     prices: Option<HashSet<String>>,
+    /// What the board knows as this account's `Topics::named`.
+    named: BTreeSet<String>,
 }
 
 impl Reader {
@@ -313,6 +320,16 @@ impl Reader {
                 topics.candles.remove(&key)
             }
         });
+    }
+
+    pub fn name(&mut self, symbols: BTreeSet<String>) {
+        if symbols != self.named {
+            self.named.clone_from(&symbols);
+            self.want(|topics| {
+                topics.named = symbols;
+                true
+            });
+        }
     }
 
     fn want(&mut self, change: impl FnOnce(&mut Topics) -> bool) {

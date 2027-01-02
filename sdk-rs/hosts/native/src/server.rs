@@ -1035,6 +1035,8 @@ struct SharedFeed {
     /// The account's markets when it last read everything.
     catalogue: Option<safe_cex_engine::store::ReadMark>,
     looked_at: HashMap<String, tokio::time::Instant>,
+    /// What its clients named with `SetTickerSymbols`.
+    named: Vec<String>,
 }
 
 struct Feeds {
@@ -1240,6 +1242,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             reader: board.reader(),
             catalogue: None,
             looked_at: HashMap::new(),
+            named: Vec::new(),
         });
         let feeds = config.feeds.as_ref().map(|board| Feeds {
             publisher: board.publisher(),
@@ -1507,11 +1510,13 @@ impl<V: Venue, T: Transport> Account<V, T> {
         let Some(shared) = &mut self.shared else {
             return;
         };
+        let store = self.host.engine.store();
+        let held = || safe_cex_engine::ticker_interest::account_symbols(store).map(str::to_owned);
+        (shared.reader).name(held().chain(shared.named.iter().cloned()).collect());
         let needed = self.streamed_for.as_ref().map(|algos| {
             let now = tokio::time::Instant::now();
             (shared.looked_at).retain(|_, at| now.duration_since(*at) < LOOKED_AT_FOR);
-            let held = safe_cex_engine::ticker_interest::account_symbols(self.host.engine.store());
-            (held.map(str::to_owned))
+            held()
                 .chain(algos.iter().cloned())
                 .chain(shared.looked_at.keys().cloned())
                 .chain(self.books.keys().cloned())
@@ -2428,8 +2433,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn handle(&mut self, command: Command) {
-        if let Some(SharedFeed { reader, .. }) = &mut self.shared {
+        if let Some(SharedFeed { reader, named, .. }) = &mut self.shared {
             match &command {
+                Command::SetTickerSymbols { symbols } => named.clone_from(symbols),
+                // The account has no subscription of its own to renew; the board has the whole state.
+                Command::RepairSubscription(_) => return reader.read_again(),
                 Command::SubscribeOrderBook { symbol } => reader.want_book(symbol, true),
                 Command::UnsubscribeOrderBook { symbol } => reader.want_book(symbol, false),
                 Command::SubscribeCandles { symbol, interval } => {
