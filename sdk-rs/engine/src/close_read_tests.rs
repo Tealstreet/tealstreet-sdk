@@ -219,21 +219,64 @@ fn a_close_never_reaches_the_position_that_took_its_place() {
         Beside::Fenced
     );
     // pressed again, it is meant for the one listed now
+    reads.last = None;
+    assert_eq!(
+        press(&listed(MarginType::Isolated), &mut reads),
+        Beside::Fenced
+    );
+    reads.last = found("isolated");
     assert_eq!(
         press(&listed(MarginType::Isolated), &mut reads),
         Beside::Closes
     );
 
+    // the one it was meant for, or a read that does not name the mode
+    let unnamed = || Some(read(900., &[("XRP", "long", 5.)], &[]));
+    for answer in [found("cross"), unnamed()] {
+        let mut reads = Reads::default();
+        let cross = listed(MarginType::Cross);
+        assert_eq!(press(&cross, &mut reads), Beside::Fenced);
+        reads.last = answer;
+        assert_eq!(press(&cross, &mut reads), Beside::Closes);
+    }
+    // nothing was listed when it was held
     let mut reads = Reads::default();
-    assert_eq!(
-        press(&listed(MarginType::Cross), &mut reads),
-        Beside::Fenced
-    );
+    assert_eq!(press(&store(), &mut reads), Beside::Fenced);
     reads.last = found("cross");
     assert_eq!(
         press(&listed(MarginType::Cross), &mut reads),
         Beside::Closes
     );
+
+    // one whose read never came says nothing about a close much later
+    let mut reads = Reads::default();
+    let cross = listed(MarginType::Cross);
+    let mut early = place(8, vec![close("XRP", 5.)]);
+    let held = beside(
+        &cross,
+        &locks,
+        &mut early,
+        &mut reads,
+        1_000. - WAIT_MS - 1.,
+    );
+    assert_eq!(held, Beside::Fenced);
+    let isolated = listed(MarginType::Isolated);
+    assert_eq!(press(&isolated, &mut reads), Beside::Fenced);
+    reads.last = found("isolated");
+    assert_eq!(press(&isolated, &mut reads), Beside::Closes);
+
+    // two that wait together saw different ones: the read cannot say which is which
+    let mut reads = Reads::default();
+    for mode in [MarginType::Cross, MarginType::Isolated] {
+        assert_eq!(press(&listed(mode), &mut reads), Beside::Fenced);
+    }
+    reads.last = found("isolated");
+    for _ in 0..2 {
+        assert_eq!(
+            press(&listed(MarginType::Isolated), &mut reads),
+            Beside::Fenced
+        );
+    }
 }
 
 #[test]
