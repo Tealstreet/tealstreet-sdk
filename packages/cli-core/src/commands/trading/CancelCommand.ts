@@ -2,6 +2,7 @@ import { parseSubstitutedNumber } from '../../order/orderNumber';
 import { TradingBaseCommand } from './TradingBaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 import { OrderSide, OrderStatus, OrderType, type Order } from '@tealstreet/safe-cex/src/types';
+import { ordersCancelledBySide } from '@tealstreet/script-api-core/src/order/attachedLegs';
 import { ID_SUFFIX_RE } from '../../preprocess/parserUtils';
 import { marketRefusal } from '../../utils/resolveMarketSymbol';
 import type { ExchangeLike } from '../../types';
@@ -77,6 +78,19 @@ export class CancelCommand extends TradingBaseCommand {
     const args = anyway ? raw.slice(0, -1) : raw;
     const cancel = (picked: Order[]) =>
       anyway ? exchange.cancelOrders!(picked, null, { withoutStop: true }) : exchange.cancelOrders!(picked);
+    // ApeX refuses a whole cancel that names a stop kept on its waiting order (TEAL-1548), so those go in a call of
+    // their own, and neither call's refusal holds back the other.
+    const cancelStops = async (symbol: string, sides: OrderSide[]) => {
+      const stops = orders.filter((o) => o.symbol === symbol && sides.includes(o.side) && isStop(o));
+      const kept = new Set(sides.flatMap((side) => ordersCancelledBySide(orders, { symbol, side }, { among: isStop }).kept));
+      const [alone, attached] = [stops.filter((o) => !kept.has(o)), stops.filter((o) => kept.has(o))];
+      const calls = attached.length ? [alone, attached].filter((call) => call.length) : [alone];
+      const failed = (await Promise.allSettled(calls.map(cancel))).flatMap((call) =>
+        call.status === 'rejected' ? [call.reason] : [],
+      );
+      if (failed.length > 1) this.printError(ctx, failed[0] instanceof Error ? failed[0].message : String(failed[0]));
+      if (failed.length) throw failed[failed.length - 1];
+    };
     const assignment = this.refuseOrderAssignments(ctx);
     if (assignment) return assignment;
     const orders = exchange.store?.orders ?? [];
@@ -263,8 +277,7 @@ export class CancelCommand extends TradingBaseCommand {
         return this.success();
       }
       case 'stops': {
-        const stops = orders.filter((o) => o.symbol === targetSymbol && isStop(o));
-        await cancel(stops);
+        await cancelStops(targetSymbol, [OrderSide.Buy, OrderSide.Sell]);
         this.printSuccess(ctx, `Cancelling all ${targetSymbol} stops`);
         return this.success();
       }
@@ -272,10 +285,7 @@ export class CancelCommand extends TradingBaseCommand {
       case 'sell': {
         if (sub === 'stops') {
           const wantSide = head === 'buy' ? OrderSide.Buy : OrderSide.Sell;
-          const sideStops = orders.filter(
-            (o) => o.symbol === targetSymbol && o.side === wantSide && isStop(o),
-          );
-          await cancel(sideStops);
+          await cancelStops(targetSymbol, [wantSide]);
           this.printSuccess(ctx, `Cancelling all ${targetSymbol} ${head} stops`);
           return this.success();
         }

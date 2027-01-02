@@ -348,6 +348,7 @@ search all open orders on the account.
 | `cancel ETHUSDT`              | All orders, named symbol                        |
 | `cancel buys` / `sells`       | Side filter                                     |
 | `cancel limits` / `stops`     | Kind filter                                     |
+| `cancel buy stops` / `sell …` | Stops and take-profits of one side              |
 | `cancel ro` / `xro`           | Reduce-only / excluding reduce-only             |
 | `cancel buys ro ETHUSDT`      | Compose filters                                 |
 | `cancel top 3` / `bottom 5`   | Sorted by price (top = highest)                 |

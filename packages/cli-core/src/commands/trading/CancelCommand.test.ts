@@ -674,10 +674,35 @@ describe('CancelCommand', () => {
     } as Order;
     const own = createMockOrder('own', 'BTCUSDT', legSide, OrderType.StopLoss);
 
-    it('takes the stop attached to it, since stops were asked for', async () => {
+    // ApeX refuses a cancel that names an attached stop, with everything else in it (TEAL-1548).
+    it.each([[['cancel', word, 'stops']], [['cancel', 'stops']]])('sends the attached stop in a call of its own: %j', async (args) => {
       const exchange = createMockExchange([entry, attached, own]);
+      const result = await command.execute(createMockContext(args, exchange));
+      expect(result.success).toBe(true);
+      expect(vi.mocked(exchange.cancelOrders!).mock.calls.map(([orders]) => orders)).toEqual([[own], [attached]]);
+    });
+
+    it('still cancels the stop that stands alone when the attached one is refused, and fails', async () => {
+      const cancelOrders = vi.fn((orders: Order[]) =>
+        orders.includes(attached) ? Promise.reject(new Error('kept with its entry')) : Promise.resolve(),
+      );
+      const ctx = createMockContext(['cancel', word, 'stops'], createMockExchange([entry, attached, own], { cancelOrders }));
+      await expect(command.execute(ctx)).rejects.toThrow('kept with its entry');
+      expect(cancelOrders).toHaveBeenCalledWith([own]);
+      expect(ctx.adapter.printSuccess).not.toHaveBeenCalled();
+    });
+
+    it('tells both reasons when both calls fail', async () => {
+      const cancelOrders = vi.fn((orders: Order[]) => Promise.reject(new Error(orders.includes(own) ? 'first' : 'second')));
+      const ctx = createMockContext(['cancel', word, 'stops'], createMockExchange([entry, attached, own], { cancelOrders }));
+      await expect(command.execute(ctx)).rejects.toThrow('second');
+      expect(ctx.adapter.printError).toHaveBeenCalledWith(expect.stringContaining('first'));
+    });
+
+    it('makes one call when every stop is attached', async () => {
+      const exchange = createMockExchange([entry, attached]);
       await command.execute(createMockContext(['cancel', word, 'stops'], exchange));
-      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([attached, own]);
+      expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith([attached]);
     });
   });
 
