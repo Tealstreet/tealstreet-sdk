@@ -1548,7 +1548,9 @@ existing `serve()` behaviour and wire byte for byte:
   - `dispose()`, which stops the actor, closes its venue sockets and settles pending jobs as unknown.
 - **`connection()`:** the existing WebSocket wire becomes one consumer of `AccountHandle`. `hosts/server` is a second consumer.
 
-Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
+Sizing: an earlier range of accounts per region came from a CI replay. It does not match production
+and is no basis for sizing. CPU limits a server today, not connections or memory; the measured number
+of accounts per server is kept in TEAL-1575. What the runtime is built for:
 
 - **Runtime:** a multi-threaded tokio runtime for sockets, plus `TEALSTREET_ENGINE_THREADS` account threads. FrameServer's own example is single-threaded and caps the whole server at `max_connections` 256; neither limit applies here.
   - Each account still takes `ServerConfig` per-account limits.
@@ -1558,7 +1560,8 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - one public engine per venue and region;
   - account engines use `PublicFeedPolicy::Shared`, fed through `HostEvent::PublicFeedUpdate`;
   - markets are loaded once per venue.
-  - This halves the venue socket fleet and protects public rate limits on mass reconnect.
+  - This saves each account its public socket with its TLS and parsing, and protects public rate
+    limits on mass reconnect. Each account still applies every update to its own store.
 
 ### Per-user admission fairness and resident capacity
 
@@ -1585,8 +1588,8 @@ constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
 settings successors reuse their slot. The sizing check on 2026-12-07 found a
 maximum of eight registered venue accounts per user, with p99 seven across 189
 users; among 101 users seen within 30 days, the maximum was eight and p99 six.
-The user limit leaves eight times that measured maximum; the box limit exceeds
-the existing 1200-account regional sizing by more than three times.
+The user limit leaves eight times that measured maximum. The box limit bounds memory use; it says
+nothing about how many accounts a server can carry.
 
 A full user quota refuses the new admission without removing live accounts.
 The closed refusal is `kind:"admission"`, `reason:"delegated-user-limit"`,
