@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { Frame, SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import { RustEngineExchange } from '../exchanges/rust/rust.exchange';
@@ -45,14 +45,23 @@ describe('FrameStore.secondPositions', () => {
     expect(store.secondPositions).toEqual([]);
   });
 
-  it('tells an engine with none from one that does not write them', () => {
+  it.each([
+    ['an engine with none', bytes([]), {}, true],
+    ['one with some', bytes([ROW]), {}, true],
+    ['an older one, which writes nothing', bytes(), {}, false],
+    ['a list still being read', bytes([]), { positionsComplete: undefined }, false],
+    ['a list from before the connection dropped', bytes([ROW]), { positionsStale: true }, false],
+    ['no list yet', bytes([]), { positions: false }, false],
+  ])('knows whether the rows are all there is: %s', (_what, state, loaded, known) => {
     const store = new FrameStore();
-    expect(store.secondPositionsKnown).toBe(false);
-    store.ingest(frame(bytes()), { snapshot: true });
-    expect(store.secondPositionsKnown).toBe(false);
-    store.ingest(frame(bytes([])));
-    expect(store.secondPositionsKnown).toBe(true);
-    expect(store.secondPositions).toEqual([]);
+    store.ingest(frame(state), { snapshot: true });
+    vi.spyOn(store, 'loaded', 'get').mockReturnValue({
+      ...store.loaded,
+      positions: true,
+      positionsComplete: true,
+      ...loaded,
+    });
+    expect(store.secondPositionsKnown).toBe(known);
   });
 
   it('is empty on another version', () => {

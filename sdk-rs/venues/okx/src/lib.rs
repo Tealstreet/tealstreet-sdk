@@ -1165,13 +1165,23 @@ impl Venue for Okx {
         self.account_after_uncertain_write(cx);
     }
 
-    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread, then the `SecondPosition` rows as JSON, also when
-    /// there are none: an older server says nothing, and a page has to tell the two apart. The page needs
-    /// the level to refuse a hedge switch a spot-mode account cannot take.
+    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread, then the `SecondPosition` rows as JSON if there
+    /// are any; older readers skip them. The page needs the level to refuse a hedge switch a spot-mode
+    /// account cannot take.
     fn export_venue_state(&self) -> Option<Vec<u8>> {
         let mut state = vec![1, self.account.account_level];
-        if self.account.account_level != 0 {
-            state.extend(serde_json::to_vec(&self.account.second_rows()).unwrap_or_default());
+        let second = self.account.second_rows();
+        if !second.is_empty() {
+            state.extend(serde_json::to_vec(&second).unwrap_or_default());
+        }
+        Some(state)
+    }
+    /// An empty list says "none", so it goes out only while the position list is whole and current.
+    /// Otherwise nothing follows the level, as from an older server: the page can't tell.
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = self.export_venue_state()?;
+        if state.len() == 2 && self.account.lists_every_position(store) {
+            state.extend_from_slice(b"[]");
         }
         Some(state)
     }

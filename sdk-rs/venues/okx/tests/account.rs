@@ -518,22 +518,18 @@ fn a_second_position_that_closes_leaves_the_listed_one() {
     assert_eq!(e.store().balance().used, 200.);
 }
 
-/// An older server writes nothing after the account level, so "none" has to be said (TEAL-1317).
+/// The config answer comes first. Until the positions are read, no second position is not "none" (TEAL-1317).
 #[test]
-fn the_page_is_told_of_a_second_position_and_of_having_none() {
+fn having_no_second_position_is_said_only_once_the_positions_are_read() {
     let written = |e: &Engine<Okx>| {
-        let state = safe_cex_engine::Venue::export_venue_state(e.venue()).unwrap();
+        let state = safe_cex_engine::Venue::export_venue_state_for(e.venue(), e.store()).unwrap();
+        assert_eq!(state[..2], [1, 2]);
         String::from_utf8(state[2..].to_vec()).unwrap()
     };
-    let (mut e, private) = holding(false, "cross");
-    assert_eq!(written(&e), "[]");
-    push_position(&mut e, private, false, "isolated", "5");
-    assert!(
-        written(&e).contains(r#""marginType":"isolated""#),
-        "{}",
-        written(&e)
-    );
-    push_position(&mut e, private, false, "isolated", "0");
+    let (mut e, _, _, pending) = startup();
+    assert_eq!(written(&e), "", "configured, nothing read yet");
+    complete(&mut e, pending, "", 5.0);
+    assert!(e.store().positions_complete());
     assert_eq!(written(&e), "[]");
 }
 
