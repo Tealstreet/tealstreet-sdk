@@ -259,6 +259,45 @@ describe('Worker-mirror manual writes without a frame-fed implementation', () =>
         expect(fake.commands).toEqual([]);
       },
     );
+
+    it.each([
+      ['a failed module load', 'PAGE_ENGINE_LOAD_FAILED', 'synthetic module failure'],
+      ['a failed setup', 'PAGE_ENGINE_SETUP_FAILED', 'synthetic setup failure'],
+      ['an engine built for another use', 'PAGE_ENGINE_SETUP_FAILED', 'it could not be set up'],
+    ])(`names why no page engine runs in ${signingMode ?? 'legacy-local'}: %s`, async (failure, causeCode, reason) => {
+      const fake = fakeModule('bybit', true, failure !== 'an engine built for another use');
+      if (failure === 'a failed setup')
+        fake.constructed.mockImplementation(() => {
+          throw new Error('synthetic setup failure');
+        });
+      setWasmEngineLoader(async () => {
+        if (failure === 'a failed module load') throw new Error('synthetic module failure');
+        return fake.module;
+      });
+      const { exchange } = mirror('bybit', { signingMode });
+      expect(exchange.pageEngineFailure).toBeUndefined();
+      await expect(exchange.frameFedReady).resolves.toBe(false);
+      expect(exchange.pageEngineFailure).toEqual({ causeCode, reason });
+      await expect(exchange.placeOrder(placed)).rejects.toMatchObject({
+        kind: 'unsupported',
+        outcome: 'notSent',
+        causeCode,
+      });
+    });
+
+    it(`lets a new account object trade after a failed setup in ${signingMode ?? 'legacy-local'}`, async () => {
+      const fake = fakeModule('bybit', true);
+      fake.constructed.mockImplementationOnce(() => {
+        throw new Error('synthetic setup failure');
+      });
+      setWasmEngineLoader(async () => fake.module);
+      const first = mirror('bybit', { signingMode }).exchange;
+      await expect(first.frameFedReady).resolves.toBe(false);
+      first.dispose();
+      const { exchange } = mirror('bybit', { signingMode });
+      await expect(exchange.frameFedReady).resolves.toBe(true);
+      expect(exchange.pageEngineFailure).toBeUndefined();
+    });
   }
 
   it.each(['local', 'cosigned', undefined] as const)(

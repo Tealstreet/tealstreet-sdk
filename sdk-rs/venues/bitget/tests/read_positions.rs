@@ -72,7 +72,7 @@ fn classic_read_commits_then_it_succeeds() {
     assert_eq!(
         result(&h, 40),
         Some(&Ok(
-            r#"{"skipped":[],"open":[{"symbol":"BTCUSDT","side":"long","contracts":2.0}]}"#
+            r#"{"skipped":[],"open":[{"symbol":"BTCUSDT","side":"long","contracts":2.0,"marginType":"cross"}]}"#
                 .to_owned()
         ))
     );

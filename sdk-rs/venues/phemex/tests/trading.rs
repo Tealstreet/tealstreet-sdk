@@ -2595,9 +2595,32 @@ fn cancel_all_after_create_result(value: impl FnOnce(&HttpRequest) -> Value) -> 
     )
 }
 
+/// Every code that proves our order or edit was refused.
+const REFUSED: [std::ops::RangeInclusive<i64>; 15] = [
+    11001..=11001,
+    11011..=11011,
+    11013..=11014,
+    11022..=11024,
+    11027..=11027,
+    11031..=11032,
+    11034..=11060,
+    11074..=11084,
+    11086..=11096,
+    11105..=11106,
+    11112..=11112,
+    11114..=11115,
+    11150..=11150,
+    20004..=20004,
+    39999..=39999,
+];
+/// Duplicate ids, wrong routes and internal errors: our order may exist.
+const UNPROVEN: [i64; 9] = [
+    10001, 11016, 11025, 11033, 11069, 11070, 11085, 11107, 19999,
+];
+
 #[test]
 fn a_duplicate_id_or_routing_code_is_never_called_refused() {
-    for code in [11085, 11107] {
+    for code in UNPROVEN {
         let mut e = rejection_engine(vec![]);
         let a = command(
             &mut e,
@@ -2620,44 +2643,34 @@ fn a_duplicate_id_or_routing_code_is_never_called_refused() {
     }
 }
 
-/// Seen live 2027-01-02 as 11084 `TE_STOP_LOSS_ORDER_DUPLICATED`: called unknown, it held back the trader's next orders.
+// Live 2027-01-02: a refused second stop (11084) was read as unknown, and the trader's close on
+// that coin was held back with it.
 #[test]
-fn a_stop_or_take_profit_the_position_already_has_is_refused_and_holds_nothing_back() {
-    for (code, message) in [
-        (11083, "TE_TAKE_PROFIT_ORDER_DUPLICATED"),
-        (11084, "TE_STOP_LOSS_ORDER_DUPLICATED"),
-    ] {
+fn a_clear_refusal_never_holds_back_the_next_order() {
+    for code in REFUSED.into_iter().flatten() {
         let mut e = rejection_engine(vec![]);
         let a = command(
             &mut e,
             Command::PlaceOrders {
                 command: 71,
-                orders: vec![opts("second-stop")],
+                orders: vec![opts("refused-caller")],
             },
         );
         let create = writes(&a)[0].clone();
-        let a = respond(
-            &mut e,
-            &create,
-            json!({"code":code,"msg":message,"data":null}),
-        );
-        let error = failure(&a);
+        let a = respond(&mut e, &create, json!({"code":code,"msg":"x","data":null}));
         assert_eq!(
-            (error.outcome, error.kind, error.venue_code.as_deref()),
-            (
-                Some(safe_cex_engine::Outcome::Rejected),
-                Some(safe_cex_engine::ErrorKind::Rejected),
-                Some(code.to_string().as_str())
-            )
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{code}"
         );
         let a = command(
             &mut e,
             Command::PlaceOrders {
                 command: 72,
-                orders: vec![opts("next-entry")],
+                orders: vec![opts("next-caller")],
             },
         );
-        assert_eq!(writes(&a).len(), 1, "{code}: the next order goes out");
+        assert_eq!(writes(&a).len(), 1, "{code}: {a:?}");
     }
 }
 

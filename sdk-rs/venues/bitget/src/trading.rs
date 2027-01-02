@@ -4195,7 +4195,7 @@ impl BitgetFutures {
             return self.end(cx, job, current, crate::protective::refusal());
         }
         if let Effect::PriceRead(symbol) = &request.call.effect {
-            if self.store_read_price(cx, symbol, Some(&response)) {
+            if self.store_read_price(cx, symbol, Some(&response), true) {
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.end(cx, job, current, unread("Bitget", symbol));

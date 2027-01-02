@@ -2291,6 +2291,60 @@ fn a_refresh_ask_reads_the_named_symbol_and_publishes_its_send_time() {
     );
 }
 
+/// TEAL-1605, live 2027-01-02: an order this engine cannot read had rested on the symbol and was
+/// gone, but the symbol stayed given up on. The page's asks read nothing, so its hold on every
+/// order there, closes too, ended only with a page reload.
+#[test]
+fn a_symbol_given_up_on_is_read_again_for_every_ask() {
+    const ODD: &str = r#"{"code":0,"data":{"rows":[{"orderID":"odd","symbol":"BTCUSDT","side":"Buy","orderType":"MarketIfTouchedAsLimit","priceRp":"1","orderQtyRq":"0.01","ordStatus":"Untriggered"}]}}"#;
+    let told = |actions: &[Action]| {
+        (actions.iter())
+            .filter(|action| format!("{action:?}").contains("rows this engine cannot read"))
+            .count()
+    };
+    let listed = |actions: &[Action]| {
+        (requests(actions).into_iter())
+            .filter(|r| r.url.contains("/g-orders/activeList"))
+            .collect::<Vec<_>>()
+    };
+    let (mut e, _) = read_cover_source();
+    let mut now = NOW + 1_000.;
+    let mut reads = refresh_orders(&mut e, now, 90);
+    let (mut answered, mut notices) = (0, 0);
+    while let Some(read) = reads.pop() {
+        answered += 1;
+        assert!(answered <= 3, "it gives up after three reads");
+        response(&mut e, now, read.id, 200, ODD);
+        let actions: Vec<_> = e.drain_actions().collect();
+        notices += told(&actions);
+        reads = listed(&actions);
+        let retry = actions.iter().find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if *at_ms > now => Some((*timer, *at_ms)),
+            _ => None,
+        });
+        if let (true, Some((timer, at_ms))) = (reads.is_empty(), retry) {
+            now = at_ms;
+            e.handle(now, Event::TimerFired { timer });
+            reads = listed(&e.drain_actions().collect::<Vec<_>>());
+        }
+    }
+    assert_eq!((answered, notices), (3, 1));
+
+    now += 60_000.;
+    let asked = refresh_orders(&mut e, now, 91);
+    assert_eq!(asked.len(), 1, "the order may be gone by now");
+    response(&mut e, now + 100., asked[0].id, 200, ODD);
+    let still: Vec<_> = e.drain_actions().collect();
+    assert_eq!(told(&still), 0, "said once");
+    assert!(listed(&still).is_empty(), "one read for each ask");
+
+    now += 60_000.;
+    let asked = refresh_orders(&mut e, now, 92);
+    assert_eq!(asked.len(), 1);
+    response(&mut e, now + 100., asked[0].id, 200, NOT_FOUND);
+    assert_eq!(read_covers(&mut e, now + 100.).cover("BTCUSDT"), Some(now));
+}
+
 /// H3 and H7: an ask while a read is out starts nothing, and that older read
 /// cannot answer it, so exactly one read follows once it lands.
 #[test]
