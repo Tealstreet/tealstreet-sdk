@@ -266,11 +266,11 @@ pub(super) fn is_separate_stop(order: &Order, entry: &str) -> bool {
         && order.status == OrderStatus::Open
         && RULES.marks(order.client_order_id.as_deref(), entry)
 }
-fn rests(row: &OrderRow<'_>) -> bool {
+pub(super) fn rests(row: &OrderRow<'_>) -> bool {
     matches!(row.status.as_ref(), "OPEN" | "UNTRIGGERED")
 }
 /// ApeX's answer about one order; an unknown one has an empty ID.
-fn one(body: &str) -> Option<OrderRow<'_>> {
+pub(super) fn one(body: &str) -> Option<OrderRow<'_>> {
     let envelope = serde_json::from_str::<OrderEnvelope<'_>>(body).ok()?;
     envelope.data.filter(|row| !row.id.is_empty())
 }
@@ -279,11 +279,21 @@ fn tell(cx: &mut Cx<'_, Pending>, plan: &mut Cover) {
         cx.notice(level, code::ORDER_PARTIALLY_FILLED, text);
     }
 }
-fn past(row: &OrderRow<'_>) -> Option<Past> {
+/// How a stop ended; `None` while it has not.
+pub(super) fn end(row: &OrderRow<'_>) -> Option<End> {
     let filled = row.cum_success_fill_size.unwrap_or(0.0);
     let fired = Some(End::Fired {
         closed: Some(filled),
     });
+    match row.status.as_ref() {
+        // One nobody took back: it ran out, or fired and found nobody to trade with.
+        "FILLED" | "EXPIRED" => fired,
+        "CANCELED" if filled > 0.0 || row.cancel_reason == "COULD_NOT_FILL" => fired,
+        "CANCELED" => Some(End::Cancelled),
+        _ => None,
+    }
+}
+fn past(row: &OrderRow<'_>) -> Option<Past> {
     let tag = match row.client_order_id.as_ref() {
         "" => row.client_id.as_ref(),
         client => client,
@@ -291,27 +301,24 @@ fn past(row: &OrderRow<'_>) -> Option<Past> {
     Some(Past {
         tag: (!tag.is_empty()).then(|| tag.to_owned())?,
         size: row.size?,
-        end: match row.status.as_ref() {
-            // One nobody took back: it ran out, or fired and found nobody to trade with.
-            "FILLED" | "EXPIRED" => fired,
-            "CANCELED" if filled > 0.0 || row.cancel_reason == "COULD_NOT_FILL" => fired,
-            "CANCELED" => Some(End::Cancelled),
-            _ => None,
-        },
+        end: end(row),
     })
 }
 
 impl Trading {
-    /// Separate stops placed for this entry outside an edit, as the edit's own.
-    pub(super) fn adopt(&mut self, store: &safe_cex_engine::Store, entry: &str) {
+    /// Separate stops placed for this entry outside an edit, as the edit's own. Returns how many found no room.
+    pub(super) fn adopt(&mut self, store: &safe_cex_engine::Store, entry: &str) -> usize {
+        let mut left_out = 0;
         for stop in store
             .orders()
             .iter()
             .filter(|stop| is_separate_stop(stop, entry))
         {
             let base = store.market(&stop.symbol).map(|market| market.base.clone());
-            self.adopt_stop(stop, entry, base.unwrap_or_default());
+            let adopted = self.adopt_stop(stop, entry, base.unwrap_or_default());
+            left_out += usize::from(!adopted);
         }
+        left_out
     }
     /// Whether the command being carried out looks after this order's filled part.
     pub(crate) fn is_covering(&self, entry: &str) -> bool {
@@ -1022,7 +1029,7 @@ impl ApexOmni {
     }
 
     /// Sends what follows a settled call, or ends the command.
-    fn part_go_on(
+    pub(super) fn part_go_on(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         delivery: &Request,
