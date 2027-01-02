@@ -91,6 +91,15 @@ fn orders_of(wire: &Wire) -> Vec<Rc<Order>> {
 }
 
 /// The store's position rows: the crate's `Position` and the `liquidationPrice` it does not carry.
+/// A read that proved nothing.
+fn unread() -> SendResult {
+    SendResult::Failed {
+        message: String::new(),
+        may_have_taken_effect: false,
+        fields: FailureFields::default(),
+    }
+}
+
 fn positions_of(wire: &Wire) -> Vec<HostPosition> {
     wire.arr()
         .unwrap()
@@ -1285,13 +1294,12 @@ impl Replay {
 
     /// The oracle's venue: the answers it drew, in order, and its echo of each landed write; with how late one came.
     fn answer(&mut self, action: &Action) -> (SendResult, Option<f64>) {
-        if matches!(action, Action::ReadOrders { .. }) {
-            let unread = SendResult::Failed {
-                message: String::new(),
-                may_have_taken_effect: false,
-                fields: FailureFields::default(),
-            };
-            return (unread, None);
+        // nor has the oracle's engine a positions read: a flat side stays unproven there (TEAL-1571)
+        if matches!(
+            action,
+            Action::ReadOrders { .. } | Action::ReadPosition { .. }
+        ) {
+            return (unread(), None);
         }
         let (kind, ids, price, amount) = match action {
             Action::Amend {
@@ -1308,7 +1316,9 @@ impl Replay {
                 None,
                 None,
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => unreachable!("no venue write"),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                unreachable!("no venue write")
+            }
         };
         let mut send = vec![
             ("at", Wire::Num(self.now)),
@@ -1400,7 +1410,7 @@ impl Replay {
                     self.orders.push(Rc::new(stop));
                 }
             }
-            Action::Pause { .. } | Action::ReadOrders { .. } => {}
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {}
         }
     }
 }

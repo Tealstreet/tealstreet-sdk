@@ -949,7 +949,8 @@ fn native_amend_accepts_limit_protection_and_targeted_standalone_leg() {
     event(
         &mut e,
         s,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110","tpOrderType":"LIMIT","tpOrderPrice":"79"}}"#,
     );
     safe_cex_engine::test_support::prepared_now(&mut e)
         .into_iter()
@@ -1155,7 +1156,8 @@ fn cancelling_every_leg_of_an_entry_places_it_again_without_them() {
             event(
                 &mut e,
                 socket,
-                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
+                // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
+                r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"two","tpPrice":"120","slPrice":"80","tpOrderType":"LIMIT","tpOrderPrice":"121"}}"#,
             );
             after_failure_actions(&mut e);
         }
@@ -1193,7 +1195,7 @@ fn no_stop_warnings(actions: &[Action]) -> Vec<String> {
     actions
         .iter()
         .filter_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "setting.caution" => {
+            Action::Notice(Notice::Event(event)) if event.code == "order.without_stop" => {
                 assert_eq!(event.level, safe_cex_engine::Level::Warn);
                 Some(event.message.to_string())
             }
@@ -2886,7 +2888,8 @@ fn parity_parent_rebuild_sends_preserved_off_tick_sibling_after_cancel() {
     event(
         &mut e,
         socket,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
     list_entry_unfilled(&mut e);
@@ -2936,7 +2939,8 @@ fn parity_amend_fallback_sends_the_rounded_payload() {
     event(
         &mut e,
         socket,
-        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
+        // Both prices, as Bitunix never sends them, only set the state up: without one, the edit would read first.
+        r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","tpPrice":"80","slPrice":"110.04"}}"#,
     );
     after_failure_actions(&mut e);
     let replacement = fallback_to_replacement(&mut e, 1103);
@@ -3368,7 +3372,7 @@ fn lost_or_inconclusive_rebuild_read_ends_known_without_an_unknown_event() {
         after_failure_actions(&mut e);
         list_entry_unfilled(&mut e);
         e.handle(
-            1.0,
+            600.0, // once Bitunix's list has what the message told of
             Event::Command(Command::CancelOrders {
                 command: 1104,
                 ids: vec!["one__tp".into()],

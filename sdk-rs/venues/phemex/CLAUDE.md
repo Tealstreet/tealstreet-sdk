@@ -137,6 +137,8 @@ own symbol only (TEAL-992): a snapshot whose one gap is such orders is taken as 
 other symbol. It names every working order, so a stored row it leaves out is gone on a held symbol
 too; only the orders it names but can't read keep their last known rows. An order on a
 market it does not know, or any other gap, holds the account.
+A symbol's own read (`/g-orders/activeList`) gives up after three answers with such a row, but every later ask
+of a page still reads once (TEAL-1605): only a complete read ends that page's hold on the symbol's orders, closes too.
 Keep the stream open while a stop replacement still needs it for the cancel, or a moved stop for its row.
 A refused replace (`ReplaceRejected`) is no replacement: it never waits for a successor row or marks the
 live list stale. A snapshot showing only that row for a live order cannot cover it.
@@ -179,3 +181,8 @@ replaces the earlier rule that it cancels our own rows only (#2852). Never send 
 ends the stop of an entry that filled meanwhile. Stops our list lacks are cancelled by ID from the engine's first list
 read. Live on 2027-01-01, `false` ended the symbol's limit and left its stop, and `true` ended only stops, those of an
 open position included.
+
+A documented refusal of an order (`nothing_placed`, `src/trading.rs`) settles it at once. Every other code leaves it
+unknown, and an unknown order holds back new orders on that coin, closes too. 11084, a second whole-position stop, was
+missing there, so each refused one held back the trader's close for seconds. Never add a duplicate-id,
+routing or internal code: that order may exist.

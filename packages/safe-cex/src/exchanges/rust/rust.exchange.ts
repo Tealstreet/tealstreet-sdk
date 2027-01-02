@@ -224,6 +224,14 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
+/** Warnings shown to the trader; any other warning reaches only the log. The engine's `log::code::SHOWN` is the same list. */
+const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
+  'order.part_unprotected',
+  'order.stop_too_small',
+  'order.without_stop',
+  'account.updates_missing',
+]);
+
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
 /**
  * OKX and BloFin merge a whole-position SL and TP into one order that keeps one ID, and refuse that
@@ -352,6 +360,12 @@ const clientOrderIdRules: Partial<Record<ExchangeName, ClientOrderIdRule>> = {
   okxdemospot: okxSpotClientOrderIdRule,
   okxdemo: okxClientOrderIdRule,
   okxeudemo: okxClientOrderIdRule,
+};
+
+/** `reason` is the failure's own text, for a log or for a person who can correct the account's settings. */
+export type PageEngineFailure = {
+  readonly causeCode: 'PAGE_ENGINE_LOAD_FAILED' | 'PAGE_ENGINE_SETUP_FAILED';
+  readonly reason: string;
 };
 
 export type WasmEngineModule = {
@@ -1120,6 +1134,7 @@ export class RustEngineExchange extends BaseExchange {
   private pageMarketsLateSince?: number;
   private frameFedSettled = false;
   private pageWriteSupported?: boolean;
+  private pageEngineProblem?: PageEngineFailure;
   private frameFedEngine = false;
   /** This page engine's account scope for restart state; undefined keeps none. */
   private restartScope?: string;
@@ -1529,7 +1544,7 @@ export class RustEngineExchange extends BaseExchange {
     this.frameFedReady = this.isWorkerMirror
       ? this.isPublicDataOnly
         ? Promise.resolve(true)
-        : this.startFrameFed().catch(() => false)
+        : this.startFrameFed()
       : Promise.resolve(false);
     const frameFedSettled = () => {
       this.frameFedSettled = true;
@@ -1929,19 +1944,43 @@ export class RustEngineExchange extends BaseExchange {
     return this.startup !== undefined;
   }
 
+  /**
+   * Why this account's page engine is not running, once `frameFedReady` said so. Undefined while it starts or runs,
+   * and where the page never sends. A load can be asked for again; a setup failure used up this object's signer, so
+   * only a new account object can try again, and the same settings will usually fail the same way.
+   */
+  get pageEngineFailure(): PageEngineFailure | undefined {
+    return this.pageEngineProblem;
+  }
+
   private startFrameFed = async (): Promise<boolean> => {
-    if (this.isDelegatedMirror) return false;
     try {
-      // Asked before any engine exists: a family without it builds nothing on main.
-      const wasm = await loadWasmEngine(this.name);
-      this.pageWriteSupported = wasm.WasmEngine.frameFedSupported?.(this.name);
-      if (this.pageWriteSupported !== true || this.isDisposed || this.isDelegatedMirror) return false;
-      await this.ensureSigningHost();
+      const started = await this.startPageEngine();
+      if (!started && this.pageWriteSupported === true && !this.isDisposed && !this.isDelegatedMirror)
+        this.pageEngineProblem ??= { causeCode: 'PAGE_ENGINE_SETUP_FAILED', reason: 'it could not be set up' };
+      return started;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (!this.isDisposed && !this.isDelegatedMirror) {
+        // `ensureSigningHost` keeps its signer only after a failed load.
+        const loaded = this.pageWriteSupported === true && this.hostRetry === undefined;
+        this.pageEngineProblem = {
+          causeCode: loaded ? 'PAGE_ENGINE_SETUP_FAILED' : 'PAGE_ENGINE_LOAD_FAILED',
+          reason,
+        };
+      }
       this.log(`${this.name} isn’t ready for order changes yet: ${reason}`, LogSeverity.Warning);
       return false;
     }
+  };
+
+  private startPageEngine = async (): Promise<boolean> => {
+    if (this.isDelegatedMirror) return false;
+    // Asked before any engine exists: a family without it builds nothing on main.
+    const wasm = await loadWasmEngine(this.name);
+    this.pageWriteSupported = wasm.WasmEngine.frameFedSupported?.(this.name);
+    if (this.pageWriteSupported !== true || this.isDisposed || this.isDelegatedMirror) return false;
+    await this.ensureSigningHost();
     const host = this.host;
     const construction = this.constructionRecord as { frameFed?: boolean } | undefined;
     // Never start an engine that would open the venue's own streams on main.
@@ -3039,7 +3078,13 @@ export class RustEngineExchange extends BaseExchange {
       reason = "this page could not load or verify the venue's frame-fed manual-write support.";
     }
     const message = `${this.name} ${method} was not sent: ${reason}`;
-    return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent' });
+    const causeCode = this.pageEngineProblem?.causeCode;
+    return new ExchangeError(message, {
+      message,
+      kind: 'unsupported',
+      outcome: 'notSent',
+      ...(causeCode ? { causeCode } : {}),
+    });
   };
 
   private withPageWriter = async <T>(
@@ -3893,13 +3938,8 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
-    // Its order is on the `engine-event` above; this is the text every host shows.
-    if (event.code === 'order.part_unprotected' && this.emitter.hasListeners('warning')) {
-      this.emitter.emit('warning', event.message);
-      return;
-    }
-    // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
-    if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
+    // Their details are on the `engine-event` above; this is the text, for a host that does not read the code.
+    if (SHOWN_WARNINGS.has(event.code) && this.emitter.hasListeners('warning')) {
       this.emitter.emit('warning', event.message);
       return;
     }

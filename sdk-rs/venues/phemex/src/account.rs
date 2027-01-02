@@ -2731,17 +2731,21 @@ impl PhemexPerpetuals {
             }
             // Retrying cannot fix a row this engine cannot map, and skipping it
             // could hide the lost placement; stay fenced and say so once.
+            let first = entry.incomplete == INCOMPLETE_READS;
             entry.reading = false;
             entry.abandoned = true;
             let owed = std::mem::take(&mut entry.amended);
             Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
             self.wake_moved_stops(cx, None);
-            cx.notice(Level::Error, code::CHILD_LEG_FAILED,
-                format!(
-                    "Phemex {symbol} open orders include rows this engine cannot read; \
-                     an order from the unknown placement may stay open, cancel those orders individually"
-                ),
-            );
+            // Each later ask reads once more and may give up again: said the first time only.
+            if first {
+                cx.notice(Level::Error, code::CHILD_LEG_FAILED,
+                    format!(
+                        "Phemex {symbol} open orders include rows this engine cannot read; \
+                         an order from the unknown placement may stay open, cancel those orders individually"
+                    ),
+                );
+            }
             self.orders_reconcile(cx);
             return;
         }
@@ -2854,8 +2858,17 @@ impl PhemexPerpetuals {
         let mut owed = false;
         for symbol in symbols.iter().filter(|symbol| !symbol.is_empty()) {
             match self.account.reconcile.get_mut(symbol) {
-                // The ask is now owed this entry's read, not only its amends'.
-                Some(entry) => entry.amend_only = false,
+                Some(entry) => {
+                    // The ask is now owed this entry's read, not only its amends'.
+                    entry.amend_only = false;
+                    // Given up on rows it cannot read: they may be gone, and the asking page holds
+                    // every order on the symbol until a read covers it (TEAL-1605).
+                    if entry.abandoned {
+                        entry.abandoned = false;
+                        entry.generation += 1;
+                        owed = true;
+                    }
+                }
                 None => {
                     self.account
                         .reconcile

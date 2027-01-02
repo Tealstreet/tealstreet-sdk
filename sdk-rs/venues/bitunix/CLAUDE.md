@@ -20,7 +20,18 @@ takes it off at Bitunix. So an entry only such a message listed has `legs_unread
 not the same as none. An edit, or a cancel of one leg, first reads the entry from `get_pending_orders?orderId=` (right
 from the first read, about 150 ms) and is refused if that fails or still shows no price for a leg the message named.
 Never use `get_order_detail` for this: it answers without the legs even when the order has them. Our own placements
-are remembered by client ID (`AccountState::legs`), so they need no read.
+are remembered by client ID (`AccountState::legs`), so they need no read. That memory serves only the order's first
+report, and only the legs it names; then it is removed, or it would bring back a stop the trader has since removed or moved.
+A repeated create message makes the entry `legs_unread` again as soon as it names a leg without its price (it may have
+been moved or added outside this engine) or leaves out one we know.
+
+**A change made outside this engine (a leg added, moved or removed) arrives as an UPDATE without any leg price (live
+2027-01-01, changed through Bitunix's API).** While the order has any leg it names both `tpStopType` and `slStopType`,
+whichever leg it is; once the last one is gone it names neither. So after an UPDATE, an entry that has
+or is named as having legs is `legs_unread` until the next list, about 1.2 s. Our own edits and fills cause the same
+message; after a mere fill (`LegHints::fill`) only an edit reads, and the filled part's stop waits for nothing. The
+list has the change within about 150 ms of Bitunix's answer, so a list or read asked for within 400 ms of a change
+(`LEGS_SETTLE_MS`, our own accepted edits included) proves nothing about the legs: an edit reads again, for 2 s in all. An accepted edit stores the leg prices it sent (`hold_sent_legs`), so the next edit repeats those.
 
 While the entry rests, `CoverFilledPart` gives its filled part a sized stop (TEAL-1292, `trading/cover.rs`; the
 decisions are the engine's `cover` module, change them there). Bitunix takes no client ID on a TP/SL order, so ours are
@@ -29,7 +40,7 @@ nothing: Bitunix's own stop appears once the entry has ended, whole or cut, and 
 "A stop for the filled part".
 
 Only a cancel of the entry itself ends it: an entry that loses its last attached leg is placed again without legs,
-as one that loses one of two is (TEAL-1183). A `setting.caution` warning says so once the order is accepted
+as one that loses one of two is (TEAL-1183). An `order.without_stop` warning, which every host shows, says so once the order is accepted
 without the stop loss it had. A command that takes legs off several entries finishes each one's cancel, read and
 placement before it cancels the next, so a refused placement leaves the later entries as they were.
 

@@ -1359,6 +1359,7 @@ mod startup_cause_tests {
             baselines: vec![],
             reconcile: false,
             epoch: 0,
+            issued: 0.0,
         })
     }
 

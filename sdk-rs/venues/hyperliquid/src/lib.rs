@@ -192,6 +192,7 @@ struct Connection {
     private_bootstrap_misses: u8,
     /// Why this account's streams deliver nothing, until they do.
     account_outage: Option<socket_codec::AccountOutage>,
+    missing_updates: Option<socket_codec::MissingUpdates>,
     /// Subscribe (true) and unsubscribe frames encoded for the current socket and not
     /// yet answered, oldest first, and whether the engine's ledger shows each was sent.
     /// The venue answers every sent frame, in order, with an ack or an error.
@@ -2455,6 +2456,7 @@ impl Venue for Hyperliquid {
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         self.candle_discovery_timer(cx, timer);
         self.private_snapshot_timer(cx, timer);
+        self.missing_updates_timer(cx, timer);
         self.account_timer(cx, timer);
         self.trade_timer(cx, timer);
         self.small_stop_timer(cx, timer);
