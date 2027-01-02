@@ -5516,8 +5516,11 @@ mod tests {
     impl Venue for StreamsPrices {
         type Pending = ();
         fn start(&mut self, cx: &mut Cx<'_, ()>) {
-            cx.store
-                .set_markets(vec![safe_cex_engine::test_support::market("BTCUSDT")]);
+            cx.store.set_markets(vec![safe_cex_engine::model::Market {
+                symbol: "BTCUSDT".into(),
+                active: true,
+                ..Default::default()
+            }]);
             cx.store.set_balance(Default::default());
             cx.store.set_orders(Vec::new());
             cx.store.set_positions(Vec::new());
