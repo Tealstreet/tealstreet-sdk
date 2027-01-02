@@ -551,6 +551,12 @@ fn legacy_stop_amend_does_not_add_a_position_or_reference_gate() -> Result {
             amount: None,
         }),
     );
+    // PARITY-EXCEPTION (TEAL-1158): legacy TS cancels first; the new stop is now placed first.
+    let replacement = packet(&mut engine, &mut transport)?;
+    let row: Value = serde_json::from_str(replacement.body.as_deref().ok_or("missing stop")?)?;
+    assert_eq!(row["triggerPrice"], "125.00");
+    assert_eq!(row["triggerQuantity"], "5.00");
+    reply(&mut engine, &replacement, 200, r#"{"id":"456"}"#);
     let cancel = packet(&mut engine, &mut transport)?;
     reply(
         &mut engine,
@@ -558,15 +564,11 @@ fn legacy_stop_amend_does_not_add_a_position_or_reference_gate() -> Result {
         200,
         r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
     );
-    let replacement = packet(&mut engine, &mut transport)?;
-    let row: Value = serde_json::from_str(replacement.body.as_deref().ok_or("missing stop")?)?;
-    assert_eq!(row["triggerPrice"], "125.00");
-    assert_eq!(row["triggerQuantity"], "5.00");
     sequence(
         &transport,
         &[
-            (Method::Delete, "/api/v1/order"),
             (Method::Post, "/api/v1/order"),
+            (Method::Delete, "/api/v1/order"),
         ],
     );
     Ok(())

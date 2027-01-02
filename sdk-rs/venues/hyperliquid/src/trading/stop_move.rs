@@ -1,10 +1,11 @@
 //! A whole-position stop moves by placing the new one first: whole stops rest side by side
 //! (TEAL-1182), so the position is never left without one while it moves.
 use super::*;
-use safe_cex_engine::stop_move::{SHOWN_WAIT_MS, names};
-
-/// Starts every message about a move whose end is unknown; the final formatter keeps those.
-pub(super) const UNCONFIRMED: &str = "Moving your";
+pub(super) use safe_cex_engine::stop_move::UNCONFIRMED;
+use safe_cex_engine::stop_move::{
+    SHOWN_WAIT_MS, Stage, closed_while_moving, names, not_moved, old_kept, old_not_cancelled,
+    unconfirmed,
+};
 const LOOK_MS: f64 = 250.0;
 /// Looks between two order reads.
 const READ_EVERY: u32 = 10;
@@ -15,14 +16,6 @@ pub(super) struct StopMove {
     to: f64,
     stage: Stage,
     wait: Option<Wait>,
-}
-#[derive(Clone, Copy, PartialEq)]
-enum Stage {
-    Placing,
-    /// The new stop is listed: the old one is being cancelled.
-    Clearing,
-    /// The side was proven flat: both stops are being cancelled.
-    Flat,
 }
 struct Wait {
     timer: TimerId,
@@ -94,22 +87,13 @@ impl StopMove {
             && custody::known_protective_refusal(&error.message);
         match self.stage {
             Stage::Placing if unsent => return None,
-            Stage::Placing if refused => {
-                return Some(format!(
-                    "Your {symbol} stop was not moved, and the old stop at {from} is still in place."
-                ));
-            }
+            Stage::Placing if refused => return Some(not_moved(symbol, from)),
             Stage::Clearing if unsent && self.listed(store).is_none() => {
-                return Some(format!("The old {symbol} stop at {from} was kept."));
+                return Some(old_kept(symbol, from));
             }
             // The cancel never left: say so plainly. "may still be open" keeps NX's order-risk toast
             // up, and stays true if the old stop fired meanwhile.
-            Stage::Clearing if unsent => {
-                let to = self.to;
-                return Some(format!(
-                    "The new {symbol} stop at {to} is open, and the old one at {from} was not cancelled, so it may still be open too. Cancel it from your open orders."
-                ));
-            }
+            Stage::Clearing if unsent => return Some(old_not_cancelled(symbol, from, self.to)),
             _ => {}
         }
         error.message = self.unconfirmed();
@@ -117,23 +101,7 @@ impl StopMove {
         None
     }
     fn unconfirmed(&self) -> String {
-        let (symbol, from, to) = (&self.old.symbol, self.old.price, self.to);
-        let stops = match self.stage {
-            Stage::Placing => {
-                format!(
-                    "The old stop at {from} was kept, and the new one at {to} may still be open too."
-                )
-            }
-            Stage::Clearing => {
-                format!(
-                    "The new stop at {to} is open, and the old one at {from} may still be open too."
-                )
-            }
-            Stage::Flat => {
-                format!("The position closed, and its stops at {from} and {to} may still be open.")
-            }
-        };
-        format!("{UNCONFIRMED} {symbol} stop wasn’t confirmed. {stops} Check your open orders.")
+        unconfirmed(&self.old.symbol, self.old.price, self.to, self.stage)
     }
 }
 
@@ -284,10 +252,9 @@ impl Hyperliquid {
     /// The cancel landed on a side proven flat: the move itself did not happen.
     pub(super) fn stop_move_outcome(job: &Job) -> Result<(), VenueError> {
         match &job.stop_move {
-            Some(moving) if moving.stage == Stage::Flat => Err(told(format!(
-                "Your {} position closed while its stop was moving, so its stops were removed.",
-                moving.old.symbol
-            ))),
+            Some(moving) if moving.stage == Stage::Flat => {
+                Err(told(closed_while_moving(&moving.old.symbol)))
+            }
             _ => Ok(()),
         }
     }

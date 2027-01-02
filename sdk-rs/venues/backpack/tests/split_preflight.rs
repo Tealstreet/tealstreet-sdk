@@ -96,7 +96,8 @@ fn native_max_price_uses_rounded_wire_value_with_inclusive_bound() -> Result {
 // Unknown replacement outcomes still stop without a proof read or another write.
 #[test]
 fn protective_refusal_puts_back_only_after_a_clean_proof() -> Result {
-    for (old_trigger, new_trigger) in [("130", 125.), ("150", 155.)] {
+    // A market stop places the new one first instead (TEAL-1158, tests/stop_move.rs).
+    for (old_trigger, new_trigger) in [("150", 155.)] {
         for status in [400, 200, 503] {
             let stop = ORDER
         .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
@@ -622,8 +623,9 @@ fn guarded_replacement_transport_loss_publishes_once() {
             })
             .expect("http request")
     };
+    // A take profit: a market stop places the new one first instead (TEAL-1158).
     let stop = ORDER
-        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"150\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
         .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"");
     let (mut engine, _, _) = ready_catalogue(PRICE_CAPPED_MARKETS, &format!("[{stop}]"));
     engine.store_mut().update_ticker(SYMBOL, |t| {
@@ -636,7 +638,7 @@ fn guarded_replacement_transport_loss_publishes_once() {
         Event::Command(Command::AmendOrder {
             command: 901,
             id: "123".into(),
-            price: Some(125.),
+            price: Some(155.),
             amount: None,
         }),
     );

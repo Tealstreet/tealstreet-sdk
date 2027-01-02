@@ -1253,9 +1253,9 @@ fn a_total_already_filled_never_cancels_the_order() {
 /// A reduce-only stop is still replaced when its reply proves nothing: withholding it
 /// would leave the position with no stop.
 #[test]
-fn a_stop_is_still_replaced_when_the_cancel_reply_proves_nothing() {
-    let mut e = resting_stop();
-    amend_stop(&mut e, 125.);
+fn a_take_profit_is_still_replaced_when_the_cancel_reply_proves_nothing() {
+    let mut e = resting_take_profit();
+    amend_trigger(&mut e, 155.);
     let cancel = requests(&mut e).pop().unwrap();
     reply(&mut e, &cancel, 200, "{}");
     let place = posts(&actions(&mut e)).pop().expect("the replacement");
@@ -1329,24 +1329,24 @@ fn fresh(e: &mut Driver, price: f64) {
         t.index = price;
     });
 }
-/// A reduce-only sell stop at 130 guarding the fixture's long, the mark at 140.
-fn resting_stop() -> Driver {
-    resting_stop_with_socket().0
+/// A reduce-only sell take profit at 150 guarding the fixture's long, the mark at 140.
+fn resting_take_profit() -> Driver {
+    resting_take_profit_with_socket().0
 }
-fn resting_stop_with_socket() -> (Driver, safe_cex_engine::SocketId) {
+fn resting_take_profit_with_socket() -> (Driver, safe_cex_engine::SocketId) {
     let stop = ORDER
-        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"150\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
         .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"");
     let (mut e, socket) = ready_orders(&format!("[{stop}]"));
     e.drain_actions().for_each(drop);
     assert_eq!(
         e.store().order("123").unwrap().kind,
-        safe_cex_engine::model::OrderType::StopLoss
+        safe_cex_engine::model::OrderType::TakeProfit
     );
     fresh(&mut e, 140.0);
     (e, socket)
 }
-fn amend_stop(e: &mut Driver, price: f64) {
+fn amend_trigger(e: &mut Driver, price: f64) {
     e.handle(
         2000.0,
         Event::Command(Command::AmendOrder {
@@ -1375,7 +1375,7 @@ fn failure(out: &[Action]) -> safe_cex_engine::VenueError {
 }
 /// The stop's cancel lands untouched; its replacement is the next write.
 fn to_replacement(e: &mut Driver) -> safe_cex_engine::HttpRequest {
-    amend_stop(e, 125.0);
+    amend_trigger(e, 155.0);
     let cancel = requests(e).pop().unwrap();
     assert_eq!(cancel.method, Method::Delete);
     reply(
@@ -1390,7 +1390,7 @@ fn to_replacement(e: &mut Driver) -> safe_cex_engine::HttpRequest {
             .body
             .as_deref()
             .unwrap()
-            .contains("\"triggerPrice\":\"125")
+            .contains("\"triggerPrice\":\"155")
     );
     place
 }
@@ -1440,17 +1440,25 @@ fn a_moved_stop_or_take_profit_keeps_its_trigger_source() -> Result<(), Box<dyn 
                             amount,
                         }),
                     );
-                    let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
-                    assert_eq!(cancel.method, Method::Delete);
-                    reply(
-                        &mut e,
-                        &cancel,
-                        200,
-                        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
-                    );
-                    let place = posts(&actions(&mut e)).pop().ok_or("replacement missing")?;
-                    let body: serde_json::Value =
+                    // A stop places the new one first (TEAL-1158); a take profit cancels first.
+                    let place = if kind == OrderType::StopLoss {
+                        requests(&mut e).pop().ok_or("new stop missing")?
+                    } else {
+                        let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
+                        assert_eq!(cancel.method, Method::Delete);
+                        reply(
+                            &mut e,
+                            &cancel,
+                            200,
+                            r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+                        );
+                        posts(&actions(&mut e)).pop().ok_or("replacement missing")?
+                    };
+                    assert_eq!(place.method, Method::Post);
+                    let mut body: serde_json::Value =
                         serde_json::from_str(place.body.as_deref().ok_or("missing body")?)?;
+                    let client = body.as_object_mut().unwrap().remove("clientId");
+                    assert_eq!(client.is_some(), kind == OrderType::StopLoss);
                     let trigger_price =
                         price.map_or(format!("{trigger}.00"), |p| format!("{p:.2}"));
                     assert_eq!(
@@ -1504,7 +1512,7 @@ fn assert_failed_stop(out: &[Action]) -> Result<(), Box<dyn std::error::Error>> 
 #[test]
 fn an_unclassified_stop_failure_stops_without_proof_or_put_back()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let replacement = to_replacement(&mut e);
     reply(&mut e, &replacement, 200, REFUSED);
     assert_failed_stop(&actions(&mut e))?;
@@ -1515,7 +1523,7 @@ fn an_unclassified_stop_failure_stops_without_proof_or_put_back()
 #[test]
 fn a_late_success_after_stop_failure_cannot_restart_the_plan()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let replacement = to_replacement(&mut e);
     reply(&mut e, &replacement, 200, REFUSED);
     assert_failed_stop(&actions(&mut e))?;
@@ -1534,7 +1542,7 @@ fn a_late_success_after_stop_failure_cannot_restart_the_plan()
 #[test]
 fn a_resting_stream_row_after_stop_failure_cannot_trigger_put_back()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (mut e, socket) = resting_stop_with_socket();
+    let (mut e, socket) = resting_take_profit_with_socket();
     let replacement = to_replacement(&mut e);
     reply(&mut e, &replacement, 200, REFUSED);
     assert_failed_stop(&actions(&mut e))?;
@@ -1542,7 +1550,7 @@ fn a_resting_stream_row_after_stop_failure_cannot_trigger_put_back()
         &mut e,
         socket,
         "account.orderUpdate",
-        r#"{"e":"orderAccepted","i":"new","E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Market","S":"Ask","P":"125","Y":"5","B":"MarkPrice","r":true}"#,
+        r#"{"e":"orderAccepted","i":"new","E":3000000,"X":"New","s":"SOL_USDC_PERP","o":"Market","S":"Ask","P":"155","Y":"5","B":"MarkPrice","r":true}"#,
     );
     assert!(posts(&actions(&mut e)).is_empty());
     Ok(())
@@ -1551,7 +1559,7 @@ fn a_resting_stream_row_after_stop_failure_cannot_trigger_put_back()
 #[test]
 fn a_late_transport_failure_after_stop_failure_is_inert() -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let replacement = to_replacement(&mut e);
     reply(&mut e, &replacement, 200, REFUSED);
     assert_failed_stop(&actions(&mut e))?;
@@ -1576,7 +1584,7 @@ fn a_late_transport_failure_after_stop_failure_is_inert() -> Result<(), Box<dyn 
 #[test]
 fn an_unknown_replacement_is_never_read_or_put_back() {
     for status in [500, 408, 409, 429] {
-        let mut e = resting_stop();
+        let mut e = resting_take_profit();
         let place = to_replacement(&mut e);
         reply(&mut e, &place, status, REFUSED);
         let out = actions(&mut e);
@@ -1601,9 +1609,9 @@ fn an_unknown_replacement_is_never_read_or_put_back() {
 
 /// It was replaced for its whole size until TEAL-1160.
 #[test]
-fn a_stop_that_filled_during_its_cancel_is_not_placed_again() {
-    let mut e = resting_stop();
-    amend_stop(&mut e, 125.);
+fn a_take_profit_that_filled_during_its_cancel_is_not_placed_again() {
+    let mut e = resting_take_profit();
+    amend_trigger(&mut e, 155.);
     let cancel = requests(&mut e).pop().expect("the cancel");
     reply(
         &mut e,
@@ -1615,7 +1623,7 @@ fn a_stop_that_filled_during_its_cancel_is_not_placed_again() {
     assert!(posts(&out).is_empty());
     assert_eq!(
         failure(&out).message,
-        "Your SOL_USDC_PERP stop had already filled 5 before the change, so nothing more was placed"
+        "Your SOL_USDC_PERP take profit had already filled 5 before the change, so nothing more was placed"
     );
 }
 
@@ -1623,8 +1631,8 @@ fn a_stop_that_filled_during_its_cancel_is_not_placed_again() {
 fn legacy_stop_amend_has_no_extra_final_reference_or_position_gate()
 -> Result<(), Box<dyn std::error::Error>> {
     for case in ["stale", "crossed", "changed", "flat"] {
-        let mut e = resting_stop();
-        amend_stop(&mut e, 125.);
+        let mut e = resting_take_profit();
+        amend_trigger(&mut e, 155.);
         let at = match case {
             "stale" => 8000.,
             "crossed" => {
@@ -1659,8 +1667,8 @@ fn legacy_stop_amend_has_no_extra_final_reference_or_position_gate()
 fn a_trigger_veto_takes_its_direction_from_planning_not_last_price() {
     // A row with no triggerBy is classified on last but triggers on mark: last
     // moving through the new stop after admission does not refuse its cancel.
-    let mut e = resting_stop();
-    amend_stop(&mut e, 125.0);
+    let mut e = resting_take_profit();
+    amend_trigger(&mut e, 155.0);
     e.store_mut().update_ticker(SYMBOL, |t| t.last = 124.0);
     let out = safe_cex_engine::test_support::prepared_actions(&mut e, 2000.0);
     assert!(
@@ -1744,7 +1752,7 @@ fn malformed_repair_replacement_quantity_does_not_remove_original_identity() {
         .unwrap();
     let mut row: serde_json::Value = serde_json::from_str(ORDER).unwrap();
     row["quantity"] = serde_json::Value::Null;
-    row["triggerPrice"] = "130".into();
+    row["triggerPrice"] = "150".into();
     row["triggerQuantity"] = "5".into();
     reply(&mut e, &read, 200, &format!("[{row}]"));
     let cancel = requests(&mut e).pop().unwrap();
@@ -1862,7 +1870,7 @@ fn legacy_account_repair_must_adopt_dispatch_signing_before_account_cutover() {
         .unwrap();
     let old = ORDER.replace(
         "\"orderType\":\"Limit\"",
-        "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\"",
+        "\"orderType\":\"Market\",\"triggerPrice\":\"150\",\"triggerQuantity\":\"5\"",
     );
     reply(&mut e, &read, 200, &format!("[{old}]"));
     let out = e.drain_actions().collect::<Vec<_>>();
@@ -1896,7 +1904,7 @@ fn unlisted_ordinary_4xx_and_trigger_200_errors_stay_unknown()
         failure(&actions(&mut e)).outcome,
         Some(safe_cex_engine::Outcome::Unknown)
     );
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let replacement = to_replacement(&mut e);
     reply(&mut e, &replacement, 200, REFUSED);
     assert_failed_stop(&actions(&mut e))?;
@@ -1907,10 +1915,10 @@ fn unlisted_ordinary_4xx_and_trigger_200_errors_stay_unknown()
 #[test]
 fn repair_never_retires_an_admitted_replacement_in_flight() -> Result<(), Box<dyn std::error::Error>>
 {
-    let (mut e, socket) = resting_stop_with_socket();
+    let (mut e, socket) = resting_take_profit_with_socket();
     let replacement = to_replacement(&mut e);
     for update in [
-        r#"{"e":"orderCancelled","i":"123","E":3000000,"X":"Cancelled","s":"SOL_USDC_PERP","o":"Market","S":"Ask","q":"5","z":"0","P":"130","Y":"5","r":true}"#,
+        r#"{"e":"orderCancelled","i":"123","E":3000000,"X":"Cancelled","s":"SOL_USDC_PERP","o":"Market","S":"Ask","q":"5","z":"0","P":"150","Y":"5","r":true}"#,
         r#"{"e":"orderAccepted","i":"other","E":3000001,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"100","q":"1","z":"0","f":"GTC"}"#,
     ] {
         ws(&mut e, socket, "account.orderUpdate", update);
@@ -1932,8 +1940,8 @@ fn repair_never_retires_an_admitted_replacement_in_flight() -> Result<(), Box<dy
 #[test]
 fn a_stop_amend_leaves_out_what_filled_during_its_cancel() -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut e = resting_stop();
-    amend_stop(&mut e, 125.);
+    let mut e = resting_take_profit();
+    amend_trigger(&mut e, 155.);
     let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
     reply(
         &mut e,
@@ -1945,7 +1953,7 @@ fn a_stop_amend_leaves_out_what_filled_during_its_cancel() -> Result<(), Box<dyn
     let row: serde_json::Value =
         serde_json::from_str(replacement.body.as_deref().ok_or("missing body")?)?;
     assert_eq!(row["triggerQuantity"], "4.00");
-    assert_eq!(row["triggerPrice"], "125.00");
+    assert_eq!(row["triggerPrice"], "155.00");
     Ok(())
 }
 
@@ -1954,7 +1962,7 @@ fn a_stop_amend_leaves_out_what_filled_during_its_cancel() -> Result<(), Box<dyn
 fn an_unknown_stop_replacement_reports_applied_cancel_and_unknown_creation()
 -> Result<(), Box<dyn std::error::Error>> {
     for status in [None, Some(429), Some(408), Some(500)] {
-        let mut e = resting_stop();
+        let mut e = resting_take_profit();
         let replacement = to_replacement(&mut e);
         match status {
             Some(status) => reply(&mut e, &replacement, status, ""),
@@ -1990,13 +1998,13 @@ fn refused_then_read(e: &mut Driver) -> safe_cex_engine::HttpRequest {
 #[test]
 fn a_refused_stop_replacement_with_a_clean_read_is_put_back_once() {
     use safe_cex_engine::error::Protection;
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let read = refused_then_read(&mut e);
     reply(&mut e, &read, 200, "[]");
     let restore = posts(&actions(&mut e)).pop().expect("the put-back");
     let body = restore.body.as_deref().unwrap();
     for expected in [
-        r#""triggerPrice":"130.00"#,
+        r#""triggerPrice":"150.00"#,
         r#""triggerQuantity":"5.00"#,
         r#""side":"Ask""#,
         r#""reduceOnly":true"#,
@@ -2027,7 +2035,7 @@ fn a_refused_stop_replacement_with_a_clean_read_is_put_back_once() {
 #[test]
 fn a_refused_put_back_is_unprotected_and_never_retried() {
     use safe_cex_engine::error::Protection;
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let read = refused_then_read(&mut e);
     reply(&mut e, &read, 200, "[]");
     let restore = posts(&actions(&mut e)).pop().expect("the put-back");
@@ -2041,20 +2049,20 @@ fn a_refused_put_back_is_unprotected_and_never_retried() {
 
 #[test]
 fn a_refused_replacement_still_resting_is_never_put_back() {
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let read = refused_then_read(&mut e);
     reply(
         &mut e,
         &read,
         200,
-        r#"[{"id":"9","symbol":"SOL_USDC_PERP","side":"Ask","orderType":"Market","triggerPrice":"125","triggerQuantity":"5","status":"TriggerPending"}]"#,
+        r#"[{"id":"9","symbol":"SOL_USDC_PERP","side":"Ask","orderType":"Market","triggerPrice":"155","triggerQuantity":"5","status":"TriggerPending"}]"#,
     );
     let out = actions(&mut e);
     let error = failure(&out);
     assert!(
         error
             .message
-            .contains("Your SOL_USDC_PERP long position’s stop was cancelled, but its replacement wasn’t confirmed")
+            .contains("Your SOL_USDC_PERP long position’s take profit was cancelled, but its replacement wasn’t confirmed")
             && error
                 .message
                 .replace("Check your open orders", "Check Open Orders")
@@ -2072,7 +2080,7 @@ fn a_refused_replacement_still_resting_is_never_put_back() {
 #[test]
 fn a_lost_proof_read_is_unprotected_with_no_put_back() {
     use safe_cex_engine::error::Protection;
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     let read = refused_then_read(&mut e);
     e.handle(
         1000.0,
@@ -2093,9 +2101,9 @@ fn a_lost_proof_read_is_unprotected_with_no_put_back() {
 }
 
 /// The resting stop of 5 with 2 already filled.
-fn part_filled_stop() -> Driver {
+fn part_filled_take_profit() -> Driver {
     let stop = ORDER
-        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"150\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
         .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"")
         .replace(r#""executedQuantity":"0""#, r#""executedQuantity":"2""#);
     let (mut e, _) = ready_orders(&format!("[{stop}]"));
@@ -2117,7 +2125,7 @@ fn refused_resize(e: &mut Driver, amount: Option<f64>, executed: &str) -> (Strin
         Event::Command(Command::AmendOrder {
             command: 1,
             id: "123".into(),
-            price: Some(125.0),
+            price: Some(155.0),
             amount,
         }),
     );
@@ -2142,7 +2150,7 @@ fn refused_resize(e: &mut Driver, amount: Option<f64>, executed: &str) -> (Strin
             .body
             .as_deref()
             .unwrap()
-            .contains(r#""triggerPrice":"130.00"#)
+            .contains(r#""triggerPrice":"150.00"#)
     );
     reply(
         e,
@@ -2159,7 +2167,7 @@ fn refused_resize(e: &mut Driver, amount: Option<f64>, executed: &str) -> (Strin
 #[test]
 fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
     for (total, replaced) in [(None, "3.00"), (Some(4.0), "2.00"), (Some(6.0), "4.00")] {
-        let mut e = part_filled_stop();
+        let mut e = part_filled_take_profit();
         assert_eq!(
             refused_resize(&mut e, total, "2"),
             (replaced.to_owned(), "3.00".to_owned()),
@@ -2170,7 +2178,7 @@ fn a_part_filled_stop_is_replaced_and_put_back_for_what_is_left() {
 
 #[test]
 fn a_total_already_filled_never_cancels_the_stop() {
-    let mut e = part_filled_stop();
+    let mut e = part_filled_take_profit();
     e.handle(
         2000.0,
         Event::Command(Command::AmendOrder {
@@ -2189,8 +2197,8 @@ fn a_total_already_filled_never_cancels_the_stop() {
 #[test]
 fn a_stop_that_partly_filled_during_its_cancel_is_put_back_for_the_rest() {
     for (mut e, executed, left) in [
-        (resting_stop(), "1", "4.00"),
-        (part_filled_stop(), "4", "1.00"),
+        (resting_take_profit(), "1", "4.00"),
+        (part_filled_take_profit(), "4", "1.00"),
     ] {
         assert_eq!(
             refused_resize(&mut e, None, executed),
@@ -2202,13 +2210,13 @@ fn a_stop_that_partly_filled_during_its_cancel_is_put_back_for_the_rest() {
 #[test]
 fn a_stop_that_filled_whole_during_its_cancel_is_not_put_back() {
     use safe_cex_engine::error::Protection;
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     e.handle(
         2000.0,
         Event::Command(Command::AmendOrder {
             command: 1,
             id: "123".into(),
-            price: Some(125.0),
+            price: Some(155.0),
             amount: Some(8.0),
         }),
     );
@@ -2241,7 +2249,7 @@ fn a_stop_that_filled_whole_during_its_cancel_is_not_put_back() {
 #[test]
 fn an_unknown_put_back_says_check_open_orders_never_re_place() {
     for case in ["429", "408", "500", "lost"] {
-        let mut e = resting_stop();
+        let mut e = resting_take_profit();
         let read = refused_then_read(&mut e);
         reply(&mut e, &read, 200, "[]");
         let restore = posts(&actions(&mut e)).pop().expect("the put-back");
@@ -2289,13 +2297,13 @@ fn an_unknown_put_back_says_check_open_orders_never_re_place() {
 #[test]
 fn repair_never_retires_a_put_back_in_flight() {
     use safe_cex_engine::error::Protection;
-    let (mut e, socket) = resting_stop_with_socket();
+    let (mut e, socket) = resting_take_profit_with_socket();
     let read = refused_then_read(&mut e);
     reply(&mut e, &read, 200, "[]");
     let restore = posts(&actions(&mut e)).pop().expect("the put-back");
     // The original's cancel and an unrelated order's update both run repair.
     for update in [
-        r#"{"e":"orderCancelled","i":"123","E":3000000,"X":"Cancelled","s":"SOL_USDC_PERP","o":"Market","S":"Ask","q":"5","z":"0","P":"130","Y":"5","r":true}"#,
+        r#"{"e":"orderCancelled","i":"123","E":3000000,"X":"Cancelled","s":"SOL_USDC_PERP","o":"Market","S":"Ask","q":"5","z":"0","P":"150","Y":"5","r":true}"#,
         r#"{"e":"orderAccepted","i":"other","E":3000001,"X":"New","s":"SOL_USDC_PERP","o":"Limit","S":"Bid","p":"100","q":"1","z":"0","f":"GTC"}"#,
     ] {
         ws(&mut e, socket, "account.orderUpdate", update);
@@ -2322,7 +2330,7 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
 -> Result<(), Box<dyn std::error::Error>> {
     // Keep the existing guarded put-back; TS reference/backpack/backpack.exchange.ts:918-925
     // formats quantities without rechecking rounded bounds.
-    let mut e = resting_stop();
+    let mut e = resting_take_profit();
     e.store_mut().update_markets(|market| {
         market.precision.amount = 0.1;
         market.limits.amount.max = 0.95;
@@ -2336,7 +2344,7 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
         Event::Command(Command::AmendOrder {
             command: 1,
             id: "123".into(),
-            price: Some(125.),
+            price: Some(155.),
             amount: Some(0.4),
         }),
     );
@@ -2362,7 +2370,7 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
     let row: serde_json::Value =
         serde_json::from_str(restore.body.as_deref().ok_or("missing body")?)?;
     assert_eq!(row["triggerQuantity"], "1.0");
-    assert_eq!(row["triggerPrice"], "130.00");
+    assert_eq!(row["triggerPrice"], "150.00");
     reply(
         &mut e,
         &restore,
@@ -2380,8 +2388,8 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
 
 #[test]
 fn lost_guarded_replacement_emits_once() {
-    let mut e = resting_stop();
-    amend_stop(&mut e, 125.0);
+    let mut e = resting_take_profit();
+    amend_trigger(&mut e, 155.0);
     let cancel = requests(&mut e).pop().unwrap();
     reply(
         &mut e,
