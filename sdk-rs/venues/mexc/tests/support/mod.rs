@@ -174,7 +174,7 @@ pub fn private_started_with_public(
 ) {
     private_start(markets, true)
 }
-fn private_start(
+pub fn private_start(
     markets: &str,
     settings: bool,
 ) -> (

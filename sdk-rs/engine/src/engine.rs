@@ -6047,6 +6047,15 @@ pub trait Venue {
         );
     }
 
+    /// The trader cancels everything on `symbol` (empty: the account). A venue that lets an order
+    /// wait before it sends it ends the opening ones here that never left (`opens_on`,
+    /// `cancelled_unsent`): the cancel itself can only reach what the exchange has.
+    fn drop_unsent_openings(&mut self, _cx: &mut Cx<'_, Self::Pending>, _symbol: &str)
+    where
+        Self: Sized,
+    {
+    }
+
     /// Defer symbol cancellation until placement native identities are known.
     fn guard_pending_placements(&self) -> bool {
         false
@@ -7807,6 +7816,9 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, deadline, now);
             self.io.note_placement(id, command);
         }
+        if let Event::Command(command) = &event {
+            self.drop_unsent_openings(now, command);
+        }
         match &event {
             Event::WsOpened { socket } => {
                 if self.io.core.public_feed_watch.opened(*socket) {
@@ -7879,12 +7891,34 @@ impl<V: Venue> Engine<V> {
             self.io.receive_command_wait(id, Some(deadline), now);
             self.io.note_placement(id, &command);
         }
+        self.drop_unsent_openings(now, &command);
         self.handle_received(now, Event::Command(command));
         self.settle_store();
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
         Ok(())
+    }
+
+    /// Only where a cancel-all arrives from outside: its later parts must not take an order the
+    /// trader placed after it.
+    #[inline(never)]
+    fn drop_unsent_openings(&mut self, now: f64, command: &Command) {
+        let symbol = match command {
+            Command::CancelSymbolOrders { symbol, .. } => symbol.as_str(),
+            Command::Venue {
+                action: VenueAction::CancelAccountOrders,
+                ..
+            } => "",
+            _ => return,
+        };
+        self.store.set_clock(now);
+        let mut cx = Cx {
+            now,
+            store: &mut self.store,
+            io: &mut self.io,
+        };
+        self.venue.drop_unsent_openings(&mut cx, symbol);
     }
 
     /// Retire every active extra cancel before a bulk cancel: unsent ones NotSent,

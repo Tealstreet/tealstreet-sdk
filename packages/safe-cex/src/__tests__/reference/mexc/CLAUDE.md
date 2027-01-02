@@ -195,6 +195,16 @@ account's long leverage for that coin to 20x. So Rust reads an unread coin's set
 edit or leverage change on it, waits at most 5 s, and refuses without an answer. Never send the 20x/cross
 defaults. A position names its own setting, so a close does not wait.
 
+Until a coin is read or a position names it, its margin mode is empty, not cross (TEAL-1489). In hedge mode a row
+for one side never names the other. While an order waits for its coin's setting, closes, reduce-only orders,
+stops and cancels go ahead of it; another opening order keeps its place. An order that only reduces takes no more
+than the position of that moment, so what waited still opens after it: this is intended. The TypeScript port refuses
+in the same cases, but has no time limit of its own. A coin's leverage row
+appears once both sides are known, never with a placeholder, so the app reads a coin that has none.
+
+Cancelling everything on a coin, or on the account, drops the opening orders that still wait and says they weren't
+sent. A close or a stop that waits still goes out, and an order that has left is cancelled as usual.
+
 Rust `setLeverage(symbol, leverage, side)` changes only the selected Long or
 Short rail, using its native `positionId` when open and `positionType` when
 flat. Omitting side changes both rails. A confirmed write updates that leg's
