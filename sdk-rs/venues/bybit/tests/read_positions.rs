@@ -403,6 +403,24 @@ fn hyro_answers_only_from_a_committed_snapshot_issued_after_the_command() {
     assert_eq!(contracts(&h, symbol), 0.0);
 }
 
+/// The server places a lost stop again only on order lists asked for after the move that lost it (TEAL-1617): a
+/// committed snapshot dates its list by its request.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hyro_dates_its_order_list_by_the_committed_snapshots_request() {
+    let (mut h, symbol) = ready(Variant::Hyrotrader);
+    let listed = |h: &Harness| h.engine.store().account_orders_listed_at();
+    let first = listed(&h).expect("the first snapshot is committed");
+    h.advance(5_100.0);
+    let sent = h.now;
+    answer_all(&mut h, "/v5/order/realtime", EMPTY);
+    answer_all(&mut h, POSITIONS, &sized(symbol, "1"));
+    assert_eq!(listed(&h), Some(first), "the wallet leg is out");
+    answer_all(&mut h, "/v5/account/wallet-balance", WALLET);
+    let second = listed(&h).unwrap();
+    assert!(first < second && second <= sent, "{first} {second} {sent}");
+}
+
 #[test]
 fn hyro_abandons_a_snapshot_in_flight_for_a_new_one() {
     let (mut h, symbol) = ready(Variant::Hyrotrader);

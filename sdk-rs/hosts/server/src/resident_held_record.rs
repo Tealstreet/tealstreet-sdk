@@ -362,6 +362,10 @@ impl HeldSides {
         self.sides.values_mut()
     }
 
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Unresolved)> {
+        self.sides.iter_mut()
+    }
+
     /// Merges a delivered ownership record's holds of `account` into the box's, then holds each
     /// side it records held that this box does not. The box's own later release wins, so a record
     /// saved before one never revives it. A side this box already holds stays held (`join`).

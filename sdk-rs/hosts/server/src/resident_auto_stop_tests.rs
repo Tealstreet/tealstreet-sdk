@@ -5446,6 +5446,205 @@ async fn own_stop_to_move_on(venue: &str, answer: Answer) -> World {
     world
 }
 
+/// A move at 1,200,000 whose outcome nobody knows, and that left no stop behind, at a venue whose order reads
+/// answer `reads`.
+async fn failed_move(reads: ReadAnswer) -> (ClockGuard, World) {
+    let clock = ClockGuard::at(1_200_000.0);
+    let mut world = own_stop_to_move(Box::new(unknown_but_placements)).await;
+    world.venue.orders_read.set(reads);
+    world.round(true).await;
+    assert_eq!(world.writes(), ["place", "amend"]);
+    world.venue.store.borrow_mut().orders = vec![];
+    (clock, world)
+}
+
+/// The lists as asked for at `orders` and `positions`.
+fn lists_asked_at(world: &World, orders: f64, positions: f64) {
+    let mut store = world.venue.store.borrow_mut();
+    store.account_orders_read_at = Some(orders);
+    store.positions_requested_at = Some(positions);
+}
+
+// TEAL-1617, live on KuCoin: it took the cancel, the engine could not confirm that, and no new stop went out. Two lists
+// in a row, each asked for after the move and 2 s apart, prove that the side has none; then one new stop goes out.
+#[tokio::test]
+async fn a_failed_move_that_left_no_stop_gets_one_after_two_lists() {
+    let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+    for (now, orders, positions) in [
+        // asked for before the move
+        (1_201_000.0, 1_199_000.0, 1_199_000.0),
+        // the first that counts, then the same one again, one too soon and one with old positions
+        (1_202_000.0, 1_201_500.0, 1_201_500.0),
+        (1_203_000.0, 1_201_500.0, 1_201_500.0),
+        (1_203_400.0, 1_203_000.0, 1_203_000.0),
+        (1_204_000.0, 1_203_600.0, 1_201_500.0),
+    ] {
+        clock.set(now);
+        lists_asked_at(&world, orders, positions);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "amend"], "at {now}");
+    }
+    let mut placed_at = None;
+    for second in 0..30 {
+        let now = 1_204_500.0 + 1_000.0 * f64::from(second);
+        clock.set(now);
+        lists_asked_at(&world, 1_203_600.0, 1_203_600.0);
+        world.round(true).await;
+        if world.writes().len() > 2 {
+            placed_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        placed_at.is_some_and(|at| at <= 1_206_000.0),
+        "placed at {placed_at:?}"
+    );
+    // it rests: no second one, whatever lists follow
+    let trigger = world.placed()[1].trigger_price.unwrap();
+    world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-2", trigger)];
+    for now in [1_240_000.0, 1_250_000.0] {
+        clock.set(now);
+        lists_asked_at(&world, now, now);
+        world.round(true).await;
+    }
+    assert_eq!(world.writes(), ["place", "amend", "place"]);
+    let told = world.risk.borrow();
+    let failed = told
+        .iter()
+        .filter(|body| matches!(body, AccountBody::RiskAutoStopFailed { .. }));
+    assert_eq!(failed.count(), 1, "the trader hears of it once: {told:?}");
+}
+
+// Where the engine proves a read of one symbol, two such reads 2 s apart do it, without a list of the whole account.
+#[tokio::test]
+async fn a_failed_move_is_settled_by_two_proven_reads_of_its_symbol() {
+    let (clock, mut world) = failed_move(ReadAnswer::Covers).await;
+    let mut placed_at = None;
+    for tick in 1..=20 {
+        let now = 1_200_000.0 + 500.0 * f64::from(tick);
+        clock.set(now);
+        world.venue.store.borrow_mut().positions_requested_at = Some(now);
+        world.round(true).await;
+        if world.writes().len() > 2 {
+            placed_at = Some(now);
+            break;
+        }
+    }
+    assert!(
+        placed_at.is_some_and(|at| (1_202_000.0..=1_205_000.0).contains(&at)),
+        "placed at {placed_at:?}"
+    );
+    assert_eq!(world.writes(), ["place", "amend", "place"]);
+}
+
+// A list that is out of date, a stop that turns up between the two lists, whoever placed it, and a closed position:
+// none of them gets a second stop.
+#[tokio::test]
+async fn a_failed_move_gets_no_stop_without_two_clean_lists() {
+    type Change = Box<dyn Fn(&World, usize)>;
+    let cases: [(&str, Change); 3] = [
+        (
+            "stale",
+            Box::new(|world, _| set_loaded(world, |loaded| loaded.orders_stale = true)),
+        ),
+        (
+            "a stop turned up",
+            Box::new(|world, n| {
+                world.venue.store.borrow_mut().orders = match n % 2 {
+                    0 => vec![],
+                    _ => vec![full_stop_at("late-1", 58_000.0)],
+                };
+            }),
+        ),
+        (
+            "closed",
+            Box::new(|world, _| world.venue.store.borrow_mut().positions.clear()),
+        ),
+    ];
+    for (name, change) in cases {
+        let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+        for n in 0..8 {
+            let now = 1_202_000.0 + 3_000.0 * n as f64;
+            clock.set(now);
+            change(&world, n);
+            lists_asked_at(&world, now, now);
+            world.round(true).await;
+        }
+        assert!(
+            !world.writes()[2..].contains(&"place"),
+            "{name}: {:?}",
+            world.writes()
+        );
+    }
+}
+
+// A list that stays out of date never counts as one without a stop, but the trader hears within 20 s, and once, that
+// the position may have none.
+#[tokio::test]
+async fn a_failed_move_nobody_can_read_is_told_before_the_asking_slows_down() {
+    for orders in [true, false] {
+        let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+        set_loaded(&world, |loaded| match orders {
+            true => loaded.orders_stale = true,
+            false => loaded.positions_stale = true,
+        });
+        let alerts = |world: &World| {
+            let told = world.risk.borrow();
+            let failed =
+                |body: &&AccountBody| matches!(body, AccountBody::RiskAutoStopFailed { .. });
+            told.iter().filter(failed).count()
+        };
+        let mut told_at = None;
+        for second in 1..=60 {
+            let now = 1_200_000.0 + 1_000.0 * f64::from(second);
+            clock.set(now);
+            world.round(true).await;
+            if told_at.is_none() && alerts(&world) > 0 {
+                told_at = Some(now);
+            }
+        }
+        assert!(
+            told_at.is_some_and(|at| (1_214_000.0..=1_220_000.0).contains(&at)),
+            "told at {told_at:?}"
+        );
+        assert_eq!(alerts(&world), 1);
+        assert_eq!(world.writes(), ["place", "amend"]);
+    }
+}
+
+// The lists are asked for at most every 2 s, and less often once 30 s have not settled it.
+#[tokio::test]
+async fn a_failed_move_asks_for_lists_at_a_bounded_rate() {
+    let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+    let asked = |world: &World| {
+        let refresh = |command: &&Command| {
+            matches!(
+                command,
+                Command::Venue {
+                    action: VenueAction::RefreshOrders { .. },
+                    ..
+                }
+            )
+        };
+        let listed = world.venue.sent.borrow().iter().filter(refresh).count();
+        listed + world.venue.asked.borrow().len()
+    };
+    let before = asked(&world);
+    for tick in 1..=60 {
+        clock.set(1_200_000.0 + 500.0 * f64::from(tick));
+        world.round(true).await;
+    }
+    let fast = asked(&world) - before;
+    assert!((14..=16).contains(&fast), "{fast} in the first 30 s");
+    for tick in 1..=240 {
+        clock.set(1_230_000.0 + 500.0 * f64::from(tick));
+        world.round(true).await;
+    }
+    let slow = asked(&world) - before - fast;
+    assert!((3..=7).contains(&slow), "{slow} in the next 120 s");
+    assert_eq!(world.writes(), ["place", "amend"]);
+}
+
 fn unknown_but_placements(command: &Command) -> Result<String, VenueError> {
     match command {
         Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
