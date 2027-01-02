@@ -44,6 +44,10 @@ impl Log {
     pub fn warn(message: &str) {
         Self::line("warn", message);
     }
+    /// An error the operator reads in the journal; it carries no user's data and alerts nobody.
+    pub fn error_line(message: &str) {
+        Self::line("error", message);
+    }
     /// An alertable condition: the journal line, and a Sentry event built only
     /// from `report` (never from `message`, which may name an account).
     pub fn error(message: &str, report: &crate::telemetry::Report<'_>) {

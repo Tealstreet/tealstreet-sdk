@@ -165,7 +165,7 @@ impl Scene {
             live_book: Some(&book),
             remaining_native: &remaining_native,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
         };
         run(self, view)
     }

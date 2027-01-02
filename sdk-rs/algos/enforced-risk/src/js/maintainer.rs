@@ -236,7 +236,7 @@ impl ViewData {
             live_book: self.books.get(symbol),
             remaining_native: remaining,
             count_may_be_low: self.unproven_fills.iter().any(|held| held == symbol),
-            price_is_old: false,
+            stops_stay: false,
         }
     }
 }

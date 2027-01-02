@@ -2200,8 +2200,24 @@ pub enum HubFrame {
     /// Re-read the venue's fills for a window an abnormally ended epoch could
     /// not report (§10.4).
     Replay(LinkReplay),
+    /// Whether an owner gets messages of their fills while no page is open (TEAL-1581). A box that
+    /// was not told, or whose lease ran out, takes it that they do.
+    Fills(FillNotices),
     #[serde(other)]
     Unknown,
+}
+
+/// The longest one `fills` holds. The hub renews it well before.
+pub const MAX_FILLS_LEASE_MS: u64 = 15 * 60_000;
+
+/// `fills {owner, wanted, leaseMs}`, for every account of the owner. The hub sends it for the
+/// owners a box holds, again when the answer changes, and not at all when it cannot tell.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillNotices {
+    pub owner: String,
+    pub wanted: bool,
+    pub lease_ms: u64,
 }
 
 /// The widest window one `replay` asks for: the venues' fill history goes back
@@ -2418,6 +2434,11 @@ impl std::fmt::Debug for HubFrame {
                 .field("from_ms", &replay.from_ms)
                 .field("to_ms", &replay.to_ms)
                 .finish_non_exhaustive(),
+            Self::Fills(fills) => f
+                .debug_struct("Fills")
+                .field("wanted", &fills.wanted)
+                .field("lease_ms", &fills.lease_ms)
+                .finish_non_exhaustive(),
             Self::Unknown => f.write_str("Unknown"),
         }
     }
@@ -2590,6 +2611,10 @@ impl HubFrame {
                     check(page.expires_in_ms <= MAX_PAGE_HOLD_MS, Invalid::Bounds)?;
                 }
                 Ok(())
+            }
+            Self::Fills(fills) => {
+                check(valid_owner(&fills.owner), Invalid::Owner)?;
+                check(fills.lease_ms <= MAX_FILLS_LEASE_MS, Invalid::Bounds)
             }
             Self::Replay(replay) => {
                 check(valid_owner(&replay.owner), Invalid::Owner)?;

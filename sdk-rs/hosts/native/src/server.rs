@@ -428,6 +428,22 @@ pub type OrderMinimumOf<'a> = dyn Fn(
 type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
 
 /// Each coin (`""`: the account) with an unconfirmed order, and its orders' side where known.
+/// What an account's writes leave open ([`AccountHandle::open_writes`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenWrites {
+    /// One has not been answered yet.
+    pub in_flight: bool,
+    /// One ended with an unknown outcome, and no later read of the account's orders settled it.
+    pub unknown: bool,
+    /// The separate stop of a filled part may still have to be changed or taken back, also once its
+    /// entry has ended (`Engine::watches_filled_parts`).
+    pub filled_part: bool,
+}
+
+/// How long after a write ended unknown a read of the orders must have been asked for to prove what
+/// it did: a venue may still take an order it answered late.
+const UNKNOWN_SETTLES_AFTER_MS: f64 = 60_000.0;
+
 pub type UnconfirmedCoins = Vec<(String, Option<safe_cex_engine::model::OrderSide>)>;
 
 /// One account actor reached in-process, for hosts that own their client wire.
@@ -848,6 +864,14 @@ impl AccountHandle {
         result.await.ok()?
     }
 
+    /// Whether a write of this account is out, or ended without proof of what it did. `None` when
+    /// the account is closed.
+    pub async fn open_writes(&self) -> Option<OpenWrites> {
+        let (reply, result) = oneshot::channel();
+        self.commands.send(Control::OpenWrites(reply)).await.ok()?;
+        result.await.ok()
+    }
+
     /// A typed engine command from an in-process client (algos). `false` when
     /// the account's queue is full or it stopped: the command was not sent.
     pub fn command(&self, client: u64, command: Command) -> bool {
@@ -1022,6 +1046,10 @@ fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
     id.as_str()
 }
 
+/// How often the page sections are brought up to date while no page hears them: the unrealized PnL
+/// windows a later page shows take one sample a second.
+const UNHEARD_SECTIONS_EVERY: Duration = Duration::from_secs(1);
+
 enum Control {
     /// Some client provably received the standing notice of this order.
     NoticeHeard(String),
@@ -1058,6 +1086,7 @@ enum Control {
     Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Unconfirmed(oneshot::Sender<Option<UnconfirmedCoins>>),
+    OpenWrites(oneshot::Sender<OpenWrites>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
 
@@ -1091,6 +1120,8 @@ struct Peer {
     account_auth: bool,
 }
 struct Pending {
+    /// It can place, change or cancel an order.
+    writes: bool,
     join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
     original: u32,
@@ -1192,6 +1223,10 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    /// When a write last ended without proof of what it did.
+    unknown_write_at: Option<f64>,
+    /// When `store_frames` last ran.
+    sections_made: Option<tokio::time::Instant>,
     /// `Store::quote_news` at the last flush.
     quote_news: u64,
     placements: crate::own_placements::Placements,
@@ -1225,6 +1260,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            unknown_write_at: None,
+            sections_made: None,
             quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
@@ -1351,6 +1388,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             .then(|| self.host.engine.unconfirmed_orders());
                         let _ = reply.send(told.flatten());
                     }
+                    Some(Control::OpenWrites(reply)) => {
+                        let mut open = self.open_writes();
+                        open.in_flight |= !held_commands.is_empty();
+                        let _ = reply.send(open);
+                    }
                     Some(Control::Books(symbols, reply)) => {
                         let books = symbols
                             .into_iter()
@@ -1395,7 +1437,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         // Snapshot and registration share this actor turn. Existing peers
         // establish the same baseline before a new peer takes its snapshot.
-        self.flush();
+        self.flush_for(self.hearing_of(client) != Hearing::Never || self.page_listens());
         let snapshot = self
             .host
             .turn(|host| crate::app_snapshot_frame(&mut host.engine, (host.clock)()));
@@ -1477,6 +1519,29 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
     }
 
+    fn open_writes(&self) -> OpenWrites {
+        let engine = &self.host.engine;
+        // The engine's own fences outlast a read that cannot prove a placement.
+        let fenced = engine
+            .unconfirmed_orders()
+            .is_some_and(|coins| !coins.is_empty());
+        let store = engine.store();
+        let read_at = store
+            .account_read_cover()
+            .or_else(|| store.account_orders_listed_at());
+        let settled = |at: f64| {
+            let loaded = store.loaded();
+            loaded.orders
+                && !loaded.orders_stale
+                && read_at.is_some_and(|read| read >= at + UNKNOWN_SETTLES_AFTER_MS)
+        };
+        OpenWrites {
+            in_flight: self.pending.values().any(|pending| pending.writes),
+            unknown: fenced || self.unknown_write_at.is_some_and(|at| !settled(at)),
+            filled_part: engine.watches_filled_parts((self.host.clock)()),
+        }
+    }
+
     /// A standing notice just told live: heard at once by a client that needs no proof.
     fn note_told(&mut self, event: &safe_cex_engine::LogEvent) {
         if event.code == safe_cex_engine::log::code::STOP_TOO_SMALL
@@ -1542,6 +1607,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     self.host.forget_fences(command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
+                    if pending.as_ref().is_some_and(|pending| pending.writes)
+                        && !definitively_refused(&error)
+                    {
+                        self.unknown_write_at = Some((self.host.clock)());
+                    }
                     if let Some(pending) = &pending
                         && pending.own.is_some()
                     {
@@ -2006,7 +2076,18 @@ impl<V: Venue, T: Transport> Account<V, T> {
         (text.len() <= limit).then_some(text)
     }
 
+    fn page_listens(&self) -> bool {
+        (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never)
+    }
+
     fn flush(&mut self) {
+        self.flush_for(self.page_listens());
+    }
+
+    /// `page`: a client outside this process hears this frame, or joins right after it. Without
+    /// one the sections made for pages are brought up to date once a second, not on every frame:
+    /// each time copies the account's rows and the exchange's whole ticker table.
+    fn flush_for(&mut self, page: bool) {
         if self
             .startup_failure
             .as_ref()
@@ -2025,7 +2106,17 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .unwrap_or_else(|| safe_cex_store_frames::empty(now))
         });
         if let Some(frame) = frame {
-            let frame = self.decorate_store_frame(frame, false);
+            let now = tokio::time::Instant::now();
+            let due = |at| now.duration_since(at) >= UNHEARD_SECTIONS_EVERY;
+            let frame = if page || self.sections_made.is_none_or(due) {
+                self.sections_made = Some(now);
+                let unheard = (!page).then(|| frame.clone());
+                let made = self.decorate_store_frame(frame, false);
+                unheard.unwrap_or(made)
+            } else {
+                self.store_frames.miss(&frame);
+                frame
+            };
             let news = self.host.engine.store().quote_news();
             let news = std::mem::replace(&mut self.quote_news, news) != news;
             if frame.len() > 16 {
@@ -2598,6 +2689,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.pending.insert(
             internal,
             Pending {
+                writes: {
+                    use safe_cex_engine::classify::Intent;
+                    !matches!(command.write_intent(), Intent::Read | Intent::Setting)
+                },
                 join_command: crate::own_placements::JoinCommand::new(
                     internal,
                     &self.pending.keys().copied().collect::<Vec<_>>(),
@@ -5546,6 +5641,62 @@ mod tests {
         let now = (actor.host.clock)();
         actor.host.engine.start(now);
         actor.execute();
+    }
+
+    /// TEAL-1575: sections made for pages are not built while only the algo host listens, and a
+    /// page that joins gets them all.
+    #[tokio::test(start_paused = true)]
+    async fn page_sections_are_built_for_pages_and_once_a_second_without_one() {
+        const ACTIVE_CHASERS: u16 = 27;
+        fn with_sections(messages: &mut mpsc::Receiver<Outgoing>) -> usize {
+            std::iter::from_fn(|| messages.try_recv().ok())
+                .filter(|message| {
+                    matches!(message, Outgoing::Frame(frame)
+                        if safe_cex_engine::wire::sections(frame)
+                            .any(|(kind, _)| kind == ACTIVE_CHASERS))
+                })
+                .count()
+        }
+        let mut actor = small_stop_actor();
+        actor
+            .store_inputs
+            .lock()
+            .unwrap()
+            .configure("account-1", "bybit");
+        let mut algos = hears(&mut actor, 1, Hearing::Never);
+        with_sections(&mut algos);
+        let mut built = 0;
+        let mut last = actor.sections_made;
+        for _ in 0..100 {
+            tokio::time::advance(Duration::from_millis(60)).await;
+            actor.flush();
+            built += usize::from(actor.sections_made != last);
+            last = actor.sections_made;
+        }
+        assert!((5..=6).contains(&built), "{built} times in 6 seconds");
+        assert_eq!(with_sections(&mut algos), 0, "nobody here reads them");
+
+        let mut page = hears(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(with_sections(&mut page), 1, "its snapshot has them");
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_millis(60)).await;
+        actor.flush();
+        assert_eq!(actor.sections_made, Some(tokio::time::Instant::now()));
+
+        // The algo host joins again after a stall: the open page still gets what changed.
+        let chase = serde_json::json!({
+            "id": "chase-1", "symbol": "BTCUSDT", "side": "buy", "size": 1.0, "attempts": 0,
+            "maxAttempts": 10, "reduceOnly": false, "isStopped": false, "stopReason": "",
+            "currentOrderIds": [], "remainingSize": 1.0,
+        });
+        let chasers = [serde_json::from_value(chase).unwrap()];
+        with_sections(&mut page);
+        let none = serde_json::json!([]);
+        actor.store_inputs.lock().unwrap().algos(&chasers, &none);
+        tokio::time::advance(2 * UNHEARD_SECTIONS_EVERY).await;
+        let _algos = hears(&mut actor, 3, Hearing::Never);
+        actor.flush();
+        assert_eq!(with_sections(&mut page), 1);
     }
 
     /// TEAL-1424: told with nobody there, or only the algos, it waits for the first client.

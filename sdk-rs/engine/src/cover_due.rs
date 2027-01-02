@@ -43,6 +43,18 @@ struct Resting {
     size: f64,
 }
 
+/// Whether an entry rests whose filled part the host may have to cover: one with a stop attached,
+/// filled in part or not yet.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn may_need_cover(store: &Store) -> bool {
+    store.orders().iter().any(|order| {
+        order.kind == OrderType::Limit
+            && !order.reduce_only
+            && matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
+            && attached_stop(store, order).is_some()
+    })
+}
+
 /// The entry's own attached stop: its price.
 fn attached_stop(store: &Store, entry: &Order) -> Option<f64> {
     entry.stop_loss.filter(|price| *price > 0.0).or_else(|| {
@@ -172,6 +184,18 @@ impl CoverDue {
             }
             watched.asked.is_some() || ours.count > 0 || now - watched.ended_at < LATE_MS
         });
+    }
+
+    /// Whether an entry, or a separate stop of ours that outlived it, still has to be looked after:
+    /// only the host takes such a stop back once its position closes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn watches(&self, store: &Store, now: f64) -> bool {
+        self.0.iter().any(|watched| {
+            watched.asked.is_some()
+                || watched.ended.is_none()
+                || now - watched.ended_at < LATE_MS
+                || resting_of_ours(store, &watched.entry).count > 0
+        })
     }
 
     /// The command for `entry` is being carried out.
