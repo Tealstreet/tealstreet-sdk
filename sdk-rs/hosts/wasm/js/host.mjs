@@ -1006,6 +1006,14 @@ export class EngineHost {
     return true;
   }
 
+  /** Hand over a `readPositions` answer asked for at `askedAt`, on the host clock: for a moment it lets
+   * a close or a stop out that an unconfirmed order holds back, no larger than what that read left open.
+   * `false`, changing nothing, for an unusable answer, an older build or a disposed engine. */
+  positionsRead(askedAt, read) {
+    if (this.disposed || typeof this.engine.positionsRead !== 'function') return false;
+    return this.invoke(this.engine.positionsRead, askedAt, JSON.stringify(read)) === true;
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {

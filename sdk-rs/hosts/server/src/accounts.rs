@@ -4449,6 +4449,25 @@ impl Registry {
         } else {
             stopped
         };
+        let untold = account.handle.take_untold();
+        let stopped = if untold.is_empty() {
+            stopped
+        } else {
+            // Kept at once, as no algo may have anything to say; one that does replaces it, so it carries them.
+            let notices: Vec<_> = (untold.iter())
+                .flat_map(|text| crate::algos::Kept::from(text.as_str()).notices)
+                .collect();
+            (self.keep_notice(account, "held-orders"))(crate::algos::Kept {
+                notices: notices.clone(),
+                ends: Vec::new(),
+            });
+            stopped.map(|stopped| -> crate::algos::StopNotice {
+                Box::new(move |mut kept| {
+                    kept.notices.splice(0..0, notices.iter().cloned());
+                    stopped(kept);
+                })
+            })
+        };
         let cause = match disposal {
             Disposal::NoBrowser => DisposalCause::ResumeExpired,
             Disposal::PageDisposed | Disposal::Orphaned | Disposal::ModeReleased => {

@@ -2337,6 +2337,7 @@ fn a_symbol_given_up_on_is_read_again_for_every_ask() {
     let still: Vec<_> = e.drain_actions().collect();
     assert_eq!(told(&still), 0, "said once");
     assert!(listed(&still).is_empty(), "one read for each ask");
+    assert_eq!(read_covers(&mut e, now + 100.).cover("BTCUSDT"), None);
 
     now += 60_000.;
     let asked = refresh_orders(&mut e, now, 92);

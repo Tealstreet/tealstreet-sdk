@@ -970,6 +970,69 @@ describe('Rust native current-account reads', () => {
     expect(error).not.toHaveBeenCalled();
   });
 
+  describe('a close an unconfirmed order holds back', () => {
+    const close = { symbol: 'BTCUSDT', side: OrderSide.Sell, type: OrderType.Market, amount: 9, reduceOnly: true };
+    const message = 'An earlier order hasn’t been confirmed.';
+    const open = [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2 }];
+    /** An engine that refuses every placement until it is given a usable position read. */
+    const held = async () => {
+      const r = fixture();
+      await r.start();
+      const plain = r.native.command;
+      const given = vi.fn((_askedAt: number, _body: string) => true);
+      Object.assign(r.native, { positionsRead: given });
+      const placed = vi.fn();
+      r.native.command = (json, now) => {
+        const command = JSON.parse(json);
+        if (command.op !== 'placeOrders') return plain(json, now);
+        placed(command.orders);
+        if (given.mock.results.some(({ value }) => value === true)) return plain(json, now);
+        const detail = { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' };
+        return JSON.stringify([{ op: 'done', command: command.command, error: message, detail }]);
+      };
+      const read = vi.spyOn(r.exchange, 'readPositions').mockResolvedValue({ skipped: [], open });
+      return { ...r, given, placed, read };
+    };
+
+    it('is sent once more after a fresh position read', async () => {
+      const r = await held();
+      await expect(r.exchange.placeOrders([close])).resolves.toEqual(['order-1']);
+      expect(r.read).toHaveBeenCalledOnce();
+      expect(r.given).toHaveBeenCalledOnce();
+      expect(JSON.parse(r.given.mock.calls[0][1])).toEqual({ skipped: [], open });
+      expect(r.placed).toHaveBeenCalledTimes(2);
+    });
+
+    it('reads the account once for closes that wait together', async () => {
+      const r = await held();
+      const closes = ['BTCUSDT', 'ETHUSDT'].map((symbol) => r.exchange.placeOrders([{ ...close, symbol }]));
+      await expect(Promise.all(closes)).resolves.toHaveLength(2);
+      expect(r.read).toHaveBeenCalledOnce();
+    });
+
+    it('stays refused when the read fails, comes too late or is no such answer', async () => {
+      const r = await held();
+      r.read.mockRejectedValueOnce(new Error('rate limited'));
+      await expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      r.read.mockResolvedValueOnce([] as never);
+      await expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      r.read.mockReturnValueOnce(new Promise(() => {}));
+      const late = expect(r.exchange.placeOrders([close])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await late;
+      expect(r.given).not.toHaveBeenCalled();
+      expect(r.placed).toHaveBeenCalledTimes(3);
+    });
+
+    it('reads nothing for an order that can open', async () => {
+      const r = await held();
+      const opens = { ...close, reduceOnly: false };
+      for (const orders of [[opens], [close, opens]])
+        await expect(r.exchange.placeOrders(orders)).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      expect(r.read).not.toHaveBeenCalled();
+    });
+  });
+
   it('warns once and rejects a placement refused by the Phemex trading cap', async () => {
     const r = fixture('phemex', loaded, false);
     await r.start();

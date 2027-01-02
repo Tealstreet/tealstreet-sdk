@@ -1,4 +1,3 @@
-import type { SecondPosition } from '../../store/secondPosition';
 import type {
   AccountAuthResult,
   AlgoStopAllResult,
@@ -15,11 +14,12 @@ import type {
   VenueErrorDetail,
   WasmEngineLike,
 } from '@tealstreet/safe-cex-wasm/host';
+import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
-import type { CancelOrdersOptions } from '../../cancelHeld';
 import type { BybitEvidence } from '../../journal/bybit.evidence';
 import type { VenuePositionHistory } from '../../journal/venueRecords';
+import type { SecondPosition } from '../../store/secondPosition';
 import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
@@ -50,12 +50,13 @@ import type {
   Position,
   PositionMode,
   PublicTrade,
-  Ticker,
   RemoteSignerRequest,
   RemoteSignerResponse,
+  Ticker,
   UpdateOrderOpts,
   ValidateAccountResult,
 } from '../../types';
+import type { UnconfirmedOrders } from '../../unconfirmedOrders';
 import type { TwapOwner } from '../../webworker/twap/TwapOwner';
 import type { WorkerMethodArguments } from '../../webworker/workerMethodArguments';
 import type { AsterDEXPlaceOrderOpts, AsterDEXStpMode } from '../asterdex/asterdex.types';
@@ -73,6 +74,7 @@ import type { LighterAccountTier } from '../lighter/lighter.account-tier';
 import type { AccountDataSource } from './accountDataGate';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
+import type { HeldWrite } from './heldOrders';
 import type { PageCandleLease } from './pageCandleSources';
 import type { RustPublicFeedPort } from './publicFeed';
 import type { BracketLinkFacts, RestartRestore } from './restartState';
@@ -115,6 +117,7 @@ import { withReadProgress } from '../../transport/readProgress';
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderStatus, OrderType, PositionSide } from '../../types';
+import { mergeUnconfirmedOrders, readUnconfirmedOrders, UNCONFIRMED_AFTER_CANCEL_ALL } from '../../unconfirmedOrders';
 import { algoActionLabel } from '../../utils/algoActionLabel';
 import { withBookSizes } from '../../utils/bookSizes';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
@@ -167,10 +170,10 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
-import { createAwakeClock } from './awakeClock';
 import { captureAccountData } from './accountDataGate';
 import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
+import { createAwakeClock } from './awakeClock';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
 import {
   deriveBridgeConstruction,
@@ -182,6 +185,7 @@ import {
 } from './construction';
 import { DelegatedSignerSetup, selectDelegatedSigningMode, withoutDelegatedSigning } from './delegatedSignerSetup';
 import { snapshotDelegatedSigningOptions, withoutDelegatedSigningSnapshot } from './delegatedSigningSnapshot';
+import { heldOrdersAccount, HeldOrdersKeeper, WHOLE_ACCOUNT } from './heldOrders';
 import { mapHyperliquidSignerSetup } from './hyperliquidSignerSetup';
 import { signHostedHttp, signHostedWsAuth } from './legacySigning';
 import { LocalSignerSetup, readCredentialsValidity, withoutSigningCredentials } from './localSignerSetup';
@@ -208,13 +212,6 @@ import {
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
-import {
-  mergeUnconfirmedOrders,
-  readUnconfirmedOrders,
-  UNCONFIRMED_AFTER_CANCEL_ALL,
-  type UnconfirmedOrders,
-} from '../../unconfirmedOrders';
-import { HeldOrdersKeeper, heldOrdersAccount, WHOLE_ACCOUNT, type HeldWrite } from './heldOrders';
 import { restartStateScope, restoreRestartState, saveRestartState } from './restartState';
 import { RUST_SOCKET_STALE_MS, RustSocketHandle } from './rustSockets';
 import { failedPrivateReadKind, startupDiagnosticTags } from './startupDiagnostics';
@@ -231,6 +228,7 @@ const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
   'order.without_stop',
   'order.stop_cancelled_on_firing',
   'account.updates_missing',
+  'close.after_leave',
 ]);
 
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
@@ -255,8 +253,7 @@ const okxClientOrderIdRuleFor = (brokerCode: string, spot = false) =>
         '$1xK',
       ),
     // TEAL-550: a sized standalone stop's ID goes out as its `algoClOrdId`.
-    isHonorableShape: (opts) =>
-      (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
+    isHonorableShape: (opts) => (spot && opts.type === OrderType.Conditional) || isUnmergedStopClientOrderShape(opts),
   });
 const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const okxSpotClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID, true);
@@ -486,6 +483,8 @@ const NUKE_FLAT_SETTLE_MS = 2_000;
 const NUKE_READ_SETTLE_MS = 500;
 /** How long a nuke waits for the read a held close is sized from. */
 const NUKE_HELD_READ_MS = 10_000;
+/** How long a close held back by an unconfirmed order waits for the read it is sized from. */
+const HELD_CLOSE_READ_MS = 2_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
@@ -1326,10 +1325,7 @@ export class RustEngineExchange extends BaseExchange {
     for (const field of new Set([...numbers.keys(), ...unknownCapabilityFields(capabilities)])) {
       this.unknownCapabilities.add(field);
       const number = numbers.has(field) ? ` (${numbers.get(field)})` : '';
-      this.log(
-        `The server's ${field}${number} is newer than this app, which can't use it`,
-        LogSeverity.Warning,
-      );
+      this.log(`The server's ${field}${number} is newer than this app, which can't use it`, LogSeverity.Warning);
     }
     if (!capabilities.fillHistory)
       this.fetchHistoricalFills = markBaseCapabilityFallback('fetchHistoricalFills', async () => []);
@@ -4510,10 +4506,52 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    const send = () =>
-      this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
+    const sendTimed = (claimed: typeof timing) =>
+      this.writeCommand<string[]>(claimed, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
+    const onlyCloses = orders.length > 0 && orders.every((order) => order.reduceOnly || order.close);
+    const send = async () => {
+      try {
+        return await sendTimed(timing);
+      } catch (error) {
+        if (!onlyCloses || !capabilities.freshPositions || !isOrderFenced(error)) throw error;
+        if (!(await this.readForHeldClose())) throw error;
+        assertCurrent();
+        // Nothing went out before: the engine refused it, and now sends no more than is open.
+        return sendTimed(claimWriteTiming('placeOrders'));
+      }
+    };
     const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
     return isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send, assertCurrent) : send();
+  };
+
+  private heldCloseRead: Promise<boolean> | undefined;
+
+  /**
+   * An unconfirmed order holds back every new one on its coin. A close needs no order list: what is open is
+   * read afresh and handed to this engine, which then lets a close or a stop of that size out. Closes that
+   * wait together share one read. False when nothing usable came in time.
+   */
+  private readForHeldClose = (): Promise<boolean> => {
+    if (this.heldCloseRead) return this.heldCloseRead;
+    const askedAt = this.engineNow();
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      limit = setTimeout(() => resolve(undefined), HELD_CLOSE_READ_MS);
+    });
+    const read = Promise.race([this.readPositions(), late])
+      .then(
+        (answer) => isFreshPositionsRead(answer) && (this.host?.positionsRead?.(askedAt, answer) ?? false),
+        (error: unknown) => {
+          this.log(`${this.name} could not read positions for a close: ${errorMessage(error)}`, LogSeverity.Warning);
+          return false;
+        },
+      )
+      .finally(() => {
+        clearTimeout(limit);
+        this.heldCloseRead = undefined;
+      });
+    this.heldCloseRead = read;
+    return read;
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
@@ -4645,7 +4683,8 @@ export class RustEngineExchange extends BaseExchange {
    * The partly filled entries due a stop of their own, where the attached one starts only once the entry
    * has filled whole (`attachedStopStartsWhenWhole`, TEAL-1292). Only the holder of the account's Auto SL lease asks.
    */
-  filledPartsDue = (): Promise<FilledPartsDue> => this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
+  filledPartsDue = (): Promise<FilledPartsDue> =>
+    this.command<FilledPartsDue>({ op: 'filledPartsDue' }, { report: false });
 
   /**
    * Gives one entry's filled part that stop. The engine reads the venue again first and may place nothing.

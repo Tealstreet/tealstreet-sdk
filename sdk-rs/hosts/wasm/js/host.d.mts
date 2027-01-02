@@ -660,6 +660,8 @@ export interface WasmEngineLike {
   stopsApart?(symbol: string): string;
   /** Hold one symbol; the times are on the host clock. An older build ignores `apart`. */
   holdOrders?(symbol: string, landsBy: number, endsAt: number, now: number, apart?: string): string;
+  /** A `readPositions` answer as JSON, asked for at `askedAt`; absent on older builds. */
+  positionsRead?(askedAt: number, body: string): boolean;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -771,6 +773,9 @@ export class EngineHost {
   holdOrders(symbol: string, landsInMs: number, endsInMs: number, apart?: string[]): boolean;
   /** The stops on one of those symbols that are none of its unanswered orders; empty when it cannot tell. */
   stopsApart(symbol: string): string[];
+  /** Hand over a `readPositions` answer asked for at `askedAt`, so a close or a stop an unconfirmed order
+   * holds back can go out, no larger than what it left open; false when unusable or on an older build. */
+  positionsRead(askedAt: number, read: unknown): boolean;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */
