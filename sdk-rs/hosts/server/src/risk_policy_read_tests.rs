@@ -203,8 +203,8 @@ async fn a_revision_that_was_never_saved_ends_quietly() {
         tokio::time::sleep(60 * MINUTE).await;
         assert_eq!(asked(), before + 1, "the late look");
         taken(&mut inbox);
-        let told = reads.notice(&route.registry, &notice(Some(7)));
-        assert!(!told.await.applied, "the next one is waited for again");
+        let told = reads.notice(&route.registry, &notice(Some(7))).await;
+        assert!(!told.applied, "the next one is waited for again");
     })
     .await;
 }
