@@ -465,14 +465,37 @@ fn order_lineages<'r, 'a>(
 
 /// A TP/SL leg Orderly lists without having it: switched off, or never set. One waiting for its
 /// BRACKET entry reads `is_activated: false` as well, but so does its container, and it has a price.
-fn switched_off(lineage: &[&OrderRow<'_>]) -> bool {
+/// The stream sends a leg without its container; `listed` then tells whether its entry is an order.
+fn switched_off(lineage: &[&OrderRow<'_>], listed: impl Fn(&str) -> bool) -> bool {
     let Some((leg, above)) = lineage.split_last() else {
         return false;
     };
-    let waits = (above.last()).is_none_or(|container| container.is_activated == Some(false));
+    let waits = match above {
+        [] => {
+            let root = &leg.root_algo_order_id.0;
+            root.is_empty() || *root == leg.algo_order_id.0 || listed(root)
+        }
+        // A pair that is no entry's own: it waits for nothing, even if it reads as off itself.
+        [pair] if pair.algo_type == "POSITIONAL_TP_SL" => false,
+        [.., container] => container.is_activated == Some(false),
+    };
     matches!(leg.algo_type.as_ref(), "STOP_LOSS" | "TAKE_PROFIT")
         && leg.is_activated == Some(false)
-        && (!waits || leg.trigger_price.is_none_or(|price| price.0 <= 0.0))
+        && (leg.trigger_price.is_none_or(|price| price.0 <= 0.0) || !waits && untouched(leg))
+}
+
+/// Neither ended nor filled in part, so its row reports nothing the store must hear of.
+fn untouched(leg: &OrderRow<'_>) -> bool {
+    let raw = raw_order_status(leg, true);
+    let ended = status(raw).is_ok_and(|s| matches!(s, OrderStatus::Closed | OrderStatus::Canceled));
+    let executed = [
+        leg.total_executed_quantity,
+        leg.executed,
+        leg.executed_quantity,
+    ];
+    !ended
+        && !matches!(raw, "PARTIAL_FILLED" | "PARTIALLY_FILLED" | "TRIGGERED")
+        && !executed.iter().flatten().any(|n| n.0 > 0.0)
 }
 
 pub struct Account {
@@ -964,9 +987,10 @@ impl Orderly {
     ) -> Result<Vec<MappedOrder<'r, 'a>>, String> {
         let mut out = vec![];
         let mut ids = HashSet::new();
+        let listed = |id: &str| cx.store.order(id).is_some();
         for lineage in order_lineages(r, algo)? {
             let row = *lineage.last().unwrap();
-            if algo && switched_off(&lineage) {
+            if algo && switched_off(&lineage, listed) {
                 continue;
             }
             let native = lineage
@@ -1425,7 +1449,8 @@ impl Orderly {
                         && *algo
                         && root.algo_type == "POSITIONAL_TP_SL"
                         && !root.child_orders.is_empty()
-                        && (root.child_orders.iter()).all(|leg| switched_off(&[root, leg]))
+                        && (root.child_orders.iter())
+                            .all(|leg| switched_off(&[root, leg], |_| false) && untouched(leg))
                     {
                         empty_roots.insert(root.algo_order_id.0.clone());
                     }

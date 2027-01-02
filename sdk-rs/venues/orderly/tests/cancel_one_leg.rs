@@ -227,6 +227,55 @@ fn a_leg_listed_as_off_is_no_order_and_does_not_hide_the_other() {
     assert_eq!(ran.writes[0].0, Method::Delete);
 }
 
+#[test]
+fn a_pair_whose_root_reads_as_off_too_is_cancelled() {
+    let root_on = r#""margin_mode":"CROSS","is_activated":true"#;
+    let empty = pair(Off, Off).replace(root_on, r#""margin_mode":"CROSS","is_activated":false"#);
+    let (mut e, tick) = account(&pair(On, On));
+    let ran = run((&mut e, tick), &["102"], &[EDITED, SENT], &[&empty]);
+    assert_eq!(ran.writes.len(), 2, "{:?}", ran.writes);
+    assert_eq!(ran.writes[1].0, Method::Delete);
+    assert_eq!(ran.result.unwrap(), "[]");
+    assert_eq!(legs(&e), []);
+}
+
+#[test]
+fn a_pair_is_not_cancelled_while_a_leg_that_is_off_is_filling() {
+    let empty = pair(Unset, Unset);
+    let filling = empty.replacen(
+        r#""algo_status":"NEW","type""#,
+        r#""algo_status":"FILLED","type""#,
+        1,
+    );
+    assert_ne!(filling, empty);
+    let (mut e, tick) = account(&pair(On, On));
+    let ran = run((&mut e, tick), &["102"], &[EDITED], &[&filling]);
+    assert_eq!(ran.writes.len(), 1, "{:?}", ran.writes);
+}
+
+/// The stream sends each leg as its own row.
+fn report(status: &str, root: u32, seq: u32) -> String {
+    format!(
+        r#"{{"topic":"algoexecutionreportv2","ts":3000,"data":{{"algoOrderId":102,"rootAlgoOrderId":{root},"symbol":"PERP_BTC_USDC","algoType":"TAKE_PROFIT","algoStatus":"{status}","side":"SELL","triggerPrice":56000,"quantity":0,"isActivated":false,"seq":{seq}}}}}"#
+    )
+}
+
+#[test]
+fn a_stream_row_never_opens_a_leg_that_is_off() {
+    let (mut e, socket, _) = ready_ticking(ORDER, &pair(On, Off), POSITIONS);
+    assert_eq!(legs(&e), [STOP]);
+    ws(&mut e, socket, &report("NEW", 100, 1));
+    assert_eq!(legs(&e), [STOP]);
+}
+
+#[test]
+fn a_stream_row_that_ends_a_leg_is_heard_even_if_it_reads_as_off() {
+    let (mut e, socket, _) = ready_ticking(ORDER, &pair(On, On), POSITIONS);
+    assert_eq!(legs(&e), [STOP, TAKE]);
+    ws(&mut e, socket, &report("CANCELLED", 100, 1));
+    assert!(!legs(&e).contains(&TAKE), "{:?}", legs(&e));
+}
+
 /// An entry's legs read `is_activated: false` until it fills. They are set, so they stay listed.
 #[test]
 fn legs_waiting_for_their_entry_stay_listed() {
@@ -236,8 +285,12 @@ fn legs_waiting_for_their_entry_stay_listed() {
         waiting("STOP_LOSS", 101, 49000),
         waiting("TAKE_PROFIT", 102, 55000),
     );
-    let (e, _) = account(&bracket);
+    let (mut e, socket, _) = ready_ticking(ORDER, &bracket, POSITIONS);
     let listed = legs(&e);
     assert!(listed.contains(&STOP), "{listed:?}");
     assert!(listed.contains(&TAKE), "{listed:?}");
+    // A stream row moves one: its entry is an order, so the leg is still waiting, not off.
+    ws(&mut e, socket, &report("NEW", 100, 1));
+    let take = e.store().order("102").expect("the take profit is listed");
+    assert_eq!((take.price, take.status), (56000.0, OrderStatus::Open));
 }

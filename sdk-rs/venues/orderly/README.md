@@ -58,12 +58,15 @@ Cancelling one leg of a `POSITIONAL_TP_SL` pair never cancels the pair (TEAL-154
 with that child's `is_activated: false` switches it off, as Orderly's own web SDK does (`cancelTPSLChildOrder`), and the
 other leg keeps its ID and price. The command ends once a list asked for afterwards no longer shows the leg as on. A
 refused or unanswered edit is never followed by a cancel. Two cancels at the same moment can leave a pair with no leg on,
-and Orderly allows one pair per side: if the list shows that, the root is cancelled. Legs of a BRACKET or a sized `TP_SL`
-are still refused on their own.
+and Orderly allows one pair per side: if the list shows that, and neither leg ended or filled, the root is cancelled.
+A leg that another device switches on again between that list and the cancel is cancelled with it. Legs of a BRACKET or
+a sized `TP_SL` are still refused on their own.
 
 A child listed with `is_activated: false` is no order, with or without a price; it must not make its whole root
 unreadable, which would hide the leg that is on. The exception is a leg that waits for its BRACKET entry: its container
-reads `false` too and it has a price (`switched_off`). Not yet checked live: no broker has a usable test key.
+reads `false` too and it has a price (`switched_off`). A stream row comes without its container: its leg waits only if
+the store has the entry. A row that says a priced leg ended or filled is always heard. Not yet checked live: no broker
+has a usable test key.
 
 SDK `cancelAllOrders`
 uses both native account-wide DELETE paths for every broker, including when

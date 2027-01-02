@@ -153,6 +153,9 @@
     "blofinClientIdEcho20261222": {
       "note": "TEAL-969 (SDK #4481) requires the exact clientOrderId echo on BloFin placement acknowledgements, and the BloFin private-tape generator now echoes it, as live BloFin did on 2026-12-22. The tape differs from its predecessor only in those echoes. Rehashed blofin 9276017a.. -> 32f9c493..; the declared paths are unchanged."
     },
+    "orderlyOneLegSwitchOff20270102": {
+      "note": "TEAL-1546 (SDK #5200) switches one leg of an Orderly pair off in place, where the TypeScript reference cancels the pair and places the leg that stays again. The ten private Orderly tapes record both, tagged by impl. Per tape 112 declared paths went away and 19 were added. Rust keeps take profit 302 under root 200; TypeScript has it as 303 under 300, hence the id and parentId paths on the final orders[2]. The status paths on account.orders[3] at checkpoints 7 to 15 are that leg too: it stays in the same slot, and the unit tests in venues/orderly/tests/cancel_one_leg.rs cover its status, which these paths cannot."
+    },
     "blofinUsdcAccount20261229": {
       "note": "TEAL-1380 also reads BloFin's account level and its separate USDC account, so the BloFin private-tape generator now answers both, with a normal account whose USDC account is empty. The tape differs from its predecessor only by those two HTTP records. Rehashed blofin c88c2527.. -> 2116fece..; the declared paths are unchanged."
     }
