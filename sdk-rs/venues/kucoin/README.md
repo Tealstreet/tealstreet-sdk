@@ -175,6 +175,11 @@ read 3.611 and a buy at 3.612 was refused at 3.61 about 150 ms later. So a repla
 or two of the edge can still be refused after the cancel. That refusal still reads "was cancelled
 and its replacement was declined", never Unknown, and nothing is resent.
 
+**After the cancel, the order is read until KuCoin shows it cancelled.** For up to about 0.9 s KuCoin
+may answer `100001 error.getOrder.orderNotExist` for it, on and off (8 cancelled limits, 2027-01-02).
+That answer is read again like an order that still rests: 30 reads, 100 ms apart. Any other failed
+read is repeated twice. Without that proof no replacement is sent and the edit ends as unknown.
+
 ## Hosted signing for Spot
 
 KuCoin Spot shares Futures' dispatch-time HMAC-SHA256 recipe: timestamp, method,

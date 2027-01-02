@@ -1607,21 +1607,29 @@ impl Kucoin {
                 _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
-            if let Call::ConfirmCancel(mut replacement) = request.step.call
-                && replacement.read_retries < 2
-            {
-                replacement.read_retries += 1;
-                let symbol = api_symbol(cx.store, &replacement.options.symbol);
-                self.trading
-                    .jobs
-                    .get_mut(&request.command)
-                    .unwrap()
-                    .steps
-                    .push_front(confirm_cancel(*replacement, &symbol));
-                self.trading.active = false;
-                self.trading.queue.push_front(request.command);
-                self.trading.timer = Some(cx.set_timer(100.0));
-                return;
+            // Right after a cancel KuCoin may deny the order for a moment, then show it cancelled.
+            let denied =
+                serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|row| row.order_unknown());
+            if let Call::ConfirmCancel(mut replacement) = request.step.call {
+                let (tries, most) = if denied {
+                    (&mut replacement.polls, 30)
+                } else {
+                    (&mut replacement.read_retries, 2)
+                };
+                if *tries < most {
+                    *tries += 1;
+                    let symbol = api_symbol(cx.store, &replacement.options.symbol);
+                    self.trading
+                        .jobs
+                        .get_mut(&request.command)
+                        .unwrap()
+                        .steps
+                        .push_front(confirm_cancel(*replacement, &symbol));
+                    self.trading.active = false;
+                    self.trading.queue.push_front(request.command);
+                    self.trading.timer = Some(cx.set_timer(100.0));
+                    return;
+                }
             }
             let mut error = if read {
                 write_failure(status, body, error)

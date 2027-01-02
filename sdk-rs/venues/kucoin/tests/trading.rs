@@ -1469,6 +1469,47 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
     assert!(h.done(1).is_err());
 }
 
+/// KuCoin denies a just cancelled order for up to 0.9 s, on and off, before it shows it cancelled.
+#[test]
+fn an_edit_waits_while_kucoin_denies_the_order_it_just_cancelled() {
+    let denied = r#"{"code":"100001","msg":"error.getOrder.orderNotExist"}"#;
+    for (denials, replaced) in [(12, true), (31, false)] {
+        let mut h = Harness::new();
+        h.set_order("old", OrderType::Limit, 6.0);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(101.0),
+            amount: None,
+        });
+        h.metadata(false, "CROSS");
+        h.in_band();
+        h.reply(
+            "/orders/old",
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+        );
+        h.pace();
+        for attempt in 1..=denials {
+            let read = h.take("/orders/old");
+            assert_eq!(read.method, Method::Get);
+            h.response(&read, 200, denied);
+            assert!(!h.has("/api/v1/orders"), "nothing is placed unproven");
+            if attempt <= 30 {
+                h.advance(100.0);
+            } else {
+                h.pace();
+            }
+        }
+        if replaced {
+            h.confirm_cancel("old", 10.0, 4.0);
+            assert!(h.has("/api/v1/orders"), "the replacement goes out");
+        } else {
+            assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+            assert!(!h.has("/orders/old"), "no further reads");
+        }
+    }
+}
+
 #[test]
 fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
     let mut h = Harness::new();
