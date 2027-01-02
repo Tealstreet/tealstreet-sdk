@@ -236,3 +236,54 @@ fn pending_mode_is_single_flight_until_its_managed_deadline() {
         .expect("completion failure permits one retry");
     assert_ne!(mode.id, retry.id);
 }
+
+/// An edit made before the start's own question is answered asks who the account is as well. Its answer
+/// starts the account, once: the start's own, which comes later, asks for nothing again (TEAL-1553).
+#[test]
+fn an_edit_that_learns_the_account_first_starts_it_once() {
+    let mut run = keyed();
+    run.engine = support::private_engine(
+        Options {
+            key: Some(AGENT.into()),
+            ..Options::default()
+        },
+        support::TEST_SECRET.into(),
+        false,
+    );
+    run.engine.start(1000.0);
+    let asked = run.take("userRole").expect("the start's question");
+    let order = serde_json::json!({"symbol":"BTC-PERP","type":"limit","side":"buy","price":90,"amount":2,
+        "reduceOnly":false});
+    run.engine.handle(
+        1001.0,
+        Event::Command(safe_cex_engine::Command::PlaceOrders {
+            command: 1,
+            orders: vec![serde_json::from_value(order).unwrap()],
+        }),
+    );
+    run.drain();
+    let place = (run.requests.iter())
+        .position(|r| r.url.ends_with("/exchange"))
+        .expect("the order is sent");
+    let place = run.requests.remove(place);
+    run.answer(
+        &place,
+        200,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":101}}]}}}"#,
+    );
+    run.engine.handle(
+        1002.0,
+        Event::Command(safe_cex_engine::Command::AmendOrder {
+            command: 2,
+            id: "101".into(),
+            price: Some(91.0),
+            amount: None,
+        }),
+    );
+    let edit = run.take("userRole").expect("the edit's question");
+    let role = format!(r#"{{"role":"agent","data":{{"user":"{MASTER}"}}}}"#);
+    run.answer(&edit, 200, &role);
+    assert!(run.take("userAbstraction").is_some(), "the account starts");
+    run.answer(&asked, 200, &role);
+    assert!(run.take("userAbstraction").is_none(), "it starts once");
+}

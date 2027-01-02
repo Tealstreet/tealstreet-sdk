@@ -394,6 +394,8 @@ pub struct Account {
     role_pending: bool,
     // A failed lookup is retried with backoff; its timer and the tries so far.
     role_retry: Option<TimerId>,
+    /// The account's own reads have begun, which happens once.
+    reads_begun: bool,
     /// Whether the signer belongs to the main wallet (`account_owner.rs`).
     pub(crate) owner: crate::account_owner::Owner,
     pub(crate) owner_asked_at: f64,
@@ -1195,7 +1197,29 @@ impl Hyperliquid {
         }
         self.private_bootstrap(cx);
     }
+    /// The account the startup lookup asks for is known, by that answer or by another read's
+    /// (TEAL-1553): its own reads begin. Before the lookup, the bootstrap itself begins them.
+    fn start_resolved(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.account.reads_begun
+            || self.account.role_attempts == 0
+            || cx.frame_fed()
+            || self.user().is_none()
+        {
+            return;
+        }
+        if let Some(timer) = self.account.role_retry.take() {
+            cx.clear_timer(timer);
+        }
+        if self.spot {
+            cx.store.set_no_positions();
+            self.start_spot_account(cx);
+            self.schedule_socket_refresh(cx, true);
+        } else {
+            self.private_bootstrap(cx);
+        }
+    }
     fn start_spot_account(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.reads_begun = true;
         self.refresh_spot(cx, true);
         self.refresh_orders_scope(cx, "");
         self.check_owner(cx);
@@ -1267,6 +1291,7 @@ impl Hyperliquid {
         self.account_read(cx, "userAbstraction", None, Request::Mode, false);
     }
     fn private_bootstrap(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.reads_begun = true;
         self.send_mode(cx);
         self.refresh_account(cx);
         self.account_read(cx, "userFees", None, Request::Fees, false);
@@ -1453,6 +1478,7 @@ impl Hyperliquid {
             CoverRead::Role => {
                 self.apply_role(raw);
                 self.cover_role_read(cx);
+                self.start_resolved(cx);
             }
             CoverRead::Orders(dex) => self.cover_orders_read(cx, &dex, raw),
             CoverRead::History => self.cover_history_read(cx, raw),
@@ -1820,7 +1846,9 @@ impl Hyperliquid {
         }
     }
     fn refresh_spot(&mut self, cx: &mut Cx<'_, Pending>, force: bool) {
-        if self.account.spot_inflight
+        // Before the account is known there is nobody to ask about, and the start reads it.
+        if self.user().is_none()
+            || self.account.spot_inflight
             || (!force && cx.now - self.account.spot_at < 10_000.0)
             || (self.spot
                 && force
@@ -2083,13 +2111,8 @@ impl Hyperliquid {
                 self.report_setup_problem(cx);
                 if self.user().is_none() {
                     cx.notice(Level::Error, code::CONFIG_INVALID, UNKNOWN_ACCOUNT);
-                } else if self.spot {
-                    cx.store.set_no_positions();
-                    self.start_spot_account(cx);
-                    self.schedule_socket_refresh(cx, true);
-                } else {
-                    self.private_bootstrap(cx);
                 }
+                self.start_resolved(cx);
             }
             Request::Mode => {
                 self.account.mode_pending = false;
@@ -2127,6 +2150,7 @@ impl Hyperliquid {
                 if self.user().is_some() {
                     self.builder_after_role(cx);
                     self.read_amend_source(cx, &id, amend);
+                    self.start_resolved(cx);
                 } else {
                     self.amend_source_read(
                         cx,

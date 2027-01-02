@@ -721,6 +721,73 @@ fn placed() -> (Engine<Hyperliquid>, SocketId) {
     e.drain_plain().for_each(drop);
     (e, s)
 }
+/// An account saved with its signing key alone: an edit asks who it is before the start's own question is
+/// answered. Whichever answer comes first starts the account, and it starts once (TEAL-1553).
+#[test]
+fn an_account_starts_once_whichever_answer_says_who_it_is() {
+    const USER: &str = r#"{"role":"user"}"#;
+    for edit_first in [true, false] {
+        let mut e = support::private_engine(
+            Options {
+                key: Some(TEST_WALLET.into()),
+                ..Options::default()
+            },
+            TEST_SECRET.into(),
+            true,
+        );
+        e.start(1000.0);
+        let meta = take_http(&mut e);
+        support::reply(&mut e, &meta, 200, META);
+        let asked = take_http(&mut e);
+        assert_eq!(support::kind(&asked), "userRole");
+        e.handle(
+            1001.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![order("HFUN/USDC")],
+            }),
+        );
+        let place = take_http(&mut e);
+        assert!(place.url.ends_with("/exchange"), "{}", place.url);
+        acknowledge(
+            &mut e,
+            &place,
+            1002.0,
+            r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":101}}]}}}"#,
+        );
+        e.drain_plain().for_each(drop);
+        e.handle(
+            1003.0,
+            Event::Command(Command::AmendOrder {
+                command: 2,
+                id: "101".into(),
+                price: Some(0.002),
+                amount: None,
+            }),
+        );
+        let edit = take_http(&mut e);
+        assert_eq!(support::kind(&edit), "userRole");
+        let (first, second) = if edit_first {
+            (edit, asked)
+        } else {
+            (asked, edit)
+        };
+        let reads = |e: &mut Engine<Hyperliquid>| {
+            let kinds: Vec<_> = (support::prepared_now(e).iter())
+                .filter_map(|a| match a {
+                    Action::Http(r) if r.url.ends_with("/info") => Some(support::kind(r)),
+                    _ => None,
+                })
+                .collect();
+            let count = |kind: &str| kinds.iter().filter(|k| *k == kind).count();
+            (count("spotClearinghouseState"), count("frontendOpenOrders"))
+        };
+        support::reply(&mut e, &first, 200, USER);
+        assert_eq!(reads(&mut e), (1, 1), "edit first: {edit_first}");
+        support::reply(&mut e, &second, 200, USER);
+        assert_eq!(reads(&mut e), (0, 0), "edit first: {edit_first}");
+    }
+}
 fn cancel_named(e: &mut Engine<Hyperliquid>, id: &str, symbol: &str, own_orders: bool) {
     e.handle(
         5000.0,
