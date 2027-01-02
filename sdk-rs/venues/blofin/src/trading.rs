@@ -699,13 +699,27 @@ impl Protection {
             self.tp_trigger_price_type = Some(reference.into());
         }
     }
-    fn move_leg(&mut self, kind: OrderType, price: f64) {
-        let trigger = if kind == OrderType::StopLoss {
-            &mut self.sl_trigger_price
+    /// One leg as BloFin had it: its trigger, its execution price and its trigger type.
+    fn set_leg(&mut self, kind: OrderType, (trigger, execution, reference): (f64, f64, &str)) {
+        let (price, order_price, price_type) = if kind == OrderType::StopLoss {
+            (
+                &mut self.sl_trigger_price,
+                &mut self.sl_order_price,
+                &mut self.sl_trigger_price_type,
+            )
         } else {
-            &mut self.tp_trigger_price
+            (
+                &mut self.tp_trigger_price,
+                &mut self.tp_order_price,
+                &mut self.tp_trigger_price_type,
+            )
         };
-        *trigger = Some(num::format(price));
+        *price = Some(num::format(trigger));
+        let execution = if execution == 0.0 { -1.0 } else { execution };
+        *order_price = Some(num::format(execution));
+        if matches!(reference, "last" | "mark" | "index") {
+            *price_type = Some(reference.into());
+        }
     }
     fn retain_leg(&mut self, kind: OrderType) {
         if kind == OrderType::StopLoss {

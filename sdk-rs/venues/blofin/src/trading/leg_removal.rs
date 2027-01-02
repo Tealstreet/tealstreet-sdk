@@ -320,23 +320,32 @@ impl Blofin {
                 Next::Go
             }
             Some(("canceled" | "partially_canceled", row)) => {
-                let (off, kept) = if leg.kept.kind == OrderType::TakeProfit {
-                    (row.sl_trigger_price.0, row.tp_trigger_price.0)
-                } else {
-                    (row.tp_trigger_price.0, row.sl_trigger_price.0)
+                let tp = (
+                    row.tp_trigger_price.0,
+                    row.tp_order_price.0,
+                    &*row.tp_trigger_price_type,
+                );
+                let sl = (
+                    row.sl_trigger_price.0,
+                    row.sl_order_price.0,
+                    &*row.sl_trigger_price_type,
+                );
+                let (off, kept) = match leg.kept.kind {
+                    OrderType::TakeProfit => (sl.0, tp),
+                    _ => (tp.0, sl),
                 };
                 self.apply_removed_leg(cx, leg);
                 self.drop_kept(cx, leg);
                 // Only the removed half missing: the edit applied and the other one went with it.
-                if kept > 0.0 && off <= 0.0 {
-                    if let Some(step) = job.amend_fallback.iter_mut().find(|step| step.is_place())
-                        && let Err(why) = resize(step, |payload, planned| {
-                            payload.protection.move_leg(leg.kept.kind, kept);
-                            if planned > 0.0 && row.size.0 > 0.0 {
-                                row.size.0
-                            } else {
-                                planned
-                            }
+                if kept.0 > 0.0 && off <= 0.0 {
+                    let contract = contract_of(cx, leg);
+                    let place = job.amend_fallback.iter_mut().find(|step| step.is_place());
+                    if let Some(step) = place
+                        && let Err(why) = rewrite(step, contract, |payload| {
+                            // A whole-position pair reads back without a size.
+                            let size = if row.size.0 > 0.0 { row.size.0 } else { -1.0 };
+                            payload.size = num::format(size);
+                            payload.protection.set_leg(leg.kept.kind, kept);
                         })
                     {
                         return leg.unconfirmed(&why);
@@ -412,7 +421,13 @@ impl Blofin {
             return Next::Go;
         };
         // Never more than BloFin says the position holds.
-        if let Err(why) = resize(&mut step, |_, planned| planned.min(held)) {
+        let contract = contract_of(cx, leg);
+        let capped = rewrite(&mut step, contract, |payload| {
+            if payload.size.parse().is_ok_and(|size: f64| size > held) {
+                payload.size = num::format(held);
+            }
+        });
+        if let Err(why) = capped {
             return leg.unconfirmed(&why);
         }
         let kept = &leg.kept;
@@ -484,21 +499,28 @@ impl Blofin {
     }
 }
 
-/// Gives the placement in `step` the size `to` names, whose own is negative for a whole position.
-fn resize(step: &mut Step, to: impl Fn(&mut Placement, f64) -> f64) -> Result<(), String> {
+fn contract_of(cx: &Cx<'_, Pending>, leg: &RemovedLeg) -> f64 {
+    let market = cx.store.market(&leg.symbol);
+    market.and_then(|m| m.contract_size).unwrap_or(1.0)
+}
+
+/// Changes the placement in `step`, and the rows it shows until BloFin lists them.
+fn rewrite(step: &mut Step, contract: f64, change: impl Fn(&mut Placement)) -> Result<(), String> {
     let Some(write) = &step.placement else {
         return Ok(());
     };
     let mut payloads = write.payloads.clone();
-    for payload in &mut payloads {
-        let planned = payload.size.parse::<f64>().unwrap_or_default();
-        let size = to(payload, planned);
-        if planned > 0.0 && size != planned {
-            payload.size = num::format(size);
-            for order in &mut step.orders {
-                order.amount *= size / planned;
-                order.remaining = order.amount;
-            }
+    for (payload, order) in payloads.iter_mut().zip(&mut step.orders) {
+        change(payload);
+        // -1 is the whole position, which a row shows as 0.
+        let size = payload.size.parse::<f64>().unwrap_or_default().max(0.0);
+        order.amount = size * contract;
+        order.remaining = order.amount;
+        let protection = &payload.protection;
+        let trigger =
+            (protection.sl_trigger_price.as_ref()).or(protection.tp_trigger_price.as_ref());
+        if let Some(price) = trigger.and_then(|price| price.parse().ok()) {
+            order.price = price;
         }
     }
     let write = Blofin::placement_write(1, &payloads)?;

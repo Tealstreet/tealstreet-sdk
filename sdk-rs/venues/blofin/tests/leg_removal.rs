@@ -651,6 +651,59 @@ fn a_leg_placed_again_has_the_price_and_size_blofin_last_had() {
     assert!(done(&h), "{:?}", h.failures);
 }
 
+/// Everything about it is BloFin's last state: whole or sized, its execution price and trigger type.
+#[test]
+fn a_leg_placed_again_is_whole_or_sized_as_blofin_last_had_it() {
+    let whole = r#""size":null"#;
+    for (planned, last, sent, amount) in [
+        (r#""size":"4""#, whole, "-1", 0.0),
+        (r#""size":"-1""#, r#""size":"2""#, "2", 0.002),
+        (r#""size":"-1""#, whole, "-1", 0.0),
+        (r#""size":"-1""#, r#""size":"9""#, "4", 0.004),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let pair = row("65000", "55000").replace(r#""size":"4""#, planned);
+        h.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{pair}]}}"#
+        ));
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec![TP.into()],
+            }),
+        );
+        h.collect();
+        h.reply("amend-tpsl", ACCEPTED);
+        h.reply("tpslId=500", NO_ROWS);
+        let ended = past("", "55000", "canceled")
+            .replace(r#""size":"4""#, last)
+            .replace(r#""slOrderPrice":"-1""#, r#""slOrderPrice":"54900""#)
+            .replace(
+                r#""slTriggerPriceType":"mark""#,
+                r#""slTriggerPriceType":"index""#,
+            );
+        h.reply("orders-tpsl-history", &ended);
+        h.reply("account/positions", &position("4"));
+        let shown =
+            h.e.store()
+                .orders()
+                .iter()
+                .find(|o| o.status == OrderStatus::Creating);
+        assert!(
+            shown.is_some_and(|o| (o.amount - amount).abs() < 1e-12),
+            "{last}: {shown:?}"
+        );
+        let body = placed(&mut h);
+        assert_eq!(body["size"], sent, "{planned} {last}");
+        assert_eq!(body["slOrderPrice"], "54900");
+        assert_eq!(body["slTriggerPriceType"], "index");
+        assert!(done(&h), "{:?}", h.failures);
+    }
+}
+
 /// Nothing is open to protect, or less than the leg covered.
 #[test]
 fn a_leg_placed_again_never_covers_more_than_the_position() {
