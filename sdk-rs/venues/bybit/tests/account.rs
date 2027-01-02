@@ -1256,7 +1256,7 @@ fn a_split_adds_up_and_has_partial_brackets_on_every_lot() {
 }
 
 #[test]
-fn partial_stops_cancel_recreate_and_full_stops_keep_the_position_update_path() {
+fn partial_stops_cross_by_a_new_order_and_full_stops_keep_the_position_update_path() {
     for mode in ["Partial", "Full"] {
         let mut h = ready();
         // Partial: 87000 crosses the price and becomes a take profit (owner-decided drag);
@@ -1281,12 +1281,7 @@ fn partial_stops_cancel_recreate_and_full_stops_keep_the_position_update_path() 
             amount: None,
         });
         if mode == "Partial" {
-            h.respond(
-                "/v5/order/cancel-batch",
-                200,
-                r#"{"retCode":0,"retMsg":"OK","retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#,
-            );
-            confirm_position_stop_cancel(&mut h);
+            assert!(!h.has_request("/v5/order/cancel"), "the new one goes first");
             let amend = h.take("/v5/position/trading-stop");
             assert_eq!(
                 body(&amend),
@@ -1301,19 +1296,6 @@ fn partial_stops_cancel_recreate_and_full_stops_keep_the_position_update_path() 
             );
             assert!(!h.has_request("/v5/order/amend"));
         }
-    }
-}
-
-fn confirm_position_stop_cancel(h: &mut Harness) {
-    let target = serde_json::json!({
-        "orderId":"position-stop","symbol":"BTCUSDT","side":"Sell","orderStatus":"Cancelled",
-        "qty":"0.005","cumExecQty":"0","triggerPrice":"86000","triggerBy":"MarkPrice",
-        "orderType":"Market","price":"0","positionIdx":0,"tpslMode":"Partial","stopOrderType":"StopLoss",
-        "parentOrderLinkId":"","orderLinkId":"standalone-stop","createdTime":(h.now as u64).to_string()
-    });
-    h.respond("&orderId=position-stop",200,&serde_json::json!({"retCode":0,"result":{"category":"linear","list":[target],"nextPageCursor":""}}).to_string());
-    for path in ["&openOnly=0&limit=50", "/v5/order/history"] {
-        h.respond(path, 200, EMPTY_LIST);
     }
 }
 
@@ -4882,21 +4864,10 @@ fn margin_noop_cannot_satisfy_full_or_partial_protection_writes_or_resend() {
             h.command(Command::AmendOrder {
                 command: 704,
                 id: "position-stop".into(),
-                price: Some(87000.),
+                // Across the price: the only edit that still sets a new one.
+                price: Some(91000.),
                 amount: None,
             });
-            // Exercise the existing replacement path after an unsupported native edit.
-            h.respond(
-                "/v5/order/amend",
-                200,
-                r#"{"retCode":110060,"retMsg":"TP/SL modification is unsupported","result":{}}"#,
-            );
-            h.respond(
-                "/v5/order/cancel-batch",
-                200,
-                r#"{"retCode":0,"retMsg":"OK","retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#,
-            );
-            confirm_position_stop_cancel(&mut h);
         } else {
             let mut stop = limit("BTCUSDT", OrderSide::Sell, 0., 86000.04);
             stop.kind = OrderType::StopLoss;

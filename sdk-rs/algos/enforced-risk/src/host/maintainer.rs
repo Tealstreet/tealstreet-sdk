@@ -471,6 +471,8 @@ struct Unneeded {
     unread_since: Option<f64>,
     /// What is said once the venue did not take the cancel.
     said: Option<RuntimeMessage>,
+    /// What replaced it was accepted and no list has shown that yet: until when it is waited for.
+    unlisted_until: Option<f64>,
 }
 
 /// TS: nextRetryDelay.
@@ -784,8 +786,8 @@ pub struct MaintainerState {
     /// TS: unseenStops. No host here can ask for the orders read it looks with, so a new placement
     /// never waits on it; it only keeps `stop_awaiting_frame` past `WHOLE_PENDING_MS`.
     unseen_stops: BTreeMap<String, UnseenStop>,
-    /// Each side's last whole stop sent: its ids and when. Only on a host whose stops arrive by id
-    /// ([`Self::lost_stop_left`]).
+    /// TS: sentWholeStops. Each side's last whole stop sent: its ids and when ([`Self::lost_stop_left`]). A host whose
+    /// stops arrive by id keeps it on every exchange, any other on KuCoin only.
     sent_whole: BTreeMap<String, (Vec<String>, f64)>,
     /// Each account's private connection as last told ([`MaintainerState::note_connection`]).
     connections: BTreeMap<String, Connection>,
@@ -1839,6 +1841,19 @@ impl MaintainerState {
             .is_some_and(|since| view.account_orders_read_at.is_none_or(|read| read <= since))
     }
 
+    /// How long what replaced an unneeded stop, accepted and not shown yet, is still waited for: until then nothing
+    /// says it is gone.
+    fn replacement_due(&mut self, key: &str, view: &StoreView<'_>, now: f64) -> Option<f64> {
+        let ids = self.replacement_ids.get(key);
+        let listed = |o: &Order| ids.is_some_and(|ids| ids.contains(&o.id));
+        let (_, stop) = self.unneeded.iter_mut().find(|(other, _)| other == key)?;
+        if view.orders.iter().any(|o| listed(o)) {
+            stop.unlisted_until = None;
+        }
+        let left = stop.unlisted_until? - now;
+        (left > 0.0).then_some(left)
+    }
+
     /// The host proved an orders read: what the side's rows show now is what the cancels left.
     fn orders_proven(&mut self, k: &str) {
         let prefix = format!("{k}:");
@@ -2196,14 +2211,37 @@ impl MaintainerState {
     }
 
     /// The venue answered the amend of stop `old` on side `k` with the orders in its place (`ids`):
-    /// recorded as neither a stop gone nor one taken over (TEAL-1036).
-    pub fn note_stop_replaced(
-        &mut self,
-        k: &str,
-        old: &str,
-        ids: impl IntoIterator<Item = String>,
-    ) {
+    /// recorded as neither a stop gone nor one taken over (TEAL-1036). A stop `old` itself replaced, whose cancel is
+    /// still owed, is from now on replaced by `ids`.
+    pub fn note_stop_replaced(&mut self, k: &str, old: &str, ids: Vec<String>, now: f64) {
+        let prefix = side_entry(k, "");
+        for (key, replaced_by) in &mut self.replacement_ids {
+            let Some(at) = replaced_by.iter().position(|id| id == old) else {
+                continue;
+            };
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            replaced_by.splice(at..=at, ids.iter().cloned());
+            if let Some((_, owed)) = self.unneeded.iter_mut().find(|(other, _)| other == key) {
+                owed.unlisted_until = Some(now + WHOLE_PENDING_MS);
+            }
+        }
         self.telemetry.stop_replaced(k, old, ids);
+    }
+
+    /// The new stops (`ids`) of an amend were accepted, but not the cancel of `old` (KuCoin, TEAL-1543): `old` is never
+    /// moved, which would place one more, and is cancelled if a list still shows it after the wait every write has.
+    pub fn note_old_stop_unconfirmed(&mut self, k: &str, old: &str, ids: Vec<String>, now: f64) {
+        let key = side_entry(k, old);
+        self.replacement_ids.insert(key.clone(), ids);
+        let sent = Unneeded {
+            delay: MOVE_RETRY_MS / 2.0,
+            retry_at: now + WHOLE_PENDING_MS,
+            unlisted_until: Some(now + WHOLE_PENDING_MS),
+            ..Unneeded::default()
+        };
+        self.set_unneeded(&key, sent);
     }
 
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
@@ -2744,7 +2782,7 @@ impl MaintainerState {
             // a sized stop leaves the slot as it was: only a whole one ends its backoff
             if amount == 0.0 {
                 self.forget_blofin_stop_slot(m);
-                if self.arrivals_by_id && !ids.is_empty() {
+                if (self.arrivals_by_id || venue == "kucoin") && !ids.is_empty() {
                     self.sent_whole.insert(k.to_owned(), (ids.clone(), now));
                 }
             }
@@ -2850,8 +2888,9 @@ impl MaintainerState {
         self.whole_pending_until.get(k).copied().unwrap_or(0.0) > now
     }
 
-    /// How long the side still waits for a whole stop just placed that the order list showed and lost again, where no
-    /// read can prove it gone (KuCoin, TEAL-1543). Not for one the list shows ended, nor one cancelled here.
+    /// TS: lostStopLeft. How long the side still waits for a whole stop just placed that the order list showed and lost
+    /// again, where no read can prove it gone (KuCoin, TEAL-1543). Not for one the list shows ended, nor one cancelled
+    /// here. Only a host whose stops arrive by id is asked about the read: the others keep KuCoin's alone.
     fn lost_stop_left(&self, k: &str, view: &StoreView<'_>, now: f64) -> f64 {
         let Some((ids, sent_at)) = self.sent_whole.get(k) else {
             return 0.0;
@@ -2864,7 +2903,7 @@ impl MaintainerState {
         // a clock set back does not hold it longer
         if !(0.0..WHOLE_PENDING_MS).contains(&since)
             || ids.iter().any(accounted_for)
-            || (view.orders_read)(self.last_read) != OrdersRead::Unprovable
+            || (self.arrivals_by_id && (view.orders_read)(self.last_read) != OrdersRead::Unprovable)
         {
             return 0.0;
         }
@@ -5058,6 +5097,7 @@ impl SidePass {
             seen,
             unread_since: unread.then_some(now),
             said: (!gone).then_some(said),
+            unlisted_until: last.and_then(|last| last.unlisted_until),
         };
         maintainer.set_unneeded(&key, next);
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
@@ -6743,6 +6783,10 @@ impl SidePass {
         let Some(stop) = stop.filter(|_| plan.shown).cloned() else {
             return Ok(None);
         };
+        if let Some(left) = ctx.maintainer.replacement_due(&key, &ctx.view, now) {
+            ctx.maintainer.recheck_after(&k, left);
+            return Ok(None);
+        }
         // of the others, only those at least as near as it count
         let at = stop_trigger_of(&stop).unwrap_or(f64::NAN);
         // what replaced it may rest farther, at a price that is old by now

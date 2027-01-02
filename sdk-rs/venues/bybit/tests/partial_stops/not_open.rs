@@ -37,7 +37,10 @@ fn a_stop_no_longer_open_is_an_expected_unsent_refusal() {
         let error = command_error(&h);
         assert_eq!(
             error.message,
-            "Only an open Partial position stop can be amended"
+            format!(
+                "Your {} stop is no longer open and unfilled, so the edit wasn't sent. Check your open orders.",
+                profile.symbol()
+            )
         );
         assert_eq!(
             error.outcome,

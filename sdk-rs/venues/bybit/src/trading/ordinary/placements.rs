@@ -122,7 +122,6 @@ impl BybitLinear {
                 write_credential,
                 command,
                 stage: Stage::Idle,
-                protection: None,
                 priced: Vec::new(),
                 hyro: Some(HyroCall {
                     key: key.clone(),
@@ -517,7 +516,6 @@ impl BybitLinear {
             cancellations: None,
             plan,
             writes,
-            partial: None,
             queue: legs,
             active: None,
             continue_on_error: false,
