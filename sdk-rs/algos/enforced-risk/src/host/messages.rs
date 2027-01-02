@@ -140,7 +140,7 @@ pub const AUTO_STOP_LIMIT_CANCEL_DEFAULT: &str = "Cancel your stop-limit on {{sy
 /// Every message the crate can emit, as `(key, English default)`. The English is the web's
 /// `riskText` default; `en/trade.json` holds it only for keys the SDK wrote (the Auto SL distance
 /// copy, TEAL-737 and TEAL-844, and the TEAL-736 bounds). Other locales translate these keys.
-pub const RUNTIME_MESSAGES: [(&str, &str); 56] = [
+pub const RUNTIME_MESSAGES: [(&str, &str); 57] = [
     AUTO_STOP_DISTANCE_CAP,
     (NOT_SENT.0, NOT_SENT.1),
     (AUTO_MARKET.0, AUTO_MARKET.1),
@@ -210,6 +210,7 @@ pub const RUNTIME_MESSAGES: [(&str, &str); 56] = [
     (AUTO_MOVING.0, AUTO_MOVING.1),
     (AUTO_TIGHTEN_FAILED.0, AUTO_TIGHTEN_FAILED.1),
     (AUTO_MOVE_STUCK.0, AUTO_MOVE_STUCK.1),
+    (AUTO_RESTING_STOP.0, AUTO_RESTING_STOP.1),
     (AUTO_AWAITING_CONFIRMATION.0, AUTO_AWAITING_CONFIRMATION.1),
     (AUTO_SETTINGS_SYNCING.0, AUTO_SETTINGS_SYNCING.1),
     (AUTO_SETTINGS_UNCONFIRMED.0, AUTO_SETTINGS_UNCONFIRMED.1),
@@ -414,6 +415,11 @@ const AUTO_TIGHTEN_FAILED: Entry = (
 const AUTO_MOVE_STUCK: Entry = (
     "trade.enforced-risk-runtime-auto-move-stuck",
     "Not sent. Your stop couldn’t be moved, so this add would risk more than your max loss.",
+);
+/// The ticket check's `enforced-risk-precheck-auto-resting-stop`, as the send says it (TEAL-1004).
+const AUTO_RESTING_STOP: Entry = (
+    "trade.enforced-risk-runtime-auto-resting-stop",
+    "Not sent. Auto SL can’t move the stop on a resting entry here. Cancel your resting entries, or add after they fill.",
 );
 const AUTO_AWAITING_CONFIRMATION: Entry = (
     "trade.enforced-risk-runtime-auto-awaiting-confirmation",
@@ -900,6 +906,11 @@ pub fn auto_move_stuck() -> RuntimeMessage {
     entry(AUTO_MOVE_STUCK)
 }
 
+/// TS: riskMessages.autoRestingStop.
+pub fn auto_resting_stop() -> RuntimeMessage {
+    entry(AUTO_RESTING_STOP)
+}
+
 /// TS: riskMessages.autoAwaitingConfirmation.
 pub fn auto_awaiting_confirmation() -> RuntimeMessage {
     entry(AUTO_AWAITING_CONFIRMATION)
@@ -1034,6 +1045,7 @@ mod tests {
             auto_moving(),
             auto_tighten_failed(reason()),
             auto_move_stuck(),
+            auto_resting_stop(),
             auto_awaiting_confirmation(),
             auto_settings_syncing(),
             auto_settings_unconfirmed(),
