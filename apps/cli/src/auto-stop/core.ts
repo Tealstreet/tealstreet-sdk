@@ -79,7 +79,7 @@ export type AutoStopAction =
   | { readonly kind: 'pause'; readonly delayMs: number }
   /** No write: `done` only once the store holds a read of the symbol's orders sent after this ask. */
   | { readonly kind: 'readOrders'; readonly symbol: string }
-  /** No write: `done` only where the exchange's own answer, asked for after this, shows the side flat. */
+  /** No write: `done` only where the exchange's own answer, asked for after this, shows the side flat; `failed` with an empty message where it shows it open. */
   | { readonly kind: 'readPosition'; readonly symbol: string; readonly side: 'long' | 'short' };
 
 /** How a send ended; `poll` answers a `wait`. */

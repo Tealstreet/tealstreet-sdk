@@ -1250,9 +1250,10 @@ export const createAutoStopDriver = (env: AutoStopDriverEnv): AutoStopDriver => 
       const asked = hasFreshPositionsRead(exchange) ? answered(exchange.readPositions!(), READ_LIMIT_MS) : undefined;
       const read = await asked?.catch(() => undefined);
       if (!target.current()) return { kind: 'accountChanged' };
-      return sidePositionIn(read, action.symbol, action.side) === 'flat'
-        ? { kind: 'done', ids: [] }
-        : { kind: 'failed', message: 'nothing proves the side flat', mayHaveTakenEffect: false };
+      const position = sidePositionIn(read, action.symbol, action.side);
+      if (position === 'flat') return { kind: 'done', ids: [] };
+      const message = position === 'open' ? '' : 'nothing says whether the side is flat';
+      return { kind: 'failed', message, mayHaveTakenEffect: false };
     }
     try {
       let ids: string[] = [];

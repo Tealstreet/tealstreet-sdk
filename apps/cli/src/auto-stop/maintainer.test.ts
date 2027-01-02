@@ -2778,13 +2778,15 @@ describe('Auto SL steps that send nothing (TEAL-1176, TEAL-1150)', () => {
     ['failed', 'open', { open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 1 }], skipped: [] }],
     ['failed', 'unlisted', { open: [], skipped: ['BTCUSDT'] }],
     ['failed', 'unreadable', undefined],
-  ])('answers a position read %s where the side is %s', async (kind, _position, read) => {
+  ])('answers a position read %s where the side is %s', async (kind, position, read) => {
     reads().capabilities = { freshPositions: true };
     reads().readPositions = vi.fn(async () => read);
     step({ kind: 'readPosition', symbol: 'BTCUSDT', side: 'long' });
     driver.start();
     await run(6_000);
     expect(crate.results[0]).toMatchObject({ kind });
+    // no message where the exchange did answer: Auto SL tells the trader only when it does not
+    if (kind === 'failed') expect((crate.results[0] as { message: string }).message === '').toBe(position === 'open');
     expect(venue.exchange.placeOrder).not.toHaveBeenCalled();
   });
 

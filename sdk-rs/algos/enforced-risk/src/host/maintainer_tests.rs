@@ -4957,7 +4957,7 @@ fn blofin_closed_world(flat: bool) -> World {
     let mut world = blofin_pair_world(0.0, orders);
     world.positions = Vec::new();
     world.venue = Box::new(move |action, orders| match action {
-        Action::ReadPosition { .. } if !flat => fail("open"),
+        Action::ReadPosition { .. } if !flat => fail(""),
         _ => ok_venue(action, orders),
     });
     world.pass();
@@ -4996,6 +4996,73 @@ fn blofin_cancels_nothing_on_a_side_the_exchange_does_not_prove_flat() {
     }
     assert!(position_reads(&world) > 1);
     assert!(world.cancelled().is_empty() && world.placed().is_empty());
+}
+
+// TS: "while BloFin does not answer"
+#[test]
+fn blofin_names_a_stop_left_on_a_flat_side_while_it_does_not_answer() {
+    let answering = |message: &'static str| -> VenueAnswer {
+        Box::new(move |action, orders| match action {
+            Action::ReadPosition { .. } => fail(message),
+            _ => ok_venue(action, orders),
+        })
+    };
+    let minute = |world: &mut World| {
+        world.advance(60_000.0);
+        world.pass();
+    };
+    let mut world = blofin_closed_world(false);
+    for _ in 0..8 {
+        minute(&mut world);
+    }
+    assert!(
+        world.warnings().is_empty(),
+        "it answers that the side is open"
+    );
+
+    world.venue = answering("no answer");
+    for _ in 0..4 {
+        minute(&mut world);
+        assert!(world.warnings().is_empty());
+    }
+    for _ in 0..6 {
+        minute(&mut world);
+        let warned = world.warnings();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let text = &warned[0].text;
+        assert!(text.contains("58000 is no longer needed"), "{text}");
+    }
+    assert!(world.cancelled().is_empty());
+
+    world.venue = Box::new(ok_venue);
+    minute(&mut world);
+    let mut cancelled = world.cancelled();
+    cancelled.sort();
+    assert_eq!(cancelled, ["7__stop_loss", "9"]);
+}
+
+// TS: "moves one that is farther away than the max loss allows once the side opens again"
+#[test]
+fn blofin_moves_a_left_stop_that_is_too_far_once_the_side_opens_again() {
+    let mut orders = pair(0.001, 55_000.0);
+    orders.push(sized("9", 0.002, 55_000.0));
+    let mut world = world_on("blofin", 0.0, orders);
+    world.positions = Vec::new();
+    world.venue = Box::new(|action, orders| match action {
+        Action::ReadPosition { .. } => fail("no answer"),
+        _ => ok_venue(action, orders),
+    });
+    for _ in 0..7 {
+        world.pass();
+        world.advance(60_000.0);
+    }
+    assert_eq!(world.warnings().len(), 1, "{:?}", world.warnings());
+    assert!(world.amends().is_empty());
+    world.positions = vec![long(0.003)];
+    world.pass();
+    let moved = |id: &str| (id.to_owned(), Some(58_000.0), None);
+    assert_eq!(world.amends(), [moved("7__stop_loss"), moved("9")]);
+    assert!(world.cancelled().is_empty());
 }
 
 #[test]
