@@ -143,6 +143,8 @@ export interface OemsOrderRef extends OemsOrderAddress {
   readonly side: OemsSide;
   readonly type: OemsOrderType;
   readonly amount: number;
+  /** Not always in `remaining`'s unit: on Bybit and Bitget inverse it is in contracts and `remaining` in coins.
+   *  Read it in the venue's own units through `nativeFilledOf` (TEAL-1641). */
   readonly filled: number;
   readonly remaining: number;
   /** `remaining` in the venue's own units — the unit an amend's `amount` is

@@ -32,6 +32,7 @@ use super::telemetry::{
 use crate::attached_legs::is_working_opening_row;
 use crate::core::small_stop::is_small;
 use crate::currency::{native_position_size, risk_currency_of};
+use crate::port::same_native_amount;
 use crate::settings::{AccountPolicy, MaxLoss, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions,
@@ -3864,13 +3865,6 @@ fn rests_past_max_loss(side: PositionSide, at: Option<f64>, price: f64) -> bool 
         PositionSide::Long => at < price - near,
         PositionSide::Short => at > price + near,
     })
-}
-
-/// TS: sameNativeAmount.
-fn same_native_amount(a: f64, b: f64) -> bool {
-    a.is_finite()
-        && b.is_finite()
-        && (a - b).abs() <= f64::EPSILON * math_max(1.0, math_max(a.abs(), b.abs())) * 8.0
 }
 
 /// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
