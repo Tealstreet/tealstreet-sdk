@@ -2845,6 +2845,7 @@ fn view_of<'a>(
         live_book: None,
         remaining_native,
         count_may_be_low: false,
+        price_is_old: false,
     }
 }
 
