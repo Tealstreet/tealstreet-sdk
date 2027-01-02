@@ -164,6 +164,9 @@ impl State {
         guard: &StopGuard,
         now: f64,
     ) -> Result<(), VenueError> {
+        if guard.fitted {
+            return Ok(());
+        }
         let slot = match guard.reference {
             StopTriggerType::LastPrice => 0,
             StopTriggerType::MarkPrice => 1,

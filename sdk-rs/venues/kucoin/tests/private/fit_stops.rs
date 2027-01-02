@@ -70,8 +70,12 @@ fn fit(h: &mut Harness, id: &str) {
     }));
 }
 
-/// Answers the reads before a write until the new stop goes out.
 fn new_stop(h: &mut Harness, hedged: bool) -> (HttpRequest, serde_json::Value) {
+    sent(h, hedged).unwrap_or_else(|| panic!("no new stop was sent: {:?}", h.failures))
+}
+
+/// Answers the reads before a write until the new stop goes out.
+fn sent(h: &mut Harness, hedged: bool) -> Option<(HttpRequest, serde_json::Value)> {
     let mode = format!(
         r#"{{"code":"200000","data":{{"positionMode":{}}}}}"#,
         u32::from(hedged)
@@ -93,11 +97,11 @@ fn new_stop(h: &mut Harness, hedged: bool) -> (HttpRequest, serde_json::Value) {
             }
         }
         if placements(h) > 0 {
-            return placement(h);
+            return Some(placement(h));
         }
         settle(h, 20.0);
     }
-    panic!("no new stop was sent: {:?}", h.failures);
+    None
 }
 
 #[test]
@@ -206,6 +210,34 @@ fn the_smaller_stop_rests_before_the_old_one_is_cancelled() {
             ]
         );
     }
+}
+
+/// KuCoin may send no price of a quiet coin for longer than an edit accepts.
+#[test]
+fn only_a_current_price_past_the_trigger_holds_the_smaller_stop_back() {
+    let mut h = oversized(&stops(&[ours(20)]), &long(10));
+    h.event(Event::Command(Command::CoverFilledPart {
+        command: 7,
+        id: "old".into(),
+    }));
+    let (request, body) = new_stop(&mut h, false);
+    assert_eq!(body["size"], "10", "{body}");
+    accept(&mut h, &request, "new");
+    assert_eq!(h.http("/api/v1/orders/old").method, Method::Delete);
+
+    let mut h = oversized(&stops(&[ours(20)]), &long(10));
+    h.engine
+        .store_mut()
+        .update_ticker("BTCUSDT", |ticker| ticker.last = 79.0);
+    fit(&mut h, "old");
+    assert!(sent(&mut h, false).is_none());
+    let error = failed(&h);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("already crossed the last price"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]

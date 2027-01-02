@@ -198,6 +198,7 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
 | Attached stop of 1 lot fires with 2 lots open                  | closes 1, its take profit is cancelled, 1 left |
 | Attached stop cancelled by its ID                              | its take profit stays, and the other way round |
 | New sized stop placed, then the attached one cancelled by ID   | the new stop and the take profit both stay     |
+| Attached stop made smaller by this SDK, then fires             | closes the position, its take profit ends too  |
 | A filled limit entry's attached legs in the list               | 30 to 40 ms later, own IDs, no `clientOid`     |
 
 - The capability `resizesOversizedStops` says so. `filledPartsDue` names the stops that are due, and the holder of the
@@ -207,14 +208,16 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
   enough. A stop first seen or edited in the last 10 s is left alone.
 - The new stop has the position's size and the old one's trigger and price. It goes out first; the old one is cancelled
   by its ID once the new one is accepted. The trader gets one `ENTRY_STOP` notice with both sizes.
+  Because the trigger stays and the new stop goes first, a missing or old price does not hold it up, as it does an edit
+  by the trader: KuCoin can send none for a quiet coin for more than 5 s. A current price past the trigger does.
 - If KuCoin refuses the new stop, the old one stays, the trader is told, and the next try is 5 s later, then doubling.
   If the new one is not confirmed, the old one stays and no second one is ever sent for it.
 - Only stops this SDK sent are changed. Their generated client IDs start with `ts-`, and with `ts-fit-` once made
   smaller. A stop from KuCoin's site, a `closeOrder` stop, a take profit, and a stop beside another one that closes the
   whole position first are left alone.
 - KuCoin gives an attached stop no client ID. It counts as ours when it has the side and size of an entry of ours whose
-  fill was just seen, at about the same KuCoin time. After a reload that is no longer known, so an older attached stop
-  keeps its size. So does one whose entry still rests with a part unfilled.
+  fill was just seen, at about the same KuCoin time. After a reload that is no longer known, nor is a fill that came while
+  the account's stream was down, so such an attached stop keeps its size. So does one whose entry still rests with a part unfilled.
 - A stop is never made larger again. If the position grows and the smaller stop then fires, the part left open is
   reported like that of an attached stop.
 

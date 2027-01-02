@@ -132,6 +132,9 @@ struct StopGuard {
     below: Option<bool>,
     /// A reduce-only or closing stop needs a position on the side it closes.
     closes: Option<PositionSide>,
+    /// Our smaller stop keeps the trigger and goes out first, so only a price known to be
+    /// past it refuses; an old price, as on a quiet coin, does not.
+    fitted: bool,
 }
 impl StopGuard {
     /// A refusal is typed NotSent and leaves the order untouched.
@@ -175,6 +178,9 @@ impl StopGuard {
             StopTriggerType::LastPrice => "last",
         };
         let Some(price) = fresh_reference(store, &self.order.symbol, self.reference, now) else {
+            if self.fitted {
+                return Ok(());
+            }
             return Err(refused(Some(format!(
                 "the {label} price reference is stale"
             ))));
@@ -937,6 +943,10 @@ impl Kucoin {
             reference: source.unwrap_or(StopTriggerType::LastPrice),
             below,
             closes,
+            fitted: opts
+                .client_order_id
+                .as_ref()
+                .is_some_and(|client| client.starts_with(fit_stops::FITTED)),
         };
         guard
             .validate(cx.store, cx.now)
