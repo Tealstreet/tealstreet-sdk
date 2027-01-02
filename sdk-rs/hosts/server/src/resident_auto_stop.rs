@@ -4885,7 +4885,9 @@ impl Resident {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (key, hold) in held.iter_mut() {
                 let none = hold.shows_none(&store);
-                let unread = !OrderCoverage::Current.covers_symbol(&store, &hold.symbol);
+                let current = OrderCoverage::Current;
+                let unread = !current.covers_symbol(&store, &hold.symbol)
+                    || open_on(&store, &hold.symbol, guarded(hold.side), current).is_none();
                 let Some(failed) = &mut hold.failed_move else {
                     continue;
                 };
