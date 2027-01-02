@@ -738,6 +738,21 @@ exports `OrderRefusalCause`; TS command classification accepts only those two
 values. Unknown codes remain untyped, even if their messages contain those words.
 The UI chooses warning colour; SDK error levels and write authority stay unchanged.
 
+### Why an unknown outcome is unknown (TEAL-1221)
+
+An unconfirmed change names the exchange's own answer: "We couldn’t confirm this change: the
+exchange said "Service temporarily unavailable" (50001). Check your open orders before trying
+again." `engine/src/unknown_cause.rs` adds it once, where every failed command leaves the engine.
+
+- It changes only the command's message. The outcome stays `unknown` and nothing is sent again.
+- A venue that replaces its text with our sentence keeps the exchange's code and text in
+  `venue_code` and `venue_message`; otherwise there is nothing to name.
+- A 408, 429 or 5xx is sealed before the venue reads it, so the engine takes the code and text
+  from the common error bodies, unless the venue's evidence hook kept its own.
+- Only a reply's words are quoted. Tealstreet's web app reads `the exchange said "…" (code)`, so
+  keep that form. A sentence that already gives a reason, and "We couldn’t confirm this order",
+  stay as they are.
+
 ### An order the exchange ended by itself (TEAL-1190)
 
 `Cx::exchange_cancelled` (`engine/src/exchange_cancel.rs`) is the one way a venue reports it, once

@@ -130,7 +130,7 @@ fn hosted_unknown_child_halts_and_keeps_native_metadata_and_ids()
         let out = actions(&mut e);
         let error = failure(&out, 722);
         assert!(error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
+            "confirm this change: the exchange said \"native detail\" (NATIVE_UNAVAILABLE). Check"
         ));
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.venue_code.as_deref(), Some("NATIVE_UNAVAILABLE"));

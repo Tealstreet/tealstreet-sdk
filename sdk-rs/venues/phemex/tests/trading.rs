@@ -780,7 +780,14 @@ fn assert_split_unknown(unknown: usize, body: Value) {
     assert!(writes(&actions).is_empty(), "no suffix after Unknown");
     let error = failure(&actions);
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(error.message, GUIDANCE);
+    assert_eq!(
+        error.message,
+        if body["code"] == 10500 {
+            GUIDANCE.replacen('.', ": the exchange said \"internal\" (10500).", 1)
+        } else {
+            GUIDANCE.to_owned()
+        }
+    );
     assert_eq!(
         error
             .partial

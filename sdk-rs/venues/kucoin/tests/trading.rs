@@ -1606,13 +1606,13 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
             503,
             r#"{"code":"500000","msg":"busy"}"#,
             (Some(ErrorKind::VenueUnavailable), Some(Outcome::Unknown)),
-            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
+            "KuCoin didn’t confirm this change: the exchange said \"busy\" (500000). Check your open orders before trying again.",
         ),
         (
             429,
             r#"{"code":"429000","msg":"too many"}"#,
             (Some(ErrorKind::RateLimited), Some(Outcome::Unknown)),
-            "KuCoin didn’t confirm this change. Check your open orders before trying again.",
+            "KuCoin didn’t confirm this change: the exchange said \"too many\" (429000). Check your open orders before trying again.",
         ),
         (
             200,
