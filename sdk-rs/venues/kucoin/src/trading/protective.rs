@@ -837,6 +837,7 @@ impl Kucoin {
             cx.command_progress(pending.command, vec![receipt.clone()]);
         }
         let command = pending.command;
+        self.cancel_sent(cx.store, &pending.step.call, true);
         match cx.request_signed_managed(
             pending.context.clone(),
             None,
@@ -993,6 +994,9 @@ impl Kucoin {
             .remove(&pending.command)
             .unwrap();
         run.response_status = None;
+        if error.outcome == Some(Outcome::NotSent) {
+            self.cancel_sent(cx.store, &pending.step.call, false);
+        }
         if pending.at == At::Proof {
             self.protective_proof_error(cx, &pending, run, error.message);
             return;
@@ -1306,6 +1310,9 @@ impl Kucoin {
         };
         let error = fact.error().clone();
         let refused = fact.verdict().is_refusal();
+        if refused {
+            self.cancel_sent(cx.store, &pending.step.call, false);
+        }
         let grant = match cx.http_write_fact(
             &pending.context,
             WriteFact::Failed {

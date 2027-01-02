@@ -8,7 +8,7 @@ use crate::{Kucoin, Pending, api_symbol, encode};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Store, TimerId, VenueError, num,
     whole_stop,
 };
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,10 @@ enum Call {
     Cancel {
         id: String,
         fallback: bool,
+    },
+    /// Every resting order of a symbol, or of all when it is empty.
+    CancelAll {
+        symbol: String,
     },
     ConfirmCancel(Box<Replacement>),
     /// The live band read just before an amend's cancel.
@@ -655,9 +659,11 @@ impl Kucoin {
         if !is_stop {
             self.account_placement_sent(crate::account::Undecided {
                 client_order_id: payload.client_oid.clone(),
+                symbol: order.symbol.clone(),
                 market: !limit,
                 reduce_only: reduce,
                 post_only: payload.post_only == Some(true),
+                cancel_sent: false,
             });
         }
         let mut step = post(
@@ -965,7 +971,9 @@ impl Kucoin {
                         )
                     },
                     body: None,
-                    call: Call::Write,
+                    call: Call::CancelAll {
+                        symbol: symbol.clone(),
+                    },
                 });
                 // The order endpoint leaves untriggered stops, which can still fire.
                 steps.push_back(Step {
@@ -1254,6 +1262,9 @@ impl Kucoin {
         error: VenueError,
     ) {
         let error = self.unsent_resend(&request, error);
+        if error.outcome == Some(Outcome::NotSent) {
+            self.cancel_sent(cx.store, &request.step.call, false);
+        }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1274,6 +1285,14 @@ impl Kucoin {
         self.drive_trading(cx);
         true
     }
+    /// Notes a cancel as it goes out, and takes the note back when it was refused or never left.
+    fn cancel_sent(&mut self, store: &Store, call: &Call, sent: bool) {
+        match call {
+            Call::Cancel { id, .. } => self.account_cancel_sent(store, id, sent),
+            Call::CancelAll { symbol } => self.account_cancel_all_sent(symbol, sent),
+            _ => {}
+        }
+    }
     fn send_trade(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         if let Call::PlaceAfterCancel { id, filled, .. } = &request.step.call
             && self.account_order_filled(id) > *filled
@@ -1289,9 +1308,7 @@ impl Kucoin {
             self.trading.timer = Some(cx.set_timer(20.0));
             return;
         }
-        if let Call::Cancel { id, .. } = &request.step.call {
-            self.account_cancel_sent(id);
-        }
+        self.cancel_sent(cx.store, &request.step.call, true);
         let method = request.step.method;
         let path = request.step.path.clone();
         let body = request.step.body.clone();
@@ -1620,6 +1637,11 @@ impl Kucoin {
                 _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
+            let cancelling = matches!(
+                request.step.call,
+                Call::Cancel { .. } | Call::CancelAll { .. }
+            )
+            .then(|| request.step.call.clone());
             if let Call::ConfirmCancel(mut replacement) = request.step.call
                 && replacement.read_retries < 2
             {
@@ -1654,6 +1676,11 @@ impl Kucoin {
             } else if read {
                 // Reads (position check) precede a write that was never sent.
                 error.outcome = Some(Outcome::NotSent);
+            }
+            if error.outcome == Some(Outcome::Rejected)
+                && let Some(call) = &cancelling
+            {
+                self.cancel_sent(cx.store, call, false);
             }
             let job = self.trading.jobs.get_mut(&request.command).unwrap();
             let guarded = replacing.is_some();

@@ -115,8 +115,6 @@ pub(crate) struct Account {
     placed_orders: HashMap<String, Order>,
     /// Placements with no order event yet, newest last.
     undecided: VecDeque<Undecided>,
-    /// Orders this engine has sent a cancel for, by KuCoin's ID, until they end.
-    own_cancels: HashSet<String>,
     position_versions: HashMap<String, u64>,
     closures: HashMap<String, f64>,
     executions: HashSet<String>,
@@ -128,9 +126,12 @@ pub(crate) struct Account {
 /// A placement KuCoin has not decided, with what its refusal must say.
 pub(crate) struct Undecided {
     pub client_order_id: String,
+    pub symbol: String,
     pub market: bool,
     pub reduce_only: bool,
     pub post_only: bool,
+    /// A cancel of ours is out for it and was not refused.
+    pub cancel_sent: bool,
 }
 
 #[derive(Deserialize)]
@@ -751,8 +752,31 @@ impl Kucoin {
             undecided.pop_front();
         }
     }
-    pub(crate) fn account_cancel_sent(&mut self, id: &str) {
-        self.account.own_cancels.insert(id.into());
+    pub(crate) fn account_cancel_sent(&mut self, store: &Store, id: &str, sent: bool) {
+        let account = &mut self.account;
+        let Some(own) = account
+            .placed_orders
+            .get(id)
+            .or_else(|| store.order(id))
+            .and_then(|order| order.client_order_id.as_deref())
+        else {
+            return;
+        };
+        if let Some(entry) = account
+            .undecided
+            .iter_mut()
+            .find(|entry| entry.client_order_id == own)
+        {
+            entry.cancel_sent = sent;
+        }
+    }
+    /// An empty symbol means every one.
+    pub(crate) fn account_cancel_all_sent(&mut self, symbol: &str, sent: bool) {
+        for entry in &mut self.account.undecided {
+            if symbol.is_empty() || entry.symbol == symbol {
+                entry.cancel_sent = sent;
+            }
+        }
     }
     /// KuCoin answers a placement it goes on to refuse as placed, then cancels it unfilled with
     /// no reason. An order's first event decides it; a later cancel is not a refusal.
@@ -783,7 +807,7 @@ impl Kucoin {
         // Without our own cancel the time decides: KuCoin stamps a refusal milliseconds after the
         // order, so one cancelled later had rested, even if the event that opened it never came.
         let ordered = timestamp(row.order_time.get());
-        if self.account.own_cancels.contains(&order.id)
+        if sent.cancel_sent
             || (ordered > 0.0 && timestamp(row.ts.get()) - ordered > REFUSED_WITHIN_MS)
         {
             cx.order_accepted(&order.id);
@@ -878,7 +902,6 @@ impl Kucoin {
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;
-        self.account.own_cancels.remove(parent);
         for suffix in ["", "__stop_loss", "__take_profit"] {
             let id = format!("{parent}{suffix}");
             self.account
