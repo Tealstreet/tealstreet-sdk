@@ -17,7 +17,8 @@ fn ours(lots: u32) -> String {
     sized("old", "ts-sent", lots)
 }
 fn stops(rows: &[String]) -> String {
-    Harness::page(&rows.join(","), 1)
+    let count = format!(r#""totalNum":{}"#, rows.len());
+    Harness::page(&rows.join(","), 1).replace(r#""totalNum":1"#, &count)
 }
 fn long(lots: u32) -> String {
     long_position().replace(r#""currentQty":10"#, &format!(r#""currentQty":{lots}"#))
@@ -283,13 +284,15 @@ fn a_position_that_changed_meanwhile_keeps_its_old_stop() {
 
 #[test]
 fn a_cancel_without_an_answer_names_both_stops() {
-    for (held, id, words) in [
+    // (lots open, the stop that is cancelled, what the trader is told, what is due once both are listed)
+    for (held, id, words, later) in [
         (
             10,
             "old",
             "A smaller stop for your BTCUSDT long position is in place, but cancelling the old, \
              larger one wasn’t confirmed, so it may still be open. If both fire, they can close up \
              to the sum of their sizes. Check your open orders.",
+            serde_json::json!([]),
         ),
         (
             15,
@@ -297,12 +300,13 @@ fn a_cancel_without_an_answer_names_both_stops() {
             "Your BTCUSDT long position changed while its stop was being made smaller, so the old \
              stop stays. Cancelling the smaller one wasn’t confirmed, so both may still be open. \
              If both fire, they can close up to the sum of their sizes. Check your open orders.",
+            one("old", false),
         ),
     ] {
         let listed_stops = stops(&[ours(20)]);
         let mut h = oversized(&listed_stops, &long(10));
         fit(&mut h, "old");
-        let (request, _) = new_stop(&mut h, false);
+        let (request, body) = new_stop(&mut h, false);
         read_account(&mut h, &listed_stops, &long(held));
         accept(&mut h, &request, "new");
         let cancel = h.http(&format!("/api/v1/orders/{id}"));
@@ -311,8 +315,12 @@ fn a_cancel_without_an_answer_names_both_stops() {
         let error = failed(&h);
         assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.message, words);
-        watch(&mut h, &listed_stops, &long(held), 11_000.0);
+        let client = body["clientOid"].as_str().unwrap();
+        let both = stops(&[ours(20), sized("new", client, 10)]);
+        watch(&mut h, &both, &long(held), 9_000.0);
         assert!(nothing(&mut h), "no second one beside two that may rest");
+        watch(&mut h, &both, &long(held), 8_000.0);
+        assert_eq!(due(&mut h)["due"], later, "{held}");
     }
 }
 
