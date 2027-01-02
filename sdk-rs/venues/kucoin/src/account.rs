@@ -109,7 +109,7 @@ pub(crate) struct Account {
     order_fills: HashMap<String, f64>,
     order_books: HashMap<String, bool>,
     initial_order_books: u8,
-    terminal: HashSet<String>,
+    pub(crate) terminal: HashSet<String>,
     order_absences: HashMap<String, u64>,
     incomplete_orders: HashSet<String>,
     // REST rows may omit submitted brackets; retain them until terminal proof.
@@ -758,18 +758,7 @@ impl Kucoin {
         {
             return;
         }
-        let closes = if order.side == OrderSide::Sell {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        let open: f64 = cx
-            .store
-            .positions()
-            .iter()
-            .filter(|position| position.symbol == order.symbol && position.side == closes)
-            .map(|position| position.contracts)
-            .sum();
+        let open = crate::trading::entry_stops::open_for(cx.store, &order.symbol, order.side);
         if open <= 0.0 {
             return;
         }
@@ -783,10 +772,18 @@ impl Kucoin {
         } else {
             "it gave no reason"
         };
+        let symbol = &order.symbol;
+        let base = cx.store.market(symbol).map(|market| market.base.as_str());
+        let left = match base {
+            Some(base) if safe_cex_engine::whole_stop::is_known(cx.store) => format!(
+                "Your position of {} {base} is still open without this {word}. Check your \
+                 position and its stop.",
+                safe_cex_engine::num::format(safe_cex_engine::num::significant15(open))
+            ),
+            _ => "Your position may still be open. Check your position and its stop.".to_owned(),
+        };
         let message = format!(
-            "Your {} {word} was triggered, but KuCoin cancelled it ({reason}). Your position may \
-             still be open. Check your position.",
-            order.symbol
+            "Your {symbol} {word} was triggered, but KuCoin cancelled it ({reason}). {left}"
         );
         let mut fields = vec![
             ("symbol", order.symbol.clone().into()),
@@ -799,7 +796,7 @@ impl Kucoin {
         if let Some(client_order_id) = order.client_order_id.clone() {
             fields.push(("clientOrderId", client_order_id.into()));
         }
-        cx.event(Level::Warn, code::CHILD_LEG_FAILED, message, fields);
+        cx.event(Level::Warn, code::STOP_CANCELLED_ON_FIRING, message, fields);
     }
     pub(crate) fn account_order_terminal(&mut self, cx: &mut Cx<'_, Pending>, parent: &str) {
         self.account.revision += 1;
@@ -1297,6 +1294,8 @@ impl Kucoin {
                     Some(Ok(request.missing.as_slice()))
                 };
                 self.fresh_positions_landed(cx, answer);
+                self.side_stops_check(cx);
+                self.entry_stops_check(cx);
             }
             Read::Orders(stop) => {
                 let page = envelope
@@ -1439,6 +1438,12 @@ impl Kucoin {
                     }
                     self.account.order_books.insert(row.id.clone(), stop);
                     self.account.incomplete_orders.remove(&row.id);
+                    // KuCoin took it: the stream's first event can come before we subscribe.
+                    if let Some(id) = &row.client_order_id {
+                        self.account
+                            .undecided
+                            .retain(|own| own.client_order_id != *id);
+                    }
                     if row.status == OrderStatus::Open && !orders.iter().any(|o| o.id == row.id) {
                         orders.push(row);
                     }
@@ -1638,6 +1643,7 @@ impl Kucoin {
                 }
             }
             self.account.revision += 1;
+            self.entry_order_seen(cx, row.event, row.client_oid, &orders[0]);
             self.account_order_decided(cx, &row, &orders[0]);
             if matches!(
                 orders[0].status,

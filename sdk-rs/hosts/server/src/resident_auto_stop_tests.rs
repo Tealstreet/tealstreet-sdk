@@ -4079,6 +4079,40 @@ async fn a_write_cut_short_is_reported_and_a_held_side_warns_once() {
     set_current(previous);
 }
 
+// TEAL-1543: KuCoin lists a resting stop for the whole position with size 0. It covers the position,
+// also after the position grew.
+#[tokio::test]
+async fn a_kucoin_whole_stop_listed_with_size_0_covers_the_position() {
+    use safe_cex_algos::executor::set_current;
+    let clock = Rc::new(Clock(Cell::new(1_000_000.0)));
+    let previous = set_current(Some(clock.clone() as Rc<dyn executor::Executor>));
+    let mut world = world();
+    world.venue.store.borrow_mut().venue = "kucoin".into();
+    *world.venue.answer.borrow_mut() = Some(Box::new(|_| Ok(r#"["auto-1"]"#.to_owned())));
+    world.resident.deliver(&delivery(1, true));
+    world.round(true).await;
+    let placed = world.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(placed[0].amount, 0.0, "a stop for the whole position");
+    world.venue.store.borrow_mut().orders = vec![engine::Order {
+        close: Some(true),
+        ..full_stop_at("auto-1", placed[0].trigger_price.unwrap())
+    }];
+    for at in [1_030_000.0, 1_060_000.0, 1_120_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "{:?}", world.venue.sent.borrow());
+
+    world.venue.store.borrow_mut().positions[0].contracts *= 2.0;
+    for at in [1_150_000.0, 1_180_000.0] {
+        clock.0.set(at);
+        world.round(true).await;
+    }
+    assert_eq!(world.placed().len(), 1, "the stop covers the added size");
+    set_current(previous);
+}
+
 /// The Full stop the resident places on Bybit, resting at `price`.
 fn full_stop_at(id: &str, price: f64) -> engine::Order {
     let mut stop = resting_stop(id);
@@ -5424,7 +5458,11 @@ async fn a_shown_stop_turning_transitional_or_orders_unloading_places_nothing() 
 /// The fixture with its own stop `auto-1` shown at its trigger and the plan since moved, so the
 /// next round writes to it; `answer` answers every write but a placement.
 async fn own_stop_to_move(answer: Answer) -> World {
-    let (mut world, trigger) = placed_auto_1("bybit").await;
+    own_stop_to_move_on("bybit", answer).await
+}
+
+async fn own_stop_to_move_on(venue: &str, answer: Answer) -> World {
+    let (mut world, trigger) = placed_auto_1(venue).await;
     world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
     world.settle_shown();
     assert!(world.resident.held().is_empty());
@@ -7152,6 +7190,133 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
         "control: amended in place"
     );
     assert_eq!(placements_after(true).await, 1);
+}
+
+// TEAL-1543: KuCoin places the new stop before it cancels the old one. Where the new one was accepted
+// and only that cancel is unclear, the error names the new stop: it is the resident's own, and once it
+// shows the side is free to move again. The control is the same error naming nothing.
+#[tokio::test]
+async fn a_stop_an_unclear_amend_placed_is_the_residents_own() {
+    for named_new in [true, false] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ if named_new => Err(refusal(Some(Outcome::Unknown), &["auto-2"])),
+            _ => Err(refusal(Some(Outcome::Unknown), &[])),
+        }))
+        .await;
+        world.round(true).await;
+        let amended = match &world.venue.sent.borrow()[1] {
+            Command::AmendOrder { price, .. } => price.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!world.resident.held().is_empty(), "held until it shows");
+        rest(&world, vec![full_stop_at("auto-2", amended)]);
+        for at in [1_201_000.0, 1_260_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "amend"], "{named_new}");
+        assert_eq!(world.resident.held().is_empty(), named_new);
+        if named_new {
+            assert_eq!(named(&world.joined_record().await), ["auto-2"]);
+        }
+    }
+}
+
+// TEAL-1543: KuCoin took the new stop but never answered the old one's cancel, so both rest. The old one is never
+// moved, which would place a third; it is cancelled after the wait, and only while the new one covers the side.
+#[tokio::test]
+async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_one() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Stays,
+        PlanMovesBack,
+        NewOneGone,
+    }
+    let whole = |id: &str, trigger: f64| engine::Order {
+        close: Some(true),
+        ..full_stop_at(id, trigger)
+    };
+    for entry in [59_500.0, 60_500.0] {
+        for then in [Then::Stays, Then::PlanMovesBack, Then::NewOneGone] {
+            let case = format!("{entry} {then:?}");
+            let clock = ClockGuard::at(1_200_000.0);
+            let mut world = own_stop_to_move_on(
+                "kucoin",
+                Box::new(|command| match command {
+                    Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+                    Command::AmendOrder { id, .. } if id == "auto-1" => {
+                        Err(refusal(Some(Outcome::Unknown), &["auto-2"]))
+                    }
+                    Command::AmendOrder { .. } => Ok(r#"["auto-3"]"#.to_owned()),
+                    _ => Ok("null".to_owned()),
+                }),
+            )
+            .await;
+            let first = world.placed()[0].trigger_price.unwrap();
+            world.venue.store.borrow_mut().positions[0].entry_price = entry;
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place", "amend"], "{case}");
+            let amended = |world: &World| match world.venue.sent.borrow().last() {
+                Some(Command::AmendOrder { id, price, .. }) => (id.clone(), price.unwrap()),
+                other => panic!("{case}: {other:?}"),
+            };
+            let cancelled = |world: &World| -> Vec<String> {
+                let sent = world.venue.sent.borrow();
+                let ids = sent.iter().flat_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => ids.clone(),
+                    Command::CancelOrdersWithSymbols { orders, .. } => {
+                        orders.iter().map(|order| order.id.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                });
+                ids.collect()
+            };
+            let (id, moved) = amended(&world);
+            assert_eq!(id, "auto-1", "{case}");
+
+            rest(&world, vec![whole("auto-1", first), whole("auto-2", moved)]);
+            for at in [1_201_000.0, 1_205_000.0] {
+                clock.set(at);
+                world.round(true).await;
+            }
+            assert_eq!(world.writes(), ["place", "amend"], "{case}: both rest");
+
+            match then {
+                Then::Stays => {}
+                Then::PlanMovesBack => {
+                    world.venue.store.borrow_mut().positions[0].entry_price = 60_000.0;
+                    for at in [1_206_000.0, 1_209_000.0] {
+                        clock.set(at);
+                        world.round(true).await;
+                        if world.writes().last() == Some(&"amend") && world.writes().len() == 3 {
+                            let (id, back) = amended(&world);
+                            assert_eq!((id.as_str(), back), ("auto-2", first), "{case}");
+                            rest(&world, vec![whole("auto-1", first), whole("auto-3", back)]);
+                        }
+                    }
+                }
+                Then::NewOneGone => rest(&world, vec![whole("auto-1", first)]),
+            }
+            for at in [1_240_000.0, 1_241_000.0] {
+                clock.set(at);
+                world.round(true).await;
+                let gone = cancelled(&world);
+                let mut store = world.venue.store.borrow_mut();
+                store.orders.retain(|order| !gone.contains(&order.id));
+            }
+            let sent = world.venue.sent.borrow();
+            let cancelled = cancelled(&world);
+            let expected: &[&str] = match then {
+                Then::NewOneGone => &[],
+                _ => &["auto-1"],
+            };
+            assert_eq!(cancelled, expected, "{case}: {sent:?}");
+            drop(sent);
+            assert_eq!(world.placed().len(), 1, "{case}: no stop beside the two");
+        }
+    }
 }
 
 /// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.

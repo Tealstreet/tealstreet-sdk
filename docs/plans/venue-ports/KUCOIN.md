@@ -57,7 +57,7 @@ Public: dynamic bullet endpoints, sharded snapshot pool (380 topics/socket,
 subscription reference counts, full-depth sequence recovery and REST/WS candles.
 Private: streamed positions and paginated normal/stop books, balance, modes and
 settings, per-execution fills, read retries, revision/timestamp/closure guards.
-Trading: sequenced jobs, native lot placement, st-orders brackets, standalone
+Trading: sequenced jobs, native lot placement, st-orders brackets (a market entry that opens sends its own stops, TEAL-1543), standalone
 full/partial stops, cancel+replace with fresh IDs, both cancel families, cross
 leverage/margin/mode commands, headless metadata reads and per-side leverage.
 Queries: fills/orders numbered pages with census, exact ledger offset paging in

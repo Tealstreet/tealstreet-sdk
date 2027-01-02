@@ -1,5 +1,7 @@
 //! Preflighted write plans; a lost response never resends a mutation.
+pub(crate) mod entry_stops;
 pub(crate) mod protective;
+pub(crate) mod side_stop;
 use crate::wire::{
     Envelope, FUTURES_RATE_CODES, Number, UNCONFIRMED_WRITE, dispatched_write_failure, not_sent,
     write_failure,
@@ -45,10 +47,52 @@ enum Call {
     Mode {
         hedged: bool,
     },
+    /// Part of a market entry whose stop and take profit are orders of their own.
+    EntryStops {
+        entry: String,
+        symbol: String,
+        part: entry_stops::Part,
+    },
 }
 impl Call {
     fn confirms_cancel(&self) -> bool {
         matches!(self, Call::ConfirmCancel(_))
+    }
+    fn of_entry(&self) -> bool {
+        matches!(self, Call::EntryStops { .. })
+    }
+    fn is_entry_leg(&self) -> bool {
+        matches!(
+            self,
+            Call::EntryStops {
+                part: entry_stops::Part::Leg { .. },
+                ..
+            }
+        )
+    }
+}
+/// An order as KuCoin's own endpoint answers for it, once it has ended.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FinalOrder<'a> {
+    #[serde(default, alias = "orderId")]
+    id: &'a str,
+    #[serde(default)]
+    is_active: Option<bool>,
+    #[serde(default)]
+    cancel_exist: Option<bool>,
+    #[serde(default)]
+    status: &'a str,
+    #[serde(default)]
+    size: Option<Number>,
+    #[serde(default)]
+    filled_size: Option<Number>,
+    #[serde(default)]
+    deal_size: Option<Number>,
+}
+impl FinalOrder<'_> {
+    fn filled(&self) -> Option<f64> {
+        self.filled_size.or(self.deal_size).map(Number::get)
     }
 }
 #[derive(Clone)]
@@ -147,6 +191,7 @@ impl StopGuard {
 #[derive(Clone)]
 struct Step {
     receipt: Option<OrderIdentityReceipt>,
+    side_stop: Option<side_stop::SideStop>,
     method: Method,
     path: String,
     body: Option<String>,
@@ -201,6 +246,8 @@ pub struct Trading {
     #[cfg(not(target_arch = "wasm32"))]
     metadata_refusals: bool,
     pub(crate) protective: protective::State,
+    side_stops: side_stop::State,
+    entry_stops: entry_stops::State,
     jobs: HashMap<CommandId, Job>,
     queue: VecDeque<CommandId>,
     active: bool,
@@ -368,6 +415,10 @@ fn mark_whole(store: &safe_cex_engine::Store, orders: &mut [PlaceOrderOpts]) {
         // A stop is sent reduce-only unless it was told otherwise.
         order.reduce_only.get_or_insert(true);
     }
+    // A position that may be gone makes no stop a whole one: without a size it could close another.
+    if store.loaded().positions_stale {
+        return;
+    }
     whole_stop::mark_whole(store, orders, &|_| false);
 }
 fn trigger(value: Option<StopTriggerType>) -> &'static str {
@@ -380,15 +431,31 @@ fn trigger(value: Option<StopTriggerType>) -> &'static str {
 fn post(path: &str, body: String, call: Call) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Post,
         path: path.into(),
         body: Some(body),
         call,
     }
 }
+fn created_order<'a>(data: Option<&'a serde_json::value::RawValue>) -> Result<&'a str, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Created<'a> {
+        order_id: &'a str,
+    }
+    let created: Created<'a> =
+        serde_json::from_str(data.ok_or("Missing KuCoin order result")?.get())
+            .map_err(|_| "Missing KuCoin order id")?;
+    if created.order_id.is_empty() {
+        return Err("Missing KuCoin order id".into());
+    }
+    Ok(created.order_id)
+}
 fn cancel(id: &str, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Delete,
         path: if symbol.is_empty() {
             format!("/api/v1/orders/{}", encode(id))
@@ -402,15 +469,15 @@ fn cancel(id: &str, symbol: &str) -> Step {
         },
     }
 }
+fn order_path(id: &str, symbol: &str) -> String {
+    format!("/api/v1/orders/{}?symbol={}", encode(id), encode(symbol))
+}
 fn confirm_cancel(replacement: Replacement, symbol: &str) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
-        path: format!(
-            "/api/v1/orders/{}?symbol={}",
-            encode(&replacement.id),
-            encode(symbol)
-        ),
+        path: order_path(&replacement.id, symbol),
         body: None,
         call: Call::ConfirmCancel(Box::new(replacement)),
     }
@@ -499,6 +566,7 @@ impl Band {
 fn band_read(band: Band) -> Step {
     Step {
         receipt: None,
+        side_stop: None,
         method: Method::Get,
         path: band.path(),
         body: None,
@@ -650,6 +718,9 @@ impl Kucoin {
                 post_only: payload.post_only == Some(true),
             });
         }
+        let side_stop = close
+            .then(|| Self::side_stop(cx.store, order, &payload.client_oid))
+            .flatten();
         let mut step = post(
             if has_attached {
                 "/api/v1/st-orders"
@@ -660,6 +731,7 @@ impl Kucoin {
             Call::Place,
         );
         step.receipt = Some(receipt);
+        step.side_stop = side_stop;
         Ok(step)
     }
 
@@ -711,6 +783,18 @@ impl Kucoin {
                 tp = Some(related.price);
                 tp_trigger = related.trigger_type;
             }
+        }
+        // KuCoin marks a limit entry that carries a stop or take profit, but shows neither (TEAL-1560).
+        if parent.kind == OrderType::Limit
+            && parent.trigger_type.is_some()
+            && sl.is_none()
+            && tp.is_none()
+        {
+            return Err(
+                "KuCoin does not show the stop loss or take profit of this order, and an edit would \
+                 remove them. Cancel the order and place it again with them."
+                    .into(),
+            );
         }
         let virtual_stop = id.ends_with("__stop_loss") || id.ends_with("__take_profit");
         if id.ends_with("__stop_loss") {
@@ -876,8 +960,13 @@ impl Kucoin {
             Command::PlaceOrders { mut orders, .. } => {
                 preflight(&orders)?;
                 mark_whole(cx.store, &mut orders);
-                for order in orders {
-                    steps.push_back(self.format_placement(cx, &order, None)?);
+                for order in &orders {
+                    let alone = orders.iter().filter(|o| o.symbol == order.symbol).count() == 1;
+                    if alone && let Some(parts) = self.entry_steps(cx, order)? {
+                        steps.extend(parts);
+                    } else {
+                        steps.push_back(self.format_placement(cx, order, None)?);
+                    }
                 }
             }
             Command::AmendOrder {
@@ -945,6 +1034,7 @@ impl Kucoin {
             Command::CancelSymbolOrders { symbol, .. } => {
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v3/orders".into()
@@ -960,6 +1050,7 @@ impl Kucoin {
                 // The order endpoint leaves untriggered stops, which can still fire.
                 steps.push_back(Step {
                     receipt: None,
+                    side_stop: None,
                     method: Method::Delete,
                     path: if symbol.is_empty() {
                         "/api/v1/stopOrders".into()
@@ -1033,6 +1124,7 @@ impl Kucoin {
             }
             Command::SetPositionMode { hedged, .. } => steps.push_back(Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Get,
                 path: "/api/v1/positions".into(),
                 body: None,
@@ -1247,6 +1339,11 @@ impl Kucoin {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        if request.step.call.of_entry() {
+            let delay = self.entry_step_failed(cx, &request, 0, error);
+            self.step_over(cx, request.command, delay);
+            return;
+        }
         cx.command_error(request.command, &error.message);
         job.record(error);
         if !job.keep_going {
@@ -1264,6 +1361,30 @@ impl Kucoin {
         self.drive_trading(cx);
         true
     }
+    fn step_over(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId, delay: f64) {
+        self.trading.active = false;
+        self.trading.queue.push_front(command);
+        self.trading.timer = Some(cx.set_timer(delay));
+    }
+    fn fail_step(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        status: u16,
+        error: VenueError,
+    ) {
+        cx.command_error(command, &error.message);
+        let job = self.trading.jobs.get_mut(&command).unwrap();
+        if error.outcome == Some(Outcome::Unknown) && job.unknown_source.is_none() {
+            job.unknown_source = job.request_id.map(|request| {
+                crate::unknown_outcome::JobSource::Native(crate::unknown_outcome::NativeSource {
+                    request_id: request,
+                    status: (100..=599).contains(&status).then_some(status),
+                })
+            });
+        }
+        job.record(error);
+    }
     fn send_trade(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         if let Call::PlaceAfterCancel { id, filled, .. } = &request.step.call
             && self.account_order_filled(id) > *filled
@@ -1279,12 +1400,17 @@ impl Kucoin {
             self.trading.timer = Some(cx.set_timer(20.0));
             return;
         }
+        if let Err(reason) = self.entry_step_ready(cx, &request) {
+            self.trading_sign_failed(cx, request, not_sent(reason));
+            return;
+        }
         let method = request.step.method;
         let path = request.step.path.clone();
         let body = request.step.body.clone();
         if let Some(receipt) = &request.step.receipt {
             cx.command_progress(request.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(request.step.side_stop.as_ref());
         let command = request.command;
         if matches!(request.step.call, Call::CheckMode { .. }) {
             self.signed_streamed(
@@ -1384,6 +1510,7 @@ impl Kucoin {
         {
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(id)),
                 body: None,
@@ -1404,6 +1531,9 @@ impl Kucoin {
                 },
             );
             return;
+        }
+        if let Some(receipt) = &request.step.receipt {
+            self.entry_position_moved(&receipt.symbol, cx.now);
         }
         if let Call::BandRead(band) = &request.step.call
             && let Err(message) = band.check(status, body)
@@ -1430,43 +1560,40 @@ impl Kucoin {
                 }
                 match request.step.call.clone() {
                     Call::Place | Call::PlaceAfterCancel { .. } => {
-                        #[derive(Deserialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct Created<'a> {
-                            order_id: &'a str,
-                        }
-                        let created: Created<'_> = serde_json::from_str(
-                            row.data.ok_or("Missing KuCoin order result")?.get(),
-                        )
-                        .map_err(|_| "Missing KuCoin order id")?;
-                        if created.order_id.is_empty() {
-                            return Err("Missing KuCoin order id".into());
-                        }
+                        let id = created_order(row.data)?;
                         if let Some(body) = request.step.body.as_deref() {
-                            self.account_placed_order(cx, created.order_id, body);
+                            self.account_placed_order(cx, id, body);
                         }
                         let job = self.trading.jobs.get_mut(&request.command).unwrap();
-                        job.ids.push(created.order_id.into());
+                        job.ids.push(id.into());
+                    }
+                    Call::EntryStops {
+                        part: entry_stops::Part::Filled { .. },
+                        ..
+                    } => {
+                        let order: FinalOrder<'_> =
+                            serde_json::from_str(row.data.ok_or("Missing KuCoin order")?.get())
+                                .map_err(|_| "Invalid KuCoin order")?;
+                        delay = self.entry_fill_read_back(
+                            cx,
+                            request.command,
+                            &request.step.call,
+                            &order,
+                        )?;
+                    }
+                    Call::EntryStops { part, .. } => {
+                        let id = created_order(row.data)?;
+                        if let Some(body) = request.step.body.as_deref() {
+                            self.account_placed_order(cx, id, body);
+                        }
+                        // The command answers with its entry; its legs are listed as orders of their own.
+                        if matches!(part, entry_stops::Part::Entry) {
+                            let job = self.trading.jobs.get_mut(&request.command).unwrap();
+                            job.ids.push(id.into());
+                        }
+                        self.entry_step_placed(cx, request.command, &request.step.call, id);
                     }
                     Call::ConfirmCancel(mut replacement) => {
-                        #[derive(Deserialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct FinalOrder<'a> {
-                            #[serde(default, alias = "orderId")]
-                            id: &'a str,
-                            #[serde(default)]
-                            is_active: Option<bool>,
-                            #[serde(default)]
-                            cancel_exist: Option<bool>,
-                            #[serde(default)]
-                            status: &'a str,
-                            #[serde(default)]
-                            size: Option<Number>,
-                            #[serde(default)]
-                            filled_size: Option<Number>,
-                            #[serde(default)]
-                            deal_size: Option<Number>,
-                        }
                         let final_order: FinalOrder = serde_json::from_str(
                             row.data.ok_or("Missing KuCoin cancellation proof")?.get(),
                         )
@@ -1479,9 +1606,7 @@ impl Kucoin {
                                 || final_order.is_active == Some(false)
                                     && final_order.cancel_exist == Some(true));
                         let filled = final_order
-                            .filled_size
-                            .or(final_order.deal_size)
-                            .map(Number::get)
+                            .filled()
                             .ok_or("KuCoin cancellation proof missing final fills")?;
                         if filled
                             < replacement
@@ -1589,7 +1714,8 @@ impl Kucoin {
             });
         let read = request.step.method == Method::Get;
         match &result {
-            Ok(()) if !read => {
+            // A leg alone changes nothing that stays: without its entry it is cancelled again.
+            Ok(()) if !read && !request.step.call.is_entry_leg() => {
                 self.trading
                     .jobs
                     .get_mut(&request.command)
@@ -1607,7 +1733,7 @@ impl Kucoin {
                 _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
-            if let Call::ConfirmCancel(mut replacement) = request.step.call
+            if let Call::ConfirmCancel(mut replacement) = request.step.call.clone()
                 && replacement.read_retries < 2
             {
                 replacement.read_retries += 1;
@@ -1642,6 +1768,11 @@ impl Kucoin {
                 // Reads (position check) precede a write that was never sent.
                 error.outcome = Some(Outcome::NotSent);
             }
+            if request.step.call.of_entry() {
+                let delay = self.entry_step_failed(cx, &request, status, error);
+                self.step_over(cx, request.command, delay);
+                return;
+            }
             let job = self.trading.jobs.get_mut(&request.command).unwrap();
             let guarded = replacing.is_some();
             // A 429 may have placed the order: for a guarded stop it is unknown, not refused.
@@ -1665,25 +1796,13 @@ impl Kucoin {
                     safe_cex_engine::error::with_detail(&gone, &error.message)
                 };
             }
-            cx.command_error(request.command, &error.message);
-            if error.outcome == Some(Outcome::Unknown) && job.unknown_source.is_none() {
-                job.unknown_source = job.request_id.map(|request| {
-                    crate::unknown_outcome::JobSource::Native(
-                        crate::unknown_outcome::NativeSource {
-                            request_id: request,
-                            status: (100..=599).contains(&status).then_some(status),
-                        },
-                    )
-                });
-            }
-            job.record(error);
+            self.fail_step(cx, request.command, status, error);
+            let job = self.trading.jobs.get_mut(&request.command).unwrap();
             if !job.keep_going {
                 job.steps.clear();
             }
         }
-        self.trading.active = false;
-        self.trading.queue.push_front(request.command);
-        self.trading.timer = Some(cx.set_timer(delay));
+        self.step_over(cx, request.command, delay);
     }
 }
 

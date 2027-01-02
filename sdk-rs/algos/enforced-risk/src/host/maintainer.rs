@@ -472,6 +472,8 @@ struct Unneeded {
     unread_since: Option<f64>,
     /// What is said once the venue did not take the cancel.
     said: Option<RuntimeMessage>,
+    /// What replaced it was accepted and no list has shown that yet: until when it is waited for.
+    unlisted_until: Option<f64>,
 }
 
 /// TS: nextRetryDelay.
@@ -1839,6 +1841,19 @@ impl MaintainerState {
             .is_some_and(|since| view.account_orders_read_at.is_none_or(|read| read <= since))
     }
 
+    /// How long what replaced an unneeded stop, accepted and not shown yet, is still waited for: until then nothing
+    /// says it is gone.
+    fn replacement_due(&mut self, key: &str, view: &StoreView<'_>, now: f64) -> Option<f64> {
+        let ids = self.replacement_ids.get(key);
+        let listed = |o: &Order| ids.is_some_and(|ids| ids.contains(&o.id));
+        let (_, stop) = self.unneeded.iter_mut().find(|(other, _)| other == key)?;
+        if view.orders.iter().any(|o| listed(o)) {
+            stop.unlisted_until = None;
+        }
+        let left = stop.unlisted_until? - now;
+        (left > 0.0).then_some(left)
+    }
+
     /// The host proved an orders read: what the side's rows show now is what the cancels left.
     fn orders_proven(&mut self, k: &str) {
         let prefix = format!("{k}:");
@@ -2196,14 +2211,37 @@ impl MaintainerState {
     }
 
     /// The venue answered the amend of stop `old` on side `k` with the orders in its place (`ids`):
-    /// recorded as neither a stop gone nor one taken over (TEAL-1036).
-    pub fn note_stop_replaced(
-        &mut self,
-        k: &str,
-        old: &str,
-        ids: impl IntoIterator<Item = String>,
-    ) {
+    /// recorded as neither a stop gone nor one taken over (TEAL-1036). A stop `old` itself replaced, whose cancel is
+    /// still owed, is from now on replaced by `ids`.
+    pub fn note_stop_replaced(&mut self, k: &str, old: &str, ids: Vec<String>, now: f64) {
+        let prefix = side_entry(k, "");
+        for (key, replaced_by) in &mut self.replacement_ids {
+            let Some(at) = replaced_by.iter().position(|id| id == old) else {
+                continue;
+            };
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            replaced_by.splice(at..=at, ids.iter().cloned());
+            if let Some((_, owed)) = self.unneeded.iter_mut().find(|(other, _)| other == key) {
+                owed.unlisted_until = Some(now + WHOLE_PENDING_MS);
+            }
+        }
         self.telemetry.stop_replaced(k, old, ids);
+    }
+
+    /// The new stops (`ids`) of an amend were accepted, but not the cancel of `old` (KuCoin, TEAL-1543): `old` is never
+    /// moved, which would place one more, and is cancelled if a list still shows it after the wait every write has.
+    pub fn note_old_stop_unconfirmed(&mut self, k: &str, old: &str, ids: Vec<String>, now: f64) {
+        let key = side_entry(k, old);
+        self.replacement_ids.insert(key.clone(), ids);
+        let sent = Unneeded {
+            delay: MOVE_RETRY_MS / 2.0,
+            retry_at: now + WHOLE_PENDING_MS,
+            unlisted_until: Some(now + WHOLE_PENDING_MS),
+            ..Unneeded::default()
+        };
+        self.set_unneeded(&key, sent);
     }
 
     /// TEAL-631: records each unprotected window open `UNPROTECTED_REPORT_AFTER_MS` as overdue,
@@ -5052,6 +5090,7 @@ impl SidePass {
             seen,
             unread_since: unread.then_some(now),
             said: (!gone).then_some(said),
+            unlisted_until: last.and_then(|last| last.unlisted_until),
         };
         maintainer.set_unneeded(&key, next);
         maintainer.record_retry(&k, WriteAction::Cancel, delay, now);
@@ -6734,6 +6773,10 @@ impl SidePass {
         let Some(stop) = stop.filter(|_| plan.shown).cloned() else {
             return Ok(None);
         };
+        if let Some(left) = ctx.maintainer.replacement_due(&key, &ctx.view, now) {
+            ctx.maintainer.recheck_after(&k, left);
+            return Ok(None);
+        }
         // of the others, only those at least as near as it count
         let at = stop_trigger_of(&stop).unwrap_or(f64::NAN);
         // what replaced it may rest farther, at a price that is old by now
