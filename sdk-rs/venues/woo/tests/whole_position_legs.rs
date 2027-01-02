@@ -891,10 +891,10 @@ fn a_leg_that_never_reads_as_off_is_unconfirmed_and_nothing_is_cancelled() {
         assert_eq!(ran.calls()[0], EDIT);
         assert!(ran.calls()[1..].iter().all(|call| *call == PROOF));
         assert_eq!(ran.error().outcome, Some(Outcome::Unknown));
-        assert!(
-            (ran.error().message)
-                .starts_with("Your BTCUSDT take profit’s cancellation wasn’t confirmed.")
-        );
+        assert!(carries_guidance(
+            &ran.error().message,
+            "Your BTCUSDT take profit’s cancellation wasn’t confirmed. Check your open orders before trying again."
+        ));
     }
 }
 
