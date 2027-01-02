@@ -42,6 +42,7 @@ impl Venue for RetirementProbe {
             amend_target: None,
             amend_filled: false,
             cancel_missed: false,
+            cancel_by_cloid: false,
             gone: None,
             setting_read: None,
             listed_only: false,
