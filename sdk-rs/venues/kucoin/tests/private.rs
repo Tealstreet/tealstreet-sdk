@@ -2259,7 +2259,8 @@ fn a_cancelled_take_profit_on_an_incomplete_list_names_no_size() {
     let row = resting_stop_row(20).replace(r#""stop":"down""#, r#""stop":"up""#);
     h.reply("/stopOrders?", &Harness::page(&row, 1));
     h.reply("/orders?", &Harness::page(ORDER, 1));
-    h.reply("/positions", &positions(POSITION));
+    let held = format!(r#"{{"code":"200000","data":[{POSITION}]}}"#);
+    h.reply("/positions", &held);
     h.engine.store_mut().invalidate_positions();
     let up = |event: String| event.replace(r#""stop":"down""#, r#""stop":"up""#);
     h.ws(
