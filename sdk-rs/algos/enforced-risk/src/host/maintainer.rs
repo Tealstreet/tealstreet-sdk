@@ -32,7 +32,7 @@ use super::telemetry::{
 use crate::attached_legs::is_working_opening_row;
 use crate::core::small_stop::is_small;
 use crate::currency::{native_position_size, risk_currency_of};
-use crate::port::same_native_amount;
+use crate::port::known_native_filled;
 use crate::settings::{AccountPolicy, MaxLoss, resolve_enforced_risk_account};
 use crate::types::{
     AutoStopAt, AutoStopNone, AutoStopNoneReason, AutoStopOpening, AutoStopOpeningOptions,
@@ -3815,25 +3815,6 @@ pub fn side_ownership_pending(
     wait
 }
 
-/// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in. Beside native leaves
-/// `filled` is native only where the two add up to `amount`; else it is coins, and unknown (TEAL-1161).
-fn filled_native_of(view: &StoreView<'_>, order: &Order) -> Option<f64> {
-    let known = order
-        .extra
-        .as_ref()
-        .and_then(|extra| extra.filled_in_placement_units);
-    let filled = known.unwrap_or(order.filled);
-    if !filled.is_finite() || filled < 0.0 {
-        return None;
-    }
-    match (view.remaining_native)(order) {
-        Some(remaining) if known.is_none() && filled != 0.0 => {
-            same_native_amount(filled + remaining, order.amount).then_some(filled)
-        }
-        _ => Some(filled),
-    }
-}
-
 /// How often a larger size may be refused before the missing part gets a stop of its own (TEAL-1535).
 const GROWTH_TRIES: u32 = 2;
 
@@ -3865,7 +3846,7 @@ pub fn placement_amount_of(view: &StoreView<'_>, order: &Order, native_size: f64
     if !native_size.is_finite() || native_size < 0.0 {
         return None;
     }
-    let filled = filled_native_of(view, order)?;
+    let filled = known_native_filled(order, (view.remaining_native)(order))?;
     if filled == 0.0 {
         return Some(native_size);
     }

@@ -306,18 +306,37 @@ pub(crate) fn same_native_amount(a: f64, b: f64) -> bool {
         && (a - b).abs() <= f64::EPSILON * math_max(1.0, math_max(a.abs(), b.abs())) * 8.0
 }
 
+/// TS: orderNativeFilled. An order's fills in the unit an amend's amount is in: the exchange's own
+/// count, else `filled` where no native leaves say otherwise. Beside native leaves `filled` is native
+/// only where the two add up to `amount`; else it is coins, and unknown (TEAL-1161).
+pub(crate) fn known_native_filled(order: &Order, remaining_native: Option<f64>) -> Option<f64> {
+    let known = order
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.filled_in_placement_units);
+    let filled = known.unwrap_or(order.filled);
+    if !filled.is_finite() || filled < 0.0 {
+        return None;
+    }
+    match remaining_native {
+        Some(remaining) if known.is_none() && filled != 0.0 => {
+            same_native_amount(filled + remaining, order.amount).then_some(filled)
+        }
+        _ => Some(filled),
+    }
+}
+
 /// TS: nativeFilledOf. What a resting order has filled, in the unit orders are placed in, given its
-/// exact `remaining` in that unit; `None` when it has filled nothing. `filled` is in that unit already
-/// where the two add up to `amount`, as on Bybit and Bitget inverse, whose `remaining` is in coins.
-/// Anywhere else `filled` and `remaining` share a unit, so their ratio converts it (TEAL-1641).
+/// exact `remaining` in that unit; `None` when it has filled nothing. For the risk count, which must not
+/// read an unknown fill as none: it takes the ratio of `filled` and `remaining` there. That is exact
+/// where the two share a unit, and too large on an inverse row that does not add up (TEAL-1641).
 pub(crate) fn native_filled_of(order: &Order, remaining: f64) -> Option<f64> {
     if !(order.remaining > 0.0 && order.filled.is_finite() && order.filled > 0.0) {
         return None;
     }
-    if same_native_amount(order.filled + remaining, order.amount) {
-        return Some(order.filled);
-    }
-    Some(remaining * order.filled / order.remaining)
+    known_native_filled(order, Some(remaining))
+        .filter(|filled| *filled > 0.0)
+        .or(Some(remaining * order.filled / order.remaining))
 }
 
 /// TS: tickerLast. The ticker's last price when positive.
@@ -558,11 +577,25 @@ pub(crate) mod tests {
             native_filled_of(&order_of(&row), left)
         };
         assert_eq!(filled(1_000.0, 100.0, 0.3, 900.0), Some(100.0));
+        // it does not add up: counted too large, never as nothing
+        assert_eq!(
+            filled(1_001.0, 100.0, 0.3, 900.0),
+            Some(900.0 * 100.0 / 0.3)
+        );
         // 100 coins a contract: 2 filled, 3 left
         assert_eq!(filled(500.0, 200.0, 300.0, 3.0), Some(2.0));
         assert_eq!(filled(0.5, 0.2, 0.3, 0.3), Some(0.2));
         assert_eq!(filled(1_000.0, 0.0, 0.3, 1_000.0), None);
         assert_eq!(filled(1_000.0, 1_000.0, 0.0, 0.0), None);
+
+        // the exchange's own count comes first
+        let mut row = engine_order("o1", "S");
+        (row.amount, row.filled, row.remaining) = (10.0, 0.1, 0.2);
+        row.extra = Some(engine::OrderExtra {
+            filled_in_placement_units: Some(3.0),
+            ..Default::default()
+        });
+        assert_eq!(native_filled_of(&order_of(&row), 7.0), Some(3.0));
     }
 
     #[test]
