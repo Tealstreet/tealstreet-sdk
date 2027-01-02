@@ -5209,6 +5209,8 @@ impl crate::engine::CoreCx<'_> {
         self.store.metadata_write_finished(command);
         #[cfg(feature = "order-locks")]
         {
+            // A write can end on a path that no event stamped.
+            self.io.core.order_locks.clock = self.now;
             if write_sealed
                 && result
                     .as_ref()
@@ -6775,8 +6777,12 @@ fn new_core(
                 VenueError::new("Invalid HTTP pacing policy").kind(ErrorKind::InvalidInput)
             })?;
     #[cfg(feature = "order-locks")]
-    let order_locks =
+    let mut order_locks =
         crate::order_locks::OrderLocks::fencing_placements(spec.fence_uncertain_placements);
+    #[cfg(feature = "order-locks")]
+    {
+        order_locks.settle_ms = crate::frame_fed::FENCE_GRACE_MS;
+    }
     #[cfg(feature = "release-domains")]
     let release_domain = spec.release_domain;
     #[cfg(feature = "release-domains")]
@@ -7084,6 +7090,8 @@ impl<V: Venue> Engine<V> {
             return Err("frameFed must be configured before startup");
         }
         self.io.core.frame_fed = true;
+        // It times its source's reads by their own stamps (`FENCE_GRACE_MS`).
+        self.settle_unknown_orders_for(0.);
         self.io.core.public_feed_policy = PublicFeedPolicy::Disabled;
         self.io.core.account_startup = false;
         Ok(())
@@ -7091,6 +7099,16 @@ impl<V: Venue> Engine<V> {
 
     pub fn frame_fed(&self) -> bool {
         self.io.core.frame_fed
+    }
+
+    /// How long after a write turned Unknown a read must be asked for to end its hold:
+    /// `FENCE_GRACE_MS` unless set. Engines of `test_support` have none, so their tests tell which
+    /// read ends a hold without waiting for it.
+    pub(crate) fn settle_unknown_orders_for(&mut self, _ms: f64) {
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.order_locks.settle_ms = _ms;
+        }
     }
 
     /// Frame-fed: the data source's clock minus this host's clock, in ms (0 for
@@ -7811,7 +7829,10 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         #[cfg(feature = "order-locks")]
-        self.end_carried_holds(now);
+        {
+            self.io.core.order_locks.clock = now;
+            self.end_carried_holds(now);
+        }
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
@@ -8463,6 +8484,10 @@ impl<V: Venue> Engine<V> {
 
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
+        #[cfg(feature = "order-locks")]
+        {
+            self.io.core.order_locks.clock = now;
+        }
         // A new event cannot borrow an in-flight managed command's generation.
         // Sibling legs originate under Cx authority, not a repeated wire command.
         // TEAL-872: nor a pruned command's authority, which its host has not cleared yet
@@ -9825,6 +9850,19 @@ impl<V: Venue> Engine<V> {
             self.arm_reconcile_timer(next);
             return;
         }
+        // A venue may still be accepting an order that turned Unknown a moment ago, so the read that
+        // can end its hold is asked for after that, as for a write that turned Unknown just now.
+        // Never while a rate limit or a credential refusal still puts reads off.
+        let put_off = |due: &[(Option<Vec<String>>, f64)]| {
+            let later = due.iter().map(|(_, at)| *at);
+            later.filter(|at| *at > now).max_by(f64::total_cmp)
+        };
+        if put_off(&self.io.core.reconcile_due).is_none() {
+            for symbol in self.io.core.order_locks.settle(now) {
+                let scope = (!symbol.is_empty()).then(|| vec![symbol]);
+                self.io.queue_reconcile(scope, now);
+            }
+        }
         // A refresh read that never landed frees its slot; its asks retry once.
         // A refused read's follow-up starts once its time comes.
         let refresh = &mut self.io.core.orders_refresh;
@@ -9867,6 +9905,8 @@ impl<V: Venue> Engine<V> {
             self.io.core.http_delivery = delivery;
             self.io.core.order_response_token = token;
         }
+        let put_off = put_off(&self.io.core.reconcile_due).unwrap_or(f64::NEG_INFINITY);
+        let settles = (self.io.core.order_locks.settles_next()).map(|at| at.max(put_off));
         // A failed or lost reconcile read must not leave the fence standing: re-ask
         // with bounded backoff (1 s doubling to 30 s) until a fresh read clears it.
         // A new seal restarts the backoff, since its own read has just been asked for.
@@ -9891,7 +9931,9 @@ impl<V: Venue> Engine<V> {
                         self.io.core.order_response_token = token;
                     }
                     let delay = (1_000. * f64::from(1u32 << attempts.min(5))).min(30_000.);
-                    self.io.core.fence_reread = Some((now + delay, attempts.saturating_add(1)));
+                    // No read ends a hold before it settles, and then one is asked for anyway.
+                    let at = (now + delay).max(settles.unwrap_or(now));
+                    self.io.core.fence_reread = Some((at, attempts.saturating_add(1)));
                 }
             }
         }
@@ -9902,6 +9944,7 @@ impl<V: Venue> Engine<V> {
             .iter()
             .map(|(_, at)| *at)
             .chain(self.io.core.fence_reread.map(|(at, _)| at))
+            .chain(settles)
             .chain(self.io.core.orders_refresh.deadline())
             .min_by(f64::total_cmp);
         self.arm_reconcile_timer(next);
@@ -15397,6 +15440,65 @@ mod streaming_tests {
         assert!(!engine.io.core.order_locks.uncertain("A"));
         engine.handle(0., Event::Command(held_place(3, "A")));
         assert_eq!(engine.venue.commands.len(), 2);
+    }
+
+    /// The venue may still be accepting an order whose answer was lost: the read asked for at once
+    /// shows what rests, and only one asked for after the wait ends the hold.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_read_ends_a_hold_only_once_the_lost_order_could_have_landed() {
+        let wait = crate::frame_fed::FENCE_GRACE_MS;
+        let mut engine = frame_engine();
+        engine.settle_unknown_orders_for(wait);
+        let read = |engine: &mut Engine<StreamVenue>, now: f64| {
+            engine.handle(
+                now,
+                Event::WsMessage {
+                    socket: SocketId(1),
+                    text: "read-orders:A",
+                },
+            );
+            let request = engine.drain_actions().find_map(|action| match action {
+                Action::Http(request) => Some(request.id),
+                _ => None,
+            });
+            engine.handle(
+                now + 1.,
+                Event::HttpResponse {
+                    request: request.expect("an orders read"),
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: "[]",
+                    },
+                },
+            );
+        };
+        engine.handle(0., Event::Command(held_place(1, "A")));
+        engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: "complete:1:unknown",
+            },
+        );
+        let asks_again = engine.drain_actions().find_map(|action| match action {
+            Action::SetTimer { timer, at_ms } if at_ms == 1. + wait => Some(timer),
+            _ => None,
+        });
+        read(&mut engine, 2.);
+        assert!(engine.io.core.order_locks.uncertain("A"), "too early");
+        let admitted = engine.venue.commands.len();
+        engine.handle(4., Event::Command(held_place(2, "A")));
+        assert_eq!(engine.venue.commands.len(), admitted, "still held");
+
+        let timer = asks_again.expect("a second read is owed");
+        engine.handle(1. + wait, Event::TimerFired { timer });
+        assert!(engine.io.core.order_locks.uncertain("A"), "no read yet");
+        read(&mut engine, 2. + wait);
+        assert!(!engine.io.core.order_locks.uncertain("A"));
+        engine.handle(4. + wait, Event::Command(held_place(3, "A")));
+        assert_eq!(engine.venue.commands.len(), admitted + 1);
     }
 
     #[cfg(feature = "order-locks")]

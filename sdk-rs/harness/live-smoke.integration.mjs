@@ -117,8 +117,8 @@ const { WasmEngine } = await loadEngine();
 const profile = liveSmokeProfile('binance', 'testnet', {
   RUST_LIVE_SMOKE_BINANCE_TESTNET_KEY: 'fake-live-key-do-not-persist', RUST_LIVE_SMOKE_BINANCE_TESTNET_SECRET: 'fake-live-secret-do-not-persist',
 });
-const run = async (fake, records, signal, Engine = WasmEngine) => runLiveSmoke({ venue: venueOf('binance'), profile,
-  transport: fencedTransport(fake.transport, profile), write: (row) => records.push(row), symbol: 'BTCUSDT', timeoutMs: 2000, WasmEngine: Engine, signal });
+const run = async (fake, records, signal, Engine = WasmEngine, timeoutMs = 2000) => runLiveSmoke({ venue: venueOf('binance'), profile,
+  transport: fencedTransport(fake.transport, profile), write: (row) => records.push(row), symbol: 'BTCUSDT', timeoutMs, WasmEngine: Engine, signal });
 
 test('real Wasm scripted lifecycle replays every command and protocol through Rust', async () => {
   const fake = fakeBinance(), records = [];
@@ -184,7 +184,8 @@ test('real Wasm scripted lifecycle replays every command and protocol through Ru
 
 test('lost placement acknowledgement never resends placement and cancels possible order', async () => {
   const fake = fakeBinance({ losePlacement: true }), records = [];
-  const result = await run(fake, records);
+  // Cancel-all is proven only by an order read asked for 3 s after the lost answer.
+  const result = await run(fake, records, undefined, WasmEngine, 6000);
   assert.equal(result.ok, false);
   assert.equal(result.stage, 'place');
   assert.equal(fake.calls.filter((r) => r.method === 'POST' && new URL(r.url).pathname.endsWith('/order')).length, 1);
