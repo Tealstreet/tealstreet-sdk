@@ -1244,6 +1244,16 @@ impl ChaserBook {
             && (self.store()).opens_on_old_price(&chase.options.symbol, sells)
     }
 
+    /// Nothing may be placed now; the chase is looked at again once it may.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn holds_back(&self, chase: &Chase) -> bool {
+        let holds = chase.waits_for_updates.get() || self.waits_for_price(chase);
+        if holds {
+            chase.held_back.set(true);
+        }
+        holds
+    }
+
     /// Nobody would hear of a fill while the account's live updates are missing, so a chase that
     /// opens stops moving its order until they are back. An old price stops it at once
     /// (`waits_for_price`), and is told here too.
@@ -1448,6 +1458,12 @@ impl ChaserBook {
         let all_canceled = orders
             .iter()
             .all(|order| order.status == OrderStatus::Canceled);
+        // A new order the venue dropped is replaced, and one dropped later ends the chase. So while
+        // nothing can be placed it stays a new one.
+        #[cfg(not(target_arch = "wasm32"))]
+        if all_canceled && !done && chase.has_fresh_order() && self.holds_back(chase) {
+            return Ok(());
+        }
         if chase.take_fresh_order() {
             if all_canceled {
                 chase.bump_tick_distance();
@@ -1494,8 +1510,7 @@ impl ChaserBook {
             return Ok(());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if chase.waits_for_updates.get() || self.waits_for_price(chase) {
-            chase.held_back.set(true);
+        if self.holds_back(chase) {
             return Ok(());
         }
         chase.increment_attempts();

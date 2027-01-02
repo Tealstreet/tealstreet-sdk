@@ -844,9 +844,11 @@ async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_o
     .await;
 }
 
-/// The size is the one left when the order goes out, not the one before the wait.
+/// The venue drops a chase's new order, and a fill of it arrives while the chase waits: the rest
+/// goes out at most a second after the price is back, one tick further as after any such drop.
+/// The price itself need not change.
 #[tokio::test(start_paused = true)]
-async fn a_fill_that_lands_while_a_chase_waits_for_a_price_is_taken_off_its_next_order() {
+async fn a_new_order_dropped_during_a_wait_is_replaced_with_what_is_left() {
     local(async {
         let port = FakePort::new("bybit");
         port.accept_placements();
@@ -871,14 +873,46 @@ async fn a_fill_that_lands_while_a_chase_waits_for_a_price_is_taken_off_its_next
         settle(5_000).await;
         assert_eq!(port.placements().len(), 1);
         *link.lock().unwrap() = PriceState::Up;
+        let back = tokio::time::Instant::now();
+        while port.placements().len() == 1 && back.elapsed() < Duration::from_secs(60) {
+            settle(10).await;
+        }
+        assert_eq!(port.placements(), [(100.0, 1.0), (99.5, 0.6)]);
+        let took = back.elapsed();
+        assert!(took <= Duration::from_millis(1_050), "{took:?}");
         settle(2_000).await;
-        assert_eq!(port.placements(), [(100.0, 1.0), (100.0, 0.6)]);
+        assert!(port.completes().is_empty() && port.placements().len() == 2);
         port.update_order("o2", |order| {
             (order.status, order.filled, order.remaining) = (OrderStatus::Closed, 0.6, 0.0);
         });
         settle(2_000).await;
         assert_eq!(port.placements().len(), 2);
         assert_eq!(port.completes().len(), 1, "0.4 and 0.6 are all of it");
+    })
+    .await;
+}
+
+/// An order cancelled from outside after it rested ends the chase at once, price or no price.
+#[tokio::test(start_paused = true)]
+async fn a_resting_order_cancelled_from_outside_ends_a_waiting_chase_at_once() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let link = price_link(&port, PriceState::Up);
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1_100).await;
+        port.set_ticker(99.0, 101.0);
+        settle(1_500).await; // it rested through a look
+        *link.lock().unwrap() = PriceState::Down;
+        port.update_order("o1", |order| order.status = OrderStatus::Canceled);
+        settle(2_000).await; // the price is still old
+        assert_eq!(
+            port.completes()[0]["stopReason"],
+            "Its order was cancelled outside the chase"
+        );
+        *link.lock().unwrap() = PriceState::Up;
+        settle(5_000).await;
+        assert_eq!(port.placements().len(), 1);
     })
     .await;
 }

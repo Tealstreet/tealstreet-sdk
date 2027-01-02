@@ -762,6 +762,11 @@ impl Chase {
         std::mem::replace(&mut self.state.borrow_mut().fresh_order, false)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_fresh_order(&self) -> bool {
+        self.state.borrow().fresh_order
+    }
+
     pub fn set_fresh_order(&self, fresh: bool) {
         self.state.borrow_mut().fresh_order = fresh;
     }
