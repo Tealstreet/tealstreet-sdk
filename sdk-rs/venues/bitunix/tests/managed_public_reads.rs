@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 const PAIRS: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","base":"BTC","quote":"USDT","symbolStatus":"OPEN","basePrecision":3,"quotePrecision":1,"maxLimitOrderVolume":"100"}]}"#;
 const TICKERS: &str = r#"{"code":0,"data":[{"symbol":"BTCUSDT","last":"96000","open":"95000","markPrice":"96001","baseVol":"1000","quoteVol":"96000000"}]}"#;
-const CANDLES: &str = r#"{"code":0,"data":[{"time":2000,"open":"3","high":"4","low":"1","close":"2","quoteVol":"8"},{"time":1000,"open":"1","high":"3","low":"1","close":"2","quoteVol":"99"}]}"#;
+const CANDLES: &str = r#"{"code":0,"data":[{"time":2000,"open":"3","high":"4","low":"1","close":"2","baseVol":"8"},{"time":1000,"open":"1","high":"3","low":"1","close":"2","baseVol":"99"}]}"#;
 
 fn venue(testnet: bool) -> BitunixFutures {
     BitunixFutures::new(Options {

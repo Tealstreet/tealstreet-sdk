@@ -288,7 +288,7 @@ pub struct Kline {
     #[serde(default)]
     pub volume: Num,
     #[serde(default)]
-    pub quote_vol: Num,
+    pub base_vol: Num,
 }
 #[derive(Deserialize)]
 pub struct Envelope<'a> {
