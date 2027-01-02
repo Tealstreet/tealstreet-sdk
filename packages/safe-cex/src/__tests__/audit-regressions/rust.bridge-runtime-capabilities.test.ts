@@ -9,6 +9,7 @@ import { CandleCache } from '../../candleCache/CandleCache';
 import {
   attachedStopStartsWhenWhole,
   closingOrdersOnlyClose,
+  closingStopsOnlyClose,
   enforcesReduceOnly,
   linkedSellExits,
   linksRestingExits,
@@ -232,6 +233,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     linkedSellExits: enabled,
     linksRestingExits: enabled,
     closingOrdersOnlyClose: enabled,
+    closingStopsOnlyClose: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -272,11 +274,18 @@ it('reads closing orders as able to open until a record says otherwise (TEAL-140
     const { capabilities } = make('phemex', {
       enforcesReduceOnly: enforces,
       closingOrdersOnlyClose: closes,
+      // Phemex's own record declares it.
+      closingStopsOnlyClose: false,
     }).exchange;
     expect(closingOrdersOnlyClose(capabilities)).toBe(enforces || closes);
     // The narrower answer never stands in for the whole one.
     expect(enforcesReduceOnly(capabilities)).toBe(enforces);
+    expect(closingStopsOnlyClose(capabilities)).toBe(enforces || closes);
   }
+  expect(closingStopsOnlyClose(undefined)).toBe(false);
+  const { capabilities: stops } = make('phemex', { closingStopsOnlyClose: true }).exchange;
+  expect(closingStopsOnlyClose(stops)).toBe(true);
+  expect(closingOrdersOnlyClose(stops)).toBe(false);
 });
 
 it('reads linked exits as false until a record says otherwise (TEAL-1285)', () => {

@@ -2223,6 +2223,46 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     );
     assert_eq!(order_writes(&retry), 0, "no write may leave while fenced");
 
+    // TEAL-1409: a plain reduce-only stop or take profit only closes, so it goes out once what is
+    // open was asked for. The same order without reduce-only, and a reduce-only close, stay held.
+    for (command, kind, reduce_only, sent) in [
+        (50, "stop_market", true, 1),
+        (51, "take_profit_market", true, 1),
+        (52, "stop_market", false, 0),
+        (53, "limit", true, 0),
+    ] {
+        let case = format!("{kind} reduce-only {reduce_only}");
+        let place_closing = |e: &mut TestEngine, command| {
+            e.handle(
+                NOW + 1_045.0,
+                Event::Command(Command::PlaceOrders {
+                    command,
+                    orders: vec![order(serde_json::json!({
+                        "type": kind, "side": "sell", "reduceOnly": reduce_only
+                    }))],
+                }),
+            );
+            actions(e)
+        };
+        let first = place_closing(&mut e, command);
+        assert_eq!(order_writes(&first), 0, "{case}: before the read");
+        e.positions_read(NOW + 1_045.0, "");
+        let again = place_closing(&mut e, command + 10);
+        assert_eq!(order_writes(&again), sent, "{case}");
+        e.forget_positions_read();
+        // ApeX writes one order at a time, so answer this one before the next.
+        if let Some(write) = http(again).iter().find(|r| r.url.ends_with("/v3/order")) {
+            assert_eq!(form(write)["reduceOnly"], "true", "{case}");
+            response(
+                &mut e,
+                write,
+                NOW + 1_046.0,
+                r#"{"code":1,"msg":"refused"}"#,
+            );
+            actions(&mut e);
+        }
+    }
+
     // The stale read completes cleanly; it was dispatched before the mark.
     response(&mut e, &stale, NOW + 1_050.0, EMPTY);
     let after_stale = actions(&mut e);

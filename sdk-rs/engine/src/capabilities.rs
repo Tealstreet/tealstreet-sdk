@@ -103,6 +103,9 @@ pub struct Capabilities {
     /// every position mode this account can use (TEAL-1409). Narrower than `enforces_reduce_only`:
     /// trailing stops and attached legs stay out. Cite the code and the venue's docs beside a `true`.
     pub closing_orders_only_close: bool,
+    /// The same of a plain stop-loss or take-profit alone (TEAL-1409): market and limit closes stay
+    /// out as well. Cite the code and the venue's docs beside a `true`.
+    pub closing_stops_only_close: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -371,6 +374,7 @@ impl Capabilities {
         linked_sell_exits: false,
         links_resting_exits: false,
         closing_orders_only_close: false,
+        closing_stops_only_close: false,
         referrer: false,
     };
 
@@ -400,21 +404,31 @@ impl Capabilities {
     /// lets an order pass only on this answer, so it never differs from what hosts
     /// read (TEAL-488). An unknown market, like an unknown venue, reads `false`.
     pub fn reduce_only_enforced(&self, store: &crate::Store, order: &PlaceOrderOpts) -> bool {
-        let plain = matches!(
-            order.kind,
-            OrderType::Market | OrderType::Limit | OrderType::StopLoss | OrderType::TakeProfit
-        ) && !order.reduce_only_with_attached_legs();
+        let plain = !order.reduce_only_with_attached_legs();
+        let covered = match order.kind {
+            OrderType::StopLoss | OrderType::TakeProfit => plain && self.plain_stops_only_close(),
+            OrderType::Market | OrderType::Limit => plain && self.closing_orders_only_close,
+            _ => false,
+        };
         order.reduce_only == Some(true)
-            && (self.enforces_reduce_only || plain)
-            && self.plain_closes_enforced(store, &order.symbol)
+            && (self.enforces_reduce_only || covered)
+            && known_derivative(store, &order.symbol)
     }
 
-    /// A plain close, stop-loss or take-profit marked reduce-only can only close on `symbol`.
-    pub fn plain_closes_enforced(&self, store: &crate::Store, symbol: &str) -> bool {
-        (self.enforces_reduce_only || self.closing_orders_only_close)
-            && store
-                .market(symbol)
-                .is_some_and(|market| market.is_spot != Some(true))
+    /// A plain stop-loss or take-profit marked reduce-only can only close on `symbol`.
+    pub fn plain_stops_enforced(&self, store: &crate::Store, symbol: &str) -> bool {
+        self.plain_stops_only_close() && known_derivative(store, symbol)
+    }
+
+    /// A stop that goes out only because the venue's stops never open is first sized from a position
+    /// read: some venues refuse one larger than its position, and the trader would have none.
+    #[cfg(feature = "order-locks")]
+    pub(crate) fn reads_before_stops(&self) -> bool {
+        self.fresh_positions && !self.enforces_reduce_only && !self.closing_orders_only_close
+    }
+
+    fn plain_stops_only_close(&self) -> bool {
+        self.enforces_reduce_only || self.closing_orders_only_close || self.closing_stops_only_close
     }
 
     /// Flags, enums, options, then extra flags (bit 0: reduce-only MARKET,
@@ -474,10 +488,18 @@ impl Capabilities {
             | u32::from(self.attached_stop_starts_when_whole) << 2
             | u32::from(self.linked_sell_exits) << 3
             | u32::from(self.links_resting_exits) << 4
-            | u32::from(self.closing_orders_only_close) << 5;
+            | u32::from(self.closing_orders_only_close) << 5
+            | u32::from(self.closing_stops_only_close) << 8;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
+}
+
+/// A market this engine has loaded and knows is not spot.
+fn known_derivative(store: &crate::Store, symbol: &str) -> bool {
+    store
+        .market(symbol)
+        .is_some_and(|market| market.is_spot != Some(true))
 }
 
 #[cfg(test)]
@@ -793,6 +815,24 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 32);
         let json = serde_json::to_value(record).unwrap();
         assert_eq!(json["closingOrdersOnlyClose"], true);
+        assert_eq!(json["enforcesReduceOnly"], false);
+    }
+
+    #[test]
+    fn closing_stops_only_close_defaults_false_and_takes_extension_bit_eight() {
+        assert!(!Capabilities::default().closing_stops_only_close);
+        let record = Capabilities {
+            closing_stops_only_close: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 256);
+        let json = serde_json::to_value(record).unwrap();
+        assert_eq!(json["closingStopsOnlyClose"], true);
+        assert_eq!(json["closingOrdersOnlyClose"], false);
         assert_eq!(json["enforcesReduceOnly"], false);
     }
 

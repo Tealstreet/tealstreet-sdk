@@ -107,6 +107,8 @@ export interface EngineCapabilities {
    * stop, or a stop attached to an entry, is not covered.
    */
   closingOrdersOnlyClose: boolean;
+  /** The same of a plain stop-loss or take-profit alone (TEAL-1409): market and limit closes are not covered. */
+  closingStopsOnlyClose: boolean;
   /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.

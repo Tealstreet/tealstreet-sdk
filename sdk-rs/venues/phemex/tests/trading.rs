@@ -2433,7 +2433,11 @@ fn cancel_all_waits_for_creating_order_and_cancels_native_ack_even_when_init() {
 }
 
 fn rejection_engine(rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
-    let (mut e, socket) = authenticated("OneWay");
+    rejection_engine_mode("OneWay", rows)
+}
+
+fn rejection_engine_mode(mode: &str, rows: Vec<Value>) -> Engine<PhemexPerpetuals> {
+    let (mut e, socket) = authenticated(mode);
     let text = json!({"type":"snapshot","orders_p":rows}).to_string();
     e.handle(
         1000.,
@@ -2671,6 +2675,37 @@ fn a_clear_refusal_never_holds_back_the_next_order() {
             },
         );
         assert_eq!(writes(&a).len(), 1, "{code}: {a:?}");
+    }
+}
+
+/// The other direction: no code of the documented ranges outside `REFUSED` proves a refusal.
+#[test]
+fn no_code_outside_the_list_is_called_refused() {
+    let documented = [
+        10_001..=10_005,
+        11_001..=11_160,
+        19_999..=20_010,
+        39_990..=39_999,
+    ];
+    for code in documented.into_iter().flatten() {
+        if REFUSED.iter().any(|refused| refused.contains(&code)) {
+            continue;
+        }
+        let mut e = rejection_engine(vec![]);
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![opts("unproven-caller")],
+            },
+        );
+        let create = writes(&a)[0].clone();
+        let a = respond(&mut e, &create, json!({"code":code,"msg":"x","data":null}));
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{code}"
+        );
     }
 }
 
@@ -3793,6 +3828,58 @@ fn transport_uncertain_placement_reads_open_orders_after_its_signed_expiry() {
         cancel_all_ids(&mut e, wake + 2., 123),
         ["old-live", "revealed"]
     );
+}
+
+/// TEAL-1409: every Phemex stop and take profit carries `closeOnTrigger`, so a reduce-only
+/// one goes out beside an unconfirmed order once what is open was asked for. Any other order on
+/// the coin stays held.
+#[test]
+fn a_closing_stop_goes_out_beside_an_unconfirmed_order() {
+    for (mode, kind, reduce_only, sent) in [
+        ("OneWay", OrderType::StopLoss, true, true),
+        ("OneWay", OrderType::TakeProfit, true, true),
+        ("OneWay", OrderType::StopLoss, false, false),
+        ("OneWay", OrderType::Limit, true, false),
+        ("Hedged", OrderType::StopLoss, true, true),
+        ("Hedged", OrderType::TakeProfit, true, true),
+        ("Hedged", OrderType::Limit, true, false),
+    ] {
+        let case = format!("{mode} {kind:?} {reduce_only}");
+        let mut e = rejection_engine_mode(mode, vec![]);
+        let create = place_at(&mut e, 1000., 121, "unknown-caller");
+        at(
+            &mut e,
+            1500.,
+            Event::HttpFailed {
+                request: create.id,
+                error: "transport outcome unknown",
+            },
+        );
+        let mut close = opts("");
+        close.kind = kind;
+        close.side = OrderSide::Sell;
+        close.reduce_only = Some(reduce_only);
+        let place = |command| {
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![close.clone()],
+            })
+        };
+        let first = at(&mut e, 1600., place(122));
+        assert!(writes(&first).is_empty(), "{case}: before the read");
+        e.positions_read(1600., "");
+        let a = at(&mut e, 1600., place(123));
+        let sends = writes(&a);
+        assert_eq!(sends.len(), usize::from(sent), "{case}");
+        if sent {
+            assert_eq!(p(&sends[0], "closeOnTrigger").as_deref(), Some("true"));
+            let side = if mode == "Hedged" { "Long" } else { "Merged" };
+            assert_eq!(p(&sends[0], "posSide").as_deref(), Some(side), "{case}");
+        } else {
+            let held = &failure(&a).message;
+            assert!(held.contains("confirmed"), "{case}: {held}");
+        }
+    }
 }
 
 #[test]
