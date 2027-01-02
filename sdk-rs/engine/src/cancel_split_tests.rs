@@ -48,7 +48,7 @@ fn begin(
         passes_cancelled: true,
         needs_row: false,
     };
-    match splits.begin(command, store, shape, |_, _| None, group, family) {
+    match splits.begin(command, store, shape, |_, _| None, group, family, |_| true) {
         Begun::Part(first) => Some(first),
         _ => None,
     }
@@ -963,7 +963,7 @@ fn an_order_still_being_changed_when_a_cancel_stops_is_not_told_as_cancelled() {
         })
     };
     let group = |_: &Order| CancelGroup::ALONE;
-    let begun = splits.begin(&cancel, &store, shape, edit, group, |_, _| None);
+    let begun = splits.begin(&cancel, &store, shape, edit, group, |_, _| None, |_| true);
     assert!(matches!(begun, Begun::Part(first) if named(&first) == ["b"]));
     let limit = VenueError::new("Slow down")
         .kind(ErrorKind::RateLimited)
