@@ -3266,6 +3266,95 @@ fn every_order_decision_names_the_placed_order() {
     assert_eq!(decisions(tpsl), [accepted("704")]);
 }
 
+/// TEAL-1504: `order_failed` is a trigger BloFin refused as it fired; any other end is not.
+#[test]
+fn a_trigger_that_fails_as_it_fires_is_marked_as_refused() {
+    use safe_cex_engine::model::OrderSide;
+    use safe_cex_engine::refused_trigger::{RefusedTrigger, TriggerRefusal, Triggered};
+    // A failed trigger entry as recorded 2027-01-01, with made-up values. No failed TP/SL row is recorded:
+    // those are the recorded live row with the same state.
+    let trigger = r#"{"instType":"SWAP","instId":"BTC-USDT","algoId":"801","clientOrderId":"mine","size":"4","orderType":"trigger","side":"SIDE","positionSide":"POS","positionId":"","marginMode":"cross","state":"STATE","leverage":"1","createTime":"1000","updateTime":"1000","actualSize":null,"reduceOnly":"REDUCE","triggerPrice":"59000","triggerPriceType":"last","orderPrice":"-1","attachAlgoOrders":null}"#;
+    let tpsl = r#"{"instType":"SWAP","instId":"BTC-USDT","tpslId":"801","algoId":"801","clientOrderId":"mine","positionId":"","sourceOrderId":"","size":null,"orderType":"conditional","side":"SIDE","positionSide":"POS","marginMode":"cross","leverage":"10","state":"STATE","tpTriggerPrice":TP,"tpTriggerPriceType":null,"tpOrderPrice":null,"slTriggerPrice":SL,"slTriggerPriceType":null,"slOrderPrice":"-1","triggerPrice":null,"triggerPriceType":"last","orderPrice":null,"actualSize":"","actualSide":"FIRED","reduceOnly":"REDUCE","cancelType":"not_canceled","amendResult":null,"createTime":"1000","updateTime":"1000"}"#;
+    let tpsl = |sl: &str, tp: &str, fired: &str| {
+        tpsl.replace("SL,", &format!("{sl},"))
+            .replace("TP,", &format!("{tp},"))
+            .replace("FIRED", fired)
+    };
+    let (sl, tp, none) = (r#""50000""#, r#""70000""#, "null");
+    let (stop, target, pair) = (Triggered::StopLoss, Triggered::TakeProfit, Triggered::Pair);
+    for (row, side, position, reduce, expected) in [
+        // The recorded case: an entry, so no position lost its stop.
+        (trigger.to_owned(), "buy", "long", "false", None),
+        (trigger.to_owned(), "buy", "net", "false", None),
+        // A closing trigger order may be a stop or a target.
+        (trigger.to_owned(), "sell", "net", "true", Some(pair)),
+        (trigger.to_owned(), "sell", "long", "false", Some(pair)),
+        (tpsl(sl, none, ""), "sell", "net", "true", Some(stop)),
+        (tpsl(none, tp, ""), "sell", "long", "true", Some(target)),
+        (tpsl(sl, tp, ""), "sell", "net", "true", Some(pair)),
+        (tpsl(sl, tp, "sl"), "sell", "net", "true", Some(stop)),
+        (tpsl(sl, tp, "tp"), "sell", "net", "true", Some(target)),
+    ] {
+        let mut h = flat_harness();
+        let mut told = |state: &str| {
+            let row = row
+                .replace("SIDE", side)
+                .replace("POS", position)
+                .replace("REDUCE", reduce)
+                .replace("STATE", state);
+            h.ws(&format!(
+                r#"{{"action":"update","arg":{{"channel":"orders-algo"}},"data":[{row}]}}"#
+            ));
+            std::mem::take(&mut h.actions)
+                .into_iter()
+                .filter_map(|action| match action {
+                    Action::Notice(safe_cex_engine::Notice::Event(event))
+                        if event.code == "order.rejected" =>
+                    {
+                        Some(event)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(told("live").is_empty());
+        let notices = told("order_failed");
+        assert_eq!(notices.len(), 1, "{row}");
+        assert!(told("order_failed").is_empty(), "told once: {row}");
+        assert!(notices[0].fields.contains(&("fired", true.into())));
+        assert!(notices[0].message.starts_with("BloFin refused your "));
+        let marked = RefusedTrigger::read(&notices[0]);
+        assert_eq!(marked.as_ref().map(|m| m.triggered), expected, "{row}");
+        if let Some(marked) = marked {
+            assert_eq!(marked.refusal, TriggerRefusal::Other);
+            assert_eq!(marked.side, OrderSide::Sell);
+            assert_eq!(&*marked.order_id, "801");
+            assert_eq!(marked.client_order_id.as_deref(), Some("mine"));
+        }
+    }
+}
+
+/// Recorded 2027-01-01: a closing stop that fires without a position ends as a system cancel.
+#[test]
+fn a_trigger_that_is_cancelled_is_not_marked_as_refused() {
+    use safe_cex_engine::refused_trigger::RefusedTrigger;
+    for source in ["system_canceled", "user_canceled", ""] {
+        let mut h = flat_harness();
+        for state in ["live", "canceled"] {
+            h.ws(&format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instType":"SWAP","instId":"BTC-USDT","tpslId":"802","algoId":"802","size":"4","orderType":"conditional","side":"sell","positionSide":"net","state":"{state}","slTriggerPrice":"50000","slOrderPrice":"-1","actualSide":"","reduceOnly":"true","cancelType":"{source}","cancelSource":"{source}","filledSize":"0","createTime":"1000","updateTime":"1000"}}]}}"#
+            ));
+        }
+        assert!(
+            !std::mem::take(&mut h.actions).iter().any(|action| matches!(
+                action,
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if RefusedTrigger::read(event).is_some()
+            ))
+        );
+    }
+}
+
 const FLAT: &str = r#"{"code":"0","data":[]}"#;
 
 const LOST: &str = r#"{"arg":{"channel":"positions"},"action":1,"data":[]}"#;

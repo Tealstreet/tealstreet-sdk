@@ -14,6 +14,7 @@ use safe_cex_engine::execution::{
 use safe_cex_engine::fresh_positions::FreshPositions;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::refused_trigger::{TriggerRefusal, message};
 use safe_cex_engine::selected_read::{
     AdmittedRead, BackgroundReadError, LocalRefusal, ReadPolicy, ReadRequest, ReadRole,
     SelectedRead,
@@ -1266,6 +1267,54 @@ impl Blofin {
             }),
             ..base
         }]
+    }
+    /// BloFin took this trigger order and refused it as it fired (TEAL-1504). Only `order_failed` proves
+    /// that: a closing stop without a position ends as `canceled`, `system_canceled` (both recorded
+    /// 2027-01-01). No field carries a reason.
+    fn tell_order_failed(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+        orders: &[Order],
+        placed_id: &str,
+    ) {
+        let ended = |order: &Order| {
+            self.account.terminal.contains(&order.id)
+                || cx.store.order(&order.id).is_some_and(|stored| {
+                    matches!(stored.status, OrderStatus::Closed | OrderStatus::Canceled)
+                })
+        };
+        let trigger = |order: &Order| {
+            matches!(
+                order.kind,
+                OrderType::StopLoss | OrderType::TakeProfit | OrderType::Conditional
+            )
+        };
+        if !orders.iter().all(trigger) || orders.iter().all(ended) {
+            return;
+        }
+        // Hosts know a TP/SL order by its own id, not by its legs'.
+        let legs: Vec<Order> = (orders.iter().cloned())
+            .map(|order| Order {
+                id: placed_id.to_owned(),
+                ..order
+            })
+            .collect();
+        let closes = legs
+            .iter()
+            .all(|leg| match (row.position_side.as_ref(), leg.side) {
+                ("long", side) => side == OrderSide::Sell,
+                ("short", side) => side == OrderSide::Buy,
+                _ => leg.reduce_only,
+            });
+        let fired = match row.actual_side.as_ref() {
+            "sl" => Some(OrderType::StopLoss),
+            "tp" => Some(OrderType::TakeProfit),
+            _ => None,
+        };
+        let error = VenueError::new(message("BloFin", &legs, fired, closes))
+            .venue_message(row.state.as_ref());
+        cx.trigger_refused(&legs, fired, closes, TriggerRefusal::Other, &error);
     }
     /// A row that omits an unchanged leg's source keeps the one reported before (TEAL-755),
     /// read from that leg's own latest stored row; a genuinely untyped leg stays on BloFin's
@@ -2600,6 +2649,9 @@ impl Blofin {
                                 });
                             }
                             continue;
+                        }
+                        if row.state == "order_failed" {
+                            self.tell_order_failed(cx, &row, &orders, &placed_id);
                         }
                         for mut order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {

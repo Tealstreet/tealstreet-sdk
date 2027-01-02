@@ -102,3 +102,8 @@ back, and one that fired but left the part open is placed once more, only while 
 A stop may move while another order is unconfirmed only on BloFin's own word that it closes (TEAL-1409, `moves_stop_in_place`):
 the side its row names, or `reduceOnly` in net mode. BloFin ignores that flag in hedge mode. VENUE_STATE version 2 carries
 the flag; version 1 still reads, with every flag false, so those stops stay held.
+
+A trigger refused as it fires is `order_failed`, and only that is marked (`tell_order_failed`, TEAL-1504, recorded
+2027-01-01 on a trigger entry without enough margin; no TP/SL has been recorded failing). No field carries a reason, so
+it is always `other`. A closing stop without a position ends as `canceled`, `system_canceled` instead and stays a cancel.
+`actualSide` names the leg of a pair that fired, but was empty in every recorded row: then the pair names neither.
