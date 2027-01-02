@@ -221,6 +221,118 @@ fn the_smaller_stop_rests_before_the_old_one_is_cancelled() {
     }
 }
 
+/// KuCoin's own word on a cancelled stop of `size` lots.
+fn settled(id: &str, size: u32, filled: u32) -> String {
+    format!(
+        r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":{},"size":{size},"filledSize":{filled}}}}}"#,
+        filled == 0
+    )
+}
+
+#[test]
+fn a_position_that_changed_meanwhile_keeps_its_old_stop() {
+    for (name, held, filled, fired) in [
+        ("it grew, but less than the old stop", 15, false, false),
+        ("it grew past the old stop", 30, false, false),
+        ("an order was just filled", 10, true, false),
+        ("the smaller one fired first", 15, false, true),
+    ] {
+        let listed_stops = stops(&[ours(20)]);
+        let mut h = oversized(&listed_stops, &long(10));
+        fit(&mut h, "old");
+        let (request, _) = new_stop(&mut h, false);
+        read_account(&mut h, &listed_stops, &long(held));
+        if filled {
+            h.ws(
+                "/contractMarket/tradeOrders",
+                &entry_event("other", "filled", 10),
+            );
+        }
+        accept(&mut h, &request, "new");
+        assert_eq!(requested(&h, "/orders/old"), 0, "{name}");
+        let cancel = h.http("/api/v1/orders/new");
+        assert_eq!(cancel.method, Method::Delete, "{name}");
+        h.respond(&cancel, 200, CANCELLED);
+        settle(&mut h, 30.0);
+        let proof = h.http("/api/v1/orders/new");
+        assert_eq!(proof.method, Method::Get, "{name}");
+        h.respond(&proof, 200, &settled("new", 10, if fired { 10 } else { 0 }));
+        settle(&mut h, 30.0);
+        assert_eq!(requested(&h, "/orders/old"), 0, "{name}");
+        assert!(notices(&h).is_empty(), "{name}: {:?}", notices(&h));
+        if fired {
+            let error = failed(&h);
+            assert_eq!(
+                error.message,
+                "The smaller stop for your BTCUSDT long position fired before it could be \
+                 cancelled. The old, larger one may still be open. Check your position and open \
+                 orders."
+            );
+            continue;
+        }
+        assert_eq!(done(&h), Some(r#"["old"]"#), "{name}: {:?}", h.failures);
+        // once things are quiet, the old one is judged by the new size
+        watch(&mut h, &listed_stops, &long(held), 11_000.0);
+        let due = due(&mut h)["due"].clone();
+        match held < 20 {
+            true => assert_eq!(due[0]["id"], "old", "{name}"),
+            false => assert_eq!(due, serde_json::json!([]), "{name}"),
+        }
+    }
+}
+
+#[test]
+fn a_cancel_without_an_answer_names_both_stops() {
+    for (held, id, words) in [
+        (
+            10,
+            "old",
+            "A smaller stop for your BTCUSDT long position is in place, but cancelling the old, \
+             larger one wasn’t confirmed, so it may still be open. If both fire, they can close up \
+             to the sum of their sizes. Check your open orders.",
+        ),
+        (
+            15,
+            "new",
+            "Your BTCUSDT long position changed while its stop was being made smaller, so the old \
+             stop stays. Cancelling the smaller one wasn’t confirmed, so both may still be open. \
+             If both fire, they can close up to the sum of their sizes. Check your open orders.",
+        ),
+    ] {
+        let listed_stops = stops(&[ours(20)]);
+        let mut h = oversized(&listed_stops, &long(10));
+        fit(&mut h, "old");
+        let (request, _) = new_stop(&mut h, false);
+        read_account(&mut h, &listed_stops, &long(held));
+        accept(&mut h, &request, "new");
+        let cancel = h.http(&format!("/api/v1/orders/{id}"));
+        unanswered(&mut h, &cancel);
+        settle(&mut h, 30.0);
+        let error = failed(&h);
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.message, words);
+        watch(&mut h, &listed_stops, &long(held), 11_000.0);
+        assert!(nothing(&mut h), "no second one beside two that may rest");
+    }
+}
+
+#[test]
+fn a_caller_cannot_use_the_mark_of_our_own_stops() {
+    for id in ["ts-", "ts-mine", "ts-fit-mine", "tsmine"] {
+        let order = format!(
+            r#"{{"symbol":"BTCUSDT","type":"limit","price":99,"side":"buy","amount":4,"clientOrderId":"{id}"}}"#
+        );
+        let mut h = listed(&long(10));
+        place(&mut h, &[&order]);
+        assert_eq!(placements(&h) == 1, id == "tsmine", "{id}");
+        if id != "tsmine" {
+            let error = failed(&h);
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{id}");
+            assert!(error.message.contains("can’t start with ts-"), "{id}");
+        }
+    }
+}
+
 /// KuCoin may send no price of a quiet coin for longer than an edit accepts.
 #[test]
 fn only_a_current_price_past_the_trigger_holds_the_smaller_stop_back() {

@@ -118,8 +118,10 @@ struct Run {
     stop: Option<Box<StopProtect>>,
     /// The new stop goes out before the old one is cancelled (TEAL-1543): both only close.
     first: bool,
-    /// The accepted new stop of a `first` edit.
+    /// The accepted new stop of a `first` edit; the old one once `kept`.
     placed: Option<String>,
+    /// The position changed, so the old stop stays and the smaller one is cancelled instead.
+    kept: bool,
     cancelled: bool,
     restore_taken: bool,
     request_id: safe_cex_engine::RequestId,
@@ -263,11 +265,19 @@ fn gone(run: &Run, message: impl Into<String>, restored: bool) -> VenueError {
     error.presents = true;
     error
 }
-/// The old order fired before its cancel: the new one rests beside what that left of the position.
-fn old_fired(store: &safe_cex_engine::Store, run: &Run, new: &str) -> VenueError {
+/// One order fired before its cancel: the other, `rests`, is beside what that left of the position.
+fn fired_first(store: &safe_cex_engine::Store, run: &Run, rests: &str) -> VenueError {
     let order = protection_order(run);
     let symbol = &order.symbol;
     let (side, kind) = protection_name(order);
+    if run.kept {
+        let mut error = VenueError::new(format!(
+            "The smaller stop for your {symbol} {side} position fired before it could be cancelled. The old, larger one may still be open. Check your position and open orders."
+        ))
+        .partial_ids(&[rests.to_string()]);
+        error.presents = true;
+        return error;
+    }
     let size = run
         .replacement
         .as_ref()
@@ -281,7 +291,7 @@ fn old_fired(store: &safe_cex_engine::Store, run: &Run, new: &str) -> VenueError
     let mut error = VenueError::new(format!(
         "Your old {kind} for your {symbol} {side} position fired before it could be cancelled. The new one{size} may still be open. Check your position and open orders."
     ))
-    .partial_ids(&[new.to_string()]);
+    .partial_ids(&[rests.to_string()]);
     error.presents = true;
     error
 }
@@ -300,6 +310,21 @@ fn words(run: &Run, at: At) -> String {
         } else {
             ""
         };
+        if fits(run) {
+            return if run.kept {
+                format!(
+                    "Your {symbol} {side} position changed while its stop was being made smaller, so the old stop stays. Cancelling the smaller one wasn’t confirmed, so both may still be open.{both} Check your open orders."
+                )
+            } else if at == At::Place {
+                format!(
+                    "Your {symbol} stop is larger than your position. Making it smaller wasn’t confirmed, so the old one was kept. Both may still be open.{both} Check your open orders."
+                )
+            } else {
+                format!(
+                    "A smaller stop for your {symbol} {side} position is in place, but cancelling the old, larger one wasn’t confirmed, so it may still be open.{both} Check your open orders."
+                )
+            };
+        }
         return if at == At::Place {
             format!(
                 "The new {kind} for your {symbol} {side} position wasn’t confirmed, so the old one was kept. Both may still be open.{both} Check your open orders before editing again."
@@ -416,6 +441,7 @@ impl Kucoin {
                 stop: None,
                 first: false,
                 placed: None,
+                kept: false,
                 cancelled: false,
                 restore_taken: false,
                 request_id: safe_cex_engine::RequestId(0),
@@ -764,6 +790,7 @@ impl Kucoin {
             .next
             .take();
         let Some((at, step)) = next else { return };
+        let step = self.fit_rechecked(cx, command, plan, at).unwrap_or(step);
         match cx
             .plan_slots(plan)
             .and_then(|s| s.into_iter().next().ok_or(Error::State))
@@ -773,6 +800,34 @@ impl Kucoin {
                 let _ = cx.fail_plan(plan, error.venue_error());
             }
         }
+    }
+    /// What to cancel instead of the old stop, when the position no longer fits the smaller one.
+    fn fit_rechecked(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        plan: &Plan,
+        at: At,
+    ) -> Option<Step> {
+        let run = self.trading.protective.runs.get(&command)?;
+        let new = run.replacement.as_ref()?;
+        if at != At::Cancel
+            || !fits(run)
+            || run.kept
+            || run.placed.is_none()
+            || self.fit_holds(cx.store, cx.now, &run.original, new.options.amount)
+        {
+            return None;
+        }
+        let run = self.trading.protective.runs.get_mut(&command)?;
+        run.kept = true;
+        let target = run.replacement.as_mut()?;
+        target.filled = 0.0;
+        let old = std::mem::replace(&mut target.id, run.placed.take()?);
+        run.placed = Some(old);
+        let _ = cx.present_plan_failure(plan, words(run, At::Cancel));
+        let symbol = api_symbol(cx.store, &run.original.symbol);
+        Some(cancel(&target.id, &symbol))
     }
     fn protective_issue(
         &mut self,
@@ -1427,8 +1482,12 @@ impl Kucoin {
         self.account_order_terminal(cx, &replacement.id);
         run.cancelled = true;
         if let Some(id) = run.placed.take() {
+            if run.kept {
+                let state = &mut self.trading.fit_stops;
+                state.smaller_sent(&run.original.id, false);
+            }
             if filled > replacement.filled {
-                let error = old_fired(cx.store, &run, &id);
+                let error = fired_first(cx.store, &run, &id);
                 let _ = cx.fail_plan(&pending.plan, error);
                 return;
             }
@@ -1437,7 +1496,7 @@ impl Kucoin {
                 .and_then(|_| cx.done_plan(&pending.plan, json(&[id])));
             if let Err(error) = finished {
                 let _ = cx.fail_plan(&pending.plan, error.venue_error());
-            } else if fits(&run) && filled == 0.0 {
+            } else if fits(&run) && !run.kept && filled == 0.0 {
                 let size = run.replacement.as_ref().unwrap().options.amount;
                 fit_stops::made_smaller(cx, &run.original, size);
             }

@@ -258,6 +258,17 @@ impl Kucoin {
             .ok_or_else(|| "This stop does not need a smaller size now".into())
     }
 
+    /// Whether a smaller stop of `size` lots still fits the position, so that `old` can go. An
+    /// unknown position does not. An `old` that no longer rests is only asked about.
+    pub(super) fn fit_holds(&self, store: &Store, now: f64, old: &Order, size: f64) -> bool {
+        let mut watched = self.trading.fit_stops.watched.iter();
+        let row = watched.find(|row| row.id == old.id);
+        let since = row.and_then(|row| row.since).unwrap_or(f64::INFINITY);
+        !store.order(&old.id).is_some_and(sized_stop)
+            || self.fit_known(store, now, &old.symbol, since)
+                && open_lots(store, &old.symbol, old.side) <= size
+    }
+
     /// Admits one try for `id`, and puts the next one off.
     pub(super) fn fit_asked(&mut self, store: &Store, now: f64, id: &str) -> Result<(), String> {
         self.fit_size(store, now, id)?;

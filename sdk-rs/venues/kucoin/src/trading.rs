@@ -336,6 +336,10 @@ fn native_stop_limit(order: &Order) -> Option<f64> {
         .flatten()
 }
 fn preflight(orders: &[PlaceOrderOpts]) -> Result<(), String> {
+    let mut ids = orders.iter().filter_map(|o| o.client_order_id.as_ref());
+    if ids.any(|id| id.starts_with(fit_stops::MARK)) {
+        return Err("KuCoin clientOrderId can’t start with ts-, which this SDK uses itself".into());
+    }
     preflight_native(orders, None)
 }
 fn preflight_native(orders: &[PlaceOrderOpts], stop_limit: Option<f64>) -> Result<(), String> {

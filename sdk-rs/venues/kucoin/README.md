@@ -225,10 +225,13 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
   by its ID once the new one is accepted. The trader gets one `ENTRY_STOP` notice with both sizes.
   Because the trigger stays and the new stop goes first, a missing or old price does not hold it up, as it does an edit
   by the trader: KuCoin can send none for a quiet coin for more than 5 s. A current price past the trigger does.
+- Right before that cancel the position is checked again. If it grew, or an order was filled in the last 3 s, the old
+  stop stays and the new one is cancelled instead: KuCoin could cancel either of the two as larger than what the other
+  left. The old one is due again once things are quiet, if it is still too large.
 - If KuCoin refuses the new stop, the old one stays, the trader is told, and the next try is 5 s later, then doubling.
   If the new one is not confirmed, the old one stays and no second one is ever sent for it.
 - Only stops this SDK sent are changed. Their generated client IDs start with `ts-`, and with `ts-fit-` once made
-  smaller. A stop from KuCoin's site, a `closeOrder` stop, a take profit, and a stop beside another one that closes the
+  smaller; a caller's own `clientOrderId` may not start with `ts-`. A stop from KuCoin's site, a `closeOrder` stop, a take profit, and a stop beside another one that closes the
   whole position first are left alone.
 - KuCoin gives an attached stop no client ID. It counts as ours when it has the side and size of an entry of ours whose
   fill was just seen, at about the same KuCoin time. After a reload that is no longer known, nor is a fill that came while
