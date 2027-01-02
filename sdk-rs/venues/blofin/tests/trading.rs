@@ -1411,6 +1411,57 @@ fn duplicate_whole_position_stop_is_definitively_refused() {
     }
 }
 
+/// Live 2027-01-02: this refusal read as an unconfirmed order, so the trader's close was held back.
+#[test]
+fn a_stop_past_the_mark_price_is_refused_and_does_not_hold_the_next_close() {
+    use safe_cex_engine::{ErrorKind, Outcome, write_plan::ElementResult};
+    use serde_json::json;
+
+    const REASON: &str = "SL trigger price should be lower than the mark price";
+    for reply in [
+        json!({"code":"102126","msg":REASON}),
+        json!({"code":"102126","msg":REASON,"data":null}),
+        json!({"code":"0","msg":"","data":{"tpslId":"0","code":"102126","msg":REASON}}),
+        json!({"code":"1","msg":"","data":[{"tpslId":"0","code":"102126","msg":REASON}]}),
+    ] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"reduceOnly":true,"price":54000}]"#,
+        );
+        let request = h.take("order-tpsl");
+        h.respond(request, &reply.to_string());
+
+        let [error] = h.failures.as_slice() else {
+            panic!("expected one placement refusal: {:?}", h.failures);
+        };
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{reply}: {error:?}");
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.venue_code.as_deref(), Some("102126"));
+        assert!(error.message.contains(REASON), "{}", error.message);
+        assert!(!error.message.contains("confirm this change"));
+        let elements = error.elements.as_deref().unwrap();
+        assert_eq!(elements.len(), 1);
+        assert!(matches!(elements[0].result, ElementResult::NotSent { .. }));
+
+        h.failures.clear();
+        h.requests.clear();
+        place(
+            &mut h,
+            r#"[{"symbol":"BTCUSDT","type":"market","side":"sell","amount":1,"reduceOnly":true}]"#,
+        );
+        assert!(h.failures.is_empty(), "{reply}: {:?}", h.failures);
+        assert!(
+            h.requests
+                .iter()
+                .any(|(method, _)| *method == safe_cex_engine::Method::Post),
+            "{reply}: the close goes out at once"
+        );
+    }
+}
+
 #[test]
 fn duplicate_whole_position_stop_code_cannot_override_unproven_placement() {
     use safe_cex_engine::{Outcome, write_plan::ElementResult};
