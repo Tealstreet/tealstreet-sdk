@@ -270,6 +270,10 @@ fn sizes(
     let read = reads.fresh(now).ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());
     for order in orders {
+        let opens = match order.side {
+            OrderSide::Sell => OrderSide::Buy,
+            OrderSide::Buy => OrderSide::Sell,
+        };
         let market = (store.market(&order.symbol)).filter(|market| market.is_spot != Some(true));
         let market = market.ok_or(Beside::Fenced)?;
         let mut open = (read.open(locks, market, order)).ok_or(Beside::Fenced)?;
@@ -294,15 +298,19 @@ fn sizes(
         }
         if open <= 0. {
             // The unconfirmed order may still open what this one is for.
-            let opens = match order.side {
-                OrderSide::Sell => OrderSide::Buy,
-                OrderSide::Buy => OrderSide::Sell,
-            };
             return Err(if locks.never_trades(&order.symbol, opens) {
                 Beside::NothingOpen
             } else {
                 Beside::Fenced
             });
+        }
+        // One that rests would stay too small if the unconfirmed order still adds to the position.
+        if order.kind != OrderType::Market
+            && order.amount > open
+            && !read.listed
+            && !locks.never_trades(&order.symbol, opens)
+        {
+            return Err(Beside::Fenced);
         }
         // Zero is a whole-position stop's own size.
         sizes.push(if order.amount <= open {

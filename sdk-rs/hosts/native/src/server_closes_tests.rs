@@ -82,6 +82,8 @@ struct Rig {
     actor: Account<Script, NoTransport>,
     script: Script,
     told: mpsc::Receiver<Outgoing>,
+    /// The size of each order sent.
+    amount: f64,
 }
 
 /// A long of 5 whose last opening order never got an answer.
@@ -131,6 +133,7 @@ fn rig(answers: &[Option<&'static str>]) -> Rig {
         actor,
         script,
         told,
+        amount: 8.,
     };
     rig.send(1, "limit", "buy", false, None);
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "unknown");
@@ -148,7 +151,7 @@ impl Rig {
         authority: Option<safe_cex_engine::CommandAuthority>,
     ) {
         let order = serde_json::from_value(serde_json::json!({
-            "symbol": "XRP", "type": kind, "side": side, "amount": 8, "price": 1,
+            "symbol": "XRP", "type": kind, "side": side, "amount": self.amount, "price": 1,
             "reduceOnly": reduce_only
         }));
         let mut order: PlaceOrderOpts = order.unwrap();
@@ -225,10 +228,15 @@ async fn a_first_stop_goes_out_after_two_reads_failed() {
 }
 
 #[tokio::test]
-async fn a_second_read_that_lands_sizes_the_stop() {
-    let mut rig = rig(&[None, Some(OPEN)]);
-    rig.send(2, "stop_market", "sell", true, None);
-    assert_eq!((rig.sent(), *rig.script.reads.borrow()), (vec![5.], 2));
+async fn a_stop_goes_out_once_a_second_read_lands() {
+    // no more than is open; a larger one waits, since the entry may still add to the position
+    for (amount, sent) in [(5., vec![5.]), (8., vec![])] {
+        let mut rig = rig(&[None, Some(OPEN)]);
+        rig.amount = amount;
+        rig.send(2, "stop_market", "sell", true, None);
+        assert_eq!((rig.sent(), *rig.script.reads.borrow()), (sent, 2));
+        assert_eq!(rig.answers().len(), 1);
+    }
 }
 
 #[tokio::test]

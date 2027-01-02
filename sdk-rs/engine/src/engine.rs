@@ -5215,6 +5215,8 @@ impl crate::engine::CoreCx<'_> {
         self.store.metadata_write_finished(command);
         #[cfg(feature = "order-locks")]
         {
+            // A write can end on a path that no event stamped.
+            self.io.core.order_locks.clock = self.now;
             if write_sealed
                 && result
                     .as_ref()
@@ -7840,7 +7842,10 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         #[cfg(feature = "order-locks")]
-        self.end_carried_holds(now);
+        {
+            self.io.core.order_locks.clock = now;
+            self.end_carried_holds(now);
+        }
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
