@@ -144,12 +144,17 @@ fn a_waiting_stop_or_target_moves_in_place_and_stays_with_its_entry() {
 #[test]
 fn a_waiting_stop_or_target_stays_on_its_side_of_the_order() {
     for (native, from, to, words) in [
-        ("Stop Market", "80", 91., "stop-loss must stay below"),
+        (
+            "Stop Market",
+            "80",
+            91.,
+            "Your BTC-PERP stop-loss was not moved: it must stay below your order’s price of 90.",
+        ),
         (
             "Take Profit Market",
             "120",
             89.,
-            "take-profit must stay above",
+            "Your BTC-PERP take-profit was not moved: it must stay above your order’s price of 90.",
         ),
     ] {
         let (entry, leg) = (entry("B", "1"), leg("A", native, from));

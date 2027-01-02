@@ -11,6 +11,8 @@ pub(crate) const LINKED_LEG: &str = "Hyperliquid can't safely edit a TP/SL attac
 pub(crate) const LINKED_ENTRY: &str = "With TP/SL attached, Hyperliquid can only move an unfilled order's price, not its size or past the current price; order unchanged. Edit it on Hyperliquid.";
 /// Stays an untyped NotSent: NX groups its exact prefixed text as its own expected refusal (F1W).
 pub(crate) const UNVERIFIED_ENTRY_LINK: &str = "Hyperliquid cannot verify this protective order's entry linkage; order unchanged. Edit its TP/SL on Hyperliquid.";
+/// Starts a refusal that is a whole sentence of its own.
+pub(super) const NOT_MOVED: &str = "Your";
 pub(crate) const STALE_MARK: &str =
     "Hyperliquid requires a fresh mark price before editing protection; order unchanged";
 /// A mark that would not stay fresh this long past sizing (or until the amend bound,
@@ -257,7 +259,8 @@ impl Hyperliquid {
                 if above { "above" } else { "below" },
             );
             return Err(format!(
-                "its {name} must stay {where_to} the order's price of {entry_price}; order unchanged"
+                "{NOT_MOVED} {} {name} was not moved: it must stay {where_to} your order’s price of {entry_price}.",
+                old.symbol
             ));
         }
         opts.kind = old.kind;

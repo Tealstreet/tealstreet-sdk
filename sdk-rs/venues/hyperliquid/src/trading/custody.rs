@@ -1057,6 +1057,8 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
         rows: &[
             refusal(TICK_SIZE, ErrorKind::Rejected),
             refusal(NOT_MODIFIABLE, ErrorKind::Rejected),
+            // Live 2027-01-02: the order rests as it was (TEAL-1600).
+            refusal("Order has invalid price.", ErrorKind::Rejected),
         ],
         success: &[],
         unlisted: safe_cex_engine::classify::Verdict::Unknown(Some(ErrorKind::Rejected)),

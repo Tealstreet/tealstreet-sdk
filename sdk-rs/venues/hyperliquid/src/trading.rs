@@ -3142,7 +3142,10 @@ impl Hyperliquid {
             }
             Err(error) => {
                 let ended = error == SOURCE_ENDED;
-                let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                let mut error = match error.starts_with(protective::NOT_MOVED) {
+                    true => not_sent(error),
+                    false => not_sent(format!("Hyperliquid amendment not sent: {error}")),
+                };
                 if ended {
                     error = error.kind(ErrorKind::Rejected);
                 }
