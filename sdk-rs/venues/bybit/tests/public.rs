@@ -285,7 +285,7 @@ fn ticker_stream_starts_after_a_slow_rest_seed() {
     h.event(Event::WsOpened { socket });
     h.message(
         "/v5/public/linear",
-        r#"{"topic":"tickers.BTCUSDT","type":"snapshot","data":{"symbol":"BTCUSDT","markPrice":"70000","openInterest":"123"}}"#,
+        r#"{"topic":"tickers.BTCUSDT","type":"snapshot","data":{"symbol":"BTCUSDT","markPrice":"70000","openInterest":"246.5","singleOpenInterest":"123.25"}}"#,
     );
     h.message(
         "/v5/public/linear",
@@ -293,8 +293,15 @@ fn ticker_stream_starts_after_a_slow_rest_seed() {
     );
     let ticker = h.engine.store().ticker("BTCUSDT").unwrap();
     assert_eq!(ticker.mark, 70000.0);
-    assert_eq!(ticker.open_interest, 123.0);
+    assert_eq!(ticker.open_interest, 123.25);
     assert_eq!(ticker.last, 70001.0);
+    // A feed without the one-sided number sends both sides.
+    h.message(
+        "/v5/public/linear",
+        r#"{"topic":"tickers.BTCUSDT","type":"delta","data":{"symbol":"BTCUSDT","openInterest":"250"}}"#,
+    );
+    let ticker = h.engine.store().ticker("BTCUSDT").unwrap();
+    assert_eq!(ticker.open_interest, 125.0);
 }
 
 #[test]

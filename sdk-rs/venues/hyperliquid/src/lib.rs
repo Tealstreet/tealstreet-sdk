@@ -1300,7 +1300,9 @@ fn market_rows(
             } else {
                 0.0
             },
-            open_interest: ctx.open_interest * mark,
+            // Hyperliquid adds longs and shorts; count each contract once, as
+            // most exchanges do (TEAL-1595).
+            open_interest: ctx.open_interest / 2.0 * mark,
             funding_rate: ctx.funding,
             funding_time: 0.0,
             volume: if ctx.day_base_vlm > 0.0 {

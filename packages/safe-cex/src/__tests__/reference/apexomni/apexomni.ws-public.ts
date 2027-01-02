@@ -176,7 +176,8 @@ export class ApexOmniPublicWebsocket extends BaseWebSocket<ApexOmniExchange> {
         }
 
         if (d.o) {
-          update.openInterest = parseFloat(d.o);
+          // Longs and shorts together; count each contract once (TEAL-1595).
+          update.openInterest = parseFloat(d.o) / 2;
         }
 
         if (d.fr) {

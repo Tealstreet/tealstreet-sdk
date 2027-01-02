@@ -180,7 +180,8 @@ const parseHyperliquidVolumeFields = (
 
 const parseHyperliquidOpenInterestNotional = (sourceTicker: AssetCtx, price: number): number => {
   const openInterestBase = parseFiniteNumber(v(sourceTicker, 'openInterest'));
-  return price > 0 ? openInterestBase * price : 0;
+  // Longs and shorts together; count each contract once (TEAL-1595).
+  return price > 0 ? (openInterestBase / 2) * price : 0;
 };
 
 const isFinitePositiveNumber = (value: unknown): value is number =>

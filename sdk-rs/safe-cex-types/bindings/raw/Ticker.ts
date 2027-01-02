@@ -14,7 +14,14 @@ mark: number, index: number,
 /**
  * Exchange-published midpoint; absent is distinct from a numeric zero.
  */
-midPrice?: number, percentage: number, openInterest: number, fundingRate: number, fundingTime: number, volume: number, quoteVolume: number, info?: unknown, 
+midPrice?: number, percentage: number, 
+/**
+ * Each open contract counted once. An adapter halves it where the exchange
+ * adds longs and shorts (Bybit, Hyperliquid, MEXC, ApeX; TEAL-1595), so no
+ * reader halves it again. Tealstreet's ticker service applies the same rule
+ * to the cross-exchange totals it sends itself.
+ */
+openInterest: number, fundingRate: number, fundingTime: number, volume: number, quoteVolume: number, info?: unknown, 
 /**
  * Option markets only. On an option a bid or ask of 0 is no quote.
  */

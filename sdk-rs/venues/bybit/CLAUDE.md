@@ -89,3 +89,7 @@ error names the kept ones. See [`README.md`](README.md#partial-position-mode-swi
 **A partly filled entry's attached stop already works (TEAL-1292, live on linear).** Bybit lists a stop for exactly
 the filled part in the same millisecond, and keeps it when the rest is cancelled. So `attached_stop_starts_when_whole`
 stays false here, and `CoverFilledPart` is refused: it would add a second stop. Pin: `partial_stops/part_filled_entry.rs`.
+
+Ticker open interest is one side (TEAL-1595): take `singleOpenInterest`, which Bybit sends beside
+`openInterest` ("the sum of both sides"), and halve only when it is missing. It is rounded to two
+decimals, so a contract with almost none reads coarse. Options send only `openInterest`; kept as sent.

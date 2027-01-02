@@ -3078,9 +3078,28 @@ impl BybitLinear {
     }
 }
 
+/// Open interest with each contract counted once, as most exchanges do. Bybit's
+/// `openInterest` "is the sum of both sides" and its `singleOpenInterest` is the
+/// one-sided number, sent with it since June 2026 (TEAL-1595). Halving covers a
+/// feed that leaves it out. Options have only `openInterest`, kept as sent.
+fn one_sided_open_interest(
+    single: Option<f64>,
+    both_sides: Option<f64>,
+    category: Category,
+) -> Option<f64> {
+    if category == Category::Option {
+        return both_sides;
+    }
+    single.or_else(|| both_sides.map(|sent| sent / 2.0))
+}
+
 fn on_ticker(cx: &mut Cx<'_, Pending>, d: &TickerDelta<'_>, variant: Variant) {
     let percentage = d.price24h_pcnt.or(d.change24h).map(|p| p * 100.0);
-    let open_interest = d.open_interest;
+    let open_interest = one_sided_open_interest(
+        d.single_open_interest,
+        d.open_interest,
+        Category::for_symbol(&d.symbol),
+    );
     let funding_rate = if variant.is_spot() {
         Some(0.0)
     } else {
@@ -3145,7 +3164,12 @@ fn ticker_from_rest(t: &TickerRow<'_>, inverse: bool) -> Ticker {
         percentage: present(&t.price24h_pcnt)
             .map_or_else(|| float_of(&t.change24h), |_| float_of(&t.price24h_pcnt))
             * 100.0,
-        open_interest: float_of(&t.open_interest),
+        open_interest: one_sided_open_interest(
+            present(&t.single_open_interest).map(|_| float_of(&t.single_open_interest)),
+            present(&t.open_interest).map(|_| float_of(&t.open_interest)),
+            Category::for_symbol(&t.symbol),
+        )
+        .unwrap_or(f64::NAN),
         funding_rate: float_of(&t.funding_rate),
         funding_time: float_of(&t.next_funding_time),
         volume,
@@ -4563,6 +4587,21 @@ mod public_decoder_tests {
             let found = venue.entry_stop_covers_position(&store, &order);
             assert_eq!(found, covers, "{variant:?} {scope:?}");
         }
+    }
+
+    #[test]
+    fn rest_open_interest_is_one_sided_and_unknown_when_absent() {
+        let read = |fields: &str| {
+            let row = format!(r#"{{"symbol":"BTCUSDT","lastPrice":"1"{fields}}}"#);
+            ticker_from_rest(&serde_json::from_str(&row).unwrap(), false).open_interest
+        };
+        assert_eq!(
+            read(r#","openInterest":"65671.839","singleOpenInterest":"32835.92""#),
+            32835.92
+        );
+        assert_eq!(read(r#","openInterest":"65671.839""#), 32835.9195);
+        assert!(read("").is_nan());
+        assert!(read(r#","openInterest":"""#).is_nan());
     }
 
     #[test]

@@ -4,6 +4,7 @@ import type { BybitPlaceOrderOpts } from '../../../exchanges/bybit/bybit.order-p
 import type { ClientOrderIdRule } from '../../../exchanges/clientOrderId';
 import type { StoreData } from '../../../generated/StoreData';
 import type { AccountGreeks, ExchangeName, OptionChainQuery, OptionChainRow, OptionChainSummary } from '../../../types';
+import { oneSidedOpenInterest } from './bybit.openInterest';
 import type { BybitIncomeContext } from './bybit.income';
 
 import rateLimit from 'axios-rate-limit';
@@ -1788,7 +1789,7 @@ export class BybitExchange extends BaseExchange {
         mark: parseFloat(t.markPrice),
         index: parseFloat(t.indexPrice),
         percentage: parseFloat(t.price24hPcnt) * 100,
-        openInterest: parseFloat(t.openInterest),
+        openInterest: oneSidedOpenInterest(t),
         fundingRate: market.isExpiring ? 0 : parseFloat(t.fundingRate),
         fundingTime: market.isExpiring ? 0 : parseFloat(t.nextFundingTime),
         volume: volume24h,

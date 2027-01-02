@@ -736,7 +736,9 @@ impl ApexOmni {
                             t.percentage = n * 100.0;
                         }
                         if let Some(n) = row.o {
-                            t.open_interest = n;
+                            // ApeX adds longs and shorts; count each contract once,
+                            // as most exchanges do (TEAL-1595).
+                            t.open_interest = n / 2.0;
                         }
                         if let Some(n) = row.fr {
                             t.funding_rate = n;
