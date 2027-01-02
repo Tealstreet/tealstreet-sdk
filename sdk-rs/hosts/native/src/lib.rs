@@ -17,6 +17,7 @@ pub mod report;
 mod routing;
 mod server;
 mod socket_health;
+mod socket_load;
 pub mod stream_addresses;
 mod transport;
 #[cfg(feature = "venues")]
@@ -42,6 +43,7 @@ pub use server::{
 pub use socket_health::{
     SOCKET_STALE_MS, SocketDiagnostics, SocketHealth, SocketStats, SocketSummary,
 };
+pub use socket_load::{SocketLoad, SocketUse};
 pub use transport::{
     BoundHttp, HttpPrepareError, HttpPrepareFuture, NetworkTransport, PreparedHttp, RequestBudget,
     SendRefusal, SocketConnection, Transport, WebSocketWriteError, WebSocketWriter,
@@ -507,7 +509,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 engine.handle(now, Event::WsOpened { socket })
             }
             HostEvent::WsBinary(socket, data) => {
-                if self.socket_health.received(socket) {
+                if self.socket_health.received(socket, data.len()) {
                     engine.quotes_ended(socket);
                 }
                 engine.quotes_come_from(self.socket_health.quote_source(socket));
@@ -521,7 +523,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
                 engine.quotes_come_from(QuoteSource::Read);
             }
             HostEvent::WsMessage(socket, text) => {
-                if self.socket_health.received(socket) {
+                if self.socket_health.received(socket, text.len()) {
                     engine.quotes_ended(socket);
                 }
                 engine.quotes_come_from(self.socket_health.quote_source(socket));

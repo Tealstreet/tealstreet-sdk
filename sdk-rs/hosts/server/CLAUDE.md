@@ -192,6 +192,18 @@ peak=P peakAt=ms; ...`. It stops on shutdown and does not catch up missed interv
 Both the route and log are counts-only: never add user IDs, account names, topic
 keys, symbol lists, request payloads, credentials, or per-user breakdowns.
 
+## Exchange load
+
+`POST /admin/exchange-load` (`src/exchange_load.rs`) has the guard, body and headers of
+`/admin/public-topics` and tells, per exchange, how many account engines and public-only engines
+run, the exchange sockets they hold open and the message bytes those received since the process
+began, plus this process's memory. Sockets are split into `public`, `business`, `private` and
+`mixed`, a private socket that carries the public topics too (Hyperliquid). Only `public` sockets go
+away when accounts share one public feed: `business` carries OKX's stop orders beside its candles. Temporary engines that only prove a key are not
+counted. A journal line gives the same each minute, with the rate since the last one. Use it for
+any claim about connections, traffic or memory per account, before and after a change. Counts
+only: never add an account, user, symbol or address.
+
 ## DELEGATED construction
 
 DELEGATED is available on every venue admitted by the shared hosted server gate,

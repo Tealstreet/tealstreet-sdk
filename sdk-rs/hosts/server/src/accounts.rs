@@ -1607,6 +1607,7 @@ impl Drop for InitAttempt<'_> {
 }
 
 pub struct Registry {
+    pub exchange_load: Arc<crate::exchange_load::ExchangeLoad>,
     pub public_topics: Arc<crate::public_topics::PublicTopics>,
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
@@ -2272,6 +2273,7 @@ impl Drop for Forcing {
 impl Registry {
     pub fn new(threads: EngineThreads, account_flush: Duration, resume_grace: Duration) -> Self {
         Self {
+            exchange_load: Arc::default(),
             public_topics: Arc::default(),
             user_drains: crate::user_drain::Users::default(),
             router_leases: Arc::new(crate::router_lease::Users::new(Default::default())),
@@ -3525,6 +3527,7 @@ impl Registry {
             account: init.account_name.clone(),
             venue: venue.clone(),
         };
+        config.socket_load = Some(self.exchange_load.of(&venue, public_only));
         if public_only {
             config.interest_observer = Some(self.public_topics.observer(&venue));
         }
