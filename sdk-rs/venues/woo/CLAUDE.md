@@ -116,7 +116,8 @@ must keep both the scope and the stored trigger type.
 # Changing one leg of a whole-position pair
 
 A missing leg is added by editing the inactive child WOO already lists, always with `triggerPriceType`, and is
-confirmed by a read: never cancel for that. Never cancel a `POSITIONAL_TP_SL` root to change one leg outside
+confirmed by a read: never cancel for that. Dropping one leg is an edit too (`isActivated: false`, TEAL-1545);
+cancel the root only once a read, or WOO's 317123, says no other leg is on. Never cancel a `POSITIONAL_TP_SL` root to change one leg outside
 `src/trading/swap.rs`: WOO cancels both, so the other must be proven cancelled, placed again, and put back or reported gone.
 Rules and evidence: `sdk-rs/venues/woo/README.md` "Changing one leg of a whole-position pair".
 

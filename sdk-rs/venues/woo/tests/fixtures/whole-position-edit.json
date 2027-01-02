@@ -163,5 +163,15 @@
       "errorCode": 90000,
       "message": "only allow at most one positional TP/SL order"
     }
+  },
+  "lastLegSwitchedOff": {
+    "captured": "2027-01-02, one-way mode, PUT isActivated false for the only leg still on",
+    "status": 400,
+    "body": {
+      "success": false,
+      "code": -1005,
+      "errorCode": 317123,
+      "message": "Inactivated all TP/SL is not allowed."
+    }
   }
 }
