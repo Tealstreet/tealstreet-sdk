@@ -478,13 +478,14 @@ impl Users {
             .expect("an unprotected operator drain cannot refuse a resident")
     }
 
-    /// A latch of its own, or `None` while another one is installed: a move or an operator owns that.
+    /// A stop's own latch, the one of an earlier stop included. `None` while that one is still
+    /// forcing, or while another is installed: a move or an operator owns that.
     pub(crate) fn start_stop(&self, user: &str) -> Option<String> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
         expire_idle(&mut state);
-        if state.drain.is_some() {
-            return None;
+        if let Some(drain) = &state.drain {
+            return (drain.stop && !drain.forcing).then(|| drain.id.clone());
         }
         state.rebalance_start_token = None;
         let id = crate::accounts::resume_id();
@@ -662,7 +663,7 @@ impl Users {
         else {
             return true;
         };
-        if drain.forcing || (drain.ready && state.sockets > 0) {
+        if drain.forcing || state.sockets > 0 {
             return false;
         }
         state.drain = None;
@@ -1647,13 +1648,56 @@ mod tests {
         let users = Users::default();
         let socket = users.socket("u");
         let id = users.start_stop("u").unwrap();
-        assert!(users.start_stop("u").is_none(), "one latch at a time");
         assert_eq!(users.status("u")["state"], "closing");
         assert!(!users.release_stop("u", &id));
         drop(socket);
         assert!(users.release_stop("u", &id));
         assert_eq!(users.status("u")["state"], "off");
         assert!(users.release_stop("u", &id), "nothing more to do");
+    }
+
+    #[test]
+    fn a_stop_that_did_not_settle_refuses_new_work_until_the_sockets_left() {
+        let users = Users::default();
+        let socket = users.socket("u");
+        let running = tracked(&users, "u");
+        running.refresh(&[], &[json!({"id":"still-running"})], 0);
+        let id = users.start_stop("u").unwrap();
+        assert!(users.begin_force("u", &id).is_some());
+        assert!(users.start_stop("u").is_none(), "still forcing");
+        users.end_force("u", &id);
+        assert!(!users.release_stop("u", &id));
+        assert!(users.get("u").admit().is_err());
+        assert_eq!(
+            users.start_stop("u").as_deref(),
+            Some(id.as_str()),
+            "a repeat goes on"
+        );
+        assert!(users.begin_force("u", &id).is_some(), "and can force again");
+        users.end_force("u", &id);
+        drop(socket);
+        assert!(users.release_stop("u", &id));
+        assert!(users.get("u").admit().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_forced_end_that_never_finishes_its_task_leaves_no_stuck_latch() {
+        let registry = Arc::new(crate::accounts::Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+        ));
+        let running = tracked(&registry.user_drains, "u");
+        running.refresh(&[], &[json!({"id":"still-running"})], 0);
+        let started = registry.start_user_drain("u", DEFAULT_CAP_MS);
+        let id = started["drainId"].as_str().unwrap();
+        let force = registry.force_user_drain("u", id).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!registry.user_drains.cancel("u", id), "forcing");
+        // Drops the task where it waits, as a panic there would.
+        force.abort();
+        assert!(force.await.is_err());
+        assert!(registry.user_drains.cancel("u", id));
     }
 
     #[test]
