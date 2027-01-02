@@ -334,6 +334,10 @@ carry the requested supported minute/day interval; subminute candles aggregate
 deduplicated public trades. Chart history converts wire milliseconds into SDK
 candle seconds and returns chronological, half-open ranges, paged in blocks of
 1,000 bars. Unsupported native chart resolutions are rejected explicitly.
+An engine without a key lists perpetuals only, but the web reads every Coinbase
+chart's history from one, a US account's too. So a spot or US futures product ID
+it doesn't list (`BTC-USD`, `BIT-29JAN27-CDE`) is read from Advanced Trade's public
+candles (TEALSTREET-NEXT-FT5); an unknown perpetual is refused by name.
 The chart HTTP route uses GET: live POST calls return `-32601`. Its response
 omits `id`, so the shared transport correlates that specific read through the
 engine HTTP request while retaining credit admission and the response deadline.

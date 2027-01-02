@@ -987,6 +987,18 @@ impl Coinbase {
                 from_ms,
                 to_ms,
             } => {
+                // Without a key only the perpetuals are listed here, but a US account's chart asks
+                // this engine for its spot and futures products too (TEALSTREET-NEXT-FT5).
+                if cx.store.market(&symbol).is_none()
+                    && !self.signers.has_primary()
+                    && is_us_product(&symbol)
+                {
+                    let root = self.public.drb.deferred_reads.remove(&command);
+                    self.product_candles(
+                        cx, command, &symbol, interval, limit, from_ms, to_ms, root,
+                    );
+                    return None;
+                }
                 let Some(resolution) = resolution(interval) else {
                     self.drb_local_result(
                         cx,
@@ -996,7 +1008,11 @@ impl Coinbase {
                     return None;
                 };
                 if cx.store.market(&symbol).is_none() {
-                    self.drb_local_result(cx, command, Err("Unknown Coinbase drb market".into()));
+                    self.drb_local_result(
+                        cx,
+                        command,
+                        Err(format!("Unknown Coinbase perpetual market {symbol}").into()),
+                    );
                     return None;
                 }
                 if from_ms
@@ -1115,6 +1131,14 @@ impl Coinbase {
             );
         }
     }
+}
+/// A spot (`BTC-USD`) or US futures (`BIT-29JAN27-CDE`) product ID. Perpetuals have an underscore, or
+/// end in `-INTX` under their old names.
+fn is_us_product(symbol: &str) -> bool {
+    symbol.contains('-')
+        && !symbol.ends_with("-INTX")
+        && !symbol.ends_with("-PERP")
+        && (symbol.bytes()).all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 fn drb_read_policy() -> Policy {
     Policy {

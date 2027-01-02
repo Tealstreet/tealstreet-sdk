@@ -5,6 +5,7 @@ use safe_cex_engine::book::{Book, BookSide};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{Candle, Interval, Limits, Market, MinMax, Precision, Ticker};
+use safe_cex_engine::request_context::Context;
 use safe_cex_engine::socket::{Config, Supervisor, Tick as SocketTick};
 use safe_cex_engine::time;
 use safe_cex_engine::{
@@ -20,6 +21,9 @@ mod drb_public;
 #[cfg(test)]
 #[path = "../tests/support/deferred_generation.rs"]
 mod deferred_generation_tests;
+#[cfg(test)]
+#[path = "../tests/support/us_product_candles.rs"]
+mod us_product_candles_tests;
 
 pub enum Request {
     Drb {
@@ -61,6 +65,8 @@ struct CandleRange {
     end: f64,
     page_end: f64,
     rows: BTreeMap<u64, Candle>,
+    /// The caller's own read, when it was asked for before the markets had loaded.
+    root: Option<Context>,
 }
 #[derive(Default)]
 pub(crate) struct Depth {
@@ -1167,7 +1173,12 @@ impl Coinbase {
                     return;
                 };
                 if invalid {
-                    cx.fail(command, "Malformed Coinbase candles");
+                    settle_candles(
+                        cx,
+                        command,
+                        walk.root,
+                        Err("Malformed Coinbase candles".into()),
+                    );
                 } else {
                     for row in rows {
                         if row.timestamp >= walk.cursor && row.timestamp < walk.page_end {
@@ -1180,10 +1191,8 @@ impl Coinbase {
                         self.candle_page(cx, command);
                     } else {
                         let rows = walk.rows.into_values().collect::<Vec<_>>();
-                        match serde_json::to_string(&rows).map_err(|e| e.to_string()) {
-                            Ok(data) => complete_public(cx, command, data),
-                            Err(error) => fail_public(cx, command, error),
-                        };
+                        let result = serde_json::to_string(&rows).map_err(|e| e.to_string().into());
+                        settle_candles(cx, command, walk.root, result);
                     };
                 }
             }
@@ -1208,8 +1217,8 @@ impl Coinbase {
         let mut failures = vec![];
         match pending {
             Request::Candles { command, .. } => {
-                self.public.candle_ranges.remove(&command);
-                failures.push((command, error));
+                let root = (self.public.candle_ranges.remove(&command)).and_then(|walk| walk.root);
+                settle_candles(cx, command, root, Err(error));
             }
             Request::Daily {
                 symbol, generation, ..
@@ -1693,46 +1702,11 @@ impl Coinbase {
                 from_ms,
                 to_ms,
             } => {
-                let Some((granularity, seconds)) = interval(timeframe) else {
-                    cx.fail(command, timeframe.unsupported("Coinbase"));
-                    return None;
-                };
                 if cx.store.market(&symbol).is_none() {
-                    cx.fail(command, "Unknown Coinbase market");
+                    cx.fail(command, format!("Unknown Coinbase market {symbol}"));
                     return None;
                 }
-                let end = (to_ms.unwrap_or(cx.protocol_now()).min(cx.protocol_now()) / 1000.)
-                    .round()
-                    .max(0.);
-                let start = from_ms
-                    .map(|n| (n / 1000.).round())
-                    .unwrap_or(end - seconds * f64::from(limit.unwrap_or(300).max(1)))
-                    .max(0.);
-                if !start.is_finite() || !end.is_finite() {
-                    cx.fail(command, "Invalid Coinbase candle range");
-                    return None;
-                }
-                if end <= start {
-                    crate::local_context::complete(
-                        cx,
-                        safe_cex_engine::request_context::Operation::Read,
-                        Ok("[]".into()),
-                    );
-                    return None;
-                }
-                self.public.candle_ranges.insert(
-                    command,
-                    Box::new(CandleRange {
-                        symbol: ws_symbol(&symbol),
-                        granularity,
-                        seconds,
-                        cursor: start,
-                        end,
-                        page_end: start,
-                        rows: BTreeMap::new(),
-                    }),
-                );
-                self.candle_page(cx, command);
+                self.product_candles(cx, command, &symbol, timeframe, limit, from_ms, to_ms, None);
             }
             Command::SetTickerSymbols { .. } => {}
             other => return Some(other),
@@ -1742,6 +1716,70 @@ impl Coinbase {
 }
 
 impl Coinbase {
+    /// A spot or US futures product's candles, which Coinbase serves without a key.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn product_candles(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        symbol: &str,
+        timeframe: Interval,
+        limit: Option<u32>,
+        from_ms: Option<f64>,
+        to_ms: Option<f64>,
+        root: Option<Context>,
+    ) {
+        let Some((granularity, seconds)) = interval(timeframe) else {
+            settle_candles(
+                cx,
+                command,
+                root,
+                Err(timeframe.unsupported("Coinbase").into()),
+            );
+            return;
+        };
+        let end = (to_ms.unwrap_or(cx.protocol_now()).min(cx.protocol_now()) / 1000.)
+            .round()
+            .max(0.);
+        let start = from_ms
+            .map(|n| (n / 1000.).round())
+            .unwrap_or(end - seconds * f64::from(limit.unwrap_or(300).max(1)))
+            .max(0.);
+        if !start.is_finite() || !end.is_finite() {
+            settle_candles(
+                cx,
+                command,
+                root,
+                Err("Invalid Coinbase candle range".into()),
+            );
+            return;
+        }
+        if end <= start {
+            match root {
+                Some(_) => settle_candles(cx, command, root, Ok("[]".into())),
+                None => crate::local_context::complete(
+                    cx,
+                    safe_cex_engine::request_context::Operation::Read,
+                    Ok("[]".into()),
+                ),
+            }
+            return;
+        }
+        self.public.candle_ranges.insert(
+            command,
+            Box::new(CandleRange {
+                symbol: ws_symbol(symbol),
+                granularity,
+                seconds,
+                cursor: start,
+                end,
+                page_end: start,
+                rows: BTreeMap::new(),
+                root,
+            }),
+        );
+        self.candle_page(cx, command);
+    }
     fn candle_page(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
         let Some(walk) = self.public.candle_ranges.get_mut(&command) else {
             return;
@@ -1775,8 +1813,8 @@ impl Coinbase {
             )
         };
         if let Err(error) = result {
-            self.public.candle_ranges.remove(&command);
-            cx.fail(command, error);
+            let root = (self.public.candle_ranges.remove(&command)).and_then(|walk| walk.root);
+            settle_candles(cx, command, root, Err(error.into()));
         }
     }
 }
@@ -1808,6 +1846,20 @@ fn display_round(value: f64) -> f64 {
     (value * scale).round() / scale
 }
 
+fn settle_candles(
+    cx: &mut Cx<'_, Pending>,
+    command: CommandId,
+    root: Option<Context>,
+    result: Result<String, safe_cex_engine::VenueError>,
+) {
+    match (root, result) {
+        (Some(root), result) => {
+            let _ = cx.settle_caller_read_root(&root, result);
+        }
+        (None, Ok(data)) => complete_public(cx, command, data),
+        (None, Err(error)) => fail_public(cx, command, error),
+    }
+}
 /// Common command completion boundaries for both public wire codecs.
 fn complete_public(cx: &mut Cx<'_, Pending>, command: CommandId, data: String) {
     cx.done(command, data);
