@@ -2023,7 +2023,7 @@ impl Session {
                     delivery: out.delivery(),
                 });
             }
-            self.read_risk_policy(&account);
+            self.read_risk_policy(&account, &init.account_name);
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,
@@ -2171,7 +2171,7 @@ impl Session {
                         delivery: out.delivery(),
                     });
                 }
-                self.read_risk_policy(&account);
+                self.read_risk_policy(&account, &name);
                 self.joined.insert(
                     name.clone(),
                     Joined {
@@ -2528,10 +2528,10 @@ impl Session {
     }
 
     /// An account that starts, and each client that joins one, has the stored policy read.
-    fn read_risk_policy(&self, account: &Account) {
+    fn read_risk_policy(&self, account: &Account, label: &str) {
         if account.delegated().is_some() {
             let reads = &self.registry.policy_reads;
-            reads.ask(&self.registry, &account.user, None);
+            reads.joined(&self.registry, account, label);
         }
     }
 
@@ -2564,11 +2564,11 @@ impl Session {
         {
             return;
         }
+        let reads = &self.registry.policy_reads;
+        reads.reported(&self.registry, &joined.account, &policy);
         joined
             .account
             .deliver_risk_policy(policy.delivery(&joined.account.name));
-        let reads = &self.registry.policy_reads;
-        reads.reported(&self.registry, &joined.account.user, &policy);
     }
 
     async fn msg(&mut self, msg: AccountMsg) {

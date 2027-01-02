@@ -1982,6 +1982,34 @@ async fn a_policy_without_the_accounts_name_brings_the_mode_and_keeps_the_exclus
     assert!(!policy.state.auto_stop_setting_on(ACCOUNT));
 }
 
+// A position that grows while the policy is unread is never left partly without a stop, and no stop moves for it
+#[tokio::test]
+async fn an_unread_policy_still_has_the_stops_follow_the_size_of_the_position() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    let mut world = world();
+    with_two_own_stops(&world);
+    world.resident.deliver(&delivery(1, true));
+    world.resident.take_input(Input::PolicyUnread(true));
+    world.round(true).await;
+    assert!(world.writes().is_empty(), "covered, and nothing moves");
+    {
+        let mut store = world.venue.store.borrow_mut();
+        let position = &mut store.positions[0];
+        position.contracts *= 2.0;
+        position.notional *= 2.0;
+    }
+    world.round(true).await;
+    world.round(true).await;
+    let placed = world.placed();
+    assert_eq!(placed.len(), 1, "{:?}", world.writes());
+    assert_eq!(
+        placed[0].trigger_price,
+        Some(57_000.0),
+        "where the others rest"
+    );
+    assert!(!world.writes().contains(&"cancel"));
+}
+
 // A policy that may have changed and cannot be read moves no stop and adds none beside one; a side without any
 // still gets its stop by the last policy known, and the trader is told once.
 #[tokio::test]
@@ -2008,6 +2036,9 @@ async fn an_unread_policy_keeps_the_stops_and_covers_only_a_bare_side() {
             world.round(true).await;
             assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
         }
+    }
+}
+
 /// Whether the symbol has a current price. It was quoted a minute ago, and is once `set(true)`.
 struct PriceIs(Rc<Venue>);
 

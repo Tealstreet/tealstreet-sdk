@@ -94,7 +94,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
-| `TEALSTREET_RISK_POLICY_URL`                                                    | unset          | The web app's risk policy route, https; `TEALSTREET_HOST_NOTIFY_TOKEN` is its bearer. Unset, the server learns a policy from clients alone; set and invalid refuses startup ("The server reads the policy itself")                                                      |
+| `TEALSTREET_RISK_POLICY_URL`                                                    | unset          | The web app's risk policy route, https. It needs `TEALSTREET_RISK_POLICY_TOKEN`, a key for this alone, since it can read any user's settings. Unset, the server learns a policy from clients alone; set and invalid refuses startup ("The server reads the policy itself")                                                      |
 | `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
@@ -1933,7 +1933,7 @@ supplies no order authority; a COSIGNED one is ignored.
 
 ### The server reads the policy itself
 
-With `TEALSTREET_RISK_POLICY_URL` (https, and `TEALSTREET_HOST_NOTIFY_TOKEN` as its bearer) the server asks the web app
+With `TEALSTREET_RISK_POLICY_URL` (https) and its own key `TEALSTREET_RISK_POLICY_TOKEN` the server asks the web app
 for a user's policy and hands each DELEGATED account its own, so a change reaches an account no client is connected to
 (`src/risk_policy_read.rs`). Unset, clients alone report it, as above.
 
@@ -1941,7 +1941,7 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
   unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
   the rules exist once. `named: false` marks an account the stored settings do not know by that name, perhaps because it
   was renamed: the server takes the mode and keeps the records it has.
-- **Why it reads.** Never on a clock. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
+- **Why it reads.** Not on a clock, but for the minute-by-minute tries during an outage. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
   client that joins one, and a client whose report differs from the last read. One read at a time per user; a reason that
   comes up during one starts another after it.
 - **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. The router sends it
@@ -1956,10 +1956,15 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
   server they left.
 - **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
   follows at once.
-- **Reads that fail for a minute:** the account keeps its last policy and the resident is told (`Input::PolicyUnread`). It
-  moves, resizes and cancels no stop, places one only for a side without any, and says so to the trader once. Auto SL on
-  with records that cannot be read counts as a failed read, since it could place a stop on a side the trader excluded.
-  Off needs no records.
+- **Nothing usable for a minute:** the account keeps its last policy and its resident is told (`Input::PolicyUnread`),
+  that account's alone. Its stops stay at their prices and their sizes follow the position, as at an old price
+  (`StoreView::stops_stay`); a side without one gets its stop by the last policy. The trader is told once. Auto SL on
+  with records that are missing, no objects or unparsable counts as nothing usable, since it could place a stop on a side
+  the trader excluded; the account is never given the mode without them, which would hand Auto SL to a client that is not
+  there. Off needs no records. An outage is then tried again every minute; bad records only for the next reason to read.
+- **Whose records:** an account is read by the name its last client used. Where another account's client used the same name
+  later, it is that one's, and the first takes the mode alone, asked for under a name no settings hold.
+- **A read overtaken by a new reason is dropped** before any account sees it, and another follows.
 - **Reads that work and never show the revision for a minute:** the save never landed. The stored policy stays, nobody is
   alarmed, `applied` is true, and one more read follows after five minutes.
 - Nothing of a user is logged.

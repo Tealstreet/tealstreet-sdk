@@ -1585,7 +1585,7 @@ fn proven_flat(
         live_book: None,
         remaining_native: &remaining_native,
         count_may_be_low: false,
-        price_is_old: false,
+        stops_stay: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1656,7 +1656,7 @@ impl OrderCoverage {
 /// Throttles the journal's wait lines: a flapping list logs one wait a minute.
 const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
 /// Told once when the policy may have changed and has not been readable for a minute.
-const POLICY_UNREAD: &str = "Your auto stop loss settings could not be read for a minute. Stops already placed stay where they are, and only a position without a stop gets one. Check your settings.";
+const POLICY_UNREAD: &str = "Your auto stop loss settings could not be read for a minute. Your stops stay at their prices, their sizes still follow your positions, and a position without a stop gets one by your last known settings. Check your settings.";
 /// A wait this long tells the trader Auto SL is paused; a reconnect's short gap tells nothing.
 const ORDER_WAIT_NOTICE_MS: f64 = 60_000.0;
 
@@ -3105,7 +3105,7 @@ impl Resident {
             live_book: None,
             remaining_native: &remaining,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
@@ -3353,20 +3353,14 @@ impl Resident {
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
             count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
-            price_is_old: self.port.store().price_is_old(symbol),
+            stops_stay: self.policy_unread || self.port.store().price_is_old(symbol),
         };
-        let bare = !(snapshot.orders.iter()).any(|order| {
-            matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
-                && is_loss_stop_for(order, symbol, pass.side())
-        });
         let mut ctx = PassContext {
             pricing: &CorePricing,
             maintainer: &mut self.maintainer,
             state: &mut policy.state,
             view,
-            // A policy that may have changed moves nothing and places nothing beside a stop. A side
-            // without one still gets it, by the last policy known.
-            settings_current: !self.policy_unread || bare,
+            settings_current: true,
             now,
         };
         let out = run(pass, &mut ctx);
@@ -3445,6 +3439,8 @@ impl Resident {
                     side_name(side)
                 ));
             }
+            // the trader was told of an unread policy, and there is a price
+            Event::MoveWaitsForPrice { .. } if self.policy_unread => {}
             Event::MoveWaitsForPrice { symbol, side } => {
                 let side = format!("{symbol} {}", side_name(side));
                 self.tell_price_wait(side, now);
@@ -4072,7 +4068,7 @@ impl Resident {
 
     /// Whether a side without a stop first asks for its price (TEAL-1577). It gets its stop on the best older one
     /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first. A stop that rests
-    /// waits in the planner (`StoreView::price_is_old`). A part for a position that grew asks too, and like every write
+    /// waits in the planner (`StoreView::stops_stay`). A part for a position that grew asks too, and like every write
     /// the host turns away before sending, is planned again with nothing on its way.
     async fn asks_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
         let Action::PlaceStop {
