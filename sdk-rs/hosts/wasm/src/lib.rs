@@ -3235,7 +3235,6 @@ mod tests {
                         "grvt",
                         "kraken",
                         "krakenspot",
-                        "kucoin",
                         "kucoinspot",
                         "mexc",
                         "orderly",
