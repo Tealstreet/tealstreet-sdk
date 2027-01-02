@@ -2375,8 +2375,13 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
   the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
-  A request already claimed may still reach the wire. On a venue whose command writes the engine
-  cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
+  A request already claimed may still reach the wire.
+  Where the engine cannot keep that authority but names the command of every order write
+  (`Venue::names_command_writes`: KuCoin Futures, TEAL-1617), the native host asks it itself, last before the
+  write leaves, and keeps nothing while it is signed (`WriteGuard`). An edit is asked before its first write only:
+  stopping between its cancel and its placement could leave the position without a stop, so a page that takes over
+  meanwhile finds it finished. An order write that names no command is refused while a guarded command waits. No other
+  command is ever asked. On a venue with neither (coinbase, grvt, kraken, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
   resident never claims the account there (`cannot_write_here`): a page that offered to stand down
   hears `client` and keeps placing the stops. With no page open nobody places them. The algo

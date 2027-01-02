@@ -1312,7 +1312,7 @@ impl AccountPort for Port {
         self.dispatch_command(command, false, None, None)
     }
     fn fences_commands(&self) -> bool {
-        self.handle.fences_command_writes()
+        self.handle.takes_authority()
     }
     fn command_with_authority(
         &self,
