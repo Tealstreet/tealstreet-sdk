@@ -19,3 +19,6 @@ a position. `enforces_reduce_only` stays false, since attached legs are not prov
 
 Ask `has_account` whether an account's own reads load orders, positions and balance, never `options.key`: the registry
 passes the signer as `identity` and no key. Only without an account are the lists marked loaded while empty (TEAL-1555).
+
+An order only a private message named may still have a stop attached: unknown is never "none" (TEAL-1560). Its edit reads
+the order first. Mark an order with `note_attachments` only from a source that names every attachment.

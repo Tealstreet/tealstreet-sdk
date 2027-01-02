@@ -45,6 +45,12 @@ open for editing on Backpack. Later REST or stream omissions do not clear that
 fence during the session. SDK-created standalone limit brackets keep their
 existing client-ID linkage and amend behavior.
 
+Not known is never "none" (TEAL-1560). `plain_orders` holds the orders known to have nothing
+attached: our own placements and every order a REST row showed. A private message names only
+what is attached, so an order that only the stream has named is in neither set. Its edit first
+reads it (`GET /api/v1/order`, 2 s at most) and is refused `NotSent` if that read names an
+attachment, fails or does not show the order. Every other edit sends no extra read.
+
 ## Moved stops keep their trigger source (TEAL-1158)
 
 Moving a stop-loss or take-profit (price, size or both) re-places it with the

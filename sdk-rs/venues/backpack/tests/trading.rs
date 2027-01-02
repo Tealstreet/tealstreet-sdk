@@ -287,6 +287,7 @@ fn amend_validates_before_cancel_and_never_reuses_the_original_caller_id() {
             amount: Some(3.0),
         }),
     );
+    answer_order_read(&mut e, &serde_json::from_str(ORDER).unwrap());
     let cancel = requests(&mut e).pop().unwrap();
     assert_eq!(cancel.method, Method::Delete);
     reply(
@@ -825,6 +826,9 @@ fn a_trigger_limit_amend_moves_its_trigger_and_keeps_its_own_limit() {
             amount: None,
         }),
     );
+    let mut row: serde_json::Value = serde_json::from_str(ORDER).unwrap();
+    row["id"] = "trigger-limit".into();
+    answer_order_read(&mut e, &row);
     let cancel = requests(&mut e).pop().unwrap();
     assert_eq!(cancel.method, Method::Delete);
     reply(
@@ -887,6 +891,9 @@ fn rest_and_stream_post_only_orders_remain_post_only_when_amended() {
                 amount: None,
             }),
         );
+        if !rest {
+            answer_order_read(&mut e, &serde_json::from_str(ORDER).unwrap());
+        }
         let cancel = requests(&mut e).pop().unwrap();
         reply(
             &mut e,
@@ -1440,6 +1447,9 @@ fn a_moved_stop_or_take_profit_keeps_its_trigger_source() -> Result<(), Box<dyn 
                             amount,
                         }),
                     );
+                    if stream {
+                        answer_order_read(&mut e, &row);
+                    }
                     let cancel = requests(&mut e).pop().ok_or("cancel missing")?;
                     assert_eq!(cancel.method, Method::Delete);
                     reply(
