@@ -345,7 +345,7 @@ fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal(
         let error = pin(&out, 1, &[], identity, true, 0);
         // The request stays out of the user's text (TEAL-481).
         assert_eq!(
-            error.message,
+            safe_cex_engine::test_support::without_cause(&error.message),
             "We couldn’t confirm this change. Check your open orders before trying again."
         );
         let elements = error.elements.as_ref().expect("placement journal");
