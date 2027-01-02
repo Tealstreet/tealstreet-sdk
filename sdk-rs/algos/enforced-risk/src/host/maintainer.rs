@@ -786,8 +786,8 @@ pub struct MaintainerState {
     /// TS: unseenStops. No host here can ask for the orders read it looks with, so a new placement
     /// never waits on it; it only keeps `stop_awaiting_frame` past `WHOLE_PENDING_MS`.
     unseen_stops: BTreeMap<String, UnseenStop>,
-    /// Each side's last whole stop sent: its ids and when. Only on a host whose stops arrive by id
-    /// ([`Self::lost_stop_left`]).
+    /// TS: sentWholeStops. Each side's last whole stop sent: its ids and when ([`Self::lost_stop_left`]). A host whose
+    /// stops arrive by id keeps it on every exchange, any other on KuCoin only.
     sent_whole: BTreeMap<String, (Vec<String>, f64)>,
     /// Each account's private connection as last told ([`MaintainerState::note_connection`]).
     connections: BTreeMap<String, Connection>,
@@ -2782,7 +2782,7 @@ impl MaintainerState {
             // a sized stop leaves the slot as it was: only a whole one ends its backoff
             if amount == 0.0 {
                 self.forget_blofin_stop_slot(m);
-                if self.arrivals_by_id && !ids.is_empty() {
+                if (self.arrivals_by_id || venue == "kucoin") && !ids.is_empty() {
                     self.sent_whole.insert(k.to_owned(), (ids.clone(), now));
                 }
             }
@@ -2888,8 +2888,9 @@ impl MaintainerState {
         self.whole_pending_until.get(k).copied().unwrap_or(0.0) > now
     }
 
-    /// How long the side still waits for a whole stop just placed that the order list showed and lost again, where no
-    /// read can prove it gone (KuCoin, TEAL-1543). Not for one the list shows ended, nor one cancelled here.
+    /// TS: lostStopLeft. How long the side still waits for a whole stop just placed that the order list showed and lost
+    /// again, where no read can prove it gone (KuCoin, TEAL-1543). Not for one the list shows ended, nor one cancelled
+    /// here. Only a host whose stops arrive by id is asked about the read: the others keep KuCoin's alone.
     fn lost_stop_left(&self, k: &str, view: &StoreView<'_>, now: f64) -> f64 {
         let Some((ids, sent_at)) = self.sent_whole.get(k) else {
             return 0.0;
@@ -2902,7 +2903,8 @@ impl MaintainerState {
         // a clock set back does not hold it longer
         if !(0.0..WHOLE_PENDING_MS).contains(&since)
             || ids.iter().any(accounted_for)
-            || (view.orders_read)(self.last_read) != OrdersRead::Unprovable
+            || (self.arrivals_by_id
+                && (view.orders_read)(self.last_read) != OrdersRead::Unprovable)
         {
             return 0.0;
         }
