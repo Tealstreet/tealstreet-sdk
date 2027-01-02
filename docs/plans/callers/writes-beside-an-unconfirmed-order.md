@@ -118,11 +118,19 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   position grows. It is refused like an opening. One for no more than is open, or for the whole position, goes out.
   A stop order that is not reduce-only is such an entry.
   Flat says nothing while an unconfirmed entry may still fill: the order is refused like an opening then, a stop too.
+- The engine numbers reads and writes, so a page clock that stands still cannot make an old read look new.
+- **On a server** the account reads and sends again by itself. A held order goes out even if its client has left; its right to trade
+  is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does.
+  After two failed reads a position's first stop goes out with the size the trader gave it, never cut to what was last listed.
+- **"Close anyway" approves one command:** `command(..., { anyway: true })` names it to the engine (`closesAnyway`) right before it goes
+  in, and the engine uses that up on it. Any other close beside it is judged as usual. Of several open offers for one coin and side,
+  one goes out and the others give its answer. A later offer waits until the position list shows a change or a read was asked for after it.
+- What a close says about its size (`close.reduced`, `close.position_may_grow`) is told when it goes out, never for one refused first.
 - **Held means refused, not queued.** The caller gets `ORDER_FENCED` and nothing is sent later by itself.
 - A close is compared with what was listed at its press, whether or not a read was there then. Pressed while no position
   was listed, a market or limit close is refused ("Your position wasn’t loaded yet") where one coin and side can hold a
   cross and an isolated position at once (`Venue::holds_both_margin_modes`: OKX, BloFin, Crypto.com). Elsewhere it goes
-  out, and a stop goes out everywhere.
+  out, and a stop goes out everywhere. The orders of one command go out or stay together.
 - The engine remembers the margin mode of the position a held close was meant for. When the read names another one
   (`marginType`), that position took the first one's place, and the close is refused again. So are two closes on one
   side that were held while different positions were listed, until the next one is pressed.

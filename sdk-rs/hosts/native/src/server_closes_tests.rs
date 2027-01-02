@@ -18,11 +18,16 @@ struct Script {
     sent: Rc<RefCell<Vec<PlaceOrderOpts>>>,
     answers: Rc<RefCell<VecDeque<Option<&'static str>>>>,
     reads: Rc<RefCell<u32>>,
+    /// A right to trade that ends while the next read runs.
+    ends_with_read: Rc<RefCell<Option<Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl Venue for Script {
     type Pending = ();
     fn fence_uncertain_placements(&self) -> bool {
+        true
+    }
+    fn fences_command_writes() -> bool {
         true
     }
     fn capabilities(&self) -> Capabilities {
@@ -53,6 +58,9 @@ impl Venue for Script {
     fn on_venue_action(&mut self, cx: &mut Cx<'_, ()>, command: CommandId, action: VenueAction) {
         assert_eq!(action, VenueAction::ReadPositions);
         *self.reads.borrow_mut() += 1;
+        if let Some(may) = self.ends_with_read.borrow_mut().take() {
+            may.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
         match self.answers.borrow_mut().pop_front().flatten() {
             Some(body) => cx.done(command, body.into()),
             None => cx.fail(command, VenueError::new("busy").outcome(Outcome::NotSent)),
@@ -164,6 +172,48 @@ impl Rig {
         self.actor.execute();
     }
 
+    /// The client leaves before the read it waits for ends; `may`, if given, ends with it.
+    fn leave_after_sending(&mut self, kind: &str, may: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        use std::sync::atomic::Ordering;
+        let order = serde_json::from_value(serde_json::json!({
+            "symbol": "XRP", "type": kind, "side": "sell", "amount": self.amount, "price": 1,
+            "reduceOnly": true
+        }));
+        let mut order: PlaceOrderOpts = order.unwrap();
+        if kind == "stop_market" {
+            order.trigger_price = order.price;
+        }
+        let command = Command::PlaceOrders {
+            command: 2,
+            orders: vec![order],
+        };
+        let authority = may.clone().map(|may| {
+            Arc::new(move || {
+                let guard: safe_cex_engine::AuthorityGuard = Box::new(());
+                may.load(Ordering::SeqCst).then_some(guard)
+            }) as _
+        });
+        self.actor.command_guarded(CLIENT, command, authority, None);
+        self.actor.leave(CLIENT);
+        *self.script.ends_with_read.borrow_mut() = may;
+        self.actor.execute();
+    }
+
+    /// The events a client hears as it joins.
+    fn rejoin(&mut self) -> Vec<serde_json::Value> {
+        let (outgoing, mut told) = mpsc::channel(64);
+        let joined = (self.actor).join(CLIENT + 1, outgoing, watch::channel(false).0, false);
+        assert!(joined.is_ok());
+        self.actor.leave(CLIENT + 1);
+        std::iter::from_fn(|| told.try_recv().ok())
+            .filter_map(|message| match message {
+                Outgoing::Text(text) => serde_json::from_str::<serde_json::Value>(&text).ok(),
+                _ => None,
+            })
+            .filter(|notice| notice["type"] == "event")
+            .collect()
+    }
+
     /// The `done` notices told since the last look.
     fn answers(&mut self) -> Vec<serde_json::Value> {
         std::iter::from_fn(|| self.told.try_recv().ok())
@@ -219,11 +269,12 @@ async fn a_first_stop_goes_out_after_two_reads_failed() {
     let mut rig = rig(&[None, None]);
     rig.send(2, "stop_market", "sell", true, None);
     assert_eq!(*rig.script.reads.borrow(), 2);
-    assert_eq!(rig.sent(), [5.], "the size last listed");
+    // the position may have grown unseen, so its size is never cut without a word
+    assert_eq!(rig.sent(), [8.]);
     assert_eq!(rig.answers().len(), 1);
     // what was listed says nothing for a close after it
     rig.send(3, "market", "sell", true, None);
-    assert_eq!(rig.sent(), [5.]);
+    assert_eq!(rig.sent(), [8.]);
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "notSent");
 }
 
@@ -248,22 +299,45 @@ async fn an_order_that_can_open_reads_nothing() {
     assert_eq!(rig.answers()[0]["detail"]["outcome"], "notSent");
 }
 
-/// The account may change while a close waits: it goes the whole way again.
+/// A phone that goes to the background must not lose its stop, nor its close.
 #[tokio::test]
-async fn a_held_close_whose_client_left_is_not_sent() {
-    let mut rig = rig(&[Some(OPEN)]);
-    rig.script.answers.borrow_mut().clear();
-    let order = serde_json::json!({
-        "symbol": "XRP", "type": "market", "side": "sell", "amount": 5, "reduceOnly": true
-    });
-    let command = Command::PlaceOrders {
-        command: 2,
-        orders: vec![serde_json::from_value(order).unwrap()],
-    };
-    rig.script.answers.borrow_mut().push_back(Some(OPEN));
-    rig.actor.command_guarded(CLIENT, command, None, None);
-    rig.actor.leave(CLIENT);
-    rig.actor.execute();
+async fn a_held_order_goes_out_though_its_client_left() {
+    for (kind, answers, sent) in [
+        ("market", vec![Some(OPEN)], vec![5.]),
+        ("stop_market", vec![None, None], vec![8.]),
+    ] {
+        let mut rig = rig(&answers);
+        rig.leave_after_sending(kind, None);
+        assert_eq!(rig.sent(), sent, "{kind}");
+        assert!(rig.actor.pending.is_empty());
+        assert!(rig.rejoin().is_empty(), "nothing to tell");
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_left_hears_later_why_its_order_was_not_sent() {
+    let mut rig = rig(&[Some(FLAT)]);
+    rig.leave_after_sending("stop_market", None);
     assert_eq!(rig.sent(), Vec::<f64>::new());
+    let told = rig.rejoin();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["code"], "close.after_leave");
+    let message = told[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Your XRP order from before you disconnected: "),
+        "{message}"
+    );
+    assert!(rig.rejoin().is_empty(), "told once");
+}
+
+/// Its right to trade is checked again on the way out.
+#[tokio::test]
+async fn a_held_order_whose_right_to_trade_ended_is_not_sent_and_says_so() {
+    let may = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut rig = rig(&[Some(OPEN)]);
+    rig.leave_after_sending("stop_market", Some(may));
+    assert_eq!(rig.sent(), Vec::<f64>::new());
+    assert_eq!(*rig.script.reads.borrow(), 1, "it was held");
     assert!(rig.actor.pending.is_empty());
+    assert_eq!(rig.rejoin().len(), 1);
 }

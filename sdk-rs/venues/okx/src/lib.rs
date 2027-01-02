@@ -1106,11 +1106,11 @@ impl Venue for Okx {
     fn guard_pending_placements(&self) -> bool {
         true
     }
-    // reconcile_uncertain reads the uncertain symbols' orders at once.
     /// OKX keys a position by `tdMode` too; the store lists one of the two.
     fn holds_both_margin_modes(&self) -> bool {
         true
     }
+    // reconcile_uncertain reads the uncertain symbols' orders at once.
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
