@@ -1,0 +1,211 @@
+//! Hyperliquid moves the TP or SL of an entry that still waits in place: it gets a new order ID and
+//! stays tied to its entry (live 2027-01-02, TEAL-1600).
+mod support;
+use safe_cex_engine::engine::{Action, Command, Notice};
+use safe_cex_engine::{Engine, Event, HttpRequest, Outcome, VenueError};
+use safe_cex_venue_hyperliquid::Hyperliquid;
+use serde_json::{Value, json};
+use support::*;
+
+const ENTRY: &str = "0x00000000000000000000000000000aaa";
+const STOP: &str = "0x00000000000000000000000000000bbb";
+
+fn entry(side: &str, left: &str) -> Value {
+    json!({"coin":"BTC","oid":9,"cloid":ENTRY,"side":side,"limitPx":"90","origSz":"1","sz":left,
+        "reduceOnly":false,"orderType":"Limit","tif":"Gtc"})
+}
+fn leg(side: &str, kind: &str, trigger: &str) -> Value {
+    json!({"coin":"BTC","oid":10,"cloid":STOP,"side":side,"limitPx":trigger,"triggerPx":trigger,
+        "origSz":"1","sz":"1","reduceOnly":true,"orderType":kind,"children":[],"isTrigger":true,
+        "isPositionTpsl":false})
+}
+/// The stream tells of both, as it does live: without saying that they belong together.
+fn waiting(entry: &Value, leg: &Value) -> (Engine<Hyperliquid>, safe_cex_engine::SocketId) {
+    let (mut e, socket) = ready("disabled");
+    let frame = json!({"channel":"orderUpdates","data":[
+        {"order":entry,"status":"open"},{"order":leg,"status":"open"}]});
+    message(&mut e, socket, 1900., &frame.to_string());
+    prepared_now(&mut e);
+    (e, socket)
+}
+fn amend(e: &mut Engine<Hyperliquid>, price: f64, amount: Option<f64>) -> Vec<Action> {
+    let id = "10".into();
+    let price = Some(price);
+    e.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id,
+            price,
+            amount,
+        }),
+    );
+    prepared_now(e)
+}
+fn read(actions: &[Action], wanted: &str) -> Option<HttpRequest> {
+    actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/info") && kind(r) == wanted => Some(r.clone()),
+        _ => None,
+    })
+}
+fn write(actions: &[Action]) -> Option<HttpRequest> {
+    actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/exchange") => Some(r.clone()),
+        _ => None,
+    })
+}
+fn failure(actions: &[Action]) -> Option<VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.clone()),
+        _ => None,
+    })
+}
+fn done(actions: &[Action]) -> bool {
+    (actions.iter()).any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+}
+/// Answers the open orders and then the leg's own status.
+fn answer_reads(
+    e: &mut Engine<Hyperliquid>,
+    actions: &[Action],
+    entry: &Value,
+    leg: &Value,
+) -> Vec<Action> {
+    let mut parent = entry.clone();
+    parent["children"] = json!([leg]);
+    let list = read(actions, "frontendOpenOrders").expect("whether it belongs to an entry is read");
+    reply(e, &list, 200, &json!([parent, leg]).to_string());
+    let actions = prepared_now(e);
+    let status = read(&actions, "orderStatus").expect("its own state is read");
+    let body = json!({"status":"order","order":{"order":leg,"status":"open"}});
+    reply(e, &status, 200, &body.to_string());
+    prepared_now(e)
+}
+fn resting(oid: u64) -> String {
+    json!({"status":"ok","response":{"type":"order","data":{"statuses":[
+        {"resting":{"oid":oid,"cloid":STOP}}]}}})
+    .to_string()
+}
+
+#[test]
+fn a_waiting_stop_or_target_moves_in_place_and_stays_with_its_entry() {
+    for (side, closing, native, from, to, tpsl) in [
+        ("B", "A", "Stop Market", "80", 75., "sl"),
+        ("B", "A", "Take Profit Market", "120", 95., "tp"),
+        ("A", "B", "Stop Market", "120", 125., "sl"),
+        ("A", "B", "Take Profit Market", "80", 75., "tp"),
+    ] {
+        let (entry, leg) = (entry(side, "1"), leg(closing, native, from));
+        let (mut e, _) = waiting(&entry, &leg);
+        // No position: that is no reason to refuse.
+        e.store_mut().set_positions(vec![]);
+        let actions = amend(&mut e, to, None);
+        let actions = answer_reads(&mut e, &actions, &entry, &leg);
+        let sent = write(&actions).unwrap_or_else(|| panic!("{native}: {:?}", failure(&actions)));
+        let action = serde_json::from_str::<Value>(sent.body.as_deref().unwrap()).unwrap();
+        let action = &action["action"];
+        assert_eq!(action["type"], "batchModify");
+        let [modify] = action["modifies"].as_array().unwrap().as_slice() else {
+            panic!("{action}");
+        };
+        let order = &modify["order"];
+        assert_eq!(modify["oid"], 10);
+        assert_eq!((&order["s"], &order["r"]), (&json!("1"), &json!(true)));
+        assert_eq!(order["c"], STOP, "it stays the same order to everyone");
+        assert_eq!(order["t"]["trigger"]["triggerPx"], to.to_string());
+        assert_eq!(order["t"]["trigger"]["tpsl"], tpsl);
+        reply(&mut e, &sent, 200, &resting(12));
+        let actions = prepared_now(&mut e);
+        assert!(done(&actions), "{:?}", failure(&actions));
+        assert!(e.store().order("10").is_none());
+        let moved = e.store().order("12").expect("under its new ID");
+        assert_eq!((moved.price, moved.amount), (to, 1.));
+        assert_eq!(moved.parent_id.as_deref(), Some("9"));
+        assert!(e.store().order("9").is_some(), "the entry is untouched");
+
+        // The next move already knows its entry and reads no list for it.
+        let id = "12".into();
+        let price = Some(if to > 90. { to + 1. } else { to - 1. });
+        e.handle(
+            9000.,
+            Event::Command(Command::AmendOrder {
+                command: 8,
+                id,
+                price,
+                amount: None,
+            }),
+        );
+        let actions = prepared_now(&mut e);
+        assert!(read(&actions, "frontendOpenOrders").is_none());
+        assert!(read(&actions, "orderStatus").is_some(), "{actions:?}");
+    }
+}
+
+/// A stop past its order's price would close the position the moment it opens.
+#[test]
+fn a_waiting_stop_or_target_stays_on_its_side_of_the_order() {
+    for (native, from, to, words) in [
+        ("Stop Market", "80", 91., "stop-loss must stay below"),
+        (
+            "Take Profit Market",
+            "120",
+            89.,
+            "take-profit must stay above",
+        ),
+    ] {
+        let (entry, leg) = (entry("B", "1"), leg("A", native, from));
+        let (mut e, _) = waiting(&entry, &leg);
+        let actions = amend(&mut e, to, None);
+        let actions = answer_reads(&mut e, &actions, &entry, &leg);
+        assert!(write(&actions).is_none());
+        let error = failure(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(error.message.contains(words), "{error:?}");
+        assert!(e.store().order("10").is_some());
+    }
+}
+
+/// Its size is its order's, and a part-filled order's stop is handled on its own (TEAL-1267).
+#[test]
+fn a_waiting_stop_keeps_its_size_and_is_left_alone_once_its_order_fills_in_part() {
+    for (left, amount) in [("1", Some(0.5)), ("0.4", None)] {
+        let (entry, leg) = (entry("B", left), leg("A", "Stop Market", "80"));
+        let (mut e, _) = waiting(&entry, &leg);
+        let actions = amend(&mut e, 75., amount);
+        let actions = answer_reads(&mut e, &actions, &entry, &leg);
+        assert!(write(&actions).is_none());
+        let error = failure(&actions).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        assert!(
+            error.message.contains("attached to an entry order"),
+            "{error:?}"
+        );
+    }
+}
+
+/// With a position open too, it must never become a stop of that position.
+#[test]
+fn a_waiting_stop_beside_a_position_is_not_replaced_by_a_working_one() {
+    let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+    let (mut e, _) = waiting(&entry, &leg);
+    assert!(!e.store().positions().is_empty());
+    let actions = amend(&mut e, 75., None);
+    let actions = answer_reads(&mut e, &actions, &entry, &leg);
+    let sent = write(&actions).expect("moved in place");
+    assert!(sent.body.as_deref().unwrap().contains("batchModify"));
+}
+
+/// Hyperliquid leaves it as it was when it refuses the new price (live 2027-01-02).
+#[test]
+fn a_refused_move_leaves_the_waiting_stop_as_it_was() {
+    let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+    let (mut e, _) = waiting(&entry, &leg);
+    let actions = amend(&mut e, 75., None);
+    let actions = answer_reads(&mut e, &actions, &entry, &leg);
+    let refused = r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order has invalid price."}]}}}"#;
+    reply(&mut e, &write(&actions).unwrap(), 200, refused);
+    let actions = prepared_now(&mut e);
+    let error = failure(&actions).expect("told");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+    assert!(error.message.contains("was not changed"), "{error:?}");
+    assert_eq!(e.store().order("10").unwrap().price, 80.);
+}

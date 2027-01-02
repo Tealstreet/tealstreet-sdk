@@ -513,6 +513,10 @@ fn a_cancel_and_replace_amend_finishes_beside_what_passed_it() {
     run.place(2, stop("ETH"));
     run.later(GAP);
     assert_eq!(run.sent(), ["sl ETH 80"]);
+    // An entry waits in the coin, so whose target this is gets read first.
+    let list = run.read("frontendOpenOrders");
+    reply(&mut run.e, &list, 200, "[]");
+    run.until(run.now);
     let read = run.read("orderStatus");
     let row = json!({"status":"order","order":{"order":target,"status":"open"}});
     reply(&mut run.e, &read, 200, &row.to_string());

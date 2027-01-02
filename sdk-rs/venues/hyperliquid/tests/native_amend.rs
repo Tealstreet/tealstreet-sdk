@@ -2558,9 +2558,9 @@ fn an_admitted_entry_modify_refused_before_its_cancel_leaves_the_entry_unchanged
 
 #[test]
 fn linked_amends_hl_cannot_carry_are_typed_warning_refusals() {
-    // (target, price, amount, sizing left): leg, resize, crossing price, partly filled.
+    // (target, price, amount, sizing left): resized leg, resize, crossing price, partly filled.
     for (target, price, amount, left) in [
-        ("10", 75.0, None, None),
+        ("10", 75.0, Some(0.5), None),
         ("9", 85.0, Some(2.0), None),
         ("9", 102.0, None, None),
         ("9", 85.0, None, Some("0.5")),
