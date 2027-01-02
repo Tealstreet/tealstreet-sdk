@@ -21,6 +21,8 @@ const MAX_KEY_BYTES: usize = 256 * 1024;
 pub struct Config {
     issuer: String,
     audience: String,
+    /// Client ids of the router's service logins. Empty refuses what only the router may ask.
+    routers: Vec<String>,
 }
 
 impl Config {
@@ -42,7 +44,25 @@ impl Config {
         Some(Self {
             issuer: format!("https://{domain}"),
             audience: audience.into(),
+            routers: Vec::new(),
         })
+    }
+
+    /// `ids` is a comma-separated list, as two of them overlap during a rotation. One malformed
+    /// entry empties it: a list nobody can trust admits nobody.
+    pub fn with_routers(mut self, ids: Option<&str>) -> Self {
+        let ids: Vec<&str> = ids.unwrap_or_default().split(',').map(str::trim).collect();
+        let valid = |id: &&str| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        };
+        if ids.iter().all(valid) {
+            self.routers = ids.into_iter().map(str::to_owned).collect();
+        }
+        self
     }
 }
 
@@ -94,6 +114,14 @@ impl Verifier {
                 "release proof disabled: Access team domain or AUD missing or invalid, or verifier unavailable",
             );
         }
+        if config
+            .as_ref()
+            .is_some_and(|config| config.routers.is_empty())
+        {
+            crate::state::Log::warn(
+                "user stop disabled: TEALSTREET_ACCESS_ROUTER_CLIENT_IDS missing or invalid",
+            );
+        }
         Self {
             config,
             client,
@@ -113,25 +141,50 @@ impl Verifier {
         .await
     }
 
+    /// `verify`, and the token is one of the router's own service logins.
+    pub async fn verify_router(&self, token: &str) -> bool {
+        let claims = self
+            .claims_with(token, |client, issuer| async move {
+                fetch_keys(&client, &issuer).await
+            })
+            .await;
+        let Some((config, claims)) = self.config.as_ref().zip(claims) else {
+            return false;
+        };
+        // Access names a service login by its client id here. A person's login has no such name.
+        claims
+            .common_name
+            .as_str()
+            .is_some_and(|name| config.routers.iter().any(|router| router == name))
+    }
+
     async fn verify_with<F, Fut>(&self, token: &str, fetch: F) -> bool
     where
         F: FnOnce(reqwest::Client, String) -> Fut,
         Fut: std::future::Future<Output = Option<JwkSet>> + Send + 'static,
     {
+        self.claims_with(token, fetch).await.is_some()
+    }
+
+    async fn claims_with<F, Fut>(&self, token: &str, fetch: F) -> Option<Claims>
+    where
+        F: FnOnce(reqwest::Client, String) -> Fut,
+        Fut: std::future::Future<Output = Option<JwkSet>> + Send + 'static,
+    {
         let (Some(config), Some(client)) = (&self.config, &self.client) else {
-            return false;
+            return None;
         };
         if token.len() > 16 * 1024 {
-            return false;
+            return None;
         }
         let Ok(header) = decode_header(token) else {
-            return false;
+            return None;
         };
         if header.alg != Algorithm::RS256 {
-            return false;
+            return None;
         }
         let Some(kid) = header.kid.filter(|kid| !kid.is_empty() && kid.len() <= 256) else {
-            return false;
+            return None;
         };
         let mut keys = self.keys.lock().await;
         let usable = !keys.older_than(KEY_MAX_AGE) && keys.set.find(&kid).is_some();
@@ -168,14 +221,14 @@ impl Verifier {
             keys = self.keys.lock().await;
         }
         if keys.older_than(KEY_MAX_AGE) {
-            return false;
+            return None;
         }
         let Some(key) = keys
             .set
             .find(&kid)
             .and_then(|key| DecodingKey::from_jwk(key).ok())
         else {
-            return false;
+            return None;
         };
         validate(token, &key, config)
     }
@@ -187,6 +240,9 @@ struct Claims {
     iss: String,
     #[serde(default, deserialize_with = "deserialize_not_before")]
     nbf: Option<u64>,
+    /// Any shape: only `verify_router` reads it, and a login without one stays valid.
+    #[serde(default)]
+    common_name: serde_json::Value,
 }
 
 fn deserialize_not_before<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -196,7 +252,7 @@ where
     u64::deserialize(deserializer).map(Some)
 }
 
-fn validate(token: &str, key: &DecodingKey, config: &Config) -> bool {
+fn validate(token: &str, key: &DecodingKey, config: &Config) -> Option<Claims> {
     let mut validation = Validation::new(Algorithm::RS256);
     validation.leeway = 0;
     validation.validate_nbf = true;
@@ -205,11 +261,12 @@ fn validate(token: &str, key: &DecodingKey, config: &Config) -> bool {
     validation.set_issuer(&[&config.issuer]);
     decode::<Claims>(token, key, &validation)
         .ok()
-        .is_some_and(|token| {
+        .map(|token| token.claims)
+        .filter(|claims| {
             let now = crate::accounts::now_ms() / 1000;
-            token.claims.iss == config.issuer
-                && token.claims.exp > now
-                && token.claims.nbf.is_none_or(|not_before| not_before <= now)
+            claims.iss == config.issuer
+                && claims.exp > now
+                && claims.nbf.is_none_or(|not_before| not_before <= now)
         })
 }
 
@@ -319,10 +376,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn verifier() -> Verifier {
-        let verifier = Verifier::new(Config::parse(
-            Some("test-team.cloudflareaccess.com"),
-            Some("abcdef"),
-        ));
+        verifier_for(Some("router-1.access,router-2.access")).await
+    }
+
+    pub(crate) async fn verifier_for(routers: Option<&str>) -> Verifier {
+        let config = Config::parse(Some("test-team.cloudflareaccess.com"), Some("abcdef"));
+        let verifier = Verifier::new(config.map(|config| config.with_routers(routers)));
         let mut keys = verifier.keys.lock().await;
         keys.set = fixture().1;
         keys.fetched = Some(Instant::now());
@@ -355,6 +414,39 @@ pub(crate) mod tests {
             assert!(Config::parse(Some("test-team.cloudflareaccess.com"), aud).is_none());
         }
         assert!(Config::parse(None, Some("abcdef")).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_configured_routers_pass_as_the_router() {
+        let named = |name: Value| token(json!({ "common_name": name }), "test");
+        let own = verifier().await;
+        for name in ["router-1.access", "router-2.access"] {
+            assert!(own.verify_router(&named(json!(name))).await, "{name}");
+        }
+        for name in [
+            json!("someone-else.access"),
+            json!("router-1"),
+            json!("Router-1.access"),
+            json!("router-1.access,router-2.access"),
+            json!(""),
+            json!(null),
+            json!(["router-1.access"]),
+        ] {
+            let other = named(name.clone());
+            assert!(own.verify(&other).await, "{name} is a valid login");
+            assert!(!own.verify_router(&other).await, "{name}");
+        }
+        assert!(!own.verify_router(&token(json!({}), "test")).await);
+        let expired = token(json!({"common_name":"router-1.access","exp":1}), "test");
+        assert!(!own.verify_router(&expired).await);
+        for routers in [None, Some(""), Some(","), Some("router-1.access, bad id")] {
+            let nobody = verifier_for(routers).await;
+            for name in ["router-1.access", ""] {
+                let login = named(json!(name));
+                assert!(nobody.verify(&login).await);
+                assert!(!nobody.verify_router(&login).await, "{routers:?} {name}");
+            }
+        }
     }
 
     #[tokio::test]
