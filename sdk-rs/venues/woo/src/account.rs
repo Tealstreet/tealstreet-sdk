@@ -1858,6 +1858,7 @@ impl Woo {
                     .order(id)
                     .is_some_and(|o| o.status == OrderStatus::Closed);
                 if !id.is_empty() {
+                    cx.order_ended(id);
                     if !filled {
                         self.account.terminal.insert(id.clone(), (status, cx.now));
                         self.account_stamp(id);

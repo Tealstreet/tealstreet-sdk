@@ -686,6 +686,33 @@ fn minimal_terminal_event_shields_unknown_order_from_later_snapshot() {
     );
 }
 #[test]
+fn a_minimal_terminal_event_ends_an_accepted_order_without_a_row() {
+    for (event, waits) in [
+        (r#"{"orderId":9,"status":"CANCELLED"}"#, 1),
+        (r#"{"orderId":123,"status":"CANCELLED"}"#, 0),
+        (r#"{"orderId":123,"status":"FILLED"}"#, 0),
+    ] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        requests(&mut e);
+        let order =
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":59000}"#;
+        e.handle(
+            100.0,
+            Event::Command(Command::PlaceOrders {
+                command: 910,
+                orders: vec![serde_json::from_str(order).unwrap()],
+            }),
+        );
+        let write = take(&mut requests(&mut e), "/v1/order");
+        response(&mut e, &write, 110.0, r#"{"success":true,"order_id":123}"#);
+        assert_eq!(e.unconfirmed_orders().unwrap().len(), 1);
+        let text = format!(r#"{{"topic":"executionreport","data":{event}}}"#);
+        ws(&mut e, socket, 120.0, &text);
+        assert_eq!(e.unconfirmed_orders().unwrap().len(), waits, "{event}");
+    }
+}
+#[test]
 fn minimal_parent_cancel_closes_both_existing_bracket_children() {
     let (mut e, socket, mut reads, _) = established_stream();
     load(&mut e, &mut reads);
