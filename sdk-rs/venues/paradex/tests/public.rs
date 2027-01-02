@@ -629,7 +629,7 @@ fn late_poll_cannot_overwrite_newer_trade_or_restart_removed_subscription() {
     let values: [f64; 6] = std::array::from_fn(|i| {
         f64::from_le_bytes(candle[16 + i * 8..24 + i * 8].try_into().unwrap())
     });
-    assert_eq!(values, [1699999980000., 111., 111., 111., 111., 2.]);
+    assert_eq!(values, [1699999980000., 111., 111., 111., 111., 222.]);
     h.respond(r, 200, r#"{"results":[[1699999980000,100,100,100,100,1]]}"#);
     assert!(h.e.take_market_frame(h.now).is_none());
     h.ws(r#"{"jsonrpc":"2.0","method":"subscription","params":{"channel":"trades.BTC-USD-PERP","data":{"price":"112","size":"1","created_at":1699999900000}}}"#);
