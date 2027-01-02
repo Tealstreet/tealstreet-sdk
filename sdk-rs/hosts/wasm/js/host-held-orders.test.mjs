@@ -117,3 +117,9 @@ test('closes go out anyway for the symbols named, until told otherwise', () => {
   assert.equal(host.closesAnyway(['BTCUSDT']), false);
   assert.equal(rig({}).closesAnyway(['BTCUSDT']), false);
 });
+
+test('a Spot sell may be sent anyway only where the engine says so', () => {
+  assert.equal(rig({ spotSellsOwnCoins: () => true }).spotSellsOwnCoins(), true);
+  assert.equal(rig({ spotSellsOwnCoins: () => false }).spotSellsOwnCoins(), false);
+  assert.equal(rig({}).spotSellsOwnCoins(), false);
+});

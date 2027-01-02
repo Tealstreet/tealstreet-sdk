@@ -664,6 +664,8 @@ export interface WasmEngineLike {
   positionsRead?(askedAt: number, body: string): boolean;
   /** Let closes on these comma-joined symbols out with the size listed now; absent on older builds. */
   closesAnyway?(now: number, symbols?: string): void;
+  /** Whether a Spot sell can only sell coins the account has; absent on older builds. */
+  spotSellsOwnCoins?(): boolean;
   /** Venue state kept across an engine restart for one account scope. */
   exportRestartState?(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope: 0 applied, a negated refusal applies nothing. */
@@ -781,6 +783,8 @@ export class EngineHost {
   /** Let closes on `symbols` out with the size listed now, though an unconfirmed order holds them back, until
    * called without symbols or for a moment; false on an older build. */
   closesAnyway(symbols?: string[]): boolean;
+  /** Whether a held Spot sell may be sent anyway: it can only sell coins the account has. */
+  spotSellsOwnCoins(): boolean;
   /** Venue state to keep for `scope` (the account) across an engine restart. */
   exportRestartState(scope: string): Uint8Array | undefined;
   /** Restore an earlier engine's export for the same scope; false applies nothing. */

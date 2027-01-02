@@ -559,3 +559,54 @@ fn an_order_that_can_open_and_a_spot_sell_stay_fenced() {
         (Beside::Fenced, vec![9.])
     );
 }
+
+#[test]
+fn a_spot_sell_goes_out_beside_a_buy_and_never_beside_what_may_be_a_sell() {
+    let sell = || order("SPOT", "market", "sell", 9., false);
+    let say = |locks: &OrderLocks, orders: Vec<PlaceOrderOpts>, anyway: &[&str]| {
+        let symbols = anyway.iter().map(|symbol| symbol.to_string()).collect();
+        let reads = Reads {
+            last: Some(PositionsRead::for_closes_anyway(&store(), 900., symbols)),
+            ..Reads::default()
+        };
+        spot_sells(&store(), locks, &place(9, orders), &reads, 1_000.)
+    };
+    let buy = opening("SPOT");
+    assert_eq!(say(&buy, vec![sell()], &[]), Some(Beside::Closes));
+    let mut with_stop = order("SPOT", "limit", "buy", 1., false);
+    with_stop.stop_loss = Some(0.5);
+    // a stop without an answer may have been triggered already
+    let waits = order("SPOT", "stop_market", "sell", 1., false);
+    for earlier in [
+        sell(),
+        order("SPOT", "limit", "sell", 1., false),
+        waits,
+        with_stop,
+    ] {
+        let locks = unconfirmed(100., vec![earlier]);
+        assert_eq!(say(&locks, vec![sell()], &[]), Some(Beside::EarlierClose));
+        assert_eq!(
+            say(&locks, vec![sell()], &["XRP"]),
+            Some(Beside::EarlierClose)
+        );
+        assert_eq!(say(&locks, vec![sell()], &["SPOT"]), Some(Beside::Closes));
+    }
+    // an order an earlier engine left may be anything
+    let mut anything = OrderLocks::fencing_placements(true);
+    anything.fence(None);
+    assert_eq!(
+        say(&anything, vec![sell()], &[]),
+        Some(Beside::EarlierClose)
+    );
+    // not a Spot sell
+    assert_eq!(
+        say(&buy, vec![order("SPOT", "market", "buy", 1., false)], &[]),
+        None
+    );
+    assert_eq!(say(&buy, vec![sell(), close("XRP", 1.)], &[]), None);
+    assert_eq!(
+        say(&opening("XRP"), vec![sell()], &[]),
+        None,
+        "nothing holds it"
+    );
+}

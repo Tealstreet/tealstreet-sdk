@@ -231,6 +231,10 @@ trait AnyEngine {
     fn positions_read(&mut self, _asked_at: f64, _body: &str) -> bool {
         false
     }
+    /// `Engine::spot_sells_own_coins`.
+    fn spot_sells_own_coins(&self) -> bool {
+        false
+    }
     /// `Engine::closes_anyway` for `symbols`; `None` ends it.
     fn closes_anyway(&mut self, _now: f64, _symbols: Option<Vec<String>>) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
@@ -494,6 +498,9 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
         Engine::positions_read(self, asked_at, body)
+    }
+    fn spot_sells_own_coins(&self) -> bool {
+        Engine::spot_sells_own_coins(self)
     }
     fn closes_anyway(&mut self, now: f64, symbols: Option<Vec<String>>) {
         match symbols {
@@ -1700,6 +1707,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = positionsRead)]
     pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
         self.inner.positions_read(asked_at, body)
+    }
+
+    /// Whether a Spot sell can only sell coins the account has, so one an unconfirmed order holds
+    /// back may be sent anyway.
+    #[wasm_bindgen(js_name = spotSellsOwnCoins)]
+    pub fn spot_sells_own_coins(&self) -> bool {
+        self.inner.spot_sells_own_coins()
     }
 
     /// Until `undefined` ends it, or for a moment: closes on these comma-joined symbols go out with

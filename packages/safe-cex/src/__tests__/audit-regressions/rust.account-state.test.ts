@@ -1081,6 +1081,24 @@ describe('Rust native current-account reads', () => {
       expect(r.offers.map(({ reason }) => reason)).toEqual(['Your earlier close isn’t confirmed yet.']);
     });
 
+    it('offers a held Spot sell without a read, where it can only sell own coins', async () => {
+      for (const own of [true, false]) {
+        const r = await held();
+        Object.assign(r.native, { spotSellsOwnCoins: () => own });
+        r.update({ markets: markets.map((market) => ({ ...market, isSpot: true })) });
+        r.exchange.syncAccountState();
+        await vi.advanceTimersByTimeAsync(250);
+        const sell = { ...close, reduceOnly: undefined };
+        await expect(r.exchange.placeOrders([sell])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+        expect(r.read).not.toHaveBeenCalled();
+        const sizes = [{ ...shown, size: expect.closeTo(0.9), isSpot: true }];
+        expect(r.offers.map((offer) => offer.sizes)).toEqual(own ? [sizes] : []);
+        const buy = { ...sell, side: OrderSide.Buy };
+        await expect(r.exchange.placeOrders([buy])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+        expect(r.offers).toHaveLength(own ? 1 : 0);
+      }
+    });
+
     it('reads nothing for an order that can open', async () => {
       const r = await held();
       const opens = { ...close, reduceOnly: false };

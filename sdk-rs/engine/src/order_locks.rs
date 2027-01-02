@@ -486,15 +486,27 @@ impl OrderLocks {
     /// Whether nothing on `symbol` that is unconfirmed or still without an answer can trade on
     /// `side`.
     pub fn never_trades(&self, symbol: &str, side: OrderSide) -> bool {
+        self.held_on(symbol)
+            .all(|held| held.never_trades[usize::from(side == OrderSide::Sell)])
+    }
+
+    /// What is known of each write on `symbol` that is unconfirmed or still without an answer.
+    fn held_on<'a>(&'a self, symbol: &'a str) -> impl Iterator<Item = &'a Held> {
         let sealed = ["", symbol].into_iter();
         let sealed = sealed.filter_map(|name| self.uncertain.get(name).filter(|mark| mark.blocks));
-        let in_flight = (self.marks.iter()).filter(|(_, symbols, _)| {
+        let in_flight = (self.marks.iter()).filter(move |(_, symbols, _)| {
             (symbols.as_ref()).is_none_or(|symbols| symbols.iter().any(|name| name == symbol))
         });
         sealed
             .map(|mark| &mark.held)
             .chain(in_flight.map(|(.., held)| held))
-            .all(|held| held.never_trades[usize::from(side == OrderSide::Sell)])
+    }
+
+    /// Whether every order on `symbol` that is unconfirmed or still without an answer is a buy, its
+    /// own stops included: an unconfirmed stop may have been triggered already.
+    pub fn only_buys(&self, symbol: &str) -> bool {
+        self.held_on(symbol)
+            .all(|held| held.side == Some(OrderSide::Buy))
     }
 
     #[cfg(test)]

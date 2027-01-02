@@ -3710,6 +3710,11 @@ impl Venue for BybitLinear {
         }
     }
 
+    /// Borrowing needs `isLeverage`, which is never sent.
+    fn spot_sells_own_coins(&self) -> bool {
+        self.variant.is_spot()
+    }
+
     // reconcile_uncertain reads every product's orders at once; the engine
     // re-asks until a clean fresh read clears the fence. HyroTrader keeps its
     // own same-intent retry, which recovers identity through link reads.

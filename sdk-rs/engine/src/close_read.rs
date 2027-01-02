@@ -306,6 +306,45 @@ pub(crate) fn beside(
     }
 }
 
+/// A Spot sell beside an unconfirmed order, where it can only sell coins the account has: it opens
+/// nothing and the exchange refuses what is not there, so nothing needs reading. What is left is to
+/// sell twice. `None` for any other command.
+#[inline(never)]
+pub(crate) fn spot_sells(
+    store: &Store,
+    locks: &OrderLocks,
+    command: &Command,
+    reads: &Reads,
+    now: f64,
+) -> Option<Beside> {
+    let Command::PlaceOrders { command, orders } = command else {
+        return None;
+    };
+    let sells = |order: &PlaceOrderOpts| {
+        order.side == OrderSide::Sell
+            && (store.market(&order.symbol)).is_some_and(|market| market.is_spot == Some(true))
+    };
+    if locks.contains(*command)
+        || orders.is_empty()
+        || !orders.iter().all(sells)
+        || !orders.iter().any(|order| locks.holds(&order.symbol))
+    {
+        return None;
+    }
+    let anyway = |symbol: &String| {
+        reads.last.as_ref().is_some_and(|read| {
+            (0. ..=FRESH_MS).contains(&(now - read.asked_at))
+                && matches!(&read.trust, Trust::Anyway(symbols) if symbols.contains(symbol))
+        })
+    };
+    let free = |order: &PlaceOrderOpts| locks.only_buys(&order.symbol) || anyway(&order.symbol);
+    Some(if orders.iter().all(free) {
+        Beside::Closes
+    } else {
+        Beside::EarlierClose
+    })
+}
+
 fn other(side: OrderSide) -> OrderSide {
     match side {
         OrderSide::Sell => OrderSide::Buy,

@@ -499,7 +499,14 @@ export type HeldClose = {
   closeAnyway: (shown: readonly CloseSize[]) => Promise<CloseAnyway>;
 };
 /** `size` in coins, or in quote on an inverse market; zero when nothing is listed to close. */
-export type CloseSize = { symbol: string; side: OrderSide; size: number; unit: string };
+export type CloseSize = {
+  symbol: string;
+  side: OrderSide;
+  size: number;
+  unit: string;
+  /** A Spot sell: no position stands behind it, and the risk is to sell twice. */
+  isSpot?: true;
+};
 export type CloseAnyway = { orderIds: string[] } | { changed: readonly CloseSize[] };
 /** How long a close held back by an unconfirmed order waits for the read it is sized from. */
 const HELD_CLOSE_READ_MS = 2_000;
@@ -4534,12 +4541,16 @@ export class RustEngineExchange extends BaseExchange {
       try {
         return await sendTimed(timing);
       } catch (error) {
-        if (!onlyCloses || !capabilities.freshPositions || !isOrderFenced(error)) throw error;
+        if (!isOrderFenced(error)) throw error;
         // Nothing went out before: the engine refused it, and then sends no more than is open.
         const sendAgain = () => {
           assertCurrent();
           return sendTimed(claimWriteTiming('placeOrders'));
         };
+        // A Spot sell closes too, but nothing needs reading: what is held may be sold twice, never short.
+        if (orders.length > 0 && orders.every(this.isSpotSell) && this.host?.spotSellsOwnCoins?.())
+          this.offerCloseAnyway(orders, error, sendAgain);
+        if (!onlyCloses || !capabilities.freshPositions) throw error;
         if (!(await this.readForHeldClose())) {
           this.offerCloseAnyway(orders, error, sendAgain);
           throw error;
@@ -4584,10 +4595,14 @@ export class RustEngineExchange extends BaseExchange {
     return read;
   };
 
+  private isSpotSell = ({ symbol, side }: PlaceOrderOpts): boolean =>
+    side === OrderSide.Sell && this.store.marketsBySymbol[symbol]?.isSpot === true;
+
   /** What each order would close now, as the position is listed: coins, or quote on an inverse market. */
   private closeSizes = (orders: readonly PlaceOrderOpts[]): CloseSize[] =>
     orders.map(({ symbol, side, amount }) => {
       const market = this.store.marketsBySymbol[symbol];
+      if (market?.isSpot) return { symbol, side, size: nativeToBase(amount, market), unit: market.base, isSpot: true };
       const closes = side === OrderSide.Sell ? PositionSide.Long : PositionSide.Short;
       const position = this.store.positions.find((row) => row.symbol === symbol && row.side === closes);
       const open = (market && position && nativePositionSize(position, market)) || 0;

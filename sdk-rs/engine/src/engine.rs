@@ -6242,6 +6242,11 @@ pub trait Venue {
     fn fence_uncertain_placements(&self) -> bool {
         false
     }
+    /// A Spot sell here can only sell coins the account has: it never borrows, whatever the
+    /// account's settings. Only where that is known.
+    fn spot_sells_own_coins(&self) -> bool {
+        false
+    }
 
     /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
     fn display_name(&self) -> Option<&str> {
@@ -7646,6 +7651,11 @@ impl<V: Venue> Engine<V> {
             let listed = close_read::PositionsRead::for_closes_anyway(&self.store, _now, _symbols);
             self.io.core.close_reads.last = Some(listed);
         }
+    }
+
+    /// `Venue::spot_sells_own_coins`: a held Spot sell may be sent anyway.
+    pub fn spot_sells_own_coins(&self) -> bool {
+        self.venue.spot_sells_own_coins()
     }
 
     /// Closes held from now on need a new read.
@@ -9356,7 +9366,17 @@ impl<V: Venue> Engine<V> {
                 } else {
                     let core = &mut cx.io.core;
                     let reads = &mut core.close_reads;
-                    close_read::beside(cx.store, &core.order_locks, &mut command, reads, now)
+                    match close_read::spot_sells(cx.store, &core.order_locks, &command, reads, now)
+                    {
+                        Some(said) if self.venue.spot_sells_own_coins() => said,
+                        _ => close_read::beside(
+                            cx.store,
+                            &core.order_locks,
+                            &mut command,
+                            reads,
+                            now,
+                        ),
+                    }
                 };
                 #[cfg(feature = "order-locks")]
                 if let Some(refused) = match beside {
