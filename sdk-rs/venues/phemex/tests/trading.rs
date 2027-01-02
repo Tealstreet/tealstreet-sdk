@@ -4872,6 +4872,24 @@ fn an_answer_mid_ladder_keeps_its_code() {
         limit.message
     );
     assert_eq!(answered, 3);
+    // Each refused leg says why itself, not only the last (TEALSTREET-NEXT-FKC).
+    let refused: Vec<_> = limit
+        .elements
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter_map(|leg| match &leg.result {
+            safe_cex_engine::write_plan::ElementResult::NotSent { error } => error.as_deref(),
+            _ => None,
+        })
+        .map(|error| (error.venue_code.as_deref(), error.kind, error.outcome))
+        .collect();
+    let own = (
+        Some("11032"),
+        Some(safe_cex_engine::ErrorKind::Rejected),
+        Some(Outcome::Rejected),
+    );
+    assert_eq!(refused, [own; 3]);
 }
 
 // 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.
