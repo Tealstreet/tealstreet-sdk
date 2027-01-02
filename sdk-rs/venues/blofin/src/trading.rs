@@ -4965,7 +4965,13 @@ impl Blofin {
                 };
             if !proven {
                 let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                return Err(unknown(UNKNOWN_WRITE));
+                let (code, message) = rows
+                    .iter()
+                    .find(|row| native(&row.code, row.message()).code == duplicate)
+                    .map_or((&*reply.code, &*reply.msg), |row| {
+                        (&*row.code, row.message())
+                    });
+                return Err(unconfirmed(code, message));
             }
             &TPSL_PLACEMENT_CODES
         } else if matches!(effect, Effect::NativeAmend { level: true, .. }) {
@@ -5093,10 +5099,7 @@ impl Blofin {
                     {
                         unproven = true;
                         results.push(ElementResult::Unknown {
-                            error: Box::new(unknown(format!(
-                                "BloFin placement acknowledgement is unproven: {}",
-                                row.reason()
-                            ))),
+                            error: Box::new(unconfirmed(&row.code, row.message())),
                         });
                         error = Some(format!("BloFin placement rejected: {}", row.reason()));
                     } else {
@@ -5116,7 +5119,7 @@ impl Blofin {
                 if contradiction {
                     for result in &mut results {
                         *result = ElementResult::Unknown {
-                            error: Box::new(unknown(message.clone())),
+                            error: Box::new(unconfirmed(&reply.code, &reply.msg)),
                         };
                     }
                 }
@@ -5419,9 +5422,15 @@ impl Blofin {
                 // A reply that misses, repeats or misnames a row proves no refusal in it either (TEAL-994).
                 if unproven {
                     for result in &mut results {
-                        if matches!(result, ElementResult::NotSent { .. }) {
+                        if let ElementResult::NotSent { error } = result {
+                            // What BloFin said about the order stays; only its proof is gone.
+                            let mut row = unknown(UNKNOWN_WRITE);
+                            if let Some(said) = error.take() {
+                                row.venue_code = said.venue_code;
+                                row.venue_message = said.venue_message;
+                            }
                             *result = ElementResult::Unknown {
-                                error: Box::new(unknown("BloFin's cancel reply was incomplete")),
+                                error: Box::new(row),
                             };
                         }
                     }
@@ -5880,6 +5889,16 @@ fn unknown_guidance(mut error: VenueError) -> VenueError {
 /// The write may have executed; reconcile before resending.
 fn unknown(message: impl Into<String>) -> VenueError {
     unknown_guidance(VenueError::new(message).outcome(Outcome::Unknown))
+}
+
+/// [`unknown`], with what BloFin said, for the engine to name.
+fn unconfirmed(code: &str, message: &str) -> VenueError {
+    let error = unknown(UNKNOWN_WRITE).venue_code(code);
+    if message.trim().is_empty() {
+        error
+    } else {
+        error.venue_message(message)
+    }
 }
 
 /// The trigger types an `amend-tpsl` must restate: BloFin puts every leg whose type it omits,

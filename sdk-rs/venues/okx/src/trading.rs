@@ -4018,7 +4018,12 @@ impl Okx {
             || parsed.as_ref().is_ok_and(|reply| reply.code == "50004")
         {
             let message = format!("OKX HTTP {}: {}", response.status, response.body);
-            return self.unproven(cx, request, &message);
+            let _ = cx.http_write_unproven(&request.context, &message);
+            let mut error = VenueError::new(message).outcome(Outcome::Unknown);
+            if let Ok(reply) = &parsed {
+                error = error.venue_code(reply.code).venue_message(reply.msg);
+            }
+            return self.end(cx, request.command, Some(&request), error, true);
         }
         // A placement row naming an order contradicts any failure around it.
         let placing = self

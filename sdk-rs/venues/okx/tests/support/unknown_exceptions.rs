@@ -310,9 +310,15 @@ fn lost_reply_preserves_prefix_journal_and_one_companion_without_retry() {
 
 #[test]
 fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal() {
-    for body in [
-        r#"{"code":"50004","msg":"Endpoint request timeout","data":[]}"#,
-        r#"{"code":"0","data":[{"ordId":"uncertain","sCode":"50004","sMsg":"Operation timeout"}]}"#,
+    for (said, body) in [
+        (
+            "Endpoint request timeout",
+            r#"{"code":"50004","msg":"Endpoint request timeout","data":[]}"#,
+        ),
+        (
+            "Operation timeout",
+            r#"{"code":"0","data":[{"ordId":"uncertain","sCode":"50004","sMsg":"Operation timeout"}]}"#,
+        ),
     ] {
         let mut e = trading_engine();
         let out = place(
@@ -346,7 +352,9 @@ fn native_50004_emits_one_diagnostic_and_companion_without_changing_its_journal(
         // The request stays out of the user's text (TEAL-481).
         assert_eq!(
             error.message,
-            "We couldn’t confirm this change. Check your open orders before trying again."
+            format!(
+                "We couldn’t confirm this change: the exchange said \"{said}\" (50004). Check your open orders before trying again."
+            )
         );
         let elements = error.elements.as_ref().expect("placement journal");
         assert_eq!(elements.len(), 2);
