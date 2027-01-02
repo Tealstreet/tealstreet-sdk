@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod support;
 use safe_cex_engine::error::CANCEL_HELD;
+use safe_cex_engine::model::MarginType;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Outcome, VenueError};
 use serde_json::{Value, json};
 use support::*;
@@ -677,31 +678,59 @@ fn a_whole_position_stop_needs_no_separate_one() {
 }
 
 /// TEAL-1603: BloFin holds a cross position of the same coin apart, with a stop of its own.
+fn held(mode: &str, size: &str) -> Value {
+    json!({"instId":"BTC-USDT","positionSide":"net","marginMode":mode,"positions":size,
+        "averagePrice":"60000","markPrice":"60000","leverage":"20"})
+}
+fn cross_stop() -> Value {
+    let mut stop = stop("60", "-1", "50000", "");
+    stop["marginMode"] = "cross".into();
+    stop
+}
+fn push(run: &mut Run, channel: &str, rows: &[Value]) {
+    let frame = json!({"arg":{"channel":channel},"data":rows});
+    run.h.ws(&frame.to_string());
+}
+
 #[test]
 fn the_other_margin_modes_stop_and_size_say_nothing_about_this_position() {
-    let held = |mode: &str, size: &str| {
-        json!({"instId":"BTC-USDT","positionSide":"net","marginMode":mode,
-            "positions":size,"averagePrice":"60000","markPrice":"60000","leverage":"20"})
-    };
-    let mut run = resting();
-    let frame = json!({"arg":{"channel":"positions"},"data":[held("isolated", "3")]});
-    run.h.ws(&frame.to_string());
-    keep(&mut run);
-    let row = entry("13", "4", "partially_filled");
-    run.read("orders-pending?", &list(&[row]));
-    let mut cross = stop("60", "-1", "50000", "");
-    cross["marginMode"] = "cross".into();
-    run.read("orders-tpsl-pending?", &list(&[cross]));
-    run.read("orders-tpsl-history?", &list(&[]));
-    run.read(
-        "account/positions?",
-        &list(&[held("cross", "9"), held("isolated", "3")]),
-    );
-    let sent = run.placed("50");
-    assert_eq!(
-        (&sent["size"], &sent["marginMode"]),
-        (&json!("3"), &json!("isolated"))
-    );
+    let both = [held("cross", "9"), held("isolated", "3")];
+    for is_listed in [true, false] {
+        let mut run = resting();
+        if !is_listed {
+            push(&mut run, "positions", &both[..1]);
+        }
+        push(&mut run, "positions", &both);
+        let listed = run.h.e.store().positions()[0].margin_type.unwrap();
+        assert_eq!(listed == MarginType::Isolated, is_listed);
+        keep(&mut run);
+        let row = entry("13", "4", "partially_filled");
+        run.read("orders-pending?", &list(&[row]));
+        run.read("orders-tpsl-pending?", &list(&[cross_stop()]));
+        run.read("orders-tpsl-history?", &list(&[]));
+        run.read("account/positions?", &list(&both));
+        let sent = run.placed("50");
+        assert_eq!(
+            (&sent["size"], &sent["marginMode"]),
+            (&json!("3"), &json!("isolated"))
+        );
+    }
+}
+
+#[test]
+fn a_part_cut_elsewhere_has_no_stop_when_only_the_other_margin_mode_has_one() {
+    for (mode, is_bare) in [("cross", true), ("isolated", false)] {
+        let mut run = resting();
+        let both = [held("isolated", "4"), held("cross", "9")];
+        push(&mut run, "positions", &both);
+        let mut whole = cross_stop();
+        whole["marginMode"] = mode.into();
+        push(&mut run, "orders-algo", &[whole]);
+        let cut = entry("13", "4", "partially_canceled");
+        push(&mut run, "orders", &[cut]);
+        let told = run.said().contains("The filled part has no stop");
+        assert_eq!(told, is_bare, "a {mode} stop");
+    }
 }
 
 #[test]

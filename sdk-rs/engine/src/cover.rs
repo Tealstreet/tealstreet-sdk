@@ -8,7 +8,8 @@ use crate::error::{
 };
 use crate::log::Level;
 use crate::model::{
-    AttachedStopScope, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts, PositionSide,
+    AttachedStopScope, MarginType, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts,
+    PositionSide,
 };
 use crate::stop_move::names;
 use crate::write_plan::{Element, ElementOutcome, ElementResult};
@@ -533,6 +534,23 @@ pub(crate) fn stored_position(store: &Store, symbol: &str, side: OrderSide) -> f
         .map(|p| p.contracts.abs())
         .sum()
 }
+/// The same where the venue holds cross and isolated apart: only the position in `mode`, listed or second.
+fn stored_in(store: &Store, symbol: &str, side: OrderSide, mode: Option<MarginType>) -> f64 {
+    let Some(mode) = mode else {
+        return stored_position(store, symbol, side);
+    };
+    let of = match side {
+        OrderSide::Buy => PositionSide::Long,
+        OrderSide::Sell => PositionSide::Short,
+    };
+    let listed = (store.positions().iter())
+        .filter(|p| p.symbol == symbol && p.side == of && p.margin_type == Some(mode))
+        .map(|p| p.contracts.abs());
+    let second = (store.second_positions().iter())
+        .filter(|p| p.symbol == symbol && p.side == of && p.margin_type == mode)
+        .map(|p| p.contracts.abs());
+    listed.chain(second).sum()
+}
 /// Whether the price has yet to reach the part's stop, as far as the store knows.
 fn is_ahead(store: &Store, part: &Part) -> bool {
     store.ticker(&part.entry.symbol).is_some_and(|ticker| {
@@ -955,15 +973,21 @@ impl Cover {
     }
     /// How much of a judged part is still held, so no stop is larger than what it protects.
     /// Either view may trail the fill: a position one of them shows is one to protect.
-    pub fn measure(
+    pub fn measure(&mut self, part: Part, read: f64, store: &Store, step: f64, stops: &mut Stops) {
+        self.measure_in(part, (read, None), store, step, stops);
+    }
+    /// [`Self::measure`] where the venue holds cross and isolated apart: `read` and the store count
+    /// only the position in the entry's own margin mode.
+    pub fn measure_in(
         &mut self,
         mut part: Part,
-        read: f64,
+        (read, mode): (f64, Option<MarginType>),
         store: &Store,
         step: f64,
         stops: &mut Stops,
     ) {
-        let held = read.max(stored_position(store, &part.entry.symbol, part.entry.side));
+        let stored = stored_in(store, &part.entry.symbol, part.entry.side, mode);
+        let held = read.max(stored);
         let known = stops.of(&part.entry.id);
         known.own.clone_from(&part.stop_id);
         for (_, tag, size, _) in &part.ours {
@@ -999,7 +1023,7 @@ impl Cover {
         let looked = self.list.map(|list| list.at);
         // Either view can trail a stop that has just fired, so the smaller one tells.
         let left = match store.loaded().positions {
-            true => stored_position(store, &part.entry.symbol, part.entry.side).min(read),
+            true => stored.min(read),
             false => read,
         };
         let mut gone_since = false;
@@ -1918,7 +1942,21 @@ pub fn bare_after_cut(
     id: &str,
     symbol: &str,
     side: OrderSide,
+    amounts: (f64, f64),
+) -> Option<String> {
+    bare_after_cut_in(store, id, symbol, side, amounts, None, |_| true)
+}
+
+/// [`bare_after_cut`] where the venue holds cross and isolated apart: `mode` is the entry's, and only
+/// a stop that `protects` that position covers what filled.
+pub fn bare_after_cut_in(
+    store: &Store,
+    id: &str,
+    symbol: &str,
+    side: OrderSide,
     (filled, size): (f64, f64),
+    mode: Option<MarginType>,
+    protects: impl Fn(&Order) -> bool,
 ) -> Option<String> {
     let filled = tidy(filled);
     let covered = store
@@ -1931,13 +1969,14 @@ pub fn bare_after_cut(
                 && order.symbol == symbol
                 && order.side != side
                 && order.status == OrderStatus::Open
+                && protects(order)
         })
         .map(|order| match order.amount {
             0.0 => f64::INFINITY,
             amount => amount,
         })
         .sum::<f64>();
-    (stored_position(store, symbol, side) > 0. && covered < filled * (1. - 1e-9)).then(|| {
+    (stored_in(store, symbol, side, mode) > 0. && covered < filled * (1. - 1e-9)).then(|| {
         format!(
             "Your {symbol} order was cancelled after {filled} of {size} filled, and its stop was cancelled with it. The filled part has no stop. Add one now."
         )

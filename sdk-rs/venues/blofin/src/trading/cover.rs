@@ -69,6 +69,13 @@ struct Stop {
 fn same_mode(one: &str, other: &str) -> bool {
     one.is_empty() || other.is_empty() || one == other
 }
+fn mode_of(mode: &str) -> Option<MarginType> {
+    match mode {
+        "isolated" => Some(MarginType::Isolated),
+        "cross" => Some(MarginType::Cross),
+        _ => None,
+    }
+}
 
 pub(super) struct Cover {
     plan: engine_cover::Cover,
@@ -844,6 +851,7 @@ impl Blofin {
         for part in std::mem::take(&mut cover.plan.judged) {
             let long = part.entry.side == OrderSide::Buy;
             let source = cover.sources.get(&part.entry.id);
+            let mode = source.and_then(|s| mode_of(&s.margin_mode));
             let held = positions
                 .iter()
                 .filter(|(position, _)| (position.side == PositionSide::Long) == long)
@@ -852,7 +860,9 @@ impl Blofin {
                 .sum();
             let step = self.lot(cx, &part.entry.symbol);
             let known = &mut self.trading.separate_stops;
-            cover.plan.measure(part, held, cx.store, step, known);
+            cover
+                .plan
+                .measure_in(part, (held, mode), cx.store, step, known);
         }
         true
     }
@@ -954,12 +964,18 @@ impl Blofin {
         {
             return;
         }
-        if let Some(text) = engine_cover::bare_after_cut(
+        let sources = &self.account.sources;
+        if let Some(text) = engine_cover::bare_after_cut_in(
             cx.store,
             &order.id,
             &order.symbol,
             order.side,
             (order.filled, order.amount),
+            mode_of(&row.margin_mode),
+            |stop| {
+                let of = sources.get(&stop.id);
+                of.is_none_or(|of| same_mode(&of.margin_mode, &row.margin_mode))
+            },
         ) {
             cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
         }

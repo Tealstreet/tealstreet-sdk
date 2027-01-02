@@ -142,7 +142,8 @@ impl Account {
             .and_then(|(id, _)| id.strip_prefix(SECOND_POSITIONS))
         {
             Some(rows) => {
-                let rows = serde_json::from_str(rows).ok()?;
+                // Unreadable rows must not cost the page its orders' sources: it can't tell, then.
+                let rows = serde_json::from_str(rows).unwrap_or_default();
                 fills.pop();
                 rows
             }
@@ -378,5 +379,16 @@ mod tests {
             assert_eq!(decode(&bytes).unwrap().3.len(), 2);
             assert_eq!(copy.fills.len(), 1, "it is no fill here");
         }
+
+        let mut odd = Account::new();
+        odd.mode_loaded = true;
+        odd.store_execution_prefix(
+            &format!("{SECOND_POSITIONS}[{{}}]"),
+            Cursor::seed(0., None).unwrap(),
+        );
+        let mut copy = Account::new();
+        let odd = odd.export_venue_state(false);
+        assert_eq!(copy.apply_venue_state(&odd), Some(vec![]));
+        assert!(copy.mode_loaded, "the rest still applies");
     }
 }

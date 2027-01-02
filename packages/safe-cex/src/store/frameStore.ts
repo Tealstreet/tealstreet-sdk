@@ -83,6 +83,16 @@ const secondPositionsJson = (state: Uint8Array): string | undefined => {
   const at = text.lastIndexOf(BLOFIN_SECOND_POSITIONS);
   return at < 0 ? undefined : text.slice(at + BLOFIN_SECOND_POSITIONS.length);
 };
+/** Undefined where the source can't tell. A BloFin server from before version 2 also writes 1, and no JSON behind it. */
+const readSecondPositions = (state: Uint8Array): readonly SecondPosition[] | undefined => {
+  const json = secondPositionsJson(state);
+  if (!json?.startsWith('[')) return undefined;
+  try {
+    return JSON.parse(json) as SecondPosition[];
+  } catch {
+    return undefined;
+  }
+};
 
 export class FrameStore {
   private state: StoreData = { ...initialStoreData };
@@ -434,8 +444,7 @@ export class FrameStore {
     const state = this.venueState;
     if (!state) return undefined;
     if (this.secondPositionsOf?.state !== state) {
-      const json = secondPositionsJson(state);
-      this.secondPositionsOf = { state, rows: json ? (JSON.parse(json) as SecondPosition[]) : undefined };
+      this.secondPositionsOf = { state, rows: readSecondPositions(state) };
     }
     return this.secondPositionsOf.rows;
   }

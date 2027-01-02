@@ -70,6 +70,10 @@ describe('FrameStore.secondPositions', () => {
     ['one', blofin(`second-positions:${JSON.stringify([ROW])}`), [ROW], true],
     ['none', blofin('second-positions:[]'), [], true],
     ['an older server, which writes nothing', blofin(''), [], false],
+    // Version 1: the flags, the number of sources (91 is `[`) and their bytes.
+    ['a version 1 server with no order', [1, 3, ...Array(8).fill(0)], [], false],
+    ['a version 1 server with 91 orders', [1, 3, 91, 0, 0, 0, 2, 0, 0, 0, 49, 50, ...Array(16).fill(0)], [], false],
+    ['rows it cannot read', blofin('second-positions:[{'), [], false],
   ])('reads them behind the last fill of a BloFin stream: %s', (_what, state, rows, known) => {
     const store = new FrameStore();
     store.ingest(frame(state), { snapshot: true });

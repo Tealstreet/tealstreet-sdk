@@ -396,8 +396,9 @@ BloFin holds both at once on one side (hedge mode, Multi-Position off; live 2027
 `marginMode` the order names. So every order that closes, stops included, names the listed position's own mode, never the
 symbol's setting. Both positions have our one ID: the store lists one, the other is its `SecondPosition`
 (`Store::second_positions`), as on OKX. While both are open the listed one stays. Seen together for the first time,
-listed is the one a resting reduce-only order closes, else cross, decided again at the first order list. When the listed
-one closes, the other is listed under the same ID. Stops are matched by BloFin's own `marginMode`: the other position's
+listed is the one a resting reduce-only order closes, else cross, decided again at the first order list. So a restart can
+list the cross one where the isolated one was listed before, if no such order rests. When the listed one closes, the
+other is listed under the same ID. Stops are matched by BloFin's own `marginMode`: the other position's
 stop never counts as cover for a filled part. Not tried live: one-way mode, and Multi-Position accounts.
 
 Hosts read it from VENUE_STATE, as the ID of the last fill (`second-positions:` and JSON rows): version 2 readers refuse

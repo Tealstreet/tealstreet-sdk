@@ -23,7 +23,8 @@ impl Account {
         rows
     }
 
-    /// The one a resting order closes, else cross. It comes from BloFin's own rows, so a reload agrees.
+    /// The one a resting order closes, else cross. After a restart only such an order brings an isolated
+    /// one opened first back to the top: BloFin's rows don't say which came first.
     fn mode_to_list(&self, store: &safe_cex_engine::Store, position: &Position) -> MarginType {
         let closes = match position.side {
             PositionSide::Long => OrderSide::Sell,
