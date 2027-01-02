@@ -6938,6 +6938,8 @@ async fn a_new_stop_named_by_a_half_confirmed_move_is_the_residents_own() {
             clock.set(at);
             world.round(true).await;
         }
+        // held until the new one shows; without its name nothing shows the move, and the side stays held
+        assert_eq!(world.resident.held().is_empty(), named);
         world.venue.store.borrow_mut().positions[0].entry_price = 59_000.0;
         for at in [1_500_000.0, 1_600_000.0] {
             clock.set(at);
