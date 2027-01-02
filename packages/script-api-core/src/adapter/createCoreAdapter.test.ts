@@ -442,6 +442,55 @@ describe('createCoreAdapter', () => {
     expect(cancelOrders).toHaveBeenCalledWith([orders[0], orders[2]]);
   });
 
+  describe.each([
+    { side: 'sell', legSide: 'buy' },
+    { side: 'buy', legSide: 'sell' },
+  ] as const)('a cancel by side beside a waiting $side with a stop and take profit (TEAL-1576)', ({ side, legSide }) => {
+    const leg = { side: legSide as never, parentId: 'entry' };
+    const entry = order({ id: 'entry', side: side as never });
+    const stop = order({ ...leg, id: 'entry__stop_loss', type: OrderType.StopLoss });
+    const target = order({ ...leg, id: 'entry__take_profit', type: OrderType.TakeProfit });
+    const plain = order({ id: 'plain', side: legSide as never });
+    const cancel = async (orders: Order[], filter: object) => {
+      const { host, cancelOrders } = fakeHost({ getStore: () => ({ orders }) as never });
+      const result = await createCoreAdapter(host).cancelOrders(filter as never, 'main');
+      return { result, sent: cancelOrders.mock.calls.flatMap(([rows]: [Order[]]) => rows.map(({ id }) => id)) };
+    };
+
+    it('takes the plain order and leaves both, and says how many stayed', async () => {
+      const all = [entry, stop, target, plain];
+      expect(await cancel(all, { side: legSide })).toEqual({
+        result: { canceled: 1, keptAttached: 2 },
+        sent: ['plain'],
+      });
+    });
+
+    it('sends nothing and says so when only they match', async () => {
+      expect(await cancel([entry, stop, target], { symbol: 'BTCUSDT', side: legSide })).toEqual({
+        result: { canceled: 0, keptAttached: 2 },
+        sent: [],
+      });
+    });
+
+    it('leaves reduce-only ones from a cancel of every reduce-only order', async () => {
+      const legs = [stop, target].map((row) => ({ ...row, reduceOnly: true }));
+      const close = order({ id: 'close', reduceOnly: true });
+      const { result, sent } = await cancel([entry, ...legs, close], { reduceOnly: true });
+      expect(result).toEqual({ canceled: 1, keptAttached: 2 });
+      expect(sent).toEqual(['close']);
+    });
+
+    it('takes them with their entry, by id, and when everything goes', async () => {
+      const all = [entry, stop, target, plain];
+      const everyId = all.map(({ id }) => id);
+      expect((await cancel(all, { reduceOnly: false })).sent).toEqual(everyId);
+      expect((await cancel(all, {})).sent).toEqual(everyId);
+      expect((await cancel(all, { symbol: 'BTCUSDT' })).sent).toEqual(everyId);
+      const named = await cancel(all, { ids: ['entry__stop_loss'], side: legSide });
+      expect(named).toEqual({ result: { canceled: 1 }, sent: ['entry__stop_loss'] });
+    });
+  });
+
   it('treats an EMPTY account list as no accounts, not as all of them', () => {
     // The three hand-rolled copies disagreed here: mobile read `accounts?.length`
     // and summed every streaming account for `[]`, web and CLI read `accounts ??`

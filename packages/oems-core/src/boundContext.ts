@@ -117,6 +117,7 @@ const boundOrder = (order: OemsOrderRef): OemsOrderRef => ({
   price: num(order.price),
   reduceOnly: order.reduceOnly === true,
   ...(order.closesPosition === true ? { closesPosition: true } : {}),
+  ...(order.attachedTo !== undefined ? { attachedTo: clipName(order.attachedTo) } : {}),
   ...optionFlag(order),
 });
 

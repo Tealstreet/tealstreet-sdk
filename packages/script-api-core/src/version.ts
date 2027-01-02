@@ -75,5 +75,8 @@
  * 2.6.1 — The reduce-only orders of one `placeOrders` call count each other.
  *         One the earlier orders leave nothing for is not sent and is named
  *         in `cuts` with `sentSize: 0`, or as `notSent` in `results` (TEAL-1534).
+ * 2.7.0 — `cancelOrders` by `side` or `reduceOnly` leaves the stop and take
+ *         profit attached to a waiting entry, unless the call cancels that
+ *         entry too, and says how many stayed in `keptAttached` (TEAL-1576).
  */
-export const CORE_API_VERSION = '2.6.1';
+export const CORE_API_VERSION = '2.7.0';

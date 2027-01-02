@@ -2,7 +2,7 @@ import type { Order } from '@tealstreet/safe-cex/src/types';
 
 import { describe, expect, it } from 'vitest';
 
-import { OrderSide, OrderStatus, OrderStopScope, OrderType } from '@tealstreet/safe-cex/src/types';
+import { OrderSide, OrderStatus, OrderStopScope, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import {
   attachedLegEntry,
   attachedStopLegOf,
@@ -11,6 +11,8 @@ import {
   isRestingEntryLeg,
   isWaitingEntryLeg,
   namesOrder,
+  ordersCancelledBySide,
+  waitingEntryOf,
 } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
@@ -129,5 +131,85 @@ describe('isRestingEntryLeg', () => {
     expect(isRestingEntryLeg({ ...leg, id: 'own' }, [entry])).toBe(false);
     expect(isRestingEntryLeg({ ...leg, id: '__sl' }, [entry])).toBe(false);
     expect(isRestingEntryLeg({ ...leg, id: 'native', parentId: 'e', reduceOnly: false }, [entry])).toBe(false);
+  });
+});
+
+// TEAL-1576: a waiting short's stop is a buy row of its own
+describe.each([
+  { side: OrderSide.Sell, legSide: OrderSide.Buy },
+  { side: OrderSide.Buy, legSide: OrderSide.Sell },
+])('a cancel by side beside a waiting $side entry', ({ side, legSide }) => {
+  const entry = order({ id: 'e', side });
+  const plain = order({ id: 'plain', side: legSide });
+  const copies = [OrderType.StopLoss, OrderType.TakeProfit].map((type) =>
+    order({
+      id: `e__${type === OrderType.StopLoss ? 'stop_loss' : 'take_profit'}`,
+      parentId: 'e',
+      type,
+      side: legSide,
+    }),
+  );
+  const byIdOnly = copies.map((leg) => ({
+    ...leg,
+    id: leg.type === OrderType.StopLoss ? 'e__sl' : 'e__tp',
+    parentId: undefined,
+    reduceOnly: true,
+  }));
+  const children = copies.map((leg, i) => ({ ...leg, id: `child-${i}`, reduceOnly: true }));
+  const sameSize = copies.map((leg, i) => ({ ...leg, id: `child-${i}` }));
+
+  it.each([
+    ['rows the SDK copies from the entry', copies],
+    ['rows named only by id', byIdOnly],
+    ["the venue's own children", children],
+    ['children that are not reduce-only', sameSize],
+  ])('leaves its stop and take profit: %s', (_name, legs) => {
+    const orders = [entry, ...legs, plain];
+    expect(ordersCancelledBySide(orders, { side: legSide })).toEqual({ cancelled: [plain], kept: legs });
+    expect(legs.map((leg) => waitingEntryOf(leg, orders))).toEqual([entry, entry]);
+    // nothing is chosen by side, so the entry goes too
+    expect(ordersCancelledBySide(orders, { symbol: 'BTCUSDT' })).toEqual({ cancelled: orders, kept: [] });
+  });
+
+  it('takes them with their entry when one reduce-only choice holds both', () => {
+    const orders = [entry, ...sameSize, plain];
+    expect(ordersCancelledBySide(orders, { reduceOnly: false })).toEqual({ cancelled: orders, kept: [] });
+    const asked = [entry, ...children, plain];
+    expect(ordersCancelledBySide(asked, { reduceOnly: true })).toEqual({ cancelled: [], kept: children });
+  });
+
+  it('finds the entry when the list shows only stops, and takes the attached ones only when asked to', () => {
+    const own = order({ id: 'own', type: OrderType.StopLoss, side: legSide, reduceOnly: true });
+    const among = (row: Order) => row.type !== OrderType.Limit;
+    const scope = { symbol: 'BTCUSDT', side: legSide };
+    for (const legs of [copies, byIdOnly, children, sameSize]) {
+      const orders = [entry, ...legs, plain, own];
+      expect(ordersCancelledBySide(orders, scope, { among })).toEqual({ cancelled: [own], kept: legs });
+      const all = { cancelled: [...legs, own], kept: [] };
+      expect(ordersCancelledBySide(orders, scope, { among, takeAttached: { exchange: 'bybit' } })).toEqual(all);
+    }
+  });
+
+  it('never takes a Bitget row whose cancel would cancel the waiting entry', () => {
+    const takeAttached = { exchange: 'bitget' };
+    const scope = { side: legSide };
+    expect(ordersCancelledBySide([entry, ...copies], scope, { takeAttached })).toEqual({ cancelled: [], kept: copies });
+    // the entry is gone: the rows are orders of their own now
+    expect(ordersCancelledBySide(copies, scope, { takeAttached })).toEqual({ cancelled: copies, kept: [] });
+  });
+
+  it('keeps them while the entry has partly filled or its cancel is unanswered, not once it is gone', () => {
+    for (const change of [{ filled: 0.0005 }, { status: OrderStatus.Canceling }])
+      expect(ordersCancelledBySide([{ ...entry, ...change }, ...copies], { side: legSide }).cancelled).toEqual([]);
+    for (const rest of [[], [{ ...entry, status: OrderStatus.Closed }], [{ ...entry, status: OrderStatus.Canceled }]])
+      expect(ordersCancelledBySide([...rest, ...copies], { side: legSide }).cancelled).toEqual(copies);
+  });
+
+  it("takes an open position's own stop, in one-way and in hedge mode", () => {
+    const own = order({ id: 'own', type: OrderType.StopLoss, side: legSide, reduceOnly: true });
+    const standalone = { ...own, id: 'e__sl', extra: { stopScope: OrderStopScope.Standalone } };
+    const hedged = { ...own, positionSide: side === OrderSide.Sell ? PositionSide.Short : PositionSide.Long };
+    for (const stop of [own, standalone, hedged])
+      expect(ordersCancelledBySide([entry, stop], { side: legSide }).cancelled).toEqual([stop]);
   });
 });

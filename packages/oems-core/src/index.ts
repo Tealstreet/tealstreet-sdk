@@ -40,7 +40,7 @@ export { OEMS_PLAN_SCHEMA, OEMS_PLAN_SCHEMA_NAME, OEMS_PLAN_SCHEMA_VERSION } fro
 
 export { OemsPlanError, parseOemsPlan } from './parsePlan';
 
-export { OEMS_OPTION_REFUSAL, resolveOemsPlan } from './resolvePlan';
+export { OEMS_OPTION_REFUSAL, ordersToCancel, resolveOemsPlan } from './resolvePlan';
 export type { OemsCommand, OemsOverride, OemsRejection, OemsResolution, ResolveOptions } from './resolvePlan';
 
 // The rounding arithmetic is NOT re-exported. It lives in
