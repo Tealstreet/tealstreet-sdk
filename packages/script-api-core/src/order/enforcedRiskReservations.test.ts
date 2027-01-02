@@ -575,3 +575,26 @@ describe.each(DIRECTIONS)('TEAL-1150: $name, an order that rests is judged from 
     expect(failures.slice(0, 5)).toEqual([]);
   });
 });
+
+// TEAL-1641: an inverse row can have its remaining size in coins and its filled size in contracts.
+describe('what a partly filled resting row counts as filled', () => {
+  const filledOf = (row: object, nativeRemaining: number) => {
+    const order = limitEntry(PositionSide.Long, 3_000, 0.3, { id: 'v0', ...row });
+    const book = { ...enforcedRiskBook({ orders: [order] }), nativeRemaining: () => nativeRemaining };
+    const { sends } = reserveRestingEntries(NO_RESERVATIONS, book, ACCOUNT, SYMBOL, { at: 50, hedged: false });
+    return sends.map((send) => [send.nativeSize, send.filledBeforeReserved]);
+  };
+
+  it('takes contracts as they are beside a remaining size in coins', () => {
+    expect(filledOf({ amount: 1_000, filled: 100, remaining: 0.3 }, 900)).toEqual([[900, 100]]);
+  });
+
+  it('converts coins by the remaining size, as before', () => {
+    // 100 coins a contract: 2 filled, 3 left
+    expect(filledOf({ amount: 500, filled: 200, remaining: 300 }, 3)).toEqual([[3, 2]]);
+  });
+
+  it('counts nothing for a row that has filled nothing', () => {
+    expect(filledOf({ amount: 1_000, filled: 0, remaining: 0.3 }, 1_000)).toEqual([[1_000, 0]]);
+  });
+});
