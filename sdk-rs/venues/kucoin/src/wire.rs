@@ -239,17 +239,17 @@ pub struct Increment<'a> {
     pub change: &'a str,
 }
 
-pub fn candle(row: &[Number], rest: bool) -> Option<Candle> {
-    if row.len() < 6 {
-        return None;
-    }
+/// KuCoin counts volume in contracts; ours is in coins. History rows end in contracts, then
+/// turnover; live rows end in turnover, then contracts.
+pub fn candle(row: &[Number], rest: bool, multiplier: f64) -> Option<Candle> {
+    let contracts = row.get(if rest { 5 } else { 6 })?.0;
     Some(Candle {
         timestamp: row[0].0 / if rest { 1000.0 } else { 1.0 },
         open: row[1].0,
         high: row[if rest { 2 } else { 3 }].0,
         low: row[if rest { 3 } else { 4 }].0,
         close: row[if rest { 4 } else { 2 }].0,
-        volume: row[5].0,
+        volume: crate::account::base_amount(contracts, multiplier),
     })
 }
 
