@@ -2706,6 +2706,7 @@ impl MaintainerState {
         self.moving_stops.remove(k);
         self.stop_awaiting_frame.remove(k);
         self.awaiting_frame.remove(k);
+        self.sent_whole.remove(k);
     }
 
     /// TS: endClosedWaits (TEAL-1011). What a side waits for goes with the position it was sent for: once that is proven
