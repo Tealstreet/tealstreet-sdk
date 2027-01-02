@@ -182,7 +182,7 @@ async fn reads_that_fail_for_a_minute_are_told_until_one_works() {
             assert!(taken(&mut inbox).1.contains(&true));
             assert!(route.asked.lock().unwrap().len() < 20, "it backs off");
             working.store(true, Ordering::Relaxed);
-            tokio::time::sleep(Duration::from_secs(11)).await;
+            tokio::time::sleep(MINUTE).await;
             let (policies, unread) = taken(&mut inbox);
             assert_eq!(unread.last(), Some(&false));
             assert_eq!(revisions(&policies), [(6, true)]);
