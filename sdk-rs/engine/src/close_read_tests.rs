@@ -103,6 +103,44 @@ fn a_close_goes_out_with_no_more_than_the_read_left_open() {
     );
 }
 
+/// Cut to what is open now, a stop would stay too small once the unconfirmed entry fills.
+#[test]
+fn an_order_that_rests_is_not_cut_while_the_position_may_still_grow() {
+    let five = read(900., &[("XRP", "long", 5.)], &[]);
+    let limit = |amount| order("XRP", "limit", "sell", amount, true);
+    for entry in ["limit", "market", "conditional"] {
+        let locks = unconfirmed(100., vec![order("XRP", entry, "buy", 3., false)]);
+        for (rests, amount) in [(stop("XRP", 8.), 8.), (limit(8.), 8.)] {
+            assert_eq!(
+                ask(&locks, vec![rests], &five),
+                (Beside::Fenced, vec![amount])
+            );
+        }
+        // no more than is open, a whole-position stop, or gone at once
+        for (order, sent) in [
+            (stop("XRP", 5.), 5.),
+            (stop("XRP", 0.), 0.),
+            (limit(2.), 2.),
+            (close("XRP", 8.), 5.),
+        ] {
+            assert_eq!(
+                ask(&locks, vec![order], &five),
+                (Beside::Closes, vec![sent])
+            );
+        }
+    }
+    // nothing can add to it: more than is open is never needed
+    let locks = unconfirmed(100., vec![stop("XRP", 5.)]);
+    assert_eq!(
+        ask(&locks, vec![stop("XRP", 8.)], &five),
+        (Beside::Closes, vec![5.])
+    );
+    assert_eq!(
+        ask(&locks, vec![limit(8.)], &five),
+        (Beside::Closes, vec![5.])
+    );
+}
+
 #[test]
 fn the_orders_of_one_command_share_what_is_open() {
     let locks = opening("XRP");

@@ -107,6 +107,8 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   turned unknown after that. A coin in `skipped` is unknown, never flat.
 - The engine cuts each order to what the read left open on the side it closes. The market and limit orders of one
   command share that size; a stop keeps the whole of it. Nothing open: nothing is sent, and the answer says so.
+- **A stop or a limit close is never cut while an unconfirmed entry may still fill:** it would stay too small once the
+  position grows. It is refused like an opening. One for no more than is open, or for the whole position, goes out.
   Flat says nothing while an unconfirmed entry may still fill: the order is refused like an opening then, a stop too.
 - **Held means refused, not queued.** The caller gets `ORDER_FENCED` and nothing is sent later by itself.
 - The engine remembers the margin mode of the position a held close was meant for. When the read names another one
