@@ -98,7 +98,7 @@ impl Board {
             id,
             term: 0,
             seen: 0,
-            beat: None,
+            heard: 0,
             again: false,
             prices: None,
         }
@@ -222,8 +222,10 @@ pub struct Reader {
     news: watch::Receiver<u64>,
     id: u64,
     term: u64,
+    /// The count up to which it has read.
     seen: u64,
-    beat: Option<Instant>,
+    /// The count at the last call, which `read_again` leaves alone.
+    heard: u64,
     /// Something is to be read that the source need not have written since.
     again: bool,
     /// The only coins whose prices the account needs; `None` for all.
@@ -244,12 +246,13 @@ impl Reader {
         self.news.borrow_and_update();
         let state = self.board.state();
         let ended = state.term != self.term;
-        let alive = state.beat.is_some() && state.beat != self.beat;
+        // Every write raises the count and is a sign of life; a source that has ended gives none.
+        let alive = state.beat.is_some() && state.count != self.heard;
         let stuck = state.beat.is_some_and(|beat| beat.elapsed() >= SILENT);
         if !ended && (stuck || !alive && !self.again) {
             return None;
         }
-        (self.beat, self.again) = (state.beat, false);
+        (self.heard, self.again) = (state.count, false);
         if ended {
             (self.term, self.seen) = (state.term, 0);
         }
