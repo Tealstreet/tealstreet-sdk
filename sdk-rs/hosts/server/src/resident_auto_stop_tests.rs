@@ -1952,6 +1952,35 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
+// A policy that may have changed and cannot be read moves no stop and adds none beside one; a side without any
+// still gets its stop by the last policy known, and the trader is told once.
+#[tokio::test]
+async fn an_unread_policy_keeps_the_stops_and_covers_only_a_bare_side() {
+    let _clock = ClockGuard::at(1_000_000.0);
+    for bare in [false, true] {
+        let mut world = world();
+        if !bare {
+            with_two_own_stops(&world);
+        }
+        world.resident.deliver(&delivery(1, true));
+        assert!(world.resident.take_input(Input::PolicyUnread(true)));
+        assert!(
+            !world.resident.take_input(Input::PolicyUnread(true)),
+            "no news"
+        );
+        world.round(true).await;
+        world.round(true).await;
+        let expected: &[&str] = if bare { &["place"] } else { &[] };
+        assert_eq!(world.writes(), expected);
+        assert_eq!(world.venue.warned.borrow().len(), 1);
+        if !bare {
+            assert!(world.resident.take_input(Input::PolicyUnread(false)));
+            world.round(true).await;
+            assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+        }
+    }
+}
+
 // TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was
 #[tokio::test]
 async fn a_refused_move_is_retried_without_a_frame() {

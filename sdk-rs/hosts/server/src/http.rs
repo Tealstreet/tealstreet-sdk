@@ -154,6 +154,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             ),
         )
         .route(
+            "/proof/risk-policy",
+            post(risk_policy_notice)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -500,6 +506,32 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router's word that a user's risk policy changes. 404 where this server does not read it
+/// (`risk_policy_read::URL_ENV` unset), as on one that does not know the route.
+async fn risk_policy_notice(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let reads = &proof.registry.policy_reads;
+    if !reads.on() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let notice = serde_json::from_slice::<crate::risk_policy_read::Notice>(&body).ok();
+    let Some(notice) = notice.filter(|notice| (1..=512).contains(&notice.user_id.len())) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut response = axum::Json(reads.notice(&proof.registry, &notice).await).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1150,15 +1182,22 @@ pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
         .unwrap_or(peer_ip)
 }
 
+/// A header only the router sets, and only its own identity makes believable.
+async fn trusted_header<'a>(
+    verifier: &crate::access::Verifier,
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Option<&'a str> {
+    let raw = headers.get(name)?.to_str().ok()?;
+    let jwt = headers.get("Cf-Access-Jwt-Assertion")?.to_str().ok()?;
+    verifier.verify(jwt).await.then_some(raw)
+}
+
 async fn trusted_interruption(
     verifier: &crate::access::Verifier,
     headers: &HeaderMap,
 ) -> Option<crate::interruption::Marker> {
-    let raw = headers.get("X-Tealstreet-Interrupted")?.to_str().ok()?;
-    let jwt = headers.get("Cf-Access-Jwt-Assertion")?.to_str().ok()?;
-    if !verifier.verify(jwt).await {
-        return None;
-    }
+    let raw = trusted_header(verifier, headers, "X-Tealstreet-Interrupted").await?;
     crate::interruption::Marker::parse(raw, now_ms())
 }
 
@@ -1276,6 +1315,15 @@ async fn upgrade(
             });
         }
     };
+    if let Some(user) = &identity.user
+        && app.registry.policy_reads.on()
+    {
+        let name = crate::risk_policy_read::REVISION_HEADER;
+        let revision = trusted_header(&access, &headers, name).await;
+        if let Some(revision) = revision.and_then(crate::risk_policy_read::named_revision) {
+            app.registry.policy_reads.named(user, revision);
+        }
+    }
     if let Some(user) = &identity.user
         && let Some(marker) = trusted_interruption(&access, &headers).await
         && app.registry.interruptions.record(user, marker).is_err()

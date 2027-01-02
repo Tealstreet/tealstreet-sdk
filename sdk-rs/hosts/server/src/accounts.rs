@@ -1097,6 +1097,13 @@ impl Account {
         })
     }
 
+    /// The stored policy may have changed and cannot be read, or could again (`risk_policy_read`).
+    pub(crate) fn risk_policy_unread(&self, unread: bool) {
+        if let Some(algos) = &self.algos {
+            let _ = algos.send(crate::algos::AlgoInput::RiskPolicyUnread(unread));
+        }
+    }
+
     /// TEAL-838: records whether this registration stands its Auto SL maintainer down. Only a
     /// DELEGATED request can: any other mode maintains. Every hold path calls it before its hold,
     /// under its own lock, so the joiner never counts as a writer for a moment;
@@ -1611,6 +1618,7 @@ pub struct Registry {
     pub user_drains: crate::user_drain::Users,
     pub router_leases: Arc<crate::router_lease::Users>,
     pub interruptions: Arc<crate::interruption::Notices>,
+    pub policy_reads: crate::risk_policy_read::PolicyReads,
     accounts: Arc<LabelState<AccountEntries>>,
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
@@ -2259,6 +2267,7 @@ impl Registry {
             user_drains: crate::user_drain::Users::default(),
             router_leases: Arc::new(crate::router_lease::Users::new(Default::default())),
             interruptions: Default::default(),
+            policy_reads: Default::default(),
             accounts: Arc::default(),
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
@@ -2360,6 +2369,20 @@ impl Registry {
         ));
         self.router_leases = Arc::new(crate::router_lease::Users::new(config));
         self
+    }
+
+    pub fn with_policy_reads(mut self, reads: crate::risk_policy_read::PolicyReads) -> Self {
+        self.policy_reads = reads;
+        self
+    }
+
+    /// The user's accounts here whose key this server holds.
+    pub(crate) fn delegated_accounts(&self, user: &str) -> Vec<Arc<Account>> {
+        let accounts = self.accounts.lock().unwrap();
+        (accounts.values())
+            .filter(|account| account.user == user && account.delegated().is_some())
+            .cloned()
+            .collect()
     }
 
     pub fn with_events(mut self, outbox: Option<Arc<crate::event_link::Outbox>>) -> Self {
@@ -9288,6 +9311,10 @@ mod delegated_construction_tests;
 #[cfg(test)]
 #[path = "delegated_retention_tests.rs"]
 mod delegated_retention_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "risk_policy_read_tests.rs"]
+mod risk_policy_read_tests;
 
 #[cfg(test)]
 #[path = "delegated_return_tests.rs"]

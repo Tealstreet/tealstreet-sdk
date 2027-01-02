@@ -50,7 +50,7 @@ use safe_cex_enforced_risk::settings::{
     AccountPolicy, MaxLoss, PlannedStops, resolve_enforced_risk_account,
     with_enforced_risk_defaults,
 };
-use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, PositionSide};
+use safe_cex_enforced_risk::types::{Book, Market, Order, OrderSide, OrderStatus, PositionSide};
 use safe_cex_enforced_risk::venues::enforces_reduce_only;
 use safe_cex_engine::VenueAction;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
@@ -227,6 +227,8 @@ struct AskedRead {
 /// What the algo host tells the maintainer.
 pub enum Input {
     Deliver(Box<Delivery>),
+    /// The policy may have changed and cannot be read (`risk_policy_read`), or could again.
+    PolicyUnread(bool),
     /// A socket joined: holders changed.
     Joined,
     /// A holder left (released, or parked on a socket close): the next round re-reads the
@@ -987,6 +989,8 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// The stored policy may differ from `policy` and cannot be read.
+    policy_unread: bool,
     /// The balances as the last round read them: while one is no reading, the frame that changes
     /// that wakes the next (TEAL-1039).
     balances: BalanceReads,
@@ -1626,6 +1630,8 @@ impl OrderCoverage {
 
 /// Throttles the journal's wait lines: a flapping list logs one wait a minute.
 const ORDER_WAIT_LOG_EVERY_MS: f64 = 60_000.0;
+/// Told once when the policy may have changed and has not been readable for a minute.
+const POLICY_UNREAD: &str = "Your auto stop loss settings could not be read for a minute. Stops already placed stay where they are, and only a position without a stop gets one. Check your settings.";
 /// A wait this long tells the trader Auto SL is paused; a reconnect's short gap tells nothing.
 const ORDER_WAIT_NOTICE_MS: f64 = 60_000.0;
 
@@ -1807,6 +1813,7 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            policy_unread: false,
             balances: BalanceReads {
                 account: BalanceRead::Read,
                 not_finite: BTreeSet::new(),
@@ -2455,6 +2462,15 @@ impl Resident {
             Input::Deliver(delivery) => {
                 self.queued.push(*delivery);
                 true
+            }
+            Input::PolicyUnread(unread) => {
+                let news = std::mem::replace(&mut self.policy_unread, unread) != unread;
+                let on = (self.policy.as_ref())
+                    .is_some_and(|policy| policy.state.auto_stop_setting_on(&self.account));
+                if news && unread && on && self.writer_now() == Writer::Resident {
+                    self.port.emit("warning", json!(POLICY_UNREAD).to_string());
+                }
+                news
             }
             // the joiner has not heard the writer either: it is answered now, even mid-send, since
             // the box counts a standing-down joiner as no writer from its hold on (TEAL-838)
@@ -3294,12 +3310,18 @@ impl Resident {
             remaining_native: &remaining,
             count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
         };
+        let bare = !(snapshot.orders.iter()).any(|order| {
+            matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
+                && is_loss_stop_for(order, symbol, pass.side())
+        });
         let mut ctx = PassContext {
             pricing: &CorePricing,
             maintainer: &mut self.maintainer,
             state: &mut policy.state,
             view,
-            settings_current: true,
+            // A policy that may have changed moves nothing and places nothing beside a stop. A side
+            // without one still gets it, by the last policy known.
+            settings_current: !self.policy_unread || bare,
             now,
         };
         let out = run(pass, &mut ctx);
