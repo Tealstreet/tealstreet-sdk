@@ -162,21 +162,28 @@ fn side_of(command: &Command, store: &Store) -> Option<OrderSide> {
     }
 }
 
-/// `Held::never_trades` for `command`.
+/// `Held::never_trades` for `command`. A stop-type order that may open is an entry: it adds to the position when it
+/// triggers, so only one that closes counts as quiet.
 fn never_trades(command: &Command, store: &Store) -> [bool; 2] {
-    let quiet = |kind: OrderType, own: OrderSide, side: OrderSide| {
-        matches!(
-            kind,
-            OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
-        ) || own != side
+    let quiet = |kind: OrderType, closes: bool, own: OrderSide, side: OrderSide| {
+        own != side
+            || closes
+                && matches!(
+                    kind,
+                    OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+                )
     };
     [OrderSide::Buy, OrderSide::Sell].map(|side| match command {
-        Command::PlaceOrders { orders, .. } => orders
-            .iter()
-            .all(|order| quiet(order.kind, order.side, side)),
-        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => store
-            .order(id)
-            .is_some_and(|order| quiet(order.kind, order.side, side)),
+        Command::PlaceOrders { orders, .. } => orders.iter().all(|order| {
+            let closes = order.reduce_only == Some(true) || order.close == Some(true);
+            quiet(order.kind, closes, order.side, side)
+        }),
+        Command::AmendOrder { id, .. } | Command::AmendOrderWithSymbol { id, .. } => {
+            store.order(id).is_some_and(|order| {
+                let closes = order.reduce_only || order.close == Some(true);
+                quiet(order.kind, closes, order.side, side)
+            })
+        }
         _ => false,
     })
 }
@@ -1210,6 +1217,34 @@ mod managed_tests {
         // The control: a clean read of the same epoch clears both.
         locks.reconciled_except(&[], locks.token());
         assert!(!locks.uncertain("BTCUSDT") && !locks.uncertain("ETHUSDT"));
+    }
+
+    #[test]
+    fn a_stop_that_may_open_is_an_entry_when_it_is_placed_or_edited() {
+        let stop = |reduce_only: bool| {
+            serde_json::json!({
+                "id": "s", "status": "open", "symbol": "XRP", "type": "stop_market", "side": "buy",
+                "price": 1, "amount": 3, "filled": 0, "remaining": 3, "reduceOnly": reduce_only,
+                "lastUpdate": 1
+            })
+        };
+        for (reduce_only, buys) in [(false, false), (true, true)] {
+            let mut store = Store::default();
+            store.set_orders(vec![serde_json::from_value(stop(reduce_only)).unwrap()]);
+            let amend = Command::AmendOrder {
+                command: 1,
+                id: "s".into(),
+                price: Some(2.),
+                amount: None,
+            };
+            let place = Command::PlaceOrders {
+                command: 2,
+                orders: vec![serde_json::from_value(stop(reduce_only)).unwrap()],
+            };
+            for command in [amend, place] {
+                assert_eq!(never_trades(&command, &store), [buys, true], "{command:?}");
+            }
+        }
     }
 
     #[test]

@@ -6107,7 +6107,13 @@ pub trait Venue {
     fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
         None
     }
-    /// The same for an order whose placement the venue accepted but whose row has not arrived,
+    /// Whether this order's family is an entry and its stops. False for orders that only end
+    /// together: none of them waits for an entry to be cancelled first.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family_has_entry(&self, _order: &crate::model::Order) -> bool {
+        true
+    }
+    /// `cancel_family` for an order whose placement the venue accepted but whose row has not arrived,
     /// when it can be cancelled by this ID. `None` for any other ID.
     #[cfg(feature = "cancel-split")]
     fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
@@ -6240,6 +6246,11 @@ pub trait Venue {
     /// Unknown until a fresh order read resolves it. Opt in only when
     /// `reconcile_uncertain` starts that read at once, so the fence is short-lived.
     fn fence_uncertain_placements(&self) -> bool {
+        false
+    }
+    /// One coin and side can hold a cross and an isolated position at once here. Only read where
+    /// placements are fenced.
+    fn holds_both_margin_modes(&self) -> bool {
         false
     }
     /// A Spot sell here can only sell coins the account has: it never borrows, whatever the
@@ -9199,7 +9210,11 @@ impl<V: Venue> Engine<V> {
                     };
                     let begun = match all {
                         Begun::Waits => Begun::Waits,
-                        _ => splits.begin(&command, cx.store, shape, busy, group, family),
+                        _ => {
+                            splits.begin(&command, cx.store, shape, busy, group, family, |order| {
+                                venue.cancel_family_has_entry(order)
+                            })
+                        }
                     };
                     let shared = command.completion_id().map(|id| splits.shared(id));
                     // Known to wait for them first: the venue may end one at once.
@@ -9366,6 +9381,7 @@ impl<V: Venue> Engine<V> {
                 } else {
                     let core = &mut cx.io.core;
                     let reads = &mut core.close_reads;
+                    reads.both_modes = self.venue.holds_both_margin_modes();
                     match close_read::spot_sells(cx.store, &core.order_locks, &command, reads, now)
                     {
                         Some(said) if self.venue.spot_sells_own_coins() => said,
@@ -9382,6 +9398,7 @@ impl<V: Venue> Engine<V> {
                 if let Some(refused) = match beside {
                     Beside::Fenced | Beside::Closes => None,
                     Beside::EarlierClose => Some(fence_refusal(close_read::EARLIER_CLOSE, None)),
+                    Beside::NotListed => Some(fence_refusal(close_read::NOT_LISTED, None)),
                     Beside::NothingOpen => Some(
                         VenueError::new(close_read::NOTHING_OPEN).outcome(crate::Outcome::NotSent),
                     ),
