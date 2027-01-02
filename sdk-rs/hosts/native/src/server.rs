@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use safe_cex_engine::ControlFrame;
 use safe_cex_engine::command::HostInput;
 use safe_cex_engine::model::Interval;
+use safe_cex_engine::ticker_interest::TickerInterest;
 use safe_cex_engine::{Command, Event, Level, Notice, SubscriptionTopic, Value, Venue, VenueError};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -1014,6 +1015,10 @@ fn noticed_order(event: &safe_cex_engine::LogEvent) -> Option<&str> {
     id.as_str()
 }
 
+/// How long nobody must have listened before unneeded prices stop: a page that reloads or
+/// reconnects costs hundreds of subscriptions otherwise.
+const NARROW_PRICES_AFTER: Duration = Duration::from_secs(120);
+
 enum Control {
     /// Some client provably received the standing notice of this order.
     NoticeHeard(String),
@@ -1184,6 +1189,10 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
+    /// Since when no page has listened.
+    unheard_since: Option<tokio::time::Instant>,
+    /// The algos' markets the price streams are narrowed to; `None` while all stream.
+    streamed_for: Option<std::collections::BTreeSet<String>>,
     /// `Store::quote_news` at the last flush.
     quote_news: u64,
     placements: crate::own_placements::Placements,
@@ -1217,6 +1226,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
+            unheard_since: None,
+            streamed_for: None,
             quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
@@ -1359,6 +1370,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 _ = flush.tick() => {
                     let gone: Vec<_> = self.peers.iter().filter(|(_, peer)| peer.outgoing.is_closed()).map(|(id, _)| *id).collect();
                     for client in gone { self.leave(client); }
+                    self.follow_listeners();
                     self.flush();
                     self.recheck_startup();
                 }
@@ -1384,6 +1396,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         if self.peers.len() >= self.config.max_clients_per_account {
             return Err("account client limit reached");
+        }
+        if self.hearing_of(client) != Hearing::Never {
+            self.stream_every_price();
         }
         // Snapshot and registration share this actor turn. Existing peers
         // establish the same baseline before a new peer takes its snapshot.
@@ -1429,6 +1444,44 @@ impl<V: Venue, T: Transport> Account<V, T> {
             },
         );
         Ok(())
+    }
+
+    fn page_listens(&self) -> bool {
+        (self.peers.keys()).any(|client| self.hearing_of(*client) != Hearing::Never)
+    }
+
+    /// Streams every market's price while a page listens, and only the ones the account needs
+    /// once none has for a while: its algos' markets, beside what the venue itself keeps (positions,
+    /// orders, books and candles). A venue without `on_ticker_interest` streams all either way.
+    fn follow_listeners(&mut self) {
+        if self.page_listens() {
+            self.unheard_since = None;
+            return self.stream_every_price();
+        }
+        let now = tokio::time::Instant::now();
+        let since = *self.unheard_since.get_or_insert(now);
+        // Narrowing before the account's own lists are in would drop what it holds.
+        if now.duration_since(since) < NARROW_PRICES_AFTER
+            || !self.host.engine.private_startup_complete()
+        {
+            return;
+        }
+        let needed = self.store_inputs.lock().unwrap().algo_symbols();
+        if self.streamed_for.as_ref() != Some(&needed) {
+            let symbols = needed.iter().cloned().collect();
+            self.streamed_for = Some(needed);
+            self.handle(Command::SetTickerInterest {
+                interest: TickerInterest::Symbols(symbols),
+            });
+        }
+    }
+
+    fn stream_every_price(&mut self) {
+        if self.streamed_for.take().is_some() {
+            self.handle(Command::SetTickerInterest {
+                interest: TickerInterest::default(),
+            });
+        }
     }
 
     fn hearing_of(&self, client: u64) -> Hearing {
@@ -5453,6 +5506,112 @@ mod tests {
         fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
             Box::new(std::iter::empty())
         }
+    }
+
+    /// Loads an empty account and keeps every interest it is told.
+    #[derive(Default)]
+    struct StreamsPrices {
+        told: std::rc::Rc<std::cell::RefCell<Vec<TickerInterest>>>,
+    }
+    impl Venue for StreamsPrices {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            let market = serde_json::json!({
+                "id": "BTCUSDT", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT", "active": true,
+                "precision": {"amount": 0.001, "price": 0.1},
+                "limits": {"amount": {"min": 0.001, "max": 100.0}, "leverage": {"min": 1.0, "max": 50.0}},
+            });
+            (cx.store).set_markets(vec![serde_json::from_value(market).unwrap()]);
+            cx.store.set_balance(Default::default());
+            cx.store.set_orders(Vec::new());
+            cx.store.set_positions(Vec::new());
+        }
+        fn on_ticker_interest(&mut self, _: &mut Cx<'_, ()>, interest: TickerInterest) {
+            self.told.borrow_mut().push(interest);
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1575: every price streams while a page listens, and only the algos' markets (beside
+    /// what the venue itself keeps) once none has for two minutes.
+    #[tokio::test(start_paused = true)]
+    async fn prices_narrow_without_a_page_and_widen_before_one_joins() {
+        let venue = StreamsPrices::default();
+        let told = venue.told.clone();
+        let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+        engine.set_account_startup(true);
+        let mut actor = Account::new(Host::new(engine, NoTransport), ServerConfig::default());
+        let named = |symbols: &[&str]| {
+            TickerInterest::Symbols(symbols.iter().map(|symbol| (*symbol).to_owned()).collect())
+        };
+        let join = |actor: &mut Account<StreamsPrices, NoTransport>, client, hearing| {
+            let (outgoing, messages) = mpsc::channel(64);
+            actor.hearing.insert(client, hearing);
+            actor
+                .join(client, outgoing, watch::channel(false).0, false)
+                .unwrap();
+            messages
+        };
+        let _algos = join(&mut actor, 1, Hearing::Never);
+        let wait = async |actor: &mut Account<StreamsPrices, NoTransport>, seconds| {
+            actor.follow_listeners();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            actor.follow_listeners();
+        };
+        wait(&mut actor, 600).await;
+        assert!(
+            told.borrow().is_empty(),
+            "the account's lists are not in yet"
+        );
+
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+        wait(&mut actor, 1).await;
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&[])], "once");
+        let chase = |symbol: &str, stopped: bool| -> safe_cex_store_frames::ActiveChaser {
+            serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "side": "buy", "size": 1.0, "attempts": 0,
+                "maxAttempts": 10, "reduceOnly": false, "isStopped": stopped,
+                "stopReason": "", "currentOrderIds": [], "remainingSize": 1.0,
+            }))
+            .unwrap()
+        };
+        let twaps = serde_json::json!([{"symbol": "ETHUSDT"}]);
+        let chasers = [chase("BTCUSDT", false), chase("SOLUSDT", true)];
+        actor.store_inputs.lock().unwrap().algos(&chasers, &twaps);
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
+
+        let _page = join(&mut actor, 2, Hearing::WhenProved);
+        assert_eq!(
+            told.take(),
+            [TickerInterest::default()],
+            "before its snapshot"
+        );
+        wait(&mut actor, 600).await;
+        assert!(told.borrow().is_empty());
+        actor.leave(2);
+        wait(&mut actor, 119).await;
+        assert!(
+            told.borrow().is_empty(),
+            "a page that reloads costs nothing"
+        );
+        wait(&mut actor, 1).await;
+        assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
     }
 
     /// Tells one resting stop too small as it starts.
