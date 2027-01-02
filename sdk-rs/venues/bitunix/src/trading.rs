@@ -3144,10 +3144,11 @@ impl BitunixFutures {
             && let Some(symbol) = (self.trading.live.get_mut(&request.command))
                 .and_then(|live| live.job.unstopped.take())
         {
-            cx.notice(
+            cx.event(
                 safe_cex_engine::log::Level::Warn,
-                safe_cex_engine::log::code::SETTING_CAUTION,
+                safe_cex_engine::log::code::ORDER_WITHOUT_STOP,
                 format!("Your {symbol} order was placed again without a stop loss."),
+                vec![("symbol", symbol.into())],
             );
         }
         result

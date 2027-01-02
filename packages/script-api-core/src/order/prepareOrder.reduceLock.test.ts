@@ -181,10 +181,7 @@ describe('a full market close beside resting reduce-only orders', () => {
       [limit(size / 2, 49000)],
       [plan('x', OrderType.TrailingStopLoss, 0.2), limit(0.1)],
     ]) {
-      // Bitunix one-way: our own request there is unmeasured, so it keeps the cut (TEAL-1520).
-      for (const positionMode of name === 'bitunix'
-        ? [PositionMode.Hedged]
-        : [PositionMode.Hedged, PositionMode.OneWay]) {
+      for (const positionMode of [PositionMode.Hedged, PositionMode.OneWay]) {
         expect(send(name, held, { mode, positionMode })).toEqual({ sent: size, cuts: [] });
       }
     }

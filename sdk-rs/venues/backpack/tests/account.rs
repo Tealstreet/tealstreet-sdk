@@ -1493,43 +1493,42 @@ fn a_refused_key_ends_the_start_with_the_reason() {
             "Access denied for https://example.test/account?[redacted]",
         ),
     ] {
-        let mut e = configured_account(safe_cex_venue_backpack::Options {
-            identity: None,
-            read_identity: None,
-            read_credentials_status: None,
-            read_credentials: None,
-            public_data_only: false,
-            key: Some("test-public-key".into()),
-            secret: Some(STANDARD.encode([7u8; 32])),
-            recv_window: None,
-        });
-        e.start(1000.0);
-        let r = seed_requests(&mut e, 1000.0).pop().unwrap();
-        reply(&mut e, &r, 200, MARKETS);
-        let mut failed = Vec::new();
-        for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
-            if let safe_cex_engine::Action::Http(r) = action
-                && r.url.ends_with("/account")
-            {
-                reply(&mut e, &r, 401, body);
-                failed.extend(
-                    safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
-                        .into_iter()
-                        .filter_map(|a| match a {
-                            safe_cex_engine::Action::Notice(
-                                safe_cex_engine::Notice::StartupFailed { error, .. },
-                            ) => Some(error),
-                            _ => None,
-                        }),
-                );
+        for mut e in [
+            configured_account(safe_cex_venue_backpack::Options {
+                key: Some("test-public-key".into()),
+                secret: Some(STANDARD.encode([7u8; 32])),
+                ..Default::default()
+            }),
+            registry_account(),
+        ] {
+            e.start(1000.0);
+            let r = seed_requests(&mut e, 1000.0).pop().unwrap();
+            reply(&mut e, &r, 200, MARKETS);
+            let mut failed = Vec::new();
+            for action in safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0) {
+                if let safe_cex_engine::Action::Http(r) = action
+                    && r.url.ends_with("/account")
+                {
+                    reply(&mut e, &r, 401, body);
+                    failed.extend(
+                        safe_cex_engine::test_support::prepared_actions(&mut e, 1000.0)
+                            .into_iter()
+                            .filter_map(|a| match a {
+                                safe_cex_engine::Action::Notice(
+                                    safe_cex_engine::Notice::StartupFailed { error, .. },
+                                ) => Some(error),
+                                _ => None,
+                            }),
+                    );
+                }
             }
+            assert_eq!(failed.len(), 1, "{body}");
+            assert_eq!(
+                failed[0].message,
+                format!("Backpack refused the API key ({reason})")
+            );
+            assert_eq!(failed[0].venue_message.as_deref(), Some(reason));
         }
-        assert_eq!(failed.len(), 1, "{body}");
-        assert_eq!(
-            failed[0].message,
-            format!("Backpack refused the API key ({reason})")
-        );
-        assert_eq!(failed[0].venue_message.as_deref(), Some(reason));
     }
 }
 
@@ -1774,4 +1773,92 @@ fn an_unreadable_row_of_a_listed_market_leaves_the_list_plainly_incomplete() {
     let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
     assert!(e.store().loaded().positions && !e.store().positions_complete());
     assert_eq!(e.store().positions_complete_except().join(","), "");
+}
+
+/// Drives a fresh account's own reads to their end; an answer of `None` never comes.
+fn first_reads(positions: Option<(u16, &str)>, orders: Option<(u16, &str)>) -> Driver {
+    let mut e = registry_account();
+    e.start(1000.0);
+    let markets = seed_requests(&mut e, 1000.0).pop().unwrap();
+    reply(&mut e, &markets, 200, MARKETS);
+    for _ in 0..6 {
+        for r in seed_requests(&mut e, 1000.0) {
+            let answer = match r.url.rsplit('/').next().unwrap() {
+                "account" => Some((200, r#"{"leverageLimit":"10"}"#)),
+                "collateral" => Some((200, BALANCE)),
+                "position" => positions,
+                "orders" => orders,
+                _ => None,
+            };
+            if let Some((status, body)) = answer {
+                reply(&mut e, &r, status, body);
+            }
+        }
+    }
+    e
+}
+fn account_loaded(e: &Driver) -> (bool, bool, bool) {
+    let loaded = e.store().loaded();
+    (loaded.positions, loaded.balance, loaded.orders)
+}
+
+/// TEAL-1555: the registry passes a signer and no raw key, and every list was called loaded and
+/// empty from the first market read on.
+#[test]
+fn an_account_is_not_loaded_before_its_own_reads_answer() {
+    let mut e = registry_account();
+    e.start(1000.0);
+    let markets = seed_requests(&mut e, 1000.0).pop().unwrap();
+    reply(&mut e, &markets, 200, MARKETS);
+    assert!(e.store().loaded().markets);
+    assert_eq!(account_loaded(&e), (false, false, false));
+
+    assert_eq!(
+        account_loaded(&first_reads(None, None)),
+        (false, false, false)
+    );
+    // A position without the orders beside it must not read as one without a stop.
+    let e = first_reads(Some((200, POSITIONS)), None);
+    assert_eq!(account_loaded(&e), (true, true, false));
+}
+
+#[test]
+fn a_failed_or_unreadable_first_read_loads_nothing() {
+    for bad in [(503, "unavailable"), (200, "{}"), (200, "null")] {
+        assert!(
+            !first_reads(Some(bad), Some((200, "[]")))
+                .store()
+                .loaded()
+                .positions,
+            "{bad:?}"
+        );
+        assert!(
+            !first_reads(Some((200, "[]")), Some(bad))
+                .store()
+                .loaded()
+                .orders,
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_lists_from_backpack_load_an_account_that_holds_nothing() {
+    let e = first_reads(Some((200, "[]")), Some((200, "[]")));
+    assert_eq!(account_loaded(&e), (true, true, true));
+    assert!(e.store().positions().is_empty() && e.store().orders().is_empty());
+}
+
+#[test]
+fn without_a_signer_the_empty_lists_are_loaded_at_once() {
+    for public_data_only in [false, true] {
+        let mut e = configured_account(safe_cex_venue_backpack::Options {
+            public_data_only,
+            ..Default::default()
+        });
+        e.start(1000.0);
+        let markets = seed_requests(&mut e, 1000.0).pop().unwrap();
+        reply(&mut e, &markets, 200, MARKETS);
+        assert_eq!(account_loaded(&e), (true, true, true));
+    }
 }

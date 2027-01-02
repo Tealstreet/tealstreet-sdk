@@ -224,6 +224,14 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
+/** Warnings shown to the trader; any other warning reaches only the log. The engine's `log::code::SHOWN` is the same list. */
+const SHOWN_WARNINGS: ReadonlySet<string> = new Set([
+  'order.part_unprotected',
+  'order.stop_too_small',
+  'order.without_stop',
+  'account.updates_missing',
+]);
+
 const isStopOrTakeProfit = (type: OrderType) => type === OrderType.StopLoss || type === OrderType.TakeProfit;
 /**
  * OKX and BloFin merge a whole-position SL and TP into one order that keeps one ID, and refuse that
@@ -3926,13 +3934,8 @@ export class RustEngineExchange extends BaseExchange {
       this.emitter.emit('warning', event.message, ...(partialFill ? [partialFill] : []));
       return;
     }
-    // Its order is on the `engine-event` above; this is the text every host shows.
-    if (event.code === 'order.part_unprotected' && this.emitter.hasListeners('warning')) {
-      this.emitter.emit('warning', event.message);
-      return;
-    }
-    // The amounts are on the `engine-event` above; this is its text, for a host that does not read the code.
-    if (event.code === 'order.stop_too_small' && this.emitter.hasListeners('warning')) {
+    // Their details are on the `engine-event` above; this is the text, for a host that does not read the code.
+    if (SHOWN_WARNINGS.has(event.code) && this.emitter.hasListeners('warning')) {
       this.emitter.emit('warning', event.message);
       return;
     }

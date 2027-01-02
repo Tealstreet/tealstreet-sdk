@@ -6,6 +6,7 @@ use safe_cex_engine::fresh_positions;
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
+use safe_cex_engine::refused_trigger::{self, TriggerRefusal};
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::store::MarketSetting;
 use safe_cex_engine::{
@@ -1511,11 +1512,15 @@ impl Hyperliquid {
         id: &str,
         check: crate::trading::AmendRead,
     ) {
-        let (Some(user), Ok(oid)) = (self.user(), id.parse::<u64>()) else {
+        // `orderStatus` takes either, and a cancel by client ID has nothing else.
+        let body = self.user().and_then(|user| match id.parse::<u64>() {
+            Ok(oid) => Some(order_status_body(user, oid)),
+            Err(_) => valid_cloid(id).then(|| order_status_body(user, id)),
+        });
+        let Some(body) = body else {
             self.cancel_check_read(cx, id, check, Err("the account is not resolved"));
             return;
         };
-        let body = order_status_body(user, oid);
         self.account.fence_read = true;
         self.read_body(
             cx,
@@ -2256,7 +2261,10 @@ impl Hyperliquid {
                 let row = serde_json::from_str::<Lookup>(raw)
                     .ok()
                     .and_then(|lookup| lookup.order)
-                    .filter(|row| row.order.oid.to_string() == id);
+                    .filter(|row| {
+                        row.order.oid.to_string() == id
+                            || row.order.cloid.as_deref() == Some(id.as_str())
+                    });
                 let read = row
                     .as_ref()
                     .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
@@ -3155,6 +3163,11 @@ impl Hyperliquid {
             cx.record_socket_topic(&["@clearinghouseState|||", user, "|", dex, "|||"]);
         }
         let source_time = state.server_time.or(state.time);
+        // Hyperliquid's own clock, which nothing else here reads: `protocol_now` is ours.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(time) = source_time {
+            cx.store.exchange_time.see(time, cx.now);
+        }
         // An answer older than the list already applied is ignored whole, so that list keeps its
         // proof. A fill the list does not show yet takes the proof away as before.
         if let (Some(time), Some(&listed)) = (source_time, self.account.state_time.get(dex))
@@ -4490,8 +4503,17 @@ impl Hyperliquid {
         } else {
             ""
         };
+        let refusal = match status {
+            "minTradeNtlRejected" => TriggerRefusal::BelowMinimum(Some(minimum)),
+            "perpMarginRejected" => TriggerRefusal::InsufficientMargin,
+            _ => TriggerRefusal::Other,
+        };
         let symbol = order.symbol.clone();
         let client_order_id = order.client_order_id.clone();
+        let side = match order.side {
+            OrderSide::Buy => "buy",
+            OrderSide::Sell => "sell",
+        };
         let message = format!(
             "Your {symbol} {} was triggered, but Hyperliquid refused it ({reason}).{risk} Check your position.",
             crate::trading::small_stop::trigger_word(order.kind, order.reduce_only)
@@ -4500,13 +4522,10 @@ impl Hyperliquid {
             ("symbol", symbol.into()),
             ("orderId", id.into()),
             ("orderType", order.kind.as_str().into()),
-            ("reduceOnly", order.reduce_only.into()),
+            ("side", side.into()),
             ("status", status.into()),
-            ("fired", true.into()),
         ];
-        if too_small {
-            fields.push(("minimumValue", minimum.into()));
-        }
+        fields.extend(refused_trigger::mark(refusal, order.reduce_only));
         if let Some(client_order_id) = client_order_id {
             fields.push(("clientOrderId", client_order_id.into()));
         }
@@ -4840,12 +4859,12 @@ pub(crate) fn infer(row: &OrderRow<'_>) -> (OrderType, f64) {
         (OrderType::Market, 0.0)
     }
 }
-fn order_status_body(user: &str, oid: u64) -> String {
+fn order_status_body(user: &str, oid: impl Serialize) -> String {
     #[derive(Serialize)]
-    struct Read<'a> {
+    struct Read<'a, T> {
         r#type: &'static str,
         user: &'a str,
-        oid: u64,
+        oid: T,
     }
     serde_json::to_string(&Read {
         r#type: "orderStatus",

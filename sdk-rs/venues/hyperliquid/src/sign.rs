@@ -18,13 +18,15 @@ pub fn action_hash(
     nonce: u64,
 ) -> Result<[u8; 32], String> {
     let encoded = rmp_serde::to_vec_named(action).map_err(|e| e.to_string())?;
-    action_hash_encoded(&encoded, vault, nonce)
+    action_hash_encoded(&encoded, vault, nonce, None)
 }
 
+/// `expires_after` is the time after which Hyperliquid refuses the action, in milliseconds.
 fn action_hash_encoded(
     encoded: &[u8],
     vault: Option<&str>,
     nonce: u64,
+    expires_after: Option<u64>,
 ) -> Result<[u8; 32], String> {
     let mut bytes = encoded.to_vec();
     bytes.extend_from_slice(&nonce.to_be_bytes());
@@ -37,6 +39,11 @@ fn action_hash_encoded(
                     .map_err(|e| e.to_string())?,
             );
         }
+    }
+    // Without one nothing is added, so every other action hashes as before.
+    if let Some(at) = expires_after {
+        bytes.push(0);
+        bytes.extend_from_slice(&at.to_be_bytes());
     }
     Ok(ethereum::keccak256(&bytes))
 }
@@ -134,6 +141,35 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    // From the replay harness's own signer check (`harness/hyperliquid-protocol.mjs`,
+    // `hyperliquidActionHash`), which shares no code with this crate.
+    #[test]
+    fn an_expiry_is_hashed_as_the_replay_harness_does() {
+        let action = r#"{"type":"order","orders":[{"a":5,"b":false,"p":"90","s":"0.13","r":true,"t":{"trigger":{"isMarket":true,"triggerPx":"100","tpsl":"sl"}},"c":"0x74736764f00000000000000000000001"}],"grouping":"na"}"#;
+        let action = statement::msgpack(action).unwrap();
+        let vault = Some("0x1719884eb866cb12b2287399b15f7db5e7d775ea");
+        for (vault, expires_after, expected) in [
+            (
+                None,
+                None,
+                "b38bc136cbcdfef45363137d8a9a8192783571f29434b7defa770e166c51ee9b",
+            ),
+            (
+                None,
+                Some(1_767_200_015_000),
+                "e2c2256de59265cc4608102db9c022fa36900f448be48df33cb69e4eb46a95ab",
+            ),
+            (
+                vault,
+                Some(1_767_200_015_000),
+                "ae5e0a8a7874efe998cdf9414fe4141906c82772dfd7f9fa73fc14a42b22e495",
+            ),
+        ] {
+            let hash = action_hash_encoded(&action, vault, 1_767_200_000_000, expires_after);
+            assert_eq!(safe_cex_crypto::hex(&hash.unwrap()), expected);
         }
     }
 
