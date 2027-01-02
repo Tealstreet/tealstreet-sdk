@@ -26,6 +26,8 @@ struct Venue {
     answer: RefCell<Option<Answer>>,
     /// Runs after each command is recorded (a client attaching mid-round).
     after_send: RefCell<Option<Box<dyn Fn()>>>,
+    /// Answers wait for it.
+    settles: RefCell<Option<Rc<tokio::sync::Notify>>>,
     /// Never answers: a command whose answer is lost.
     silent: Cell<bool>,
     /// The venue's engine cannot fence its writes, so it refuses each of the resident's.
@@ -167,7 +169,13 @@ impl AccountPort for Venue {
         if self.silent.get() {
             return Box::pin(std::future::pending());
         }
-        Box::pin(async move { reply })
+        let settles = self.settles.borrow().clone();
+        Box::pin(async move {
+            if let Some(settles) = settles {
+                settles.notified().await;
+            }
+            reply
+        })
     }
     fn fences_commands(&self) -> bool {
         !self.unfenced.get()
@@ -247,6 +255,7 @@ fn venue() -> Rc<Venue> {
         next: Cell::new(0),
         answer: RefCell::default(),
         after_send: RefCell::default(),
+        settles: RefCell::default(),
         silent: Cell::new(false),
         unfenced: Cell::new(false),
         on_refresh: RefCell::default(),
@@ -5424,7 +5433,11 @@ async fn a_shown_stop_turning_transitional_or_orders_unloading_places_nothing() 
 /// The fixture with its own stop `auto-1` shown at its trigger and the plan since moved, so the
 /// next round writes to it; `answer` answers every write but a placement.
 async fn own_stop_to_move(answer: Answer) -> World {
-    let (mut world, trigger) = placed_auto_1("bybit").await;
+    own_stop_to_move_on("bybit", answer).await
+}
+
+async fn own_stop_to_move_on(venue: &str, answer: Answer) -> World {
+    let (mut world, trigger) = placed_auto_1(venue).await;
     world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
     world.settle_shown();
     assert!(world.resident.held().is_empty());
@@ -6342,6 +6355,133 @@ async fn the_page_keeps_auto_sl_where_the_engine_cannot_fence_the_residents_writ
     }
 }
 
+// TEAL-1617: a page takes over during a move on KuCoin, before its first order left or after, and leaves again. Either
+// way one stop rests all the time, and neither side places a second one or cancels it.
+#[tokio::test]
+async fn a_page_taking_over_during_a_move_finds_one_stop_and_leaves_one() {
+    for left in [false, true] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ => Ok(r#"["auto-2"]"#.to_owned()),
+        }))
+        .await;
+        world.venue.store.borrow_mut().venue = "kucoin".into();
+        let attached = {
+            let (held, holds) = (world.held.clone(), world.maintaining_holds.clone());
+            move || {
+                held.set(true);
+                holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        if left {
+            *world.venue.after_send.borrow_mut() = Some(Box::new(attached));
+        } else {
+            world.resident.gate.authority = Arc::new(|_, _| Some(Arc::new(|| None)));
+        }
+        world.round(true).await;
+        let moved = world.writes();
+        assert_eq!(
+            moved,
+            if left {
+                vec!["place", "amend"]
+            } else {
+                vec!["place"]
+            }
+        );
+        if left {
+            *world.venue.after_send.borrow_mut() = None;
+            let price = match &world.venue.sent.borrow()[1] {
+                Command::AmendOrder { price, .. } => price.unwrap(),
+                other => panic!("{other:?}"),
+            };
+            world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-2", price)];
+        } else {
+            world.held.set(true);
+            world
+                .maintaining_holds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // the page has it: the server sends nothing
+        for at in [1_230_000.0, 1_260_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), moved, "{left}");
+        assert_eq!(world.writers().last(), Some(&json!("client")));
+        // the page is gone: the one stop is moved if it still has to be, never replaced by a second
+        world.resident.gate.authority = crate::resident_auto_stop::authorizing();
+        world.held.set(false);
+        for at in [1_300_000.0, 1_330_000.0, 1_360_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "amend"], "{left}");
+    }
+}
+
+// TEAL-1617: a page that joins between the two orders of a move, while both stops rest, hears that the server still
+// writes, and of the new stop before it may write itself. So it never places a second one, and never finds none.
+#[tokio::test(start_paused = true)]
+async fn a_page_joining_mid_move_hears_of_the_new_stop_before_it_may_write() {
+    let _clock = ClockGuard::at(1_200_000.0);
+    let world = own_stop_to_move(Box::new(|_| Ok(r#"["auto-2"]"#.to_owned()))).await;
+    let settles = Rc::new(tokio::sync::Notify::new());
+    *world.venue.settles.borrow_mut() = Some(settles.clone());
+    world.venue.store.borrow_mut().venue = "kucoin".into();
+    world.frames.borrow_mut().clear();
+    let (venue, frames, held) = (
+        world.venue.clone(),
+        world.frames.clone(),
+        world.held.clone(),
+    );
+    let first = |found: &dyn Fn(&Value) -> bool| frames.borrow().iter().position(found);
+    let page_writes = |frame: &Value| frame["d"]["data"]["autoStopWriter"] == "client";
+    let names_new = |frame: &Value| {
+        frame["d"]["op"] == "auto-stop-owned" && frame.to_string().contains("auto-2")
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let task = tokio::task::spawn_local(world.resident.run(rx));
+            tx.send(Input::Deliver(Box::new(delivery(2, true))))
+                .unwrap();
+            for _ in 0..1_000 {
+                if venue.sent.borrow().len() == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let price = match venue.sent.borrow().last() {
+                Some(Command::AmendOrder { price, .. }) => price.unwrap(),
+                other => panic!("{other:?}"),
+            };
+            // the new stop rests and the old one is not cancelled yet
+            venue
+                .store
+                .borrow_mut()
+                .orders
+                .push(full_stop_at("auto-2", price));
+            held.set(true);
+            tx.send(Input::Joined).unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!frames.borrow().is_empty(), "the joiner is answered");
+            assert_eq!(first(&page_writes), None, "{:?}", frames.borrow());
+            venue.store.borrow_mut().orders.remove(0);
+            settles.notify_one();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (named, writes) = (first(&names_new), first(&page_writes));
+            assert!(
+                named.is_some() && writes.is_some() && named < writes,
+                "{named:?} {writes:?} {:?}",
+                frames.borrow()
+            );
+            assert_eq!(venue.sent.borrow().len(), 2, "{:?}", venue.sent.borrow());
+            task.abort();
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn a_client_that_maintains_leaves_no_coinbase_refusal_to_log() {
     let capture = crate::state::log_capture::capture();
@@ -7087,6 +7227,133 @@ async fn a_stop_replaced_by_its_amend_stays_the_residents_own() {
         "control: amended in place"
     );
     assert_eq!(placements_after(true).await, 1);
+}
+
+// TEAL-1543: KuCoin places the new stop before it cancels the old one. Where the new one was accepted
+// and only that cancel is unclear, the error names the new stop: it is the resident's own, and once it
+// shows the side is free to move again. The control is the same error naming nothing.
+#[tokio::test]
+async fn a_stop_an_unclear_amend_placed_is_the_residents_own() {
+    for named_new in [true, false] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let mut world = own_stop_to_move(Box::new(move |command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+            _ if named_new => Err(refusal(Some(Outcome::Unknown), &["auto-2"])),
+            _ => Err(refusal(Some(Outcome::Unknown), &[])),
+        }))
+        .await;
+        world.round(true).await;
+        let amended = match &world.venue.sent.borrow()[1] {
+            Command::AmendOrder { price, .. } => price.unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!world.resident.held().is_empty(), "held until it shows");
+        rest(&world, vec![full_stop_at("auto-2", amended)]);
+        for at in [1_201_000.0, 1_260_000.0] {
+            clock.set(at);
+            world.round(true).await;
+        }
+        assert_eq!(world.writes(), ["place", "amend"], "{named_new}");
+        assert_eq!(world.resident.held().is_empty(), named_new);
+        if named_new {
+            assert_eq!(named(&world.joined_record().await), ["auto-2"]);
+        }
+    }
+}
+
+// TEAL-1543: KuCoin took the new stop but never answered the old one's cancel, so both rest. The old one is never
+// moved, which would place a third; it is cancelled after the wait, and only while the new one covers the side.
+#[tokio::test]
+async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_one() {
+    #[derive(Debug, PartialEq)]
+    enum Then {
+        Stays,
+        PlanMovesBack,
+        NewOneGone,
+    }
+    let whole = |id: &str, trigger: f64| engine::Order {
+        close: Some(true),
+        ..full_stop_at(id, trigger)
+    };
+    for entry in [59_500.0, 60_500.0] {
+        for then in [Then::Stays, Then::PlanMovesBack, Then::NewOneGone] {
+            let case = format!("{entry} {then:?}");
+            let clock = ClockGuard::at(1_200_000.0);
+            let mut world = own_stop_to_move_on(
+                "kucoin",
+                Box::new(|command| match command {
+                    Command::PlaceOrders { .. } => Ok(r#"["auto-9"]"#.to_owned()),
+                    Command::AmendOrder { id, .. } if id == "auto-1" => {
+                        Err(refusal(Some(Outcome::Unknown), &["auto-2"]))
+                    }
+                    Command::AmendOrder { .. } => Ok(r#"["auto-3"]"#.to_owned()),
+                    _ => Ok("null".to_owned()),
+                }),
+            )
+            .await;
+            let first = world.placed()[0].trigger_price.unwrap();
+            world.venue.store.borrow_mut().positions[0].entry_price = entry;
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place", "amend"], "{case}");
+            let amended = |world: &World| match world.venue.sent.borrow().last() {
+                Some(Command::AmendOrder { id, price, .. }) => (id.clone(), price.unwrap()),
+                other => panic!("{case}: {other:?}"),
+            };
+            let cancelled = |world: &World| -> Vec<String> {
+                let sent = world.venue.sent.borrow();
+                let ids = sent.iter().flat_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => ids.clone(),
+                    Command::CancelOrdersWithSymbols { orders, .. } => {
+                        orders.iter().map(|order| order.id.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                });
+                ids.collect()
+            };
+            let (id, moved) = amended(&world);
+            assert_eq!(id, "auto-1", "{case}");
+
+            rest(&world, vec![whole("auto-1", first), whole("auto-2", moved)]);
+            for at in [1_201_000.0, 1_205_000.0] {
+                clock.set(at);
+                world.round(true).await;
+            }
+            assert_eq!(world.writes(), ["place", "amend"], "{case}: both rest");
+
+            match then {
+                Then::Stays => {}
+                Then::PlanMovesBack => {
+                    world.venue.store.borrow_mut().positions[0].entry_price = 60_000.0;
+                    for at in [1_206_000.0, 1_209_000.0] {
+                        clock.set(at);
+                        world.round(true).await;
+                        if world.writes().last() == Some(&"amend") && world.writes().len() == 3 {
+                            let (id, back) = amended(&world);
+                            assert_eq!((id.as_str(), back), ("auto-2", first), "{case}");
+                            rest(&world, vec![whole("auto-1", first), whole("auto-3", back)]);
+                        }
+                    }
+                }
+                Then::NewOneGone => rest(&world, vec![whole("auto-1", first)]),
+            }
+            for at in [1_240_000.0, 1_241_000.0] {
+                clock.set(at);
+                world.round(true).await;
+                let gone = cancelled(&world);
+                let mut store = world.venue.store.borrow_mut();
+                store.orders.retain(|order| !gone.contains(&order.id));
+            }
+            let sent = world.venue.sent.borrow();
+            let cancelled = cancelled(&world);
+            let expected: &[&str] = match then {
+                Then::NewOneGone => &[],
+                _ => &["auto-1"],
+            };
+            assert_eq!(cancelled, expected, "{case}: {sent:?}");
+            drop(sent);
+            assert_eq!(world.placed().len(), 1, "{case}: no stop beside the two");
+        }
+    }
 }
 
 /// Keeps `id` as a confirmed stop of the fixture's symbol on `holds`, as a resident does.
