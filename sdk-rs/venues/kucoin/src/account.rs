@@ -108,6 +108,9 @@ pub(crate) struct Account {
     order_fills: HashMap<String, f64>,
     order_books: HashMap<String, bool>,
     initial_order_books: u8,
+    /// When the running read of the account was asked for, and which of its two order books landed whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    order_list: (f64, u8),
     terminal: HashSet<String>,
     order_absences: HashMap<String, u64>,
     incomplete_orders: HashSet<String>,
@@ -849,6 +852,10 @@ impl Kucoin {
         }
         self.account.count += 1;
         self.account.busy = reads.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.account.order_list = (cx.now, 0);
+        }
         for read in reads {
             self.account_issue(cx, Request::new(read, self.account.revision));
         }
@@ -1388,6 +1395,14 @@ impl Kucoin {
                         .remove_orders(&removed.iter().map(String::as_str).collect::<Vec<_>>());
                     for order in orders {
                         cx.store.upsert_order(order);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if request.skipped_orders.is_empty() {
+                    let (asked, books) = &mut self.account.order_list;
+                    *books |= if stop { 2 } else { 1 };
+                    if *books == 3 {
+                        cx.store.set_account_orders_listed_at(*asked);
                     }
                 }
             }
