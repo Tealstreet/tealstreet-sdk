@@ -57,6 +57,8 @@ struct Drain {
     ready: bool,
     forcing: bool,
     forced: bool,
+    /// Installed by `stop_user`, which removes it, until an operator's start takes it over.
+    stop: bool,
     protect_residents: bool,
     rebalance_intent: Option<RebalanceIntent>,
     idle: Option<IdleRelease>,
@@ -438,6 +440,7 @@ impl Users {
             ready: true,
             forcing: false,
             forced: false,
+            stop: false,
             protect_residents: false,
             rebalance_intent: None,
             idle: Some(IdleRelease {
@@ -493,6 +496,7 @@ impl Users {
             ready: false,
             forcing: false,
             forced: false,
+            stop: true,
             protect_residents: false,
             rebalance_intent: None,
             idle: None,
@@ -540,11 +544,15 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                stop: false,
                 protect_residents,
                 rebalance_intent: None,
                 idle: None,
             });
             drain.protect_residents |= protect_residents;
+            if std::mem::take(&mut drain.stop) {
+                (drain.started, drain.cap_ms) = (Instant::now(), cap_ms);
+            }
         }
         Ok(self.status(user))
     }
@@ -596,6 +604,7 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                stop: false,
                 protect_residents,
                 rebalance_intent: Some(intent),
                 idle: None,
@@ -635,6 +644,27 @@ impl Users {
             return false;
         }
         retire_idle(&mut state);
+        state.drain = None;
+        true
+    }
+
+    /// Removes the latch `start_stop` installed once their sockets have left. True when there is
+    /// nothing more to do: it is gone, or an operator's drain has taken it over.
+    pub(crate) fn release_stop(&self, user: &str, id: &str) -> bool {
+        let Some(entry) = self.find(user) else {
+            return true;
+        };
+        let mut state = entry.state.lock().unwrap();
+        let Some(drain) = state
+            .drain
+            .as_ref()
+            .filter(|drain| drain.stop && drain.id == id)
+        else {
+            return true;
+        };
+        if drain.forcing || (drain.ready && state.sockets > 0) {
+            return false;
+        }
         state.drain = None;
         true
     }
@@ -1610,6 +1640,34 @@ mod tests {
         assert_eq!(status["released"], false);
         assert!(registry.user_drains.get("u").admit().is_err());
         assert!(registry.user_drains.cancel("u", id));
+    }
+
+    #[test]
+    fn a_stop_removes_its_own_latch_once_the_sockets_left() {
+        let users = Users::default();
+        let socket = users.socket("u");
+        let id = users.start_stop("u").unwrap();
+        assert!(users.start_stop("u").is_none(), "one latch at a time");
+        assert_eq!(users.status("u")["state"], "closing");
+        assert!(!users.release_stop("u", &id));
+        drop(socket);
+        assert!(users.release_stop("u", &id));
+        assert_eq!(users.status("u")["state"], "off");
+        assert!(users.release_stop("u", &id), "nothing more to do");
+    }
+
+    #[test]
+    fn a_drain_started_during_a_stop_outlives_it() {
+        let users = Users::default();
+        let id = users.start_stop("u").unwrap();
+        assert!(users.begin_force("u", &id).is_some());
+        let started = users.start("u", 1234);
+        assert_eq!(started["drainId"], id.as_str());
+        assert_eq!(started["capMs"], 1234);
+        users.end_force("u", &id);
+        assert!(users.release_stop("u", &id), "the stop leaves it alone");
+        assert_eq!(users.proof("u", &id)["released"], true);
+        assert!(users.cancel("u", &id), "only its owner removes it");
     }
 
     #[test]

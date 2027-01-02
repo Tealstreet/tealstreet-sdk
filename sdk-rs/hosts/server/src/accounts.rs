@@ -4697,7 +4697,8 @@ impl Registry {
 
     /// Ends everything `user` runs here and lets them back in afterwards: the forced drain under a
     /// latch of its own, removed once their sockets have left. `None` while another latch is
-    /// installed. True once nothing of theirs runs; detached like the forced drain.
+    /// installed. True once nothing of theirs runs, which does not wait for the sockets;
+    /// detached like the forced drain.
     pub(crate) fn stop_user(self: &Arc<Self>, user: &str) -> Option<tokio::task::JoinHandle<bool>> {
         let id = self.user_drains.start_stop(user)?;
         let forced = self.force_user_drain(user, &id);
@@ -4709,11 +4710,11 @@ impl Registry {
                 None => false,
             };
             // Kept until the sockets are gone, or one could start a job on its way out.
-            while !registry.user_drains.cancel(&user, &id)
-                && registry.user_drains.status(&user)["drainId"] == id
-            {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+            tokio::spawn(async move {
+                while !registry.user_drains.release_stop(&user, &id) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
             settled
         }))
     }

@@ -2633,10 +2633,13 @@ mod tests {
                     let stopped: serde_json::Value = stopped.json().await.unwrap();
                     assert_eq!(stopped, json!({"stopped":true}));
                     assert!(!target.running.any());
-                    assert!(
-                        registry.user_drains.get("u").admit().is_ok(),
-                        "no latch is left"
-                    );
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while registry.user_drains.get("u").admit().is_err() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("no latch is left");
                 }
                 assert!(other.running.any(), "another user's chase goes on");
                 server.abort();
