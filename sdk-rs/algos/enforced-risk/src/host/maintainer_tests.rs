@@ -950,8 +950,8 @@ fn only_the_record_lets_the_unknown_stop_it_placed_beside_go() {
         world.positions = vec![long(0.002)];
         let mut listing = listing_venue();
         world.venue = Box::new(move |action, orders| {
-            if let Action::Cancel { order, .. } = action {
-                orders.retain(|row| row.id != order.id);
+            if let Action::Cancel { orders: gone } = action {
+                orders.retain(|row| !gone.iter().any(|order| order.id == row.id));
             }
             listing(action, orders)
         });
