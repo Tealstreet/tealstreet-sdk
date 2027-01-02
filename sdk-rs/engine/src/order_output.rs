@@ -17,6 +17,27 @@ fn divide(a: f64, b: f64) -> f64 {
     crate::num::round_half_up((a / b) * factor) / factor
 }
 
+/// An order's remaining size as apps show it: coins. On an inverse market these units hold contracts,
+/// worth a fixed amount of the quote currency each, so they are divided by the order's price here, as
+/// Bybit, Bitget and OKX do in their adapters. The contracts stay in the native column (TEAL-1640).
+fn remaining_in_coins(order: &Order, market: Option<&Market>, units: u32) -> f64 {
+    let native = finite(
+        order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.remaining_native),
+    );
+    match (native, market) {
+        (Some(native), Some(market))
+            if matches!(units, 1 | 4) && market.is_inverse == Some(true) && order.price > 0. =>
+        {
+            let size = market.contract_size.filter(|size| *size > 0.).unwrap_or(1.);
+            crate::num::round_half_up(native * size / order.price * 1e8) / 1e8
+        }
+        _ => order.remaining,
+    }
+}
+
 /// Exact venue extras win. Derived values use native market metadata once, here.
 fn extras(order: &Order, market: Option<&Market>, units: u32) -> [Option<f64>; 4] {
     let extra = order.extra.as_ref();
@@ -120,11 +141,16 @@ pub(crate) fn write<'a>(
         )
     }));
     w.pad();
-    let columns: [fn(&Order) -> f64; 7] = [
-        |o| o.price,
-        |o| o.amount,
-        |o| o.filled,
-        |o| o.remaining,
+    let columns: [fn(&Order) -> f64; 3] = [|o| o.price, |o| o.amount, |o| o.filled];
+    for column in columns {
+        w.f64s(orders.iter().map(column));
+    }
+    w.f64s(
+        orders
+            .iter()
+            .map(|o| remaining_in_coins(o, market(&o.symbol), units)),
+    );
+    let columns: [fn(&Order) -> f64; 3] = [
         |o| o.last_update,
         |o| o.take_profit.unwrap_or(f64::NAN),
         |o| o.stop_loss.unwrap_or(f64::NAN),
@@ -187,5 +213,43 @@ mod tests {
     fn native_quantity_arithmetic_preserves_decimal_lots() {
         assert_eq!(divide(0.3, 0.1), 3.);
         assert_eq!(subtract(0.3, 0.1), 0.2);
+    }
+
+    /// TEAL-1640: 5 contracts of 100 dollars at 50,000 are 0.01 coins.
+    #[test]
+    fn an_inverse_order_shows_what_is_left_in_coins() {
+        let market = |inverse: bool, size: f64| -> Market {
+            serde_json::from_value(serde_json::json!({
+                "id": "M", "symbol": "M", "base": "BTC", "quote": "USD", "active": true,
+                "isInverse": inverse, "contractSize": size,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap()
+        };
+        let mut order = crate::model::CancelOrderRef {
+            id: "1".into(),
+            symbol: "M".into(),
+        }
+        .limit_stand_in();
+        (order.price, order.amount, order.remaining) = (50_000., 5., 5.);
+        order.extra = Some(crate::model::OrderExtra {
+            remaining_native: Some(5.),
+            ..Default::default()
+        });
+        let shown = |order: &Order, market: &Market, units: u32| {
+            remaining_in_coins(order, Some(market), units)
+        };
+        assert_eq!(shown(&order, &market(true, 100.), 4), 0.01);
+        assert_eq!(shown(&order, &market(true, 1.), 1), 0.0001);
+        // already coins: linear markets, and venues whose adapter converts
+        assert_eq!(shown(&order, &market(false, 100.), 4), 5.);
+        assert_eq!(shown(&order, &market(true, 100.), 2), 5.);
+        assert_eq!(shown(&order, &market(true, 100.), 3), 5.);
+        // no price, or no exact count: as the venue has it
+        order.price = 0.;
+        assert_eq!(shown(&order, &market(true, 100.), 4), 5.);
+        (order.price, order.extra) = (50_000., None);
+        assert_eq!(shown(&order, &market(true, 100.), 4), 5.);
     }
 }
