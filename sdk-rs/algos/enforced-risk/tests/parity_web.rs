@@ -1281,6 +1281,7 @@ impl Replay {
                 | Event::NearLiquidation { .. }
                 | Event::ReadOrders { .. }
                 | Event::FirstStopUnproven { .. }
+                | Event::MoveWaitsForPrice { .. }
                 | Event::JudgedPending { .. } => {}
             }
         }
