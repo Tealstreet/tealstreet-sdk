@@ -853,40 +853,6 @@ fn list_shape(raw: Option<&RawValue>) -> (&'static str, Option<Vec<&RawValue>>) 
     }
 }
 
-/// A one-order cancel-batch for a partial position stop: exactly one status
-/// row; an accepted one may omit the result but never name another order.
-pub(crate) fn cancelled_one(
-    result: Option<&RawValue>,
-    ext: Option<&RawValue>,
-    order_id: &str,
-) -> Result<Row, Malformed> {
-    let mut statuses = rows_of(list(ext.ok_or(Malformed)?)?, Status::read)?;
-    if statuses.len() != 1 {
-        return Err(Malformed);
-    }
-    let status = statuses.pop().ok_or(Malformed)?;
-    if status.code != 0 {
-        return Ok(Row::Refused {
-            code: status.code,
-            message: status.msg.unwrap_or_default(),
-        });
-    }
-    if let Some(result) = result {
-        let echoed = match list(result) {
-            Ok(rows) => rows_of(rows, Identity::read)?,
-            Err(_) => vec![Identity::read(result)?],
-        };
-        if echoed.len() > 1
-            || echoed
-                .into_iter()
-                .any(|row| non_empty(row.order_id).is_some_and(|id| id != order_id))
-        {
-            return Err(Malformed);
-        }
-    }
-    Ok(Row::Accepted(order_id.to_owned()))
-}
-
 /// Pair each status with its result row. A refused row may carry an empty
 /// identity; an accepted one must prove its target through `accept`. With
 /// `required`, the result list must be present; with `anonymous_refusals`, a
