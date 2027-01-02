@@ -137,7 +137,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     orderHistoryNeedsSymbol: is('binance', 'binancepm', 'phemex'),
     freshPositions: is(
       'bybit', 'bybitinverse', 'bybitdemo', 'hyrotrader', 'bitget', 'bitgetinverse', 'bitgetusdc',
-      'binance', 'binancepm', 'binanceinverse', ...OKX, 'hyperliquid', 'kraken', 'lighter', 'paradex',
+      'binance', 'binancepm', 'binanceinverse', ...OKX, 'hyperliquid', 'kraken', 'kucoin', 'lighter', 'paradex',
       'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex', 'coinbase',
     ),
     inverseClosedPositions: is('bybitinverse'),

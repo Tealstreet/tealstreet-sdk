@@ -142,6 +142,20 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
 - The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
   cancelled the same way; the message covers it.
 
+## A fresh positions list (`readPositions`, TEAL-1537)
+
+KuCoin Futures answers `readPositions` from a `/api/v1/positions` read issued after the command. A flat account is
+`{"code":"200000","data":[]}` (live 2027-01-01). "No position" is answered only from a complete, successful list:
+
+- A read already out never answers; a new one follows it. Only one positions read is out at a time.
+- The command fails, `NotSent`, when the read fails (after its two retries), when a reply has no list, or when a row on a
+  listed market cannot be read. It is refused before the account starts loading.
+- A refusal KuCoin sends with HTTP 200 and no list (such as `429000`) keeps its code and message, on this command and
+  on every other account list read, instead of reading as a lost connection.
+- A list that an order or position event overtook, or that still shows a position the engine holds closed, answers
+  nothing. The next read does, 500 ms later.
+- A position on a market outside the catalogue is named in `skipped`.
+
 ## Futures account reads refusing the key
 
 A private account read KuCoin refuses for the key itself is the account's auth failure, reported
