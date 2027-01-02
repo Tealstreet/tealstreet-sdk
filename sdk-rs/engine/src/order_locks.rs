@@ -122,7 +122,11 @@ fn seal(
     });
     mark.epoch = epoch;
     let Some(held) = held else { return };
-    mark.settles_at = settles_at;
+    // The later of the two, whatever the clock did.
+    mark.settles_at = match (mark.settles_at, settles_at) {
+        (Some(own), Some(new)) => Some(own.max(new)),
+        (own, new) => own.or(new),
+    };
     if mark.blocks {
         mark.held.apart.retain(|id| held.apart.contains(id));
         mark.held.side = mark.held.side.filter(|side| held.side == Some(*side));
@@ -1536,6 +1540,16 @@ mod settle_tests {
         locks.fence(Some(&["A".to_owned()]));
         assert_eq!(locks.settle(3_100.), Vec::<String>::new());
         assert_eq!(locks.settle(5_000.), ["A"]);
+    }
+
+    #[test]
+    fn a_seal_without_a_usable_clock_keeps_the_wait_before_it() {
+        let mut locks = unknown(100.);
+        for clock in [f64::NAN, 50.] {
+            locks.clock = clock;
+            locks.fence(Some(&["A".to_owned()]));
+            assert_eq!(locks.settles_next(), Some(3_100.));
+        }
     }
 
     #[test]

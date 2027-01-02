@@ -6956,6 +6956,31 @@ mod tests {
         assert!(locks.acquire(&place(12, "BTCUSDT"), &engine.store).is_ok());
     }
 
+    /// The write ends by its own answer, long after the last event the engine stamped.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn the_wait_for_a_late_order_starts_when_its_write_turned_unknown() {
+        let wait = crate::frame_fed::FENCE_GRACE_MS;
+        let (mut engine, _) = start(Probe::default());
+        engine.io.core.order_locks = crate::order_locks::OrderLocks::fencing_placements(true);
+        engine.settle_unknown_orders_for(wait);
+        let place = Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":1}"#,
+                )
+                .unwrap(),
+            ],
+        };
+        assert_ne!(engine.io.core.order_locks.clock, 2_600.);
+        seal_uncertain(&mut engine, &place, 2_600., VenueError::new("lost"));
+        assert_eq!(
+            engine.io.core.order_locks.settles_next(),
+            Some(2_600. + wait)
+        );
+    }
+
     #[cfg(feature = "order-locks")]
     #[test]
     fn a_fenced_symbol_re_asks_its_reconcile_with_bounded_backoff_until_released() {
