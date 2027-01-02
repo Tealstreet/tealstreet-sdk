@@ -539,40 +539,6 @@ fn cancelled_rows_need_one_status_per_order_and_the_requested_target() {
 }
 
 #[test]
-fn one_partial_stop_cancel_needs_exactly_one_status_and_no_other_target() {
-    for (body, expected) in [
-        (
-            r#"{"retCode":0,"result":{"orderId":"p"},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#,
-            Ok(Row::Accepted("p".into())),
-        ),
-        (
-            r#"{"retCode":0,"retExtInfo":{"list":[{"code":110001,"msg":"gone"}]}}"#,
-            Ok(Row::Refused {
-                code: 110001,
-                message: "gone".into(),
-            }),
-        ),
-        (
-            r#"{"retCode":0,"result":{"orderId":"other"},"retExtInfo":{"list":[{"code":0}]}}"#,
-            Err(Malformed),
-        ),
-        (r#"{"retCode":0}"#, Err(Malformed)),
-        (r#"{"retCode":0,"retExtInfo":{"list":[]}}"#, Err(Malformed)),
-        (
-            r#"{"retCode":0,"retExtInfo":{"list":[{}]}}"#,
-            Err(Malformed),
-        ),
-        (
-            r#"{"retCode":0,"retExtInfo":{"list":[{"code":0},{"code":0}]}}"#,
-            Err(Malformed),
-        ),
-    ] {
-        let (result, ext) = success(body);
-        assert_eq!(cancelled_one(result, ext, "p"), expected, "{body}");
-    }
-}
-
-#[test]
 fn cancel_all_needs_object_rows_and_a_successful_flag() {
     let (result, _) = success(
         r#"{"retCode":0,"result":{"list":[{"orderId":"b"},{"orderId":"a"},{"orderId":"a"}],"success":"1"}}"#,

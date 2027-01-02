@@ -3,6 +3,7 @@ import type { EnforcedRiskBook, EnforcedRiskEntryStopReplacement, EnforcedRiskWo
 
 import { OrderSide, OrderStatus, OrderType } from '@tealstreet/safe-cex/src/types';
 import { isWorkingOpeningOrder } from './enforcedRisk';
+import { nativeFilledOf } from './nativeFilledOf';
 
 /**
  * Every opening send the gate admits, reserved against the enforced-risk budget (design §4.4).
@@ -984,11 +985,7 @@ export const reserveRestingEntries = (
         : order.type === OrderType.Market && validPrice(book.referencePrice)
           ? book.referencePrice
           : order.price;
-    // native units scale with the row's own, so the row's filled converts by its remaining
-    const filled =
-      order.remaining > 0 && Number.isFinite(order.filled) && order.filled > 0
-        ? (remaining * order.filled) / order.remaining
-        : 0;
+    const filled = nativeFilledOf(order, remaining);
     next = {
       ...next,
       sends: [

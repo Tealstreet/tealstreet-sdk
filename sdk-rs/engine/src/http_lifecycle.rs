@@ -1871,6 +1871,20 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// Whether `request` is an order write that names no command, so no command's check can reach it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_write_unnamed(&self, request: crate::RequestId) -> bool {
+        let writes = match self.io.core.managed_http.get(&request) {
+            Some(managed) => managed.lifecycle.context().operation() == Operation::Mutation,
+            None => self.io.pending.get(&request).is_some_and(|pending| {
+                self.venue
+                    .http_budget_write_owned(&pending.value)
+                    .unwrap_or(pending.budget_write_owned)
+            }),
+        };
+        writes && self.http_write_commands(request).is_empty()
+    }
+
     pub fn http_read_class(&self, request: crate::RequestId) -> super::HttpReadClass {
         self.io
             .pending

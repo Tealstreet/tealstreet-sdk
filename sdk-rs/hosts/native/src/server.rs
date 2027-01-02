@@ -458,6 +458,7 @@ pub struct AccountHandle {
     reports_unreadable_orders: bool,
     /// `Venue::fences_command_writes`: only then does `command_with_authority` take an authority.
     fences_command_writes: bool,
+    takes_authority: bool,
     /// `Venue::added_fee_rate`.
     added_fee_rate: f64,
     events: crate::Events,
@@ -550,6 +551,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         capabilities,
         reports_unreadable_orders,
         fences_command_writes: V::fences_command_writes(),
+        takes_authority: V::fences_command_writes() || V::names_command_writes(),
         added_fee_rate,
         events,
         sockets,
@@ -693,6 +695,12 @@ impl AccountHandle {
     /// Whether this venue fences every command write, so a send authority is taken, not refused.
     pub fn fences_command_writes(&self) -> bool {
         self.fences_command_writes
+    }
+
+    /// Whether a command may carry a send authority here: the engine keeps it, or this host asks it as
+    /// each write leaves (TEAL-1617).
+    pub fn takes_authority(&self) -> bool {
+        self.takes_authority
     }
 
     /// The fee our orders add to the market's maker and taker rates, as a fraction of notional.
@@ -1548,7 +1556,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
-                    self.host.command_fences.remove(&command);
+                    self.host.forget_fences(command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if let Some(pending) = &pending
@@ -1589,7 +1597,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     }
                 }
                 Notice::CommandFailed { command, error } => {
-                    self.host.command_fences.remove(&command);
+                    self.host.forget_fences(command);
                     self.host.engine.clear_command_authority(command);
                     let pending = self.pending.remove(&command);
                     if pending.as_ref().is_some_and(|pending| pending.writes)
@@ -1868,6 +1876,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             // fatal callback's output was withheld. Settle every owned waiter
             // once without fabricating a NotSent result or a new engine turn.
             self.host.command_fences.clear();
+            self.host.command_guards.clear();
             let pending: Vec<_> = self.pending.drain().map(|(_, pending)| pending).collect();
             self.host.engine.clear_command_authorities();
             for pending in pending {
@@ -2560,7 +2569,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
         *id = internal;
         if let Some(authority) = authority {
             let now = (self.host.clock)();
-            if !self
+            if V::names_command_writes() && !V::fences_command_writes() {
+                let guard = crate::managed_http::WriteGuard::new(authority, &command);
+                self.host.command_guards.insert(internal, guard);
+            } else if !self
                 .host
                 .engine
                 .set_command_authority(now, internal, authority)
