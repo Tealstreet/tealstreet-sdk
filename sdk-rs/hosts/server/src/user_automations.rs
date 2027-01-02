@@ -79,13 +79,10 @@ impl UserAutomations {
     }
 
     fn keep(users: &mut HashMap<String, Held>, user: &str, told: Held) {
-        match users.get_mut(user) {
-            Some(held) if told.revision >= held.revision => *held = told,
-            Some(_) => {}
-            None if users.len() < MAX_USERS => {
-                users.insert(user.to_owned(), told);
-            }
-            None => {}
+        let held = users.get(user).map(|held| held.revision);
+        let keeps = held.map_or(users.len() < MAX_USERS, |held| told.revision >= held);
+        if keeps {
+            users.insert(user.to_owned(), told);
         }
     }
 
