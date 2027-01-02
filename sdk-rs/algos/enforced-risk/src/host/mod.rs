@@ -1,5 +1,6 @@
 //! TS: the web host's Auto SL maintainer, opening decision and planned stops (`apps/web/src/order/enforcedRisk{Opening,AutoStop,AutoStopState,AutoStopExclusion,PlannedStops}.ts`).
 
+pub mod account;
 pub mod client_order_id;
 pub mod closed_trade;
 #[cfg(test)]

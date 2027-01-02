@@ -7,8 +7,10 @@ the engine only through `safe-cex-algos`' account port (`port.rs` builds the
 policy book from an `AlgoStore`). The CLI runs it through the combined wasm
 engine (TEAL-751, below). The hosted server links it for the DELEGATED
 resident's Auto SL maintainer (TEAL-835, off by default; `hosts/server/DESIGN.md`
-"Resident Auto SL"). Switching the web's maintainer to it and deleting the web's
-TypeScript happen in later TEAL-657 rows.
+"Resident Auto SL"). Every venue family's wasm links it with the algos
+(TEAL-836, "On the engine's own account" below); no host calls those exports yet.
+Switching the web's maintainer to them and deleting the web's TypeScript happen in
+later TEAL-657 rows.
 
 | Module                                                                                  | TypeScript it ports                                                                                         |
 | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -86,6 +88,35 @@ a list shows it cancels its own small parts.
 
 The maintenance pass keeps a standing stop up to 5 bps closer to the market
 than the target. Clamped targets and pre-entry tightening use tick equality.
+
+## On the engine's own account (TEAL-836)
+
+`host/account.rs` decides an opening and prices one side's Auto SL on the store the algos' port
+reads, through the `read_trade` and `cli_gate` book the resident uses. The wasm engine exports them
+as `enforcedRiskOpening` and `enforcedRiskAutoStop` (`hosts/wasm/js/host.d.mts`). They decide as the
+web gate's `planOpening` and the maintainer's `planSide` do.
+
+- **Memory.** The module keeps one `RiskSession` for every engine, as the web keeps its memory per
+  page. Each request refreshes the settings; a new `ownerLifetime` forgets everything else.
+- **What only the host holds comes in the request**: its reservation ledger (an opening's answer
+  returns it with the resting orders reserved), opening size neither shows (`extraEntries`), its
+  farthest-bracket record, the terms of stops with an unsettled amend (`stopTerms`, by id and symbol),
+  its in-progress rows, whether the order only opens, and the page's one ownership reader. A plan
+  says when that reader's next read is due.
+- **Closed trades (TEAL-1071).** Each plan follows the side's trade. The wasm store drops the dates of
+  its positions lists, so the host passes `positionsRequestedAt`, `positionsUndated` and `privateLive`
+  as it does to the CLI's maintainer. Without them only a position seen to leave the list ends a trade.
+  The exports never ask the exchange whether a side is flat.
+- **`loosensNone`** covers `SidePlan::loosens_none` and a trade that may be the next one. What else a
+  pass holds (backoffs, first-stop reads, unproven fills) is the maintainer's, around the plan.
+- **Stops.** A protective stop is priced from its amend record and the venue's own row, never the
+  host's row, and protects nothing with neither, nor with only its record once the order list is
+  complete. A row listed twice counts once; a closed or cancelled row never holds a leg.
+- **Flips** get closing credit only where the web sends reduce-only markets, and a candidate names no
+  hedge leg. Outside Auto SL the order's own stop folds into the side's plan (`withOrderStop`).
+
+The caller keeps the unconfirmed-stop latch, algo admission, the wait for unread data, the wording of a
+trader's stop on the wrong side (TEAL-1281), the market-minimum refusal and the preview's Full-stop check.
 
 ## An order counts once, whatever arrives first (TEAL-1150)
 

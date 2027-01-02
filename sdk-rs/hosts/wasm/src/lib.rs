@@ -2111,6 +2111,9 @@ mod enforced_risk;
 mod spike_triggers;
 
 #[cfg(feature = "algos")]
+mod enforced_risk_port;
+
+#[cfg(feature = "algos")]
 impl WasmEngine {
     /// A taken frame also reaches the algos: its fills and the store it left.
     fn take_frame_with<T>(

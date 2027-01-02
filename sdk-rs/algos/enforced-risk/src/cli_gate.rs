@@ -769,6 +769,23 @@ pub fn read_store_book(
     .book
 }
 
+/// `base` with every resting opening order `ledger` does not hold reserved on it, stamped `at`,
+/// and the ledger after that.
+pub fn reserve_store_book(
+    base: &Book,
+    ledger: &Reservations,
+    account: &str,
+    at: f64,
+) -> (Book, Reservations) {
+    let symbol = base.ctx.market.symbol.as_str();
+    let options = RestingOptions {
+        at,
+        hedged: is_hedged(base),
+    };
+    let ledger = reserve_resting_entries(ledger, base, account, symbol, &options);
+    (with_reservations(base, &ledger, account, symbol), ledger)
+}
+
 /// The store's book with every resting opening order reserved on `state`, then read through it.
 #[allow(clippy::too_many_arguments)]
 fn reserved_book(

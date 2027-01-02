@@ -27,7 +27,8 @@ use crate::venues::{AttachedStopHeld, attached_stop_held_by};
 use crate::{auto_stop_book, auto_stop_opening, enforce_opening_risk};
 
 /// TS: AutoStopRefusalReason. The core's `none` reasons, and the host's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AutoStopRefusalReason {
     NotEnforced,
     Flat,
