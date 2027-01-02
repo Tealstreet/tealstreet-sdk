@@ -39,6 +39,14 @@ loses everything before the `@`, for a name of at most 64
 characters and a password of at most 256. A `bg_` name of 16 or
 more characters after the prefix is redacted.
 
+**What a sentence says about the account.** `redactAccountFacts` and its Rust copy
+(`sdk-rs/engine/src/diagnostic/account_facts.rs`) judge text of two or more words, so an id alone in a
+field stays. They hide a UUID where the sentence speaks of a key, an unlabelled run of 16 or more letters
+and digits in mixed case, the number after `uid`, `user id`, `sub-account`, `account index` and the like (4 or more
+digits after a bare `user` or `account`), an IP address where the sentence says `IP`, and the account, order and time
+parameters of a request written as `a=1&b=2`. An id named as an order's or a request's stays. A JSON parser's message loses the input it
+repeats. Change both copies together: one list of cases, `src/accountFactCases.json`, tests them.
+
 Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
 request/Axios-context roles, which retain master's query-free route projection.

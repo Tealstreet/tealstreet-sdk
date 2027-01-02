@@ -1,5 +1,8 @@
 //! Diagnostic text shared by journal, formatting and telemetry sinks.
 use serde::Deserialize;
+
+mod account_facts;
+
 /// Key names whose value is a credential, whatever follows them.
 const SENSITIVE_KEYS: &[&str] = &[
     "authorization",
@@ -199,7 +202,8 @@ pub fn scrub_text(text: &str) -> String {
     if text.contains("PRIVATE KEY-----") {
         return "[redacted private key]".into();
     }
-    let text = strip_query(text);
+    let text = account_facts::redact(&account_facts::without_parser_input(text));
+    let text = strip_query(&text);
     let lower = text.to_ascii_lowercase();
     let percent_encoded = text.as_bytes().windows(3).any(|bytes| {
         bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
