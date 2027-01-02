@@ -2294,7 +2294,8 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
         tokio::time::sleep(wait).await;
         assert_eq!(placed().is_empty(), waits, "{op}: no price yet");
         link.hears("price");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // A waiting TWAP looks once a second.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
         let placed = placed();
         assert_eq!(placed.len(), 1, "{op} goes on by itself, once: {placed:?}");
         for sent in ["price: Some(60000.", "amount: 0.01"] {
