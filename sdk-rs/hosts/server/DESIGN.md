@@ -1964,6 +1964,9 @@ for a user's policy and hands each DELEGATED account its own, so a change reache
   server they left.
 - **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
   follows at once.
+- **Who may read:** a new or replaced exchange server must be added to the Vercel firewall rule "Risk settings only for
+  the exchange servers" before it goes live. Otherwise each of its reads is refused, the last settings stay, and the
+  alert `RiskPolicyUnread` fires.
 - **Nothing usable for a minute:** the account keeps its last policy and its resident is told (`Input::PolicyUnread`),
   that account's alone. Its stops stay at their prices and their sizes follow the position, as at an old price
   (`StoreView::stops_stay`); a side without one gets its stop by the last policy. The trader is told once. Auto SL on
