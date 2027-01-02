@@ -45,6 +45,10 @@ impl Rules {
         tag.and_then(|tag| tag.get(self.keep..))
             .is_some_and(|rest| rest.starts_with(&mark(entry)))
     }
+    /// Ties a venue's own separate stop to its entry, so `Cover` counts it and takes it back.
+    pub fn tied(&self, id: String, entry: &str) -> String {
+        self.tie(id, entry, 0)
+    }
     /// Ties a new client ID to the entry, with the lots of the smaller stops it replaced: any
     /// client can then tell from the venue's own rows what the filled part was given.
     fn tie(&self, mut id: String, entry: &str, replaced: u32) -> String {
@@ -174,6 +178,12 @@ impl Stops {
             self.0.clear();
         }
         self.0.entry(entry.to_owned()).or_default()
+    }
+    /// Whether this client knows of a separate stop for the entry, whatever became of it.
+    pub fn has_any(&self, entry: &str) -> bool {
+        self.0
+            .get(entry)
+            .is_some_and(|known| !known.sizes.is_empty())
     }
     fn forget(&mut self, part: &Part) {
         if let Some(id) = &part.placed {
@@ -1564,6 +1574,13 @@ impl Cover {
                 error: closed_unconfirmed(&part.entry.symbol, said, false),
                 id: Some(self.named_id(&part.entry.id)),
             });
+        }
+    }
+    /// Says otherwise what [`Self::end_unread`] told of an entry its cancel did not find, for a venue
+    /// where that does not prove it closed.
+    pub fn retell_last(&mut self, error: VenueError) {
+        if let Some(last) = self.ended_first.last_mut() {
+            last.error = error;
         }
     }
     /// What stands behind the part that had filled when the entry's cancel was sent.

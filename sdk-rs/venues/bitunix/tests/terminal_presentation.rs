@@ -85,6 +85,17 @@ fn begin(path: &str) -> (TestEngine, HttpRequest, f64, usize) {
     assert_eq!(writes.len(), 1, "{path}: {writes:?}");
     let mut write = writes.remove(0);
     let mut now = 110.0;
+    if path == "amend" {
+        // Listed by a private message alone, the entry is read before it is changed.
+        assert!(write.url.contains("get_pending_orders?orderId=two"));
+        respond(
+            &mut e,
+            &write,
+            now,
+            r#"{"code":0,"data":{"total":"1","orderList":[{"orderId":"two","symbol":"BTCUSDT","qty":"1","tradeQty":"0","price":"90","side":"BUY","orderType":"LIMIT","effect":"GTC","reduceOnly":false,"status":"NEW"}]}}"#,
+        );
+        write = requests(&mut e).remove(0);
+    }
     if path == "batch place after refusal" {
         assert!(write.url.ends_with("batch_order"));
         let refused = serde_json::json!({"code":0,"data":{

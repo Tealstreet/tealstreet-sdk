@@ -10,6 +10,7 @@ import {
   isAttachedOrder,
   isRestingEntryLeg,
   isWaitingEntryLeg,
+  namesOrder,
 } from './attachedLegs';
 
 const order = (overrides: Partial<Order>): Order =>
@@ -26,6 +27,19 @@ const order = (overrides: Partial<Order>): Order =>
     reduceOnly: false,
     ...overrides,
   }) as Order;
+
+it('knows the half of a pair that stayed by the id it had in the pair, and nothing else by it', () => {
+  const stop = { id: '7', type: OrderType.StopLoss };
+  const target = { id: '7', type: OrderType.TakeProfit };
+  expect([namesOrder('7', stop), namesOrder('7__stop_loss', stop), namesOrder('7__take_profit', target)]).toEqual([
+    true,
+    true,
+    true,
+  ]);
+  expect([namesOrder('7__take_profit', stop), namesOrder('7__stop_loss', target)]).toEqual([false, false]);
+  expect(namesOrder('7__stop_loss', { id: '7', type: OrderType.Limit })).toBe(false);
+  expect(namesOrder('7', { id: '7__stop_loss', type: OrderType.StopLoss })).toBe(false);
+});
 
 describe.each([
   { side: OrderSide.Buy, legSide: OrderSide.Sell, stop: 47_500 },

@@ -107,6 +107,22 @@ describe('ExchangeWorker startup phase tagging', () => {
     expect(error.data[1].sentryData.error.message).toBe('markets fetch blew up');
   });
 
+  // The page decides by this cause alone whether the key or only a download failed.
+  it.each([
+    ['ENGINE_LOAD_FAILED', 'ENGINE_LOAD_FAILED'],
+    ['ENGINE_LOAD_OUTDATED', 'ENGINE_LOAD_OUTDATED'],
+    ['SOMETHING_ELSE', undefined],
+  ])('hands the page the cause %s of an engine that did not load as %s', async (causeCode, arrives) => {
+    loaderMock.mockResolvedValue(FakeExchange);
+    startMock.mockRejectedValue(Object.assign(new TypeError('Failed to fetch'), { causeCode }));
+    const { messages, worker } = createWorker();
+
+    await expect(worker.start()).resolves.toBe(false);
+
+    expect(phaseOf(messages)).toBe('startup');
+    expect(errorPayloads(messages)[0].data[1].classified?.causeCode).toBe(arrives);
+  });
+
   // Pre-exchange failures. These rejected out of `start()` before the try was
   // widened, so they reached the global `unhandledrejection` handler untagged
   // AND skipped the caller's `!started` cleanup.

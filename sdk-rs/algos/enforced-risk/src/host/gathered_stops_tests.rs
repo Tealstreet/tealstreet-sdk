@@ -50,7 +50,7 @@ fn wrote(world: &World) -> Vec<String> {
             Some(format!("cancel {}", ids.join(" ")))
         }
         Action::Amend { order, .. } => Some(format!("amend {}", order.id)),
-        Action::Pause { .. } | Action::ReadOrders { .. } => None,
+        Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => None,
     };
     world.sent.iter().filter_map(said).collect()
 }

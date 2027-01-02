@@ -6,7 +6,7 @@ use crate::fence::{Epoch, Stamp};
 use crate::model::FilledStopGroup;
 use crate::model::{
     Balance, CoinBalance, CurrencyBalance, Loaded, MarginType, Market, Order, OrderStatus,
-    Position, StopTriggerType, Ticker,
+    Position, SecondPosition, StopTriggerType, Ticker,
 };
 #[cfg(any(test, feature = "product-semantics"))]
 use crate::model::{DerivativeProduct, InstrumentClassification, PositionGreeks, ProductKind};
@@ -168,6 +168,58 @@ impl PositionsGap {
     }
 }
 
+/// A row's last report of a bid, ask or last. None counts while `at` is -inf.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+struct Quoted {
+    at: f64,
+    from: Option<crate::SocketId>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for Quoted {
+    fn default() -> Self {
+        Self {
+            at: f64::NEG_INFINITY,
+            from: None,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Quoted {
+    /// Reported again; a read keeps the connection that is known to bring the coin.
+    fn again(self, at: f64, source: QuoteSource) -> Self {
+        let from = match source {
+            QuoteSource::Ended => return Self::default(),
+            QuoteSource::Read => self.from,
+            QuoteSource::Socket(socket) => Some(socket),
+        };
+        Self { at, from }
+    }
+}
+
+/// Where the prices being applied come from.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuoteSource {
+    /// A read, or anything else that is no message of a connection.
+    #[default]
+    Read,
+    Socket(crate::SocketId),
+    /// A connection that is over already: what it still brings is never current.
+    Ended,
+}
+
+/// A bid, ask or last this row has, of those in `mask` (bits 0, 1 and 2 of `TICKER_FIELDS`). Zero
+/// stands for none.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_quote(row: &Ticker, mask: u16) -> bool {
+    let quotes = [row.bid, row.ask, row.last];
+    (quotes.iter().enumerate())
+        .any(|(bit, price)| mask & (1 << bit) != 0 && price.is_finite() && *price > 0.0)
+}
+
 #[derive(Default)]
 pub struct Store {
     markets: Vec<Market>,
@@ -202,6 +254,9 @@ pub struct Store {
     /// `account_orders_listed_at`.
     #[cfg(not(target_arch = "wasm32"))]
     orders_listed_at: Option<f64>,
+    /// Only a venue whose grid stops can expire keeps this (Hyperliquid).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: crate::model::ExchangeTime,
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
@@ -259,6 +314,7 @@ pub struct Store {
     metadata: Option<Box<crate::metadata::State>>,
     hedged: bool,
     unified_account: bool,
+    second_positions: Vec<SecondPosition>,
     loaded: Loaded,
     latency: Option<f64>,
     changes: Changes,
@@ -270,11 +326,23 @@ pub struct Store {
     ticker_seen_at: Vec<[f64; 3]>,
     /// Slots of `ticker_seen_at` observed since a frame last carried them.
     ticker_untold: Vec<u8>,
+    /// When, and by which connection, each row's bid, ask or last was last reported.
+    #[cfg(not(target_arch = "wasm32"))]
+    ticker_quotes: Vec<Quoted>,
+    #[cfg(not(target_arch = "wasm32"))]
+    quotes_from: QuoteSource,
+    #[cfg(not(target_arch = "wasm32"))]
+    quote_news: u64,
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    quote_passes: u64,
     /// When `TICKER_REFERENCES` was last written, on the engine's host clock.
     references_sent_at: Option<f64>,
     /// Source-domain provenance, never the local protective-veto receipt clock.
     ticker_observed_at: Vec<[f64; 3]>,
     pub(crate) export_ticker_observations: bool,
+    /// Frame-fed: the tickers the data source streams; `None` until it narrows them.
+    #[cfg(feature = "command-ticker-interest")]
+    source_streams: Option<std::collections::BTreeSet<String>>,
     /// The engine's current host time, set at each entry, so rows can be dated.
     clock: f64,
     dirty_tickers: Vec<u32>,
@@ -708,6 +776,8 @@ impl Store {
         let previous_seen = std::mem::take(&mut self.ticker_seen_at);
         let previous_observed = std::mem::take(&mut self.ticker_observed_at);
         let previous_untold = std::mem::take(&mut self.ticker_untold);
+        #[cfg(not(target_arch = "wasm32"))]
+        let previous_quotes = std::mem::take(&mut self.ticker_quotes);
         // Input-order insertion keeps the last duplicate as the lookup winner.
         // Rebuilding releases obsolete keys and capacity after replacement.
         self.ticker_by_symbol = self
@@ -717,6 +787,23 @@ impl Store {
             .map(|(index, ticker)| (ticker.symbol.as_str().into(), index as u32))
             .collect();
         let clock = self.clock;
+        // As the reference prices below: a row carried over unchanged is no newer for it.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let quotes = |ticker: &Ticker| [ticker.bid, ticker.ask, ticker.last].map(f64::to_bits);
+            self.ticker_quotes = (self.tickers.iter())
+                .map(|ticker| {
+                    let old = (previous_index.get(ticker.symbol.as_str())).map(|old| *old as usize);
+                    let row = old.and_then(|old| previous.get(old));
+                    let quoted = old.and_then(|old| previous_quotes.get(old).copied());
+                    match (row, quoted) {
+                        _ if !has_quote(ticker, 0b111) => Quoted::default(),
+                        (Some(row), Some(quoted)) if quotes(row) == quotes(ticker) => quoted,
+                        (_, quoted) => quoted.unwrap_or_default().again(clock, self.quotes_from),
+                    }
+                })
+                .collect();
+        }
         let ((seen, observed), untold) = self
             .tickers
             .iter()
@@ -779,11 +866,104 @@ impl Store {
             .map(|seen| seen[slot])
     }
 
+    /// When this symbol's bid, ask or last price was last reported, on the engine's host clock;
+    /// -inf while it has none, or none since the connection that brought it ended.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quoted_at(&self, symbol: &str) -> Option<f64> {
+        let index = self.ticker_index(symbol)?;
+        self.ticker_quotes
+            .get(index as usize)
+            .map(|quoted| quoted.at)
+    }
+
+    /// Where the prices reported from now on come from.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn quotes_come_from(&mut self, source: QuoteSource) {
+        self.quotes_from = source;
+    }
+
+    /// `socket` brought prices and ended, or went silent. They stay to be shown, but each counts as unheard until
+    /// the exchange reports it again, also unchanged, however long that takes. So does one that
+    /// came by a read, as which connection keeps it current is not known. A coin another
+    /// connection brought stays current.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn quotes_ended(&mut self, socket: crate::SocketId) {
+        let revision = self.ticker_revision.wrapping_add(1);
+        let mut any = false;
+        for (quoted, row) in (self.ticker_quotes.iter_mut()).zip(&mut self.ticker_row_revisions) {
+            if quoted.at.is_finite() && quoted.from.is_none_or(|from| from == socket) {
+                *quoted = Quoted::default();
+                *row = revision;
+                any = true;
+            }
+        }
+        if any {
+            self.ticker_revision = revision;
+            self.quote_news += 1;
+        }
+    }
+
+    /// Counts what no frame tells: prices that ended with their connection, and unchanged ones
+    /// heard again. A host whose algos read this store tells them when it moved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quote_news(&self) -> u64 {
+        self.quote_news
+    }
+
+    /// Whether `symbol` has no price since the connection that brought its last one ended.
+    pub fn awaits_quote(&self, _symbol: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return (self.ticker_index(_symbol)).is_some_and(|index| self.quote_unheard(index));
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn quote_unheard(&self, index: u32) -> bool {
+        (self.ticker_quotes.get(index as usize)).is_some_and(|quoted| !quoted.at.is_finite())
+    }
+
+    /// How often an update ran a second time to see which prices it writes.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
+    pub fn quote_passes(&self) -> u64 {
+        self.quote_passes
+    }
+
+    // Bits 0, 1 and 2 of `TICKER_FIELDS` are bid, ask and last. A price repeated `unchanged` is
+    // dated only while its row is unheard, which is news to whoever waits for a current one: the
+    // row then counts as changed for `tickers_since`. After that it says nothing new.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mark_quoted(&mut self, index: u32, mask: u16, unchanged: bool) {
+        if mask & 0b111 == 0 || unchanged && !self.quote_unheard(index) {
+            return;
+        }
+        let Some(row) = self.tickers.get(index as usize) else {
+            return;
+        };
+        if !has_quote(row, mask) || self.quotes_from == QuoteSource::Ended {
+            // A side that is now empty says nothing of the others.
+            if !unchanged && (self.quotes_from == QuoteSource::Ended || !has_quote(row, 0b111)) {
+                self.ticker_quotes[index as usize] = Quoted::default();
+            }
+            return;
+        }
+        if let Some(quoted) = self.ticker_quotes.get_mut(index as usize) {
+            *quoted = quoted.again(self.clock, self.quotes_from);
+        }
+        if unchanged {
+            self.quote_news += 1;
+            self.ticker_revision = self.ticker_revision.wrapping_add(1);
+            self.ticker_row_revisions[index as usize] = self.ticker_revision;
+        }
+    }
+
     /// A venue message reported these fields (`TICKER_FIELDS` bits) for `symbol`,
     /// changed or not; delta omissions are not observations.
     pub fn observe_ticker_fields(&mut self, symbol: &str, mask: u16) {
         if let Some(index) = self.ticker_index(symbol) {
             self.note_ticker_receipt(index, mask);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.mark_quoted(index, mask, true);
             self.mark_references_seen(index, mask);
             self.mark_observations_seen(index, mask);
         }
@@ -863,7 +1043,8 @@ impl Store {
             .ticker_index(&ticker.symbol)
             .and_then(|index| self.ticker_observed_at.get(index as usize))
             .copied();
-        self.update_ticker(&ticker.symbol, |target| ticker.apply(target));
+        // Every row is written again on each feed update, whatever it brought.
+        self.carry_ticker(&ticker.symbol, |target| ticker.apply(target));
         if let (Some(source), Some(index)) = (ticker.observed_at, self.ticker_index(&ticker.symbol))
         {
             let mut times = before.unwrap_or([f64::NEG_INFINITY; 3]);
@@ -908,6 +1089,8 @@ impl Store {
         self.ticker_masks.push(0);
         self.ticker_row_revisions.push(self.ticker_revision);
         self.ticker_seen_at.push([f64::NEG_INFINITY; 3]);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ticker_quotes.push(Quoted::default());
         self.ticker_untold.push(0);
         self.ticker_observed_at.push([f64::NEG_INFINITY; 3]);
         self.ticker_by_symbol.insert(symbol.into(), index);
@@ -944,10 +1127,27 @@ impl Store {
     }
 
     /// Mutate ticker values, keeping its symbol identity; changed fields go out as deltas.
-    pub fn update_ticker(&mut self, symbol: &str, update: impl FnOnce(&mut Ticker)) {
+    /// `update` writes only what the exchange has just reported: a bid, ask or last it writes
+    /// unchanged counts as reported now ([`Self::quoted_at`]). It may run again on a scratch row.
+    pub fn update_ticker(&mut self, symbol: &str, update: impl FnMut(&mut Ticker)) {
+        if let Some(index) = self.live_ticker_index(symbol) {
+            self.update_ticker_at(index, update);
+        }
+    }
+
+    /// [`Self::update_ticker`] with values that may be older than this call, such as a row that
+    /// keeps earlier live prices: only what changes counts as reported now.
+    pub fn carry_ticker(&mut self, symbol: &str, update: impl FnOnce(&mut Ticker)) {
+        if let Some(index) = self.live_ticker_index(symbol) {
+            self.write_ticker(index, 0, update);
+        }
+    }
+
+    /// The row a live price of `symbol` goes to, if it has or may still get one.
+    fn live_ticker_index(&mut self, symbol: &str) -> Option<u32> {
         // An existing row is the hot path: live feeds update every tick.
-        let index = match self.ticker_index(symbol) {
-            Some(index) => index,
+        match self.ticker_index(symbol) {
+            Some(index) => Some(index),
             None => {
                 // Before the seed, live data may recover a catalogue row;
                 // afterwards the seed decides which markets have tickers (as TS
@@ -957,13 +1157,9 @@ impl Store {
                         && self
                             .market(symbol)
                             .is_some_and(|market| self.wanted_ticker_bases.contains(&market.base)));
-                match recover.then(|| self.ensure_ticker(symbol)).flatten() {
-                    Some(index) => index,
-                    None => return,
-                }
+                recover.then(|| self.ensure_ticker(symbol)).flatten()
             }
-        };
-        self.update_ticker_at(index, update);
+        }
     }
 
     /// The host time rows are dated by, for ages against `reference_seen_at`.
@@ -977,8 +1173,14 @@ impl Store {
         const REFERENCES: u16 = 0b11100;
         if let Some(index) = self.ticker_index(&ticker.symbol) {
             self.without_receipt(&ticker.symbol.clone(), |store| {
-                store.update_ticker_at_observed(index, REFERENCES, |row| *row = ticker);
+                store.update_ticker_at_observed(index, REFERENCES, |row| row.clone_from(&ticker));
             });
+            // Asked for and answered now, whether or not it moved.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.ticker_quotes[index as usize] = Quoted::default();
+                self.mark_quoted(index, REFERENCES, true);
+            }
         }
     }
 
@@ -987,11 +1189,51 @@ impl Store {
     pub fn show_ticker(&mut self, ticker: Ticker) {
         let symbol = ticker.symbol.clone();
         self.without_receipt(&symbol, |store| {
-            store.update_ticker(&symbol, |row| *row = ticker);
+            store.carry_ticker(&symbol, |row| *row = ticker);
         });
         if let Some(index) = self.ticker_index(&symbol) {
             self.ticker_seen_at[index as usize] = [f64::NEG_INFINITY; 3];
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.ticker_quotes[index as usize] = Quoted::default();
+            }
             self.set_observation_times(index, [f64::NEG_INFINITY; 3]);
+        }
+    }
+
+    /// Frame-fed: whether a host narrowed the data source's tickers.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn source_narrowed(&self) -> bool {
+        self.source_streams.is_some()
+    }
+
+    /// Frame-fed: whether the data source streams `symbol`; `None` when it never said.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn source_streams(&self, symbol: &str) -> Option<bool> {
+        self.source_streams
+            .as_ref()
+            .map(|streams| streams.contains(symbol))
+    }
+
+    /// Frame-fed: the source's streamed tickers. A row that leaves them is only to show.
+    #[cfg(feature = "command-ticker-interest")]
+    pub fn set_source_streams(&mut self, streams: Option<std::collections::BTreeSet<String>>) {
+        let before = std::mem::replace(&mut self.source_streams, streams);
+        for index in 0..self.tickers.len() {
+            let symbol = &self.tickers[index].symbol;
+            if before.as_ref().is_none_or(|before| before.contains(symbol)) {
+                self.date_source_ticker(index);
+            }
+        }
+    }
+
+    /// A frame's row the source does not stream never counts as seen, as in `show_ticker`.
+    #[cfg(feature = "command-ticker-interest")]
+    pub(crate) fn date_source_ticker(&mut self, index: usize) {
+        let row = self.tickers.get(index);
+        if row.is_some_and(|row| self.source_streams(&row.symbol) == Some(false)) {
+            self.ticker_seen_at[index] = [f64::NEG_INFINITY; 3];
+            self.set_observation_times(index as u32, [f64::NEG_INFINITY; 3]);
         }
     }
 
@@ -1004,7 +1246,7 @@ impl Store {
     }
 
     /// Mutate a row of the current ticker table; rebuild cached indexes on replacement.
-    pub fn update_ticker_at(&mut self, index: u32, update: impl FnOnce(&mut Ticker)) {
+    pub fn update_ticker_at(&mut self, index: u32, update: impl FnMut(&mut Ticker)) {
         self.update_ticker_at_observed(index, 0, update);
     }
 
@@ -1014,8 +1256,45 @@ impl Store {
         &mut self,
         index: u32,
         observed: u16,
-        update: impl FnOnce(&mut Ticker),
+        mut update: impl FnMut(&mut Ticker),
     ) {
+        self.write_ticker(index, observed, &mut update);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.note_repeated_quote(index, update);
+    }
+
+    /// An adapter need not say which prices a message repeated: run on a scratch row whose quote
+    /// differs, `update` shows which ones it writes. One that shows none was not heard. The stored
+    /// row is not touched, and nothing goes to the page. It runs only until the row is heard once
+    /// after its connection ended, so not at all while none has. Only native hosts need it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn note_repeated_quote(&mut self, index: u32, mut update: impl FnMut(&mut Ticker)) {
+        if !self.quote_unheard(index) {
+            return;
+        }
+        let Some(row) = self.tickers.get(index as usize) else {
+            return;
+        };
+        let other = |value: f64| if value.is_finite() { value + 1.0 } else { 1.0 };
+        let mut scratch = row.clone();
+        scratch.bid = other(row.bid);
+        scratch.ask = other(row.ask);
+        scratch.last = other(row.last);
+        let quote = |row: &Ticker| [row.bid, row.ask, row.last].map(f64::to_bits);
+        let before = quote(&scratch);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.quote_passes += 1;
+        }
+        update(&mut scratch);
+        let mut written = 0;
+        for (bit, (before, after)) in before.iter().zip(quote(&scratch)).enumerate() {
+            written |= u16::from(*before != after) << bit;
+        }
+        self.mark_quoted(index, written, true);
+    }
+
+    fn write_ticker(&mut self, index: u32, observed: u16, update: impl FnOnce(&mut Ticker)) {
         let Some(ticker) = self.tickers.get_mut(index as usize) else {
             return;
         };
@@ -1040,6 +1319,8 @@ impl Store {
         if reported == 0 {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.mark_quoted(index, reported, mask == 0);
         self.mark_references_seen(index, reported);
         self.mark_observations_seen(index, reported);
         if mask == 0 {
@@ -2427,6 +2708,15 @@ impl Store {
 
     pub fn set_unified_account(&mut self, unified: bool) {
         self.unified_account = unified;
+    }
+
+    /// Open positions the venue holds behind a listed one with the same ID.
+    pub fn second_positions(&self) -> &[SecondPosition] {
+        &self.second_positions
+    }
+
+    pub fn set_second_positions(&mut self, positions: Vec<SecondPosition>) {
+        self.second_positions = positions;
     }
 
     /// Change market rows in place (indexes and symbols must not change).
@@ -4911,6 +5201,198 @@ mod tests {
         );
         assert_eq!(mark_fresh_at(&store, "BTC", 18_000.), Some(103.));
         assert!(mark_fresh_at(&store, "BTC", 20_001.).is_none());
+    }
+
+    /// TEAL-1577: dated by the engine's receipt, not by when a row was carried over or shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_quote_is_dated_by_its_own_report() {
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.set_tickers(vec![priced("BTC", 99., 100.)]);
+        store.set_clock(20_000.);
+        store.set_tickers(store.tickers().to_vec());
+        assert_eq!(
+            store.quoted_at("BTC"),
+            Some(1_000.),
+            "carried over, not new"
+        );
+        store.update_ticker("BTC", |ticker| ticker.mark = 102.);
+        store.observe_ticker_fields("BTC", 1 << 3);
+        assert_eq!(store.quoted_at("BTC"), Some(1_000.), "a mark is no quote");
+        store.update_ticker("BTC", |ticker| ticker.last = 98.);
+        assert_eq!(store.quoted_at("BTC"), Some(20_000.));
+        store.set_clock(30_000.);
+        let row = store.ticker("BTC").unwrap().clone();
+        store.read_ticker(row.clone());
+        assert_eq!(
+            store.quoted_at("BTC"),
+            Some(30_000.),
+            "asked for and answered"
+        );
+        store.show_ticker(row);
+        assert_eq!(store.quoted_at("BTC"), Some(f64::NEG_INFINITY));
+        assert_eq!(store.quoted_at("ETH"), None);
+    }
+
+    /// A connection takes only its own prices with it, and they never come back by waiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_coin_of_a_connection_that_stays_up_keeps_its_price_when_another_ends() {
+        let (one, two) = (crate::SocketId(1), crate::SocketId(2));
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.set_tickers(["A", "B", "READ"].map(|s| priced(s, 99., 100.)).to_vec());
+        for (socket, symbol) in [(one, "A"), (two, "B")] {
+            store.quotes_come_from(QuoteSource::Socket(socket));
+            store.update_ticker(symbol, |ticker| ticker.last = 101.);
+        }
+        // A read says nothing of which connection keeps the coin current.
+        store.quotes_come_from(QuoteSource::Read);
+        store.update_ticker("B", |ticker| ticker.last = 102.);
+        let (mark, news) = (store.read_mark(), store.quote_news());
+        store.quotes_ended(one);
+        assert_eq!(
+            store.tickers_since(Some(mark)).1.len(),
+            2,
+            "the algos learn it"
+        );
+        assert!(store.quote_news() > news);
+        store.set_clock(1e9);
+        let waits = |store: &Store| ["A", "B", "READ"].map(|symbol| store.awaits_quote(symbol));
+        assert_eq!(waits(&store), [true, false, true]);
+        store.quotes_come_from(QuoteSource::Socket(crate::SocketId(3)));
+        store.update_ticker("A", |ticker| ticker.last = 101.);
+        store.quotes_ended(one);
+        assert_eq!(
+            waits(&store),
+            [false, false, true],
+            "its new connection is up"
+        );
+        store.quotes_ended(two);
+        assert_eq!(waits(&store), [false, true, true]);
+    }
+
+    /// What a connection still brings after it ended is shown, and makes no coin current.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_late_price_of_an_ended_connection_is_not_current() {
+        let (one, two) = (crate::SocketId(1), crate::SocketId(2));
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.quotes_come_from(QuoteSource::Socket(one));
+        store.set_tickers(vec![priced("A", 99., 100.), priced("B", 99., 100.)]);
+        store.quotes_come_from(QuoteSource::Socket(two));
+        store.update_ticker("B", |ticker| ticker.last = 101.);
+        store.quotes_ended(one);
+        store.quotes_come_from(QuoteSource::Ended);
+        let waits = |store: &Store| ["A", "B"].map(|symbol| store.awaits_quote(symbol));
+        store.update_ticker("A", |ticker| ticker.last = ticker.last.max(0.));
+        store.observe_ticker_fields("A", 0b111);
+        store.update_ticker("A", |ticker| ticker.last = 98.);
+        assert_eq!(store.ticker("A").unwrap().last, 98.);
+        assert_eq!(waits(&store), [true, false]);
+        store.update_ticker("B", |ticker| ticker.last = 97.);
+        assert_eq!(
+            waits(&store),
+            [true, true],
+            "its price is the ended one's now"
+        );
+        store.set_tickers(vec![priced("A", 1., 2.), priced("B", 1., 2.)]);
+        assert_eq!(waits(&store), [true, true]);
+        store.quotes_come_from(QuoteSource::Socket(two));
+        store.update_ticker("A", |ticker| ticker.last = 99.);
+        assert_eq!(waits(&store), [false, true]);
+    }
+
+    /// Zero stands for no price, whoever writes it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_price_of_zero_is_not_heard() {
+        let one = crate::SocketId(1);
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        let none = Ticker {
+            mark: 100.,
+            ..ticker("NONE")
+        };
+        store.set_tickers(vec![none, priced("A", 99., 100.)]);
+        assert!(store.awaits_quote("NONE"), "a mark alone is no quote");
+        store.quotes_come_from(QuoteSource::Socket(one));
+        store.quotes_ended(one);
+        store.update_ticker("A", |ticker| ticker.bid = 0.);
+        store.update_ticker("A", |ticker| ticker.bid = 0.);
+        store.observe_ticker_fields("A", 0b1);
+        assert!(store.awaits_quote("A"), "an empty side");
+        store.update_ticker("A", |ticker| ticker.ask = 101.);
+        assert!(!store.awaits_quote("A"));
+        store.update_ticker("A", |ticker| ticker.bid = 98.);
+        store.update_ticker("A", |ticker| ticker.bid = 0.);
+        assert!(!store.awaits_quote("A"), "the other side stands");
+        store.update_ticker("A", |ticker| {
+            (ticker.bid, ticker.ask, ticker.last) = (0., 0., 0.);
+        });
+        assert!(store.awaits_quote("A"), "nothing is left");
+    }
+
+    /// TEAL-1578: after a price connection ended, each coin is heard by its own price, also an
+    /// unchanged one, and looked at only until then.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unchanged_price_counts_once_for_its_own_coin_after_a_connection_ended() {
+        let mut store = Store::default();
+        store.set_clock(1_000.);
+        store.set_tickers(vec![priced("BTC", 99., 100.), priced("ETH", 9., 10.)]);
+        let (btc, eth) = (
+            store.ticker("BTC").unwrap().clone(),
+            store.ticker("ETH").unwrap().clone(),
+        );
+        for now in [2_000., 3_000.] {
+            store.set_clock(now);
+            store.update_ticker("BTC", |ticker| ticker.last = btc.last);
+            store.observe_ticker_fields("BTC", 1 << 2);
+        }
+        assert_eq!(
+            store.quote_passes(),
+            0,
+            "none while no connection has ended"
+        );
+        assert_eq!(store.quoted_at("BTC"), Some(1_000.));
+
+        store.quotes_ended(crate::SocketId(1));
+        store.set_clock(4_000.);
+        store.take_pending();
+        // None of these brings a price: a mark, a price kept as it was, a row that may be older.
+        store.update_ticker("BTC", |ticker| ticker.mark = btc.mark);
+        store.update_ticker("BTC", |ticker| ticker.bid = ticker.bid.max(0.));
+        store.carry_ticker("BTC", |ticker| ticker.last = btc.last);
+        assert!(store.awaits_quote("BTC"), "not judged is not heard");
+        assert_eq!(store.quote_passes(), 2);
+
+        let mark = store.read_mark();
+        store.update_ticker("BTC", |ticker| ticker.last = btc.last);
+        assert_eq!(store.quoted_at("BTC"), Some(4_000.));
+        assert!(store.awaits_quote("ETH"), "another coin is not heard");
+        assert_eq!(
+            store.tickers_since(Some(mark)).1.len(),
+            1,
+            "the algos learn it"
+        );
+        assert!(
+            store.take_pending().ticker_deltas.is_empty(),
+            "the page does not"
+        );
+        store.update_ticker("ETH", |ticker| ticker.last = eth.last);
+
+        let (passes, mark) = (store.quote_passes(), store.read_mark());
+        store.set_clock(60_000.);
+        for _ in 0..1_000 {
+            store.update_ticker("BTC", |ticker| ticker.last = btc.last);
+            store.update_ticker("ETH", |ticker| ticker.mark = eth.mark);
+            store.observe_ticker_fields("ETH", 1 << 2);
+        }
+        assert_eq!(store.quote_passes(), passes, "every coin was heard");
+        assert!(store.tickers_since(Some(mark)).1.is_empty());
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import type { SecondPosition } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type {
   ExchangeName,
   Market,
@@ -53,6 +54,8 @@ export interface WebSocketLike {
 export interface ExchangeLike {
   name: string;
   readonly bitgetAccountMode?: 'classic' | 'uta';
+  /** OKX positions `store.positions` leaves out: the listed one has their ID. */
+  readonly secondPositions?: readonly SecondPosition[];
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */
@@ -130,6 +133,8 @@ export interface ExchangeLike {
   setLeverage?: (symbol: string, leverage: number, side?: PositionSide) => Promise<void>;
   setAllLeverage?: (leverage: number) => Promise<void>;
   fetchLeverageForSymbol?: (symbol: string) => Promise<FetchedLeverage | null>;
+  /** What selecting a coin does: read the account's own settings for it into the store. */
+  updateSymbolMetadata?: (symbol: string) => Promise<void>;
   // Margin mode — `(isolated, symbol)`, the order safe-cex declares.
   changeMarginType?: (isolated: boolean, symbol?: string) => Promise<void>;
   // OHLCV data

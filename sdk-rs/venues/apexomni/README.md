@@ -106,6 +106,25 @@ keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only k
 reports "Your … order was cancelled and its replacement was declined", with no
 `order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
 
+## Moving a stop (TEAL-1158)
+
+ApeX has no edit call. Full-size reduce-only stops rest side by side on one position, `STOP_LIMIT` (what our stops are) and
+`STOP_MARKET` (what ApeX makes of a filled entry's stop), also two at one price (live 2027-01-01). So a stop that stands by
+itself moves with the new one first and the position always has one (`src/trading/stop_first.rs`):
+
+1. **Place** the new stop. Before it leaves, the old one must be unchanged, the position open and the new trigger not past
+   the price. A refusal changes nothing: the old stop is named as still in place.
+2. **Read** the new one every 250 ms for up to 10 s (`SHOWN_WAIT_MS`), since `PENDING` proves nothing. Proof is `UNTRIGGERED`, or
+   `FILLED` when its price was reached at once. Without proof, also when only part of it filled, the old stop stays.
+3. **Cancel** the old one and read it until it has ended. A refused cancel is read too: the stop may just have fired.
+4. **If the old stop filled meanwhile**, the new one stays and the trader is told. A stop can be smaller than the position, so
+   what is left keeps a stop. Two full-size stops stay when half the position is closed, and ApeX ends both itself once it is
+   flat (`REDUCE_ONLY_CANCELED`, live 2027-01-01).
+
+Every other edit still cancels first and puts the original back when its replacement is refused: a take profit, a stop
+attached to an order, one that is not reduce-only (two of those could both open), one that has partly filled, and one too
+large for a single ApeX order.
+
 ## Editing a partly filled order (TEAL-1431)
 
 Editing an ApeX order keeps the stop for the part that already filled (live 2026-12-30). ApeX has
@@ -217,12 +236,53 @@ every host shows to the user. `setting.caution` reaches only the log.
 `/v3/open-orders` read never removes one. A row being cancelled stays until it is gone, and only a
 new socket's first frame, every row of it read, ends one it does not list.
 
+## A stop for the filled part (TEAL-1431)
+
+A stop attached to an ApeX order works only once the whole order has filled. Until then the filled part gets a separate
+reduce-only stop, and a cancel waits for it. Which stop is due, its size, and every message are the
+engine's (`sdk-rs/engine/src/cover.rs`, shared with Hyperliquid, BloFin and Bitunix);
+`src/trading/filled_part.rs` only reads and writes for it, one call after another on the command's Plan.
+
+`CoverFilledPart { id }` leaves the order waiting. It reads, in this order:
+
+1. `/v3/open-orders`: the order, its attached stop, and the separate stops. An order missing there is read by
+   itself (`/v3/order`), because only its own row says that it has ended.
+2. For one that filled whole, the stop ApeX makes of it, by client ID. No list of orders shows that one.
+3. `/v3/history-orders` of the market, when a separate stop is gone: one the trader cancelled is not put back, and
+   one that fired without closing its part is placed once more. Unreadable, it is skipped.
+4. `/v3/account`, for how much is still held. It is read again while it lags a fill of the last 5 s.
+
+The stop is a `STOP_MARKET` with the attached stop's trigger price and source. ApeX answers `PENDING`, so it is read until it
+is `UNTRIGGERED`, `OPEN` or `FILLED`; `CANCELED` there is a refusal. One without an answer is never sent
+again while it may still land. Its client ID carries the order's mark in the place of the account (`f9` and eight
+hex digits), which is how any other client finds it again. Once the order has filled whole and
+ApeX's own stop works, the separate one is cancelled.
+
+`CancelOrders` does the same for each named order that has an attached stop and a filled part: stop, proof that it
+rests, cancel, then how much had filled at the end. What filled in between gets a stop too. Without a proven stop the
+order stays and the error contains `CANCEL_HELD`. Orders that need none go first. Naming the attached stop as well, or
+`CancelOrdersWithoutStop`, cancels at once. `CancelSymbolOrders` is ApeX's own cancel-all and adds no stop;
+a partly filled order that ends that way, or outside Tealstreet, raises one warning when its part is held without a stop.
+
+An edit counts these stops as its own, and ties the stops it places the same way, so neither places a second one
+(`Trading::adopt`). The edit's own steps stay in `src/trading/separate.rs`, since they move a take profit too.
+
+A held cancel can be pressed again, which tries again, and the trader's own "Cancel anyway" always cancels
+(`CancelOrdersWithoutStop`). A part under the market's minimum never holds one: it goes at once, and the trader is told
+that the part has no stop. A stop past its price fires at once and closes the part.
+
+ApeX carries out one command at a time, so another one waits behind these calls. A read gets 5 s and each phase 15 s; then
+the command ends, with nothing cancelled that could be left bare. `CoverFilledPart`, which nobody waits for, steps aside
+for what the trader sends while it has written nothing, but not twice in a row. Pins: `tests/trading/filled_part_stop.rs`.
+Not yet tried live: the command itself, and the rows of `/v3/history-orders` (from ApeX's documentation).
+
 ## Part fill warning (TEAL-1431)
 
 When part of an order with an attached stop or take profit has filled and the rest keeps resting,
 the trader is told once per order (`order.part_unprotected`, `src/part_fill.rs`), with the size no
 separate order covers. It is judged 5 s after the newest part fill, and at most 15 s after the first:
-by then the rest may have filled, or Auto SL may have placed its stop. An order being edited waits, since the edit covers the part.
+by then the rest may have filled, or Auto SL may have placed its stop. An order being edited waits, and so
+does one whose filled part is getting its stop.
 The record is in memory, so a new engine tells it again.
 
 ## Socket supervision

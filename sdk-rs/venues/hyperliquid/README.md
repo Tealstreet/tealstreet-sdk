@@ -41,6 +41,29 @@ order filled. The amend's cancel row is `notSent` (rejected, HL's text), never a
 applied cancel. A failed replacement says the original "was already closed (filled or
 cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
+**Every engine checks that its signer belongs to the saved main wallet** (`account_owner.rs`, TEAL-1487). The
+question (`userRole` of the signer) goes out last among the startup's small reads, takes
+nothing from the read budget orders use, and no write waits for it. Only
+proof that it does not refuses every write, queued ones and cancels included, with `WRONG_MAIN_WALLET`:
+- the signer is an API wallet of another account (`agent`), or a wallet itself (`user`), and
+- `userToMultiSigSigners` answers `null` for the main wallet. A multi-signature account reads as an ordinary `user`, so
+  it is asked about by name, and is never held.
+
+`vault`, `subAccount`, `missing`, an unknown role, an unreadable answer, and no answer after four tries hold nothing. An
+account with a vault or sub-account address, or whose main wallet signs for itself, is not asked about. A page's own
+engine asks for itself, because it sends writes of its own. Every engine tells the trader as soon as it knows, a page's
+own included: the host shows one text once.
+
+An order that went out before the answer is named with its coin and side (`order.sent_unchecked`), each once and at most
+20. Its bracket legs go with it.
+
+**A refused write has it asked again, at most every ten seconds**, because the trader can put it right on the exchange
+itself. The refused write is over and is never sent by itself. Only a clear answer lifts the refusal, and then the next
+write goes out without a reload: the API wallet belongs to the main wallet, the main wallet's signers are listed (a
+multi-signature account), or the role is `missing` (Hyperliquid refuses such a key itself). Any other answer, or none,
+keeps the refusal. These reads count in the budget, unlike the
+first ones. Another signer or main wallet always comes with another engine, which asks for itself.
+
 **A sent leverage or margin change holds only the orders that could open its coin**
 (`trading/setting_slot.rs`, TEAL-1338). Once sent it leaves the queue's one active place and waits
 beside it. Other coins, closes, reduce-only orders, cancels, and stops and targets that are reduce-only
@@ -69,6 +92,8 @@ change ends `NotSent` too. An answer older than
 leverage of an isolated-only market. A page without its account's address looks that up first (`userRole`).
 Builder-exchange (HIP-3) markets have no `activeAssetData` feed, but the read answers for them (checked 2026-12-31
 against live positions). A flat one that allows cross is therefore changed as the account has it, not isolated as TS did.
+Until a coin's setting is read, every market shows HL's own default: cross, at 20x or its maximum if lower. Only an
+isolated-only market starts as isolated.
 
 **A write without an answer does not hold up protection** (`trading/beside.rs`, TEAL-1370). Trades
 still leave one at a time in the order asked, except that these go out while an earlier one is
@@ -141,6 +166,30 @@ A caller that cancels and places again therefore places only after a proven canc
 row goes either way, since HL proved the order is not open. Amends, stop moves and protection
 jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
 ended, not as left open.
+
+**A cancel names the client ID** (`cancel_cloid`, TEAL-1596). An edit rests an order under a new order ID
+and ends the old one as `canceled`, so a cancel by order ID that crosses an edit from another window,
+device or server finds nothing and the old ID still reads cancelled. The client ID stays through an edit:
+- every cancel here (single, all, a close's, a stop move's, a filled part's stop, an algo's own) goes as
+  `cancelByCloid` when each of its orders has a client ID no other open order has. Of two open orders
+  with one client ID Hyperliquid ends the newer (live 2027-01-02), so those go by order ID.
+  `cancel_group` keeps orders with and without a client ID in separate requests;
+- a "never placed" answer then reads `orderStatus` by client ID, which names the newest order that had
+  it: an edited order that filled reads `filled`, where its old ID reads `canceled` (live 2027-01-02);
+- an order without a client ID (placed on Hyperliquid's own site) still goes by order ID, and so does an
+  entry whose filled part gets a stop first: only the order that was read is protected, so an edit of
+  it since must not go with the cancel. The same holds for an entry the read lists with fills under a new ID;
+- a cancel that finds nothing and reads `canceled` is no proof either way: an edit that leaves the client ID
+  out drops it (live 2027-01-02). The dex's open orders are then read once, for at most 2 s, before
+  the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
+  ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
+  "may still be open". It is never cancelled on that match: several orders can share the time;
+- an order whose status could not be read "may still be open". Only `unknownOid`, asked again until the bound because it can
+  lag an edit by half a second, keeps the "already closed" words: no such order ever rested;
+- an entry with a filled part is looked for the same way, but only after the stop for what filled has gone
+  out. That read only adds the warning;
+- a whole-stop move looks for an old stop it could not find the same way, and says both may be open unless that
+  proves it gone. Whether it fired or was cancelled does not matter there.
 
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
@@ -229,7 +278,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
 - A command joins only if its whole job is of the founder's class (`batch_class`): plain
-  orders, or reduce-only stops of their own size, on the founder's DEX, each
+  orders, or reduce-only stops of their own size without an expiry, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
   edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
@@ -269,6 +318,21 @@ nothing says which answer belongs to which order, so every row is Unknown (`answ
 legs and its batch (`order_minimum::placement_refusal`). A stop or take profit is checked once more as its
 row is built (`small_stop::no_size`), which also covers the stops the SDK makes itself. Hyperliquid takes a
 size of 0 as the whole position. Only a stop that asks for no size at all is sent that way.
+
+## An account whose streams are refused (TEAL-1517)
+
+Hyperliquid can refuse an account's topics while reads still answer. Orders and positions then stay stale
+(`CoreCx::set_account_stream_refused`) until the account's state streams again and none of its topics waits for an
+answer: a read alone never makes them current.
+- Auto SL, grids and hosts go by those flags, as after a lost stream; Auto SL still places a missing first stop after
+  its wait. Chase and TWAP do not read them. Orders a trader sends are never held back by them.
+- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes.
+- The trader is told once per outage, after 30 s without the account's stream, whatever ended it
+  (`account.updates_missing`). `account.updates_back`, with the same `since`, says that it streams again. Warnings that
+  hosts show are the engine's `log::code::SHOWN`; any other warning reaches only the log.
+- A perps socket that opens but brings no account state is treated the same. Spot is read again every 10 s, so silence
+  alone leaves it current.
+- A refused setting topic (`activeAssetData`) or market topic loses only itself, with its own notice.
 
 ## Order stream protection evidence
 
@@ -581,6 +645,33 @@ NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
 never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
+
+## A grid's stop: expiry and cancel by client ID
+
+- **Only a grid's own shared stop can carry `expiresAfter`.** The server sets it for a client ID
+  (`client_order_id::set_expiry`), so no client can ask for one. The check of the signed statement
+  admits it only on an action with one reduce-only `sl` order whose client ID has `GRID_MARKER`. Every
+  other action is signed and sent as before, byte for byte.
+- **The hash** ends in `0x00` and the expiry as eight big-endian bytes, after the vault part. The
+  vectors in `sign.rs` were computed with `harness/hyperliquid-protocol.mjs`.
+- **It always goes alone** (`batch_class`). The expiry is per action, so other stops would expire with
+  it. Stops queued behind it still share an action past it.
+- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent
+  (Timeout/NotSent), and the grid sends the next without an expiry.
+- **`Store::exchange_time`** is the newest `time` of the account's state, and only one within a minute
+  of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
+- **A device that signs for the server** checks the same statement. One with an older version refuses a
+  stop with an expiry.
+- **Measured on mainnet** (2026-12-31, one try each): a write 1 s before its expiry was accepted, one
+  0.5 s before it was refused with "Action already expired". That never becomes an order and costs five
+  requests. It is a Timeout/Rejected, so the grid sends the stop again. A stop that rests stays after
+  its expiry.
+- **"Order was never placed, already canceled, or filled"** is the same answer for a cancelled stop, an
+  ID never used and an expired placement. It counts only with the placement's answer, or once the
+  expiry and the margin have passed.
+- **`cancelByCloid`** goes only for an `own_orders` cancel of an ID with `GRID_MARKER` that no open
+  order has. Its result is read by the same client ID, and an unknown order counts as ended, not as
+  cancelled.
 
 ## Cancelling a partly filled entry (TEAL-1267)
 
@@ -895,8 +986,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
-  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
-  so a limit that closes the rest never makes a smaller stop whole.
+  that. The rule is shared with KuCoin (`engine/src/whole_stop.rs`). Market orders in the command count as filled
+  whether or not the fill was seen; limits do not, so a limit that closes the rest never makes a smaller stop whole.
 - A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under the minimum it is
   refused even when it covers everything open. On an entry the scope changes nothing.
 - While the position list is incomplete or stale a new stop is not refused, but a move of a sized one

@@ -280,6 +280,12 @@ whole, stands with no second wait or read until its row changes or it is moved a
 whose executor proves no read, then still waits for its own read before a first stop. While it holds, nothing is backed off from or
 recorded as unprotected.
 
+**On BloFin, as on Bitget, a stop and take profit from one order share one size** (`pairs_share_one_size`, TEAL-1571). While the
+position is open, such a stop is never resized or cancelled; what it leaves open gets a stop of its own. BloFin may leave own stops resting
+after a close (`may_leave_stops_after_close`), and one would close the next position at the old price. So one that still rests 3 s on a
+flat side is cancelled, but only after `Action::ReadPosition`: a host answers `Done` only where the exchange itself, asked after this,
+shows the side flat, because the position list may not show one that just opened. Nothing is remembered for it, so a restart changes nothing.
+
 **A side has one recheck, and its earliest wait wins** (`Event::RecheckAfter`, TEAL-1086). A host never lets a later one put off a
 nearer one, and nothing cancels it, since another wait may rest on it. In turn every pass, as it ends, asks again for the waits it may
 have returned on without asking (`rearm_waits`: the hold for a sent stop's row and the refusal backoffs), because a nearer wait may have
@@ -325,7 +331,9 @@ own refused cancel follows the same rule (`cancel_not_taken`). One the venue ans
 one of unknown outcome, is not sent again before an account order list asked for later shows the stop (`awaits_order_list`). The
 resident's engine proves no orders read, so there only the next such list ends that wait. A cancel still owed is dropped if the new stop is gone: an open position keeps its old stop as any other, and
 a closed trade's goes through `clear_leftovers` with its guards (`owed_cancel`). Over the max lot Bitrue's engine makes several stops
-of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`). A host with
+of one: all must show, their sum is compared, and they count as one when the side is sized (`engine_splits_stop`).
+Of such parts, and of WOO's, one the position no longer needs is cancelled only while others at least as near the market cover it
+(`surplus_parts`). A host with
 `arriving_by_id` follows the same path on Coinbase too, takes a row by its price only when it already knows it as its own, and
 cancels only on a current order list (`replacement_covers`). `web.lateReplacement` draws all of this: rows that land late, in parts,
 too small or never, and cancels often refused.

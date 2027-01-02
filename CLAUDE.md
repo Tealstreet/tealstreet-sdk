@@ -97,9 +97,9 @@ before any venue sees it. Binance Spot and Kraken Spot report it too (TEAL-1285)
 both flags. Unknown or older records read `false`.
 A host that adds its own stop to entries must read it and place that stop after the fill.
 
-The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin) says an
+The capability `attachedStopStartsWhenWhole` (TEAL-1267, TEAL-1292, extension word bit 2; Hyperliquid perps, BloFin, Bitunix, ApeX) says an
 entry's attached stop works only once the entry has filled whole and is cancelled with a partly filled one.
-There a cancel first gives the filled part its own stop (one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
+There a cancel first gives the filled part its own stop (not on Bitunix, which lists one itself once the entry has ended; one implementation, `sdk-rs/engine/src/cover.rs`). When it cannot, that order is kept and the error
 contains `CANCEL_HELD` (`isCancelHeld` in safe-cex); the other orders still go. Only a trader's own
 "cancel anyway" sends `withoutStop`; scripts, algos and hosted code report the kept order instead.
 The command `coverFilledPart {id}` places the same stop while the entry rests, and takes it back once the entry's
@@ -119,10 +119,13 @@ The capability `enforcesReduceOnly` (`Capabilities::enforces_reduce_only`, flag 
 the venue itself refuses or clips a reduce-only order that would open or grow a position. It is
 `true` only where the SDK sends reduce-only as a real flag on every shape AND the venue's own docs say
 so; each `true` cites both beside it. Unknown, older or unverified records read `false`
-(`enforcesReduceOnly()` in safe-cex). The uncertain-placement fence admits a reduce-only order
-only on `Capabilities::reduce_only_enforced`, this flag on a known non-spot market, so the fence and
-what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the fence only
-by proving the capability.
+(`enforcesReduceOnly()` in safe-cex). The narrower `closingOrdersOnlyClose` (TEAL-1409, extension word
+bit 5) says it only of a plain market, limit, stop-loss or take-profit order, in every position mode the
+account can use; trailing stops, `conditional` orders and attached legs still need `enforcesReduceOnly`.
+`closingOrdersOnlyClose()` in safe-cex reads true for either flag. The uncertain-placement fence admits a
+reduce-only order only on `Capabilities::reduce_only_enforced`, these two flags on a known non-spot market,
+so the fence and what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the
+fence only by proving a capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional
 `role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
@@ -134,8 +137,9 @@ those frames must stay lenient: an unknown `role` drops only itself, never the l
 
 `PlaceOrderOpts.attachedStopScope` (`'position' | 'order'`, TEAL-644) asks for an entry's attached
 stop to cover the whole position or only that order. Bybit linear/inverse acts on it. On a standalone
-Hyperliquid stop, `order` keeps the size as sent instead of covering the whole position. Every other
-venue ignores it, and absent keeps each venue's default. DELEGATED placements accept it.
+Hyperliquid or KuCoin futures stop, `order` keeps the size as sent instead of covering the whole position
+(`sdk-rs/engine/src/whole_stop.rs`). Every other venue ignores it, and absent keeps each venue's default. DELEGATED
+placements accept it.
 
 `Market.reduceOnlyMarket` (TEAL-477) is required in Rust and optional in TypeScript, so
 callers' existing Market literals stay valid; absent reads false. Read it per market with

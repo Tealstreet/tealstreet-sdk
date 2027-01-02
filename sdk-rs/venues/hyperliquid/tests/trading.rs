@@ -608,7 +608,7 @@ fn amend_cancels_then_replaces_with_fresh_cloid_and_tp_to_sl_only() {
         }),
     );
     let r = write(&mut e);
-    assert_eq!(body(&r)["action"]["type"], "cancel");
+    assert_eq!(body(&r)["action"]["type"], "cancelByCloid");
     reply(
         &mut e,
         &r,
@@ -1079,6 +1079,7 @@ fn missing_installed_signer_refuses_cancel_without_changing_order_status() {
                 "perpDexs" => "[null]",
                 "userAbstraction" => r#""disabled""#,
                 "maxBuilderFee" => "30",
+                "userRole" => r#"{"role":"missing"}"#,
                 "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                 "clearinghouseState" => STATE,
                 "frontendOpenOrders" => {
@@ -1306,10 +1307,10 @@ fn resting_core_ack_can_be_canceled_before_websocket_update() {
     );
     let actions = fire_timers(&mut e);
     let cancel = action_write(&actions);
-    assert_eq!(body(cancel)["action"]["type"], "cancel");
+    assert_eq!(body(cancel)["action"]["type"], "cancelByCloid");
     assert_eq!(
-        body(cancel)["action"]["cancels"][0],
-        serde_json::json!({"a":0,"o":9})
+        body(cancel)["action"]["cancels"],
+        serde_json::json!([{"asset":0,"cloid":cloid}])
     );
 }
 
@@ -1526,6 +1527,7 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 let read = cancel_after_fill::status_read(&actions).expect("its final status");
                 support::answer_final(&mut e, &read, "canceled", 1., 1.);
                 actions = fire_timers(&mut e);
+                actions = support::answer_open_orders(&mut e, &actions, &[]);
                 assert!(
                     !actions
                         .iter()
@@ -1768,11 +1770,10 @@ fn flat_isolated_only_hip3_leverage_write_is_isolated_like_ts() {
 }
 const CROSS_HIP3_META: &str = r#"[{"universe":[{"name":"xyz:FOO","szDecimals":2,"maxLeverage":10}]},[{"midPx":"50","markPx":"50","oraclePx":"50"}]]"#;
 #[test]
-fn flat_cross_capable_hip3_is_seeded_isolated_and_written_as_the_account_has_it() {
-    use safe_cex_engine::model::MarginType;
+fn flat_cross_capable_hip3_has_no_mode_until_read_and_is_written_as_the_account_has_it() {
     let (mut e, _) = ready_with_hip3_meta(CROSS_HIP3_META);
     let seed = e.store().setting("XYZ|FOO-PERP").unwrap();
-    assert_eq!(seed.margin_type, Some(MarginType::Isolated));
+    assert_eq!(seed.margin_type, None);
     assert_eq!(seed.leverage, 10.0);
     e.handle(
         2000.0,
@@ -1795,25 +1796,25 @@ fn flat_cross_capable_hip3_is_seeded_isolated_and_written_as_the_account_has_it(
         &mut e,
         &read,
         200,
-        r#"{"coin":"xyz:FOO","leverage":{"type":"cross","value":10}}"#,
+        r#"{"coin":"xyz:FOO","leverage":{"type":"isolated","value":10}}"#,
     );
     let b = body(&write(&mut e));
     assert_eq!(b["action"]["type"], "updateLeverage");
-    assert_eq!(b["action"]["isCross"], true);
+    assert_eq!(b["action"]["isCross"], false);
     assert_eq!(b["action"]["leverage"], 3);
 }
 #[test]
-fn venue_cross_hip3_position_settings_win_over_the_isolated_seed() {
+fn isolated_hip3_position_settings_win_over_the_seed() {
     use safe_cex_engine::model::MarginType;
     let (mut e, s) = ready_with_hip3_meta(CROSS_HIP3_META);
     message(
         &mut e,
         s,
         1500.0,
-        r#"{"channel":"clearinghouseState","data":{"dex":"xyz","clearinghouseState":{"assetPositions":[{"position":{"coin":"xyz:FOO","szi":"2","entryPx":"50","positionValue":"100","unrealizedPnl":"0","leverage":{"type":"cross","value":7}}}],"time":1500}}}"#,
+        r#"{"channel":"clearinghouseState","data":{"dex":"xyz","clearinghouseState":{"assetPositions":[{"position":{"coin":"xyz:FOO","szi":"2","entryPx":"50","positionValue":"100","unrealizedPnl":"0","leverage":{"type":"isolated","value":7}}}],"time":1500}}}"#,
     );
     let setting = e.store().setting("XYZ|FOO-PERP").unwrap();
-    assert_eq!(setting.margin_type, Some(MarginType::Cross));
+    assert_eq!(setting.margin_type, Some(MarginType::Isolated));
     assert_eq!(setting.leverage, 7.0);
     e.handle(
         2000.0,
@@ -1824,7 +1825,7 @@ fn venue_cross_hip3_position_settings_win_over_the_isolated_seed() {
             side: None,
         }),
     );
-    assert_eq!(body(&write(&mut e))["action"]["isCross"], true);
+    assert_eq!(body(&write(&mut e))["action"]["isCross"], false);
 }
 #[test]
 fn flat_hip3_margin_change_uses_a_leverage_within_the_market_maximum() {
@@ -2280,7 +2281,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         ),
     );
     let cancel = write(&mut e);
-    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
     reply(
         &mut e,
         &cancel,
@@ -2506,6 +2507,8 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/cancel_after_edit.rs"]
+mod cancel_after_edit;
 #[path = "trading/cancel_after_fill.rs"]
 mod cancel_after_fill;
 #[path = "trading/cancel_several.rs"]

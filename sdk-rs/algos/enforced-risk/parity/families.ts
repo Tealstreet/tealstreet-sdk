@@ -845,9 +845,9 @@ const entriesOf = (rng: Rng) =>
       }));
 
 /**
- * An amend of a resting entry's stop as hosts send it (`enforcedRisk.test.ts`): the book read without the amend
- * (`before`) and the book with it reserved (`after`: an amend layer carrying the new bracket, the row's own bracket
- * hook moved, or the same book, as advice probes ask), the new stop sometimes folded into the record first.
+ * An amend of a resting entry's stop as hosts send it (`enforcedRisk.openingSends.test.ts`): the book read without
+ * the amend (`before`) and the book with it reserved (`after`: an amend layer carrying the new bracket, the row's own
+ * bracket hook moved, or the same book, as advice probes ask), the new stop sometimes folded into the record first.
  */
 const entryStopAmendInput = (rng: Rng) => {
   const drawn = genBook(rng);

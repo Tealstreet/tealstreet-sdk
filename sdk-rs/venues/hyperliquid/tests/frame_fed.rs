@@ -134,6 +134,8 @@ fn page_engine_options(options: Options) -> (Engine<Hyperliquid>, Vec<String>) {
                     let body = match read.as_str() {
                         "metaAndAssetCtxs" => META.to_owned(),
                         "perpDexs" => "[null]".into(),
+                        // Whose the signer is (`account_owner.rs`).
+                        "userRole" => r#"{"role":"missing"}"#.into(),
                         other => panic!("frame-fed start read {other}"),
                     };
                     reads.push(read);
@@ -198,12 +200,10 @@ fn place(e: &mut Engine<Hyperliquid>) -> Vec<HttpRequest> {
 }
 
 #[test]
-fn frame_fed_start_reads_only_public_metadata_and_opens_no_socket() {
-    let (e, reads) = page_engine();
-    assert_eq!(
-        reads,
-        ["metaAndAssetCtxs", "perpDexs"].map(String::from).to_vec()
-    );
+fn frame_fed_start_reads_only_metadata_and_its_signers_account_and_opens_no_socket() {
+    let (e, mut reads) = page_engine();
+    reads.sort();
+    assert_eq!(reads, ["metaAndAssetCtxs", "perpDexs", "userRole"]);
     assert!(e.store().loaded().markets);
 }
 

@@ -6,7 +6,32 @@ use safe_cex_venue_hyperliquid::{Hyperliquid, Options};
 pub const META: &str = r#"[{"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50},{"name":"ETH","szDecimals":4,"maxLeverage":50}]},[{"midPx":"100","markPx":"100","oraclePx":"100","prevDayPx":"90"},{"midPx":"200","markPx":"200","oraclePx":"200"}]]"#;
 pub const HIP3_META: &str = r#"[{"universe":[{"name":"xyz:FOO","szDecimals":2,"maxLeverage":10,"marginMode":"strictIsolated"}]},[{"midPx":"50","markPx":"50","oraclePx":"50"}]]"#;
 pub const STATE: &str = r#"{"assetPositions":[{"position":{"coin":"BTC","szi":"2","entryPx":"100","positionValue":"200","unrealizedPnl":"0","liquidationPx":"50","marginUsed":"20","leverage":{"type":"cross","value":10}}}],"marginSummary":{"accountValue":"1000","totalMarginUsed":"20"},"time":1000}"#;
+thread_local! {
+    static LISTED: std::cell::RefCell<std::collections::HashMap<String, u64>> = Default::default();
+}
+/// Keeps the order ID behind every client ID the venue has told this test.
+fn note_listed(value: &serde_json::Value) {
+    if let (Some(cloid), Some(oid)) = (value["cloid"].as_str(), value["oid"].as_u64()) {
+        LISTED.with_borrow_mut(|listed| listed.insert(cloid.to_owned(), oid));
+    }
+    match value {
+        serde_json::Value::Array(rows) => rows.iter().for_each(note_listed),
+        serde_json::Value::Object(fields) => fields.values().for_each(note_listed),
+        _ => {}
+    }
+}
+/// The order IDs of the orders a cancel names, by client ID where they have one (TEAL-1596).
+pub fn cancelled_oids(action: &serde_json::Value) -> Vec<u64> {
+    let by_cloid = action["type"] == "cancelByCloid";
+    assert!(by_cloid || action["type"] == "cancel", "{action}");
+    let oid = |row: &serde_json::Value| match by_cloid {
+        true => LISTED.with_borrow(|listed| listed[row["cloid"].as_str().unwrap()]),
+        false => row["o"].as_u64().unwrap(),
+    };
+    (action["cancels"].as_array().unwrap().iter().map(oid)).collect()
+}
 pub fn reply(e: &mut Engine<Hyperliquid>, r: &HttpRequest, status: u16, body: &str) {
+    note_listed(&serde_json::from_str(body).unwrap_or_default());
     let now = safe_cex_engine::test_support::dispatch_now(e).max(1000.0);
     e.handle(
         now,
@@ -32,6 +57,10 @@ pub fn reply(e: &mut Engine<Hyperliquid>, r: &HttpRequest, status: u16, body: &s
         answer_listing(e, &row["oid"].to_string(), size("origSz"), size("sz"));
     }
 }
+/// `userRole` of the tests' signer: an API wallet of the tests' main wallet.
+#[allow(dead_code)]
+pub const OWNER: &str =
+    r#"{"role":"agent","data":{"user":"0x14791697260e4c9a71f18484c9f997b308e59325"}}"#;
 pub fn kind(r: &HttpRequest) -> String {
     serde_json::from_str::<serde_json::Value>(r.body.as_deref().unwrap()).unwrap()["type"]
         .as_str()
@@ -308,7 +337,7 @@ fn ready_identity_timers(
                         !(skip_builder_fee && kind(&r) == "maxBuilderFee"),
                         "a builder-fee exempt account read its approval"
                     );
-                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),other=>panic!("unexpected read {other}")};
+                    let body=match kind(&r).as_str(){"metaAndAssetCtxs" if dex.is_some()=>hip_meta.replace("xyz",dex.as_deref().unwrap()),"metaAndAssetCtxs"=>perps.to_owned(),"perpDexs"=>if hip{listed.clone()}else{"[null]".into()},"userAbstraction"=>format!("\"{mode}\""),"maxBuilderFee"=>approval.into(),"userFees"=>r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#.into(),"clearinghouseState" if dex.is_some()=>r#"{"assetPositions":[],"time":1000}"#.into(),"clearinghouseState"=>STATE.into(),"frontendOpenOrders"=>"[]".into(),"spotClearinghouseState"=>r#"{"balances":[{"coin":"USDC","total":"1100","hold":"0"}],"tokenToAvailableAfterMaintenance":[[0,"1050"]]}"#.into(),"referral"=>r#"{"referredBy":null}"#.into(),"userRole"=>OWNER.into(),other=>panic!("unexpected read {other}")};
                     reply(&mut e, &r, 200, &body);
                 }
                 Action::WsConnect { socket: s, .. } => {
@@ -327,6 +356,7 @@ fn ready_identity_timers(
     (e, socket.unwrap(), (subscriptions, held), timers)
 }
 pub fn message(e: &mut Engine<Hyperliquid>, s: SocketId, now: f64, text: &str) {
+    note_listed(&serde_json::from_str(text).unwrap_or_default());
     e.handle(now, Event::WsMessage { socket: s, text });
 }
 
@@ -600,6 +630,27 @@ struct AmendReads {
 thread_local! {
     static AMEND_READS: std::cell::RefCell<AmendReads> = Default::default();
 }
+/// Answers every open-orders read among `actions` with `rows`, and gives what follows.
+pub fn answer_open_orders(
+    e: &mut Engine<Hyperliquid>,
+    actions: &[Action],
+    rows: &[serde_json::Value],
+) -> Vec<Action> {
+    for action in actions {
+        if let Action::Http(r) = action
+            && r.url.ends_with("/info")
+            && kind(r) == "frontendOpenOrders"
+        {
+            reply(
+                e,
+                r,
+                200,
+                &serde_json::Value::from(rows.to_vec()).to_string(),
+            );
+        }
+    }
+    prepared_now(e)
+}
 /// Leaves the open-orders listing an amend reads to the test.
 #[allow(dead_code)]
 pub fn answer_listing_by_hand() {
@@ -621,8 +672,13 @@ pub fn answer_final(
 ) {
     assert_eq!(kind(r), "orderStatus");
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    // A read by client ID names the newest order that had it.
+    let (oid, cloid) = match body["oid"].is_string() {
+        true => (serde_json::json!(1_000), body["oid"].clone()),
+        false => (body["oid"].clone(), serde_json::Value::Null),
+    };
     let answer = serde_json::json!({"status":"order","order":{"order":{
-        "coin":"BTC","oid":body["oid"],"side":"B","limitPx":"1",
+        "coin":"BTC","oid":oid,"cloid":cloid,"side":"B","limitPx":"1",
         "origSz":orig.to_string(),"sz":open.to_string(),
     },"status":status}});
     reply(e, r, 200, &answer.to_string());

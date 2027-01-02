@@ -12,6 +12,7 @@ import { ethers } from 'ethers';
 
 import { reportEvent } from '../../telemetry';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
+import { answeringWallet, isWalletSilent, WALLET_SILENT } from './hyperliquid.agent';
 import { approvalTypedData, postApproval } from './hyperliquid.approvals';
 import {
   builderFeeRateFromTenthsBps,
@@ -273,7 +274,8 @@ export async function approveBuilderFeeWithBrowserWallet(
   try {
     assertCurrent();
     // Create provider and get signer
-    const wallet = window!.ethereum!;
+    const wallet = await answeringWallet(window!.ethereum!);
+    assertCurrent();
     // Ethers can defer another wallet mutation inside getSigner/signTypedData.
     const guardedWallet: EthereumProvider = {
       request: async (args) => {
@@ -339,6 +341,7 @@ export async function approveBuilderFeeWithBrowserWallet(
         message: 'Approval was rejected by user',
       };
     }
+    if (isWalletSilent(error)) return { success: false, message: WALLET_SILENT };
 
     return {
       success: false,

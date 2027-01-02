@@ -339,9 +339,14 @@ the box verifies `Cf-Access-Jwt-Assertion`: RS256 signature against
 `https://<host>`, the configured AUD in `aud`, and unexpired `exp` (no leeway).
 It checks `nbf` when present. Team config accepts only a bare single-label team
 host under `cloudflareaccess.com`; URLs, paths, userinfo and ports are refused.
-JWKS has a five-minute TTL, a 256 KiB/64-key bound, a two-second HTTPS deadline,
-no redirects and a single-flight refresh; unknown-kid refresh is limited to
-once per 30 seconds. An expired or unavailable key set fails closed. Invalid
+JWKS is refreshed after five minutes, beside the requests, with a 256 KiB/64-key bound,
+a two-second HTTPS deadline, no redirects and one fetch at a time. Only a request that can't be
+checked without new keys waits for it. **A failed refresh refuses
+nobody:** the keys at hand stay in use for up to an hour, and it is tried again every
+5 seconds. Every lease renewal passes here. Until January 2027 the keys ended after five
+minutes, and one failed fetch refused every renewal for 30 seconds, where two in a row are
+longer than a user's lease. An unknown kid asks at most once per 30 seconds. Keys older than an
+hour, or none, fail closed. Invalid
 JWTs get 403 without logging tokens. Proof requests allow a burst of 40 then
 10/second per direct peer IP, with at most 1024 active source entries; all calls
 through one cloudflared peer share that limit. Responses have `Cache-Control:
@@ -355,6 +360,18 @@ installed throughout the placement decision; do not race cancel against apply.
 After destination ownership is confirmed, the router's same-owner reconnect
 path needs no transfer proof. The NX consumer is PR #8936. No endpoint transfers
 algo state or replays writes, and no server deployment is performed by this PR.
+
+### Stopping everything of one user
+
+`POST /proof/user-stop {userId}` ends every chase, TWAP, grid and DELEGATED resident of that user on this box,
+closes their sockets and answers `{stopped:boolean}`. It is the forced user drain under a latch of its own, which
+is removed once their sockets have left, so the user can connect again. The answer does not wait for that. A drain
+started meanwhile takes the latch over and keeps it. Resting orders and positions follow the
+forced drain's rules. `stopped:false` means something still ran at the deadline: new starts stay refused while their
+sockets are open, and a repeat goes on with the same stop. 409 means that the stop is still running or that another
+latch is installed. Ask again in both cases; a repeat with nothing left answers true. A caller that disconnects does not abort it.
+It uses the same Access verifier, request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public
+router must return 404 for it.
 
 ### Lazy owner moves and idle-release lease
 
@@ -494,6 +511,39 @@ must force a new heartbeat rather than coalesce with an old ACK. No-proof
 takeover remains disabled by default and must not be enabled until both the box
 and router changes are deployed and re-reviewed. An ACK is not a release proof
 and never replaces the persisted maximum-issued `notAfter` and skew wait.
+
+### Hyperliquid stream addresses
+
+Hyperliquid streams a limited number of accounts to one IP address (14 accepted, measured 2027-01-01) and refuses the
+next. Requests do not count. So a box can send its accounts' streams out through the proxies, each with an address of
+its own (TEAL-1517, `safe_cex_native::stream_addresses`).
+
+- **`TEALSTREET_HYPERLIQUID_STREAM_PROXIES`:** comma-separated `ip:port` of the proxies this box may use. Empty: every
+  stream leaves from the box itself, as before, and is only counted. Boxes do not coordinate, so no proxy may be in two
+  boxes' lists.
+- **`TEALSTREET_HYPERLIQUID_ACCOUNTS_PER_PROXY`:** 1 to 14, `10` by default, below Hyperliquid's limit because streams
+  that just ended may still count there.
+- **One account, one address:** all sockets of one Hyperliquid account leave from the same proxy while one is open.
+  A new account gets the emptiest proxy. A full one takes nobody new.
+- **The proxy cannot read the stream:** it passes the connection through, and the box checks Hyperliquid's certificate.
+- **Refused by Hyperliquid:** that proxy takes nobody new for 5 minutes, and the account's socket opens again on
+  another one. If none is left, the account stays out of date and its trader is told.
+- **Proxy gone:** its sockets close, the next dial fails, it is passed over for 30 seconds, and the accounts come back
+  on the others. An HTTP answer comes from Hyperliquid itself and closes no proxy.
+- **An account with another socket open there** stays at that proxy and stays counted, whatever its failed socket met.
+- **Every proxy with room passed over:** the one whose pause ends first is tried. Only full ones refuse a new account.
+- **Spot** streams from `api.hyperliquid.xyz`, perps from `api-ui.hyperliquid.xyz`. The proxies' port leads to the
+  latter for both: checked 2027-01-01, it serves the spot streams with the same data and a valid certificate.
+- **`GET /health`, `hyperliquidStreams`:** `accounts` streaming now, `perProxy` in the order of the setting, `free`
+  (null without proxies) and `refusals` since the start. Ten accounts on one address log a warning.
+
+To switch it on, one box at a time:
+
+1. Roll the proxies' port and allow only the boxes to reach it.
+2. Check both hosts through the port, perps and spot, on every proxy in the box's list. Run this on that box:
+   `python3 check-hyperliquid-stream-proxies.py <the setting's value>` (`scripts/`). It needs no account, changes
+   nothing, and ends with an error if any proxy fails.
+3. Set `TEALSTREET_HYPERLIQUID_STREAM_PROXIES` on that box and restart it. `/health` must show one entry per proxy.
 
 ### Open addresses of partner sessions
 
@@ -2003,7 +2053,7 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   admission, makes admission refuse it (the count rose past the one it carries), and the settle
   starts again from the refusal, with a recheck when it ends (#4464 review J2).
 - **Stops for filled parts (TEAL-1292).** Where `attachedStopStartsWhenWhole` is set (Hyperliquid
-  perps, BloFin), each round ends by asking the engine which partly filled entries are due a stop of
+  perps, BloFin, Bitunix, ApeX), each round ends by asking the engine which partly filled entries are due a stop of
   their own (`VenueAction::FilledPartsDue`, `sdk-rs/engine/src/cover_due.rs`) and sends one
   `CoverFilledPart` at a time, Auto SL on or off. It needs a delivered policy and goes out under the
   same checks, admission and authority as an Auto SL write (`may_send`), so a client that writes the

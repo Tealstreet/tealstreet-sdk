@@ -15,7 +15,10 @@ use safe_cex_engine::write_plan::{
 };
 use std::borrow::Cow;
 
-const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
+pub(super) const REQUESTS_USED_UP: &str = "Too many cumulative requests sent";
+/// What a request may need to reach Hyperliquid, so that an expiring one still arrives in time.
+#[cfg(not(target_arch = "wasm32"))]
+const EXPIRY_LEAD_MS: f64 = 1_000.;
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -113,6 +116,7 @@ impl Hyperliquid {
         }
         if let Some(error) = self.setup_refusal() {
             cx.refuse_command(Operation::Mutation, job.amend_error(error));
+            self.recheck_owner(cx);
             return;
         }
         let selected = self.credentials.select(CredentialRole::Mutation);
@@ -532,6 +536,10 @@ impl Hyperliquid {
         action: &Action,
         effect: Effect,
     ) -> Result<(), VenueError> {
+        // Queued before the account's owner was known.
+        if let Some(refusal) = self.setup_refusal() {
+            return Err(refusal);
+        }
         let setting = effect.changes_setting();
         let (_, identity, claim) = self
             .credentials
@@ -540,6 +548,7 @@ impl Hyperliquid {
                 &safe_cex_engine::nonce::HYPERLIQUID_AGENT,
             )
             .map_err(|e| self.signing_refusal(e.sign_error().venue_error(), setting))?;
+        let expires_after = action.expiry()?;
         let recipe = sign::dispatch::Exchange::new(
             identity,
             claim,
@@ -548,7 +557,8 @@ impl Hyperliquid {
             self.options.vault.clone().filter(|vault| !vault.is_empty()),
             self.options.testnet,
         )
-        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?;
+        .map_err(|e| self.signing_refusal(e.venue_error(), setting))?
+        .expiring(expires_after);
         let url = recipe.url().to_owned();
         let authority = self
             .credentials
@@ -647,6 +657,17 @@ impl Hyperliquid {
             (!job.effective).then_some(job.amend_deadline.map_or(custody.intent_deadline, |at| {
                 at.min(custody.intent_deadline)
             }));
+        // It never leaves once its own expiry is near: Hyperliquid would refuse it, and counts that
+        // as five requests.
+        #[cfg(not(target_arch = "wasm32"))]
+        let intent_deadline = match expires_after {
+            Some(at) => {
+                let time = cx.store.exchange_time;
+                let expired = at as f64 - time.at + time.seen_at - EXPIRY_LEAD_MS;
+                Some(intent_deadline.map_or(expired, |deadline| deadline.min(expired)))
+            }
+            None => intent_deadline,
+        };
         // A stop move's cancel follows its listed new stop, not the amend's sizing (TEAL-797).
         let cancel_deadline = if matches!(&effect, Effect::Cancel(_)) && job.stop_move.is_none() {
             job.amend_deadline
@@ -951,6 +972,9 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
             "Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.",
             ErrorKind::Rejected,
         ),
+        // It came after its `expiresAfter`, and never becomes an order (mainnet, 2026-12-31). That
+        // says nothing against the order itself, so it may go again.
+        refusal("Action already expired", ErrorKind::Timeout),
     ],
     success: &[],
     unlisted: safe_cex_engine::classify::Verdict::Unknown(None),

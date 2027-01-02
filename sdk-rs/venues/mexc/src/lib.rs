@@ -750,6 +750,11 @@ impl MexcFutures {
             Pending::Protective(request) => {
                 self.protective_failed(cx, *request, VenueError::new(error))
             }
+            Pending::Trade(trading::Request {
+                command,
+                call: trading::Call::SettingRead { .. },
+                ..
+            }) => self.setting_read_failed(cx, command, ErrorKind::Network),
             Pending::Trade(request) => {
                 let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
                     Some(trading::band_unreadable(symbol))
@@ -963,7 +968,7 @@ impl Venue for MexcFutures {
                         ],
                     );
                     let ticker = Self::ticker(raw, market);
-                    cx.store.update_ticker(&symbol, |t| *t = ticker);
+                    cx.store.update_ticker(&symbol, |t| t.clone_from(&ticker));
                 }
             }
             "push.depth" => match serde_json::from_str(data.get()) {

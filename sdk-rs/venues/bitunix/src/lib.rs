@@ -670,6 +670,9 @@ impl Venue for BitunixFutures {
             position_history: safe_cex_engine::PositionHistory::Bitunix,
             closed_position_format: safe_cex_engine::ClosedPositionFormat::Bitunix,
             fresh_positions: true,
+            // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
+            attached_stop_starts_when_whole: true,
+            leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -874,6 +877,7 @@ impl Venue for BitunixFutures {
             Pending::Private(mut read) => {
                 self.order_overlap(&mut read);
                 let after = read.after;
+                let rows = read.order_accepted.len();
                 let success = (200..300).contains(&response.status)
                     && recovery::success(&response)
                     && !read.invalid
@@ -891,6 +895,7 @@ impl Venue for BitunixFutures {
                 let custody = read.custody.take();
                 self.account_response(cx, read, response);
                 if let Some(command) = after {
+                    self.trading.keep_read(command, rows);
                     self.prepared(cx, command, success, custody);
                 }
                 return;
@@ -1212,6 +1217,10 @@ impl Venue for BitunixFutures {
         }
     }
 
+    fn finish_deferred_commands(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.finish_settings_asks(cx);
+    }
+
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         match command {
             Command::SubscribeOrderBook { symbol } => {
@@ -1248,6 +1257,7 @@ impl Venue for BitunixFutures {
                     self.sync_futures(cx);
                 }
             }
+            Command::FetchLeverage { symbol, .. } => self.fetch_leverage(cx, symbol),
             Command::UnsubscribeCandles {
                 symbol,
                 interval: i,
@@ -1345,6 +1355,7 @@ mod startup_cause_tests {
             baselines: vec![],
             reconcile: false,
             epoch: 0,
+            issued: 0.0,
         })
     }
 

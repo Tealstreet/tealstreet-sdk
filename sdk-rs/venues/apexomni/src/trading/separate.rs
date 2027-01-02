@@ -220,6 +220,35 @@ impl Trading {
     pub(super) fn forget(&mut self, client: &str) {
         self.separate.retain(|k| k.leg.client != client);
     }
+    /// A separate stop placed outside an edit counts like the edit's own. False when the list is full.
+    pub(super) fn adopt_stop(&mut self, stop: &Order, entry: &str, base: String) -> bool {
+        let Some(client) = stop.client_order_id.clone() else {
+            return true;
+        };
+        if self.kept_mut(&client).is_some() {
+            return true;
+        }
+        if self.separate.len() >= KEPT {
+            return false;
+        }
+        self.separate.push_back(Kept {
+            leg: Separate {
+                entry: entry.to_owned(),
+                symbol: stop.symbol.clone(),
+                base,
+                kind: OrderType::StopLoss,
+                trigger: stop.price,
+                reference: stop.trigger_type,
+                amount: stop.remaining,
+                phase: Phase::BeforeCancel,
+                client,
+            },
+            id: Some(stop.id.clone()),
+            known: Known::Resting,
+            sent_at: 0.0,
+        });
+        true
+    }
     /// Recorded before it is sent: an answer may be lost. A full list drops a leg whose state is
     /// known first; one never confirmed goes only when there is no other, and its text is returned.
     pub(super) fn record(&mut self, leg: &Separate, now: f64) -> Option<String> {
@@ -573,7 +602,12 @@ impl ApexOmni {
             validate(std::slice::from_ref(&opts), cx)?;
             // Its client id names the order it belongs to, where ApeX's own ids name the account.
             if lots(&opts, market)?.len() == 1 {
-                let id = generated_id(cx, &edit.entry, cx.now, &mut issued)?;
+                // A stop's also ties it to its order for `cover`, which takes it back once the order
+                // has filled whole.
+                let id = match opts.kind {
+                    OrderType::StopLoss => filled_part::tied_id(cx, &edit.entry, &mut issued)?,
+                    _ => generated_id(cx, &edit.entry, cx.now, &mut issued)?,
+                };
                 opts.client_order_id = Some(id);
             }
             // The market type, as the legs ApeX makes of a whole fill: it fills through a gap.
@@ -1238,7 +1272,7 @@ impl ApexOmni {
 }
 
 /// What `/v3/account` holds on one side of a market. `None` unless every row can be read.
-fn held_of(body: &str, market: &str, side: &str) -> Option<f64> {
+pub(super) fn held_of(body: &str, market: &str, side: &str) -> Option<f64> {
     use crate::private_wire::{Envelope, Metadata, PositionRow};
     let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
     let account = serde_json::from_str::<Metadata<'_>>(envelope.data.get()).ok()?;

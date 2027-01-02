@@ -34,6 +34,15 @@ const CANCEL_RETRY_MAX_MS: u64 = 10_000;
 pub const ANSWER_BOUND_MS: u64 = 16_000;
 /// A chase with no ticker change this long says so: it cannot re-quote without one.
 const NO_MARKET_DATA_MS: u64 = 30_000;
+/// How long live updates may be missing before a chase that opens says it waits (TEAL-1517).
+#[cfg(not(target_arch = "wasm32"))]
+const NO_ACCOUNT_UPDATES_S: u32 = 30;
+/// A venue drops a post-only order this soon after it lands. What goes later, somebody cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+const DROPPED_ON_LANDING_MS: u128 = 3_000;
+/// How often a chase with no order out asks whether the price is current again.
+#[cfg(not(target_arch = "wasm32"))]
+const PRICE_POLL_MS: u64 = 250;
 /// A fills read that failed for a passing reason waits this long, then twice as long.
 const FILLS_RETRY_MIN_MS: u64 = 1_000;
 /// Ended chases remembered for `progress`, more than can wait on a slice timeout at once.
@@ -145,6 +154,8 @@ pub struct Progress {
     /// A placement or cancellation has not proved whether an order remains open, or a finished
     /// chase could not read how much of one filled: its remaining size must not be placed.
     pub order_may_be_open: bool,
+    /// It stopped because the account's setup refuses every order.
+    pub account_refused: bool,
 }
 
 /// The chases of one account: the TS `ChaserOrderManager`.
@@ -390,6 +401,7 @@ impl ChaserBook {
                 stopped: chase.is_stopped(),
                 ended: false,
                 order_may_be_open: chase.order_may_be_open(),
+                account_refused: chase.account_refused(),
             })
             .or_else(|| {
                 let ended = self.ended.borrow();
@@ -1149,6 +1161,8 @@ impl ChaserBook {
         mut changes: tokio::sync::mpsc::UnboundedReceiver<Change>,
     ) {
         self.spawn_market_data_watch(chase);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.spawn_account_updates_watch(chase);
         let book = self.clone();
         let chase = chase.clone();
         let fill_tracked = self.fill_tracked();
@@ -1225,6 +1239,85 @@ impl ChaserBook {
         });
     }
 
+    /// The chase opens, and the quote it would price an order from may be old (TEAL-1577).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn waits_for_price(&self, chase: &Chase) -> bool {
+        let sells = chase.options.side == OrderSide::Sell;
+        !chase.options.reduce_only()
+            && (self.store()).opens_on_old_price(&chase.options.symbol, sells)
+    }
+
+    /// Nothing may be placed now; the chase is looked at again once it may.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn holds_back(&self, chase: &Chase) -> bool {
+        let holds = chase.waits_for_updates.get() || self.waits_for_price(chase);
+        if holds {
+            chase.held_back.set(true);
+        }
+        holds
+    }
+
+    /// Nobody would hear of a fill while the account's live updates are missing, so a chase that
+    /// opens stops moving its order until they are back. An old price stops it at once
+    /// (`waits_for_price`), and is told here too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_account_updates_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
+        if chase.options.reduce_only() {
+            return;
+        }
+        let book = self.clone();
+        let watched = chase.clone();
+        chase.watch_scope.clone().spawn(async move {
+            let symbol = &watched.options.symbol;
+            let sells = watched.options.side == OrderSide::Sell;
+            let mut missing = 0;
+            let mut back = "";
+            loop {
+                book.cx.sleep_ms(1_000).await;
+                if watched.is_stopped() {
+                    return;
+                }
+                let missing_account = book.store().opens_without_updates(symbol, sells);
+                if missing_account || book.waits_for_price(&watched) {
+                    missing += 1;
+                    if missing == NO_ACCOUNT_UPDATES_S {
+                        watched.waits_for_updates.set(true);
+                        let (lacks, once) = if missing_account {
+                            back = "live updates are back";
+                            ("no live updates from the exchange", "they are back")
+                        } else {
+                            back = "its price is current again";
+                            ("no current price from the exchange", "there is one")
+                        };
+                        let resting = if watched.current().is_empty() {
+                            ""
+                        } else {
+                            " Its order may still be open and can fill."
+                        };
+                        book.warn(&format!(
+                            "Chase on {symbol} is paused: {lacks} for {NO_ACCOUNT_UPDATES_S} seconds.{resting} The chase goes on by itself once {once}."
+                        ));
+                    }
+                    continue;
+                }
+                missing = 0;
+                if watched.waits_for_updates.replace(false) {
+                    book.warn(&format!("Chase on {symbol} goes on: {back}."));
+                    watched.verify_fills.set(true);
+                    watched.held_back.set(true);
+                }
+                // The price may come back unchanged, and then no ticker change wakes it.
+                if watched.held_back.replace(false) {
+                    watched.mark_dirty(Dirty {
+                        orders: true,
+                        positions: true,
+                        tickers: false,
+                    });
+                }
+            }
+        });
+    }
+
     /// A resting chase re-quotes only on a ticker change, so a dead feed would leave
     /// it sitting in silence. Told once per silence.
     fn spawn_market_data_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
@@ -1237,6 +1330,10 @@ impl ChaserBook {
                 book.cx.sleep_ms(NO_MARKET_DATA_MS).await;
                 if watched.is_stopped() {
                     return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if book.waits_for_price(&watched) {
+                    continue; // the account updates watch tells that one
                 }
                 if watched.tickers_seen.get() != seen {
                     told = false;
@@ -1364,6 +1461,15 @@ impl ChaserBook {
         let all_canceled = orders
             .iter()
             .all(|order| order.status == OrderStatus::Canceled);
+        // An order the venue dropped as it landed is replaced, now or once a price is back. During
+        // the wait nothing else looks at an order, so one cancelled later would still pass for new.
+        #[cfg(not(target_arch = "wasm32"))]
+        if all_canceled && !done && chase.has_fresh_order() && self.holds_back(chase) {
+            if chase.dropped_on_landing(DROPPED_ON_LANDING_MS) {
+                return Ok(());
+            }
+            chase.set_fresh_order(false);
+        }
         if chase.take_fresh_order() {
             if all_canceled {
                 chase.bump_tick_distance();
@@ -1407,6 +1513,10 @@ impl ChaserBook {
         // An amended constraint can pin the replacement at the resting price;
         // cancelling it would only spend an attempt on the same quote.
         if order_price.is_some() && self.best_price(chase).ok() == order_price {
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.holds_back(chase) {
             return Ok(());
         }
         chase.increment_attempts();
@@ -1774,17 +1884,20 @@ impl ChaserBook {
     /// What landed, even after a STOP: the caller makes it current for cleanup to cancel.
     async fn try_place_orders(&self, chase: &Rc<Chase>) -> Vec<String> {
         chase.set_placing(true);
-        let amount = chase.remaining();
-        let ids = self.place_until_resting(chase).await;
+        // As it was sent: a fill can land while the placement waits for a price.
+        let sent = Cell::new(0.0);
+        let ids = self.place_until_resting(chase, &sent).await;
         // A split order's parts are not known apart.
         if let [id] = ids.as_slice() {
-            chase.note_placed(id, amount);
+            chase.note_placed(id, sent.get());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        chase.landed.set(Some((Instant::now(), false)));
         chase.set_placing(false);
         ids
     }
 
-    async fn place_until_resting(&self, chase: &Rc<Chase>) -> Vec<String> {
+    async fn place_until_resting(&self, chase: &Rc<Chase>, sent: &Cell<f64>) -> Vec<String> {
         let max_tries = if self.store().venue == "binance" {
             20
         } else {
@@ -1793,6 +1906,10 @@ impl ChaserBook {
         let mut tries = 1;
         let mut last_refusal: Option<String> = None;
         loop {
+            #[cfg(not(target_arch = "wasm32"))]
+            while self.waits_for_price(chase) && !chase.is_stopped() {
+                self.cx.sleep_ms(PRICE_POLL_MS).await;
+            }
             let read = self.cx.fresh_price(&chase.options.symbol).await;
             if chase.is_stopped() {
                 return Vec::new();
@@ -1842,6 +1959,7 @@ impl ChaserBook {
                     return Vec::new();
                 }
             };
+            sent.set(order.amount);
             let placed = self.place(order).await;
             // An accepted placement whose ids cannot be read may be live:
             // treat it as an unknown outcome, never as a refusal to retry.
@@ -1903,6 +2021,9 @@ impl ChaserBook {
                             "Chaser for {} stopped: {refused}: {}",
                             chase.options.symbol, error.message
                         ));
+                    }
+                    if error.cause_code == Some(ErrorCause::AccountSetup) {
+                        chase.set_account_refused();
                     }
                     chase.mark_complete(reason);
                     self.check_and_mark_if_complete(chase);
@@ -2406,6 +2527,7 @@ impl ChaserBook {
         ended.push_back((
             chase.id.clone(),
             Progress {
+                account_refused: chase.account_refused(),
                 remaining_size: chase.remaining(),
                 stopped: true,
                 ended: true,

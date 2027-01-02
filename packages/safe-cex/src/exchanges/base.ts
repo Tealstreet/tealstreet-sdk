@@ -334,6 +334,15 @@ export const enforcesReduceOnly = (capabilities: Partial<EngineCapabilities> | u
   capabilities?.enforcesReduceOnly === true;
 
 /**
+ * Whether a plain market, limit, stop-loss or take-profit order marked reduce-only can only close a
+ * position here, in every position mode (TEAL-1409). True wherever `enforcesReduceOnly` is; trailing stops
+ * and stops attached to an entry need that one. OKX says so only once it knows the account's mode, so a
+ * record read before that reads false. Unknown and older engines read false.
+ */
+export const closingOrdersOnlyClose = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.closingOrdersOnlyClose === true || enforcesReduceOnly(capabilities);
+
+/**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
  * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
  * Send it without one and place the stop after the fill. Unknown and older engines read false.
@@ -441,6 +450,8 @@ export const WORKER_OPTIONAL_METHODS = [
   // A mirror answers these from its frame-fed rails and asks the worker only for a venue read.
   'fetchSymbolMaxLeverage',
   'fetchLeverageForSymbol',
+  // Bybit and Bitget: a price their engine does not stream, read before an order uses it.
+  'fetchTicker',
   // A frame-fed main engine runs a nuke's legs itself, after the data source stops its algos.
   'stopAccountAlgos',
   // ...and asks it to re-read the settings that engine just changed.
@@ -477,6 +488,7 @@ const WORKER_READ_METHODS: ReadonlySet<string> = new Set([
   'getAccount',
   'fetchStpMode',
   'fetchLeverageForSymbol',
+  'fetchTicker',
   'fetchSymbolMaxLeverage',
   'updateSymbolMetadata',
   'fetchOrderBook',
@@ -635,6 +647,10 @@ export interface Exchange {
    * before, whatever is named.
    */
   setTickerInterest?: (interest: readonly string[] | 'all', visible?: readonly string[]) => boolean;
+  /** Rust engines only: the stored price may be old, so `fetchTicker` it before an order uses it (TEAL-943). */
+  isTickerStale?: (symbol: string) => boolean;
+  /** Rust engines only: a current price, read from the venue when nothing streams it; rejects when unreadable. */
+  fetchTicker?: (symbol: string) => Promise<Ticker>;
   /** Rust engines only: the trader's own builder rate, null while unknown (TEAL-758). */
   setBuilderFeeBps?: (bps: number | null) => void;
   /** Rust engines only: report every delivery of these tickers to `store.subscribeTickerReceipts` (TEAL-750). */

@@ -116,6 +116,32 @@ worker in LOCAL, the hosted server in COSIGNED and DELEGATED. KuCoin is not in `
 the page never places. Adding it there would silence the message; `tests/private.rs` pins this.
 The TypeScript reference has no such message.
 
+## Stops and take profits for the whole position (TEAL-1543)
+
+KuCoin also cancels a fired stop or take profit that is larger than what is left of the position. Nothing fills, the
+position stays open and the stop is gone. An order sent with `closeOrder: true` and no `size` has no size to be wrong:
+it closes what is open when it fires. Measured live 2027-01-01, in one-way and in hedge mode:
+
+| Order, when it fires                      | Result                          |
+| ----------------------------------------- | ------------------------------- |
+| `closeOrder`, after a partial close       | closes the rest                 |
+| `closeOrder`, after the position grew     | closes all of it                |
+| `closeOrder`, the position closed by hand | KuCoin cancels the order itself |
+| Sized, larger than the position           | cancelled whole, position stays |
+
+KuCoin accepts a `closeOrder` stop while no position is open yet. When one of two fires, it cancels the other.
+
+- A reduce-only stop or take profit at least as large as the position is sent as `closeOrder`. The rule is shared with
+  Hyperliquid (`engine/src/whole_stop.rs`): market orders of the same command count as filled, a stop with
+  `attachedStopScope: "order"` keeps its size, and so does a smaller one.
+- A size edit decides again; one of a whole-position stop with its own limit price is refused. A price edit keeps what
+  the stop was, and so does putting the old stop back.
+- KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
+  `tradeOrders`, without a reason. While the position is shown open that is reported as `CHILD_LEG_FAILED` with
+  `fired: true`. A stop cancelled before it fires is called `cancel`, on `advancedOrders`, and stays silent.
+- The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
+  cancelled the same way; the message covers it.
+
 ## Futures account reads refusing the key
 
 A private account read KuCoin refuses for the key itself is the account's auth failure, reported

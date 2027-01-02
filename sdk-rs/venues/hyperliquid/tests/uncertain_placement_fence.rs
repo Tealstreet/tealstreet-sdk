@@ -54,6 +54,7 @@ fn boot(spot: bool) -> (Engine<Hyperliquid>, HttpRequest, SocketId) {
                         "perpDexs" => "[null]",
                         "userAbstraction" => r#""disabled""#,
                         "maxBuilderFee" => "30",
+                        "userRole" => r#"{"role":"missing"}"#,
                         "userFees" => r#"{"userCrossRate":"0.00045","userAddRate":"0.00015"}"#,
                         "clearinghouseState" => support::STATE,
                         "spotClearinghouseState" => {

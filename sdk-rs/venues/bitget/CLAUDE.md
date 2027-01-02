@@ -22,6 +22,10 @@ What differs from Bybit, measured live 2026-12-24:
 - Bulk rows go in through `Store::show_ticker` and never count as fresh. An algo's
   `ReadTicker` and a trailing stop, measured from the last price, read the one-symbol
   endpoint first when nothing streams the symbol, and refuse `notSent` if it has no answer.
+- The end of `VENUE_STATE` names the streamed symbols, so a page engine agrees on what is live
+  (see the Bybit note).
+  A Bitget page built before that list was added rejects the whole section, unlike Bybit's. That is
+  safe only while a page and a worker that narrows come from the same build.
 - A public engine that names no symbol at all has no reader (the page's candle source, the
   CLI's book recorder): it reads nothing either.
 
@@ -47,3 +51,7 @@ A classic order row may have no price of its own for a fill, only the order's av
 step. It prices an order's first fill only, and every later one is "not known" (TEAL-1453, rule in
 packages/safe-cex/src/exchanges/CLAUDE.md). On inverse markets there is a second reason: contracts are worth dollars, so
 an average there is not the total in dollars over the size, and no difference of two averages is a price.
+
+A stop may move while another order is unconfirmed only when it can only close (TEAL-1409, `moves_stop_in_place`): a classic
+position or partial TP/SL plan that is no leg of an entry, or a UTA stop whose own row says so (`Account::closing`, VENUE_STATE
+version 3; older versions still read and keep those stops held).

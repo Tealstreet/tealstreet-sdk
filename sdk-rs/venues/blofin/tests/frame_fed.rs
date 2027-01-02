@@ -1,7 +1,7 @@
 //! A frame-fed BloFin engine: public instruments only, no sockets or account
 //! reads, and writes that read the store and VENUE_STATE its data source sends.
 mod support;
-use safe_cex_engine::model::PlaceOrderOpts;
+use safe_cex_engine::model::{OrderType, PlaceOrderOpts};
 use safe_cex_engine::{Action, Command, Event, Notice};
 use support::*;
 
@@ -21,6 +21,15 @@ fn failed(h: &Harness, command: u32) -> bool {
     h.actions.iter().any(
         |a| matches!(a, Action::Notice(Notice::CommandFailed { command: c, .. }) if *c == command),
     )
+}
+
+fn messages(h: &Harness) -> Vec<&str> {
+    (h.actions.iter())
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn urls(h: &Harness) -> Vec<&str> {
@@ -284,4 +293,56 @@ fn a_stale_page_cancels_a_visible_row_missing_from_its_store() {
             .iter()
             .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 21, .. })))
     );
+}
+
+/// TEAL-1409: while another order is unconfirmed, a page moves only a stop BloFin itself says closes:
+/// by the side it names in hedge mode, where BloFin ignores `reduceOnly`, and by that flag one-way.
+#[test]
+fn a_held_symbol_moves_only_a_stop_that_blofin_says_closes() {
+    for (position, side, reduce_only, moves) in [
+        ("net", "sell", "true", true),
+        ("net", "sell", "false", false),
+        ("long", "sell", "false", true),
+        ("short", "buy", "false", true),
+        ("long", "buy", "true", false),
+    ] {
+        // A selling stop rests under the price, a buying one above it.
+        let (resting, wanted) = match side {
+            "sell" => (55_000, 56_000.0),
+            _ => (66_000, 65_000.0),
+        };
+        let mut source = Harness::new();
+        source.open_private();
+        source.seed();
+        source.ws(&format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"{side}","size":"4","marginMode":"cross","positionSide":"{position}","reduceOnly":"{reduce_only}","slTriggerPrice":"{resting}","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}}]}}"#
+        ));
+        let frame = source.e.snapshot_frame(source.now).to_vec();
+        let mut h = Harness::frame_fed();
+        h.e.apply_frame(h.now, &frame, true).unwrap();
+        h.collect();
+        let stop = (h.e.store().orders().iter())
+            .find(|order| order.kind == OrderType::StopLoss)
+            .expect("the stop")
+            .id
+            .clone();
+        h.e.hold_orders(h.now, "BTCUSDT", h.now, h.now + 600_000.0, &stop);
+        h.handle(
+            1.0,
+            Event::Command(Command::AmendOrder {
+                command: 7,
+                id: stop,
+                price: Some(wanted),
+                amount: None,
+            }),
+        );
+        h.collect();
+        let case = format!("{position} {side}, reduceOnly {reduce_only}");
+        assert_eq!(failed(&h, 7), !moves, "{case}: {:?}", messages(&h));
+        let sent: &[&str] = match moves {
+            true => &["https://openapi.blofin.com/api/v1/trade/amend-tpsl"],
+            false => &[],
+        };
+        assert_eq!(urls(&h), sent, "{case}");
+    }
 }

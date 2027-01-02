@@ -180,9 +180,11 @@ Nonfinite transport clocks omit timing fields rather than publishing invalid num
 ## Rust margin settings and standalone spot orders
 
 HIP-3 assets get no `activeAssetData` subscription (channel limit), so the Rust
-engine's startup settings seed is what leverage/margin writes start from. Assets
-with `onlyIsolated` or `marginMode: strictIsolated | noCross` seed isolated, and
-every seed caps leverage at the market maximum. Cross on such an asset is refused
+engine reads a coin's setting when it is selected and again before a change of leverage
+or margin mode, because one action carries both. Until then **the mode is unknown and stays
+empty** in the store (TEAL-1489): never fill in cross. Only assets with `onlyIsolated` or
+`marginMode: strictIsolated | noCross` start as isolated, and cross stays the value where
+there is no account or the market is spot. Every seed caps leverage at the market maximum. Cross on such an asset is refused
 before signing. The same meta sets `Market.isolatedOnly: true` (MARKETS flag
 `ISOLATED_ONLY`), so a margin toggle can hide cross instead of meeting the refusal. The standalone `hyperliquidspot` engine ignores `orderUpdates`, so
 it reads `frontendOpenOrders` at startup, on each order refresh and every 10 s.
@@ -341,6 +343,7 @@ Agent wallets are limited-permission wallets that can trade on behalf of the mai
 
 1. Generate random `ethers.Wallet` locally
 2. Read the chain that the browser wallet is on. Hyperliquid takes any, so never ask the wallet to switch
+   (`answeringWallet` first gives what a wallet answers by itself 10 s: `ethers` would ask for the chain without end)
 3. Sign `ApproveAgent` message with main wallet via `signTypedData`, for that chain
 4. Submit to Hyperliquid `/exchange` with action type `approveAgent`
 5. Return agent address + private key
@@ -419,7 +422,7 @@ check became configurable, a 3bp user would sign `0.01%`, the venue would record
 10, the check would demand 30, and the approval prompt would reappear forever
 with no way out.
 
-**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink turns that into the `/api/logger/builder-fee` POST.
+**Approval status** is cached in `_builderFeeApproved` (null = unknown, true = approved, false = not approved). If unknown when placing an order, `getBuilderInfo()` re-fetches the status. On successful browser-wallet approval it emits the `hyperliquid.builder-fee-approved` telemetry event (`reportEvent`); the web host's sink only logs it, without the wallet.
 
 `HyperliquidExchange.getBuilderInfo()` is the only order-path builder-info gate. Keep it tied to the live `maxBuilderFee` approval state; do not reintroduce environment-based signing helpers.
 
@@ -1390,7 +1393,7 @@ Entries expire after 60 seconds.
 
 - **HIP-3 DEX whitelist**: Only these DEXes are fetched on testnet: `['vntls', 'xyz', 'VOLMEX', 'flx']` (`TESTNET_HIP3_WHITELIST`). This constrains the large testnet catalog to four metadata calls.
 - **Signing differences**: Phantom agent `source: "b"` (vs `"a"` for mainnet), `hyperliquidChain: "Testnet"` (vs `"Mainnet"`). The wallet-key signing path (`signUserSignedAction`) uses the same `chainId: 421614` and `signatureChainId: "0x66eee"` on both mainnet and testnet. The browser-wallet path uses `chainId: 421614` (Arbitrum Sepolia) for testnet vs `42161` (Arbitrum One) for mainnet.
-- **Leverage defaults**: Defaults to 20x cross margin until WebSocket delivers leverage info.
+- **Leverage defaults**: 20x (or the market maximum) until the coin's setting is read; the margin mode is empty until then.
 
 ## Known Quirks / Implementation Notes
 
@@ -1772,7 +1775,8 @@ sessionStorage + BroadcastChannel, which the server cannot see; its
 another client. Frames with a cloid but no record still get `clientOrderId`
 stamped, so the web's exact match works for them once REST/WS delivers.
 
-**Cancel** still goes by oid; `cancelByCloid` exists but nothing needs it yet.
+**Cancel** goes by `cancelByCloid` whenever the order has a client ID of its own, because an edit
+changes the oid and keeps the cloid (TEAL-1596, `sdk-rs/venues/hyperliquid/README.md`).
 
 Rust unified/portfolio startup caches a native spot collateral snapshot when a
 nonstable conversion quote or the initial core exposure baseline is unavailable.

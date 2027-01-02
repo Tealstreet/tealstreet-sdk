@@ -41,6 +41,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
+mod linked;
+
 const BROKER_PREFIX: &str = "x-s3vFFRQp";
 /// Errors callers handle themselves; they are not shown to the user.
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
@@ -112,6 +114,8 @@ const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
 /// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
 const REDUCE_ONLY_REJECT: i64 = -2022;
+/// With an open order on its side this reduce-only order would be larger than the position.
+const REDUCE_ONLY_CONFLICT: i64 = -4118;
 /// A closePosition stop or take profit already rests in this direction.
 const WHOLE_STOP_EXISTS: i64 = -4130;
 /// A closePosition stop or take profit with no open position to close.
@@ -167,6 +171,13 @@ enum Call {
     BandReference(BandCheck),
     /// The live best bid and ask, read unsigned before a post-only modify.
     BookQuote(QuoteCheck),
+    /// A Spot order's own row before an edit: whether Binance linked it (TEAL-1561).
+    ListCheck(CancelTarget),
+    /// The list of a cancelled Spot order: which open orders ended with it.
+    ListMembers {
+        symbol: String,
+        candidates: Vec<linked::Partner>,
+    },
     /// A cancelled linked entry's own row: its fill and creation time (TEAL-19).
     CascadeEntry(usize),
     /// One possible leg of that entry, read by its linked client algo ID.
@@ -227,6 +238,24 @@ impl<'a> UnprovenOrder<'a> {
     }
 }
 
+/// A reduce-only order sent alone in one-way mode, for when Binance refuses it over the resting ones.
+struct Closing {
+    symbol: String,
+    side: OrderSide,
+    /// A market close of the whole position.
+    whole: bool,
+    /// Its closing limits were cancelled and it was sent once more.
+    again: bool,
+}
+
+/// The refused whole close, held while the limits that reserve the position are cancelled.
+struct CloseAgain {
+    context: Context,
+    grant: safe_cex_engine::request_context::ResendGrant,
+    call: Call,
+    resend: Resend,
+}
+
 struct Planned {
     receipts: Vec<OrderIdentityReceipt>,
     method: Method,
@@ -270,6 +299,8 @@ struct Job {
     /// Entries of those that Binance called gone, and how each ended once that is known.
     gone_entries: Vec<(CancelTarget, Option<OrderEnd>)>,
     planning_error: Option<VenueError>,
+    closing: Option<Closing>,
+    close_again: Option<CloseAgain>,
     amendment: Option<Amendment>,
     /// The order a native modify is moving.
     modifying: Option<ModifyIntent>,
@@ -981,6 +1012,8 @@ fn reporting_count(call: &Call) -> usize {
         Call::VerifyPmAlgo { .. }
         | Call::BandReference(_)
         | Call::BookQuote(_)
+        | Call::ListCheck(_)
+        | Call::ListMembers { .. }
         | Call::CascadeEntry(_)
         | Call::CascadeLeg(..) => 0,
         _ => 1,
@@ -1231,6 +1264,30 @@ impl Job {
             .as_deref()
             .filter(|_| self.ids.is_empty())
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+    }
+
+    /// What a whole close leaves that stopped after its refusal: the position, at least.
+    /// `call` is the answered request, or None when the next one was never sent.
+    fn still_open_text(&self, call: Option<&Call>, refused: bool) -> Option<String> {
+        let closing = self.closing.as_ref()?;
+        let symbol = &closing.symbol;
+        let happened = match (call, closing.again) {
+            (_, true) if !refused => {
+                return Some(format!(
+                    "Your {symbol} position may still be open. Its closing limits were cancelled, but we couldn’t confirm the close. Check your position"
+                ));
+            }
+            (None, true) => "Its closing limits were cancelled, but the close was not sent again",
+            (_, true) => "Its closing limits were cancelled, but the close was refused again",
+            (_, false) if self.close_again.is_none() => return None,
+            (Some(Call::Cancel { .. }), false) if refused => {
+                "Binance didn’t cancel the closing limit that reserves it, so the close was not sent again"
+            }
+            _ => {
+                "We couldn’t confirm that its closing limits were cancelled, so the close was not sent again. Check your open orders"
+            }
+        };
+        Some(format!("Your {symbol} position is still open. {happened}"))
     }
 
     /// What a failed cancel of a stop being replaced leaves: its replacement was not sent.
@@ -1745,12 +1802,16 @@ impl BinanceFutures {
         // A Spot amend cancels first, which ends the whole list: the other side would be
         // gone with nothing placed for it (TEAL-1285).
         if let Command::AmendOrder { id, .. } = &command
-            && self.account.linked.contains(id)
+            && self.is_linked(id)
         {
             cx.refuse_command(
                 operation,
                 not_sent(LINKED_AMEND).kind(ErrorKind::Unsupported),
             );
+            return;
+        }
+        if let Some(message) = self.partner_kept(cx.store, &command) {
+            cx.refuse_command(operation, not_sent(message).kind(ErrorKind::Unsupported));
             return;
         }
         // A limit-execution stop would be re-placed as a market stop at its limit price.
@@ -2033,6 +2094,24 @@ impl BinanceFutures {
         let step = if stop { None } else { job.steps.pop_front() };
         if step.is_none()
             && !stop
+            && let Some(again) = job.close_again.take()
+        {
+            job.outstanding = 1;
+            if let Some(closing) = &mut job.closing {
+                closing.again = true;
+            }
+            self.resend_trade(
+                cx,
+                command,
+                &again.context,
+                again.grant,
+                again.call,
+                again.resend,
+            );
+            return;
+        }
+        if step.is_none()
+            && !stop
             && let Some(mut amendment) = job.amendment.take()
         {
             let Some(order) = cx.store.order(&amendment.id) else {
@@ -2258,8 +2337,10 @@ impl BinanceFutures {
                 continue;
             }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
+            let list_read = matches!(planned.call, Call::ListCheck(_) | Call::ListMembers { .. });
             // A cascade read writes nothing; only its answer decides the legs.
             let reading = verifying_pm_cancel
+                || list_read
                 || matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..));
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 self.inherit_pm_cancel_uncertainty(cx, command);
@@ -2281,7 +2362,11 @@ impl BinanceFutures {
                         Operation::Mutation
                     },
                     credential: Some(selection.credential(credentials.credential.clone())),
-                    timeout_ms: 20_000,
+                    timeout_ms: if list_read {
+                        linked::LIST_READ_MS
+                    } else {
+                        20_000
+                    },
                     pacing: None,
                     // A -1022 signature rejection is re-signed and sent once more.
                     retry: if reading {
@@ -2298,6 +2383,10 @@ impl BinanceFutures {
                 Ok(context)
             });
             let Ok(context) = context else {
+                if let Call::ListMembers { symbol, candidates } = &planned.call {
+                    self.list_members_readback(cx, command, symbol, candidates, Err("not sent"));
+                    continue;
+                }
                 if verifying_pm_cancel {
                     self.inherit_pm_cancel_uncertainty(cx, command);
                 }
@@ -2319,12 +2408,13 @@ impl BinanceFutures {
                 job.pending_cascade = job.unsent_note(&planned.call);
             }
             cx.command_progress(command, planned.receipts);
-            // A put-back is no order the caller asked for: it has no reported row.
+            // A put-back is no order the caller asked for, nor is the cancel of a limit that
+            // reserves the position: neither has a reported row.
             let elements = self
                 .trading
                 .jobs
                 .get_mut(&command)
-                .filter(|job| job.restoring.is_none())
+                .filter(|job| job.restoring.is_none() && job.close_again.is_none())
                 .and_then(|job| job.report.as_mut())
                 .map_or(0..0, |report| report.begin(&planned.call));
             let resend = Resend {
@@ -2334,7 +2424,17 @@ impl BinanceFutures {
                 elements,
             };
             let elements = resend.elements.clone();
+            let members = match &planned.call {
+                Call::ListMembers { symbol, candidates } => {
+                    Some((symbol.clone(), candidates.clone()))
+                }
+                _ => None,
+            };
             if !self.send_trade(cx, command, context, planned.call, resend, credentials) {
+                if let Some((symbol, candidates)) = members {
+                    self.list_members_readback(cx, command, &symbol, &candidates, Err("not sent"));
+                    continue;
+                }
                 if verifying_pm_cancel {
                     self.inherit_pm_cancel_uncertainty(cx, command);
                 }
@@ -2405,6 +2505,13 @@ impl BinanceFutures {
                     .is_some_and(|job| job.replacing_stop.is_some())
                     .then_some(safe_cex_engine::error::Protection::Unprotected);
             }
+        }
+        if let Some(open) = job
+            .as_ref()
+            .and_then(|job| job.still_open_text(None, error.outcome != Some(Outcome::Unknown)))
+        {
+            error.message = safe_cex_engine::error::with_detail(&open, &error.message);
+            error.presents = true;
         }
         let detail = job.as_ref().and_then(|job| job.cascade_detail(Vec::new()));
         if let Some(detail) = &detail {
@@ -2487,10 +2594,12 @@ impl BinanceFutures {
             } else if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
             }
-            // It also names a stop this command cancelled, or may have, for a new one.
+            // It also names a stop this command cancelled, or may have, for a new one, and a
+            // position that a whole close left.
             if let Some(text) = job
                 .gone_text(true)
                 .or_else(|| job.cancel_failed_text(&request.call, false))
+                .or_else(|| job.still_open_text(Some(&request.call), false))
             {
                 evidence.note(&text);
             }
@@ -2638,6 +2747,12 @@ impl BinanceFutures {
         }
         if let Call::BookQuote(check) = &request.call {
             return self.quote_readback(cx, request.command, check.clone(), response);
+        }
+        if let Call::ListCheck(target) = &request.call {
+            return self.list_check_readback(cx, request.command, target, response);
+        }
+        if let Call::ListMembers { symbol, candidates } = &request.call {
+            return self.list_members_readback(cx, request.command, symbol, candidates, response);
         }
         if matches!(request.call, Call::CascadeEntry(_) | Call::CascadeLeg(..)) {
             return self.cascade_response(cx, &request, response);
@@ -3022,6 +3137,8 @@ impl BinanceFutures {
                 Call::VerifyPmAlgo { .. }
                 | Call::BandReference(_)
                 | Call::BookQuote(_)
+                | Call::ListCheck(_)
+                | Call::ListMembers { .. }
                 | Call::CascadeEntry(_)
                 | Call::CascadeLeg(..),
                 _,
@@ -3030,6 +3147,8 @@ impl BinanceFutures {
             }
             (_, Err(error)) => Some(error),
         };
+        let conflict =
+            !unproven && matches!(&error, Some((code, _)) if *code == REDUCE_ONLY_CONFLICT);
         let mut native_fact = None;
         let mut leg_note = None;
         if let Some((code, message)) = error {
@@ -3078,6 +3197,36 @@ impl BinanceFutures {
                     .and_then(|job| job.cancel_failed_text(&reporting_call, refused))
                 {
                     safe_cex_engine::error::with_detail(&kept, &detail)
+                } else if let Some(open) = self
+                    .trading
+                    .jobs
+                    .get(&command)
+                    .and_then(|job| job.still_open_text(Some(&reporting_call), refused))
+                {
+                    let named = conflict
+                        .then(|| self.reserved_text(cx.store, command))
+                        .flatten();
+                    let told = safe_cex_engine::error::with_detail(
+                        &open,
+                        named.as_ref().unwrap_or(&detail),
+                    );
+                    // Shown instead of the first refusal, which the journal holds too.
+                    let mut shown = VenueError::new(told.clone()).outcome(if refused {
+                        Outcome::Rejected
+                    } else {
+                        Outcome::Unknown
+                    });
+                    shown.presents = true;
+                    shown.kind = refused.then_some(ErrorKind::Rejected);
+                    if code != 0 {
+                        shown = shown.venue_code(code.to_string());
+                    }
+                    if let Some(job) = self.trading.jobs.get_mut(&command) {
+                        job.planning_error = Some(shown);
+                    }
+                    told
+                } else if conflict && let Some(reserved) = self.reserved_text(cx.store, command) {
+                    reserved
                 } else if refused && code == WHOLE_STOP_EXISTS {
                     self.schedule_orders_refresh(cx);
                     self.whole_stop_exists_text(cx.store, command, &reporting_call)
@@ -3136,6 +3285,13 @@ impl BinanceFutures {
                         ..VenueError::new(told).outcome(Outcome::Unknown)
                     });
                 }
+            } else if let Some(job) = self.trading.jobs.get_mut(&command)
+                && let Some(open) = job.still_open_text(Some(&reporting_call), false)
+            {
+                job.planning_error.get_or_insert(VenueError {
+                    presents: true,
+                    ..VenueError::new(open).outcome(Outcome::Unknown)
+                });
             } else if let Some(name) = &leg {
                 leg_note = Some(Note::Open(unconfirmed_leg(
                     name,
@@ -3194,13 +3350,34 @@ impl BinanceFutures {
             } else {
                 recorded
             };
+            let cancels = (conflict && !stopped)
+                .then(|| self.reserving_cancels(cx.store, command))
+                .flatten();
             match recorded {
                 Err(_) => return,
+                // The closing limits go first, and the engine's one resend of this refusal follows.
+                Ok(Some(grant)) if cancels.is_some() => {
+                    let (cancels, notice) = cancels.expect("checked above");
+                    cx.notice(Level::Info, code::ORDERS_REPLACED, notice);
+                    let job = self.trading.jobs.get_mut(&command).expect("just planned");
+                    job.stop = false;
+                    job.outstanding = 0;
+                    job.steps.extend(cancels);
+                    job.close_again = Some(CloseAgain {
+                        context,
+                        grant,
+                        call: resend_call,
+                        resend,
+                    });
+                    self.advance(cx, command);
+                    return;
+                }
                 // One re-signed resend of a definitive signature refusal; the
                 // journal refuses a second, which then fails as recorded.
                 // A job already stopping, or ended, never sends again.
                 Ok(Some(grant))
                     if !continue_after_item_refusal
+                        && !conflict
                         && may_resend(stopped, self.trading.jobs.contains_key(&command)) =>
                 {
                     // Undo the stop this refusal just set: the leg is resent, not failed.
@@ -3936,6 +4113,7 @@ impl BinanceFutures {
                             executed_qty: row.executed_qty,
                             client_order_id: None,
                             orig_client_order_id: None,
+                            order_list_id: None,
                         };
                         cancel_quantities(&ack).ok_or("unreadable fill size")?;
                         return Ok(if canceled_status(&ack.status) {
@@ -4892,6 +5070,7 @@ impl BinanceFutures {
             executed_qty: answer.executed_qty,
             client_order_id: None,
             orig_client_order_id: None,
+            order_list_id: None,
         };
         // Its execution is its own order's, whether or not it is the target's answer.
         self.report_answer(cx.store, &ack);
@@ -5364,7 +5543,140 @@ impl BinanceFutures {
             }]);
         }
         job.report = Some(PlacementReport::new(&job.steps));
+        job.closing = self.closing(cx, orders, &job.steps);
         Ok(job)
+    }
+
+    /// Only an order that goes out as one request: each refusal permits one resend.
+    fn closing(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: &[PlaceOrderOpts],
+        steps: &VecDeque<Vec<Planned>>,
+    ) -> Option<Closing> {
+        let [opts] = orders else {
+            return None;
+        };
+        if opts.reduce_only != Some(true)
+            || cx.store.hedged()
+            || self.is_spot()
+            || self.is_options()
+            || steps.len() != 1
+            || !matches!(
+                steps[0].as_slice(),
+                [Planned {
+                    call: Call::PlaceOne { .. },
+                    ..
+                }]
+            )
+        {
+            return None;
+        }
+        let held = match opts.side {
+            OrderSide::Sell => PositionSide::Long,
+            OrderSide::Buy => PositionSide::Short,
+        };
+        let size = cx.store.positions().iter().find_map(|p| {
+            (p.symbol == opts.symbol && p.side == held && p.contracts > 0.0).then(|| {
+                // COIN-M orders count contracts of a fixed USD value.
+                match cx.store.market(&p.symbol) {
+                    Some(market) if self.is_inverse() => {
+                        p.notional.abs() / market.contract_size.unwrap_or(1.0)
+                    }
+                    _ => p.contracts,
+                }
+            })
+        });
+        Some(Closing {
+            symbol: opts.symbol.clone(),
+            side: opts.side,
+            whole: opts.kind == OrderType::Market
+                && size.is_some_and(|size| opts.amount >= size * (1.0 - 1e-9)),
+            again: false,
+        })
+    }
+
+    /// The open limits on the close's side, which count against the position with it. Never a
+    /// stop or take profit. One that is not reduce-only may be there to open the other side.
+    fn limits_beside(store: &Store, closing: &Closing) -> Vec<Order> {
+        store
+            .orders()
+            .iter()
+            .filter(|o| {
+                o.symbol == closing.symbol
+                    && o.side == closing.side
+                    && o.kind == OrderType::Limit
+                    && o.status == OrderStatus::Open
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The cancels that free the position for a refused close of all of it, once, and their notice.
+    fn reserving_cancels(
+        &self,
+        store: &Store,
+        command: CommandId,
+    ) -> Option<(VecDeque<Vec<Planned>>, String)> {
+        let closing = self.trading.jobs.get(&command)?.closing.as_ref()?;
+        if !closing.whole || closing.again {
+            return None;
+        }
+        let mut limits = Self::limits_beside(store, closing);
+        limits.retain(|o| o.reduce_only);
+        let job = self.plan_cancel(&limits);
+        if limits.is_empty()
+            || job.planning_error.is_some()
+            || too_many_orders("Binance", MAX_PLANNED_ORDERS, job.steps.len() + 2).is_some()
+        {
+            return None;
+        }
+        let notice = format!(
+            "Binance refused to close your {} position, because {} closing limit order(s) reserve it. Canceling them, then closing again",
+            closing.symbol,
+            limits.len()
+        );
+        Some((job.steps, notice))
+    }
+
+    /// Names the limits that leave too little for the refused order.
+    fn reserved_text(&self, store: &Store, command: CommandId) -> Option<String> {
+        let closing = self.trading.jobs.get(&command)?.closing.as_ref()?;
+        let limits = Self::limits_beside(store, closing);
+        let named: Vec<String> = limits
+            .iter()
+            .map(|o| {
+                let left = (o.amount - o.filled).max(0.0);
+                let size = match store.market(&o.symbol) {
+                    // COIN-M counts contracts of a fixed USD value.
+                    Some(market) if self.is_inverse() => {
+                        format!("${}", number(left * market.contract_size.unwrap_or(1.0)))
+                    }
+                    Some(market) => format!("{} {}", number(left), market.base),
+                    None => number(left),
+                };
+                format!("{size} at {}", number(o.price))
+            })
+            .collect();
+        let side = match closing.side {
+            OrderSide::Sell => "sell",
+            OrderSide::Buy => "buy",
+        };
+        let symbol = &closing.symbol;
+        let (those, them) = match named.as_slice() {
+            [] => return None,
+            [one] => (format!("limit ({one})"), "that limit"),
+            _ => (format!("limits ({})", named.join_with(", ")), "them"),
+        };
+        // A close of the whole position cancels closing limits only.
+        let or = if !closing.whole && limits.iter().all(|o| o.reduce_only) {
+            ", or close the whole position"
+        } else {
+            ""
+        };
+        Some(format!(
+            "Your open {side} {those} and this order are together larger than your {symbol} position, so Binance refused this order. Cancel {them} first{or}."
+        ))
     }
 
     /// Gives a single-lot entry and its legs one unsealed link stem; the write
@@ -6142,16 +6454,21 @@ impl BinanceFutures {
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));
+        // Both reads go out together, before the cancel.
+        let mut reads = Vec::from_iter(self.list_check(&order));
         // Spot's band moves with a reference only Binance holds: read it before the cancel.
         if let Some(check) = band.filter(|_| self.is_spot()) {
-            job.steps.push_front(vec![Planned {
+            reads.push(Planned {
                 receipts: Vec::new(),
                 method: Method::Get,
                 path: "/api/v3/referencePrice",
                 query: Query::new(),
                 call: Call::BandReference(check),
                 roles: Vec::new(),
-            }]);
+            });
+        }
+        if !reads.is_empty() {
+            job.steps.push_front(reads);
         }
         let step = cx
             .store
@@ -6784,6 +7101,13 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // Refused before execution over the closing orders already resting. The one resend it
+        // permits is only used once those are cancelled, for a close of the whole position.
+        Row {
+            key: Key::Int(REDUCE_ONLY_CONFLICT),
+            verdict: Verdict::RefusedResend(ErrorKind::Rejected),
+            only: Some(Intent::Place),
+        },
         // -5022 GTX_ORDER_REJECT: post-only placement would take liquidity.
         // https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code
         Row {
@@ -7077,6 +7401,9 @@ struct CancelAck {
     client_order_id: Option<String>,
     #[serde(default)]
     orig_client_order_id: Option<String>,
+    /// Spot only: the order list it is in, or -1.
+    #[serde(default)]
+    order_list_id: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -7128,6 +7455,34 @@ struct CancelListMember {
     client_order_id: String,
 }
 
+/// A cancelled list's reports, once every member has its own.
+fn list_reports(list: CancelList, symbol: &str) -> Result<Vec<CancelAck>, ()> {
+    let _ = list.order_list_id;
+    if list.symbol != symbol
+        || list.list_status_type != "ALL_DONE"
+        || list.list_order_status != "ALL_DONE"
+        || list.orders.is_empty()
+        || list.orders.len() != list.order_reports.len()
+    {
+        return Err(());
+    }
+    let mut members = std::collections::HashSet::new();
+    for member in &list.orders {
+        if member.symbol != symbol
+            || !members.insert(member.order_id)
+            || !list.order_reports.iter().any(|ack| {
+                ack.order_id == member.order_id
+                    && (ack.orig_client_order_id.as_deref()
+                        == Some(member.client_order_id.as_str())
+                        || ack.client_order_id.as_deref() == Some(member.client_order_id.as_str()))
+            })
+        {
+            return Err(());
+        }
+    }
+    Ok(list.order_reports)
+}
+
 fn spot_cancel_rows(body: &str, symbol: &str) -> Result<Vec<CancelAck>, ()> {
     let rows = serde_json::from_str::<Vec<SpotCancelReply>>(body).map_err(|_| ())?;
     let mut flat = Vec::new();
@@ -7135,31 +7490,7 @@ fn spot_cancel_rows(body: &str, symbol: &str) -> Result<Vec<CancelAck>, ()> {
         match row {
             SpotCancelReply::Order(ack) => flat.push(ack),
             SpotCancelReply::List(list) => {
-                let _ = list.order_list_id;
-                if list.symbol != symbol
-                    || list.list_status_type != "ALL_DONE"
-                    || list.list_order_status != "ALL_DONE"
-                    || list.orders.is_empty()
-                    || list.orders.len() != list.order_reports.len()
-                {
-                    return Err(());
-                }
-                let mut members = std::collections::HashSet::new();
-                for member in &list.orders {
-                    if member.symbol != symbol
-                        || !members.insert(member.order_id)
-                        || !list.order_reports.iter().any(|ack| {
-                            ack.order_id == member.order_id
-                                && (ack.orig_client_order_id.as_deref()
-                                    == Some(member.client_order_id.as_str())
-                                    || ack.client_order_id.as_deref()
-                                        == Some(member.client_order_id.as_str()))
-                        })
-                    {
-                        return Err(());
-                    }
-                }
-                flat.extend(list.order_reports);
+                flat.extend(list_reports(list, symbol)?);
             }
         }
     }
@@ -7464,7 +7795,12 @@ impl BinanceFutures {
         };
         match proof {
             CancelProof::One(target) => {
-                let Ok(ack) = serde_json::from_str::<CancelAck>(body) else {
+                let ack = if self.is_spot() {
+                    self.spot_cancel_answer(cx, command, &target, body)
+                } else {
+                    serde_json::from_str::<CancelAck>(body).ok()
+                };
+                let Some(ack) = ack else {
                     let _ = self.report_undecoded(cx.store, body, false);
                     return invalid();
                 };

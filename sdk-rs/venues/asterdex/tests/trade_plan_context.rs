@@ -948,6 +948,63 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     write(&admitted, Method::Post, "/order");
 }
 
+/// TEAL-1409: on API V3 a plain reduce-only order can only close, so it passes the fence.
+/// V1 is not proven, and an order that could open waits on both.
+#[test]
+fn only_a_plain_v3_close_passes_an_unknown_placement() {
+    // Every V3 test needs its own wallet: the process keeps one nonce sequence per wallet, so a
+    // parallel test on the same one makes this test's signature stale before `drain` claims it.
+    let secret = "06".repeat(32);
+    let wallet = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
+    let v3 = || {
+        let mut e = support::engine(Options {
+            api_version: Some(safe_cex_venue_asterdex::sign::Version::V3),
+            application_id: Some(wallet.clone()),
+            key: Some(wallet.clone()),
+            secret: Some(secret.clone()),
+            ..Options::default()
+        });
+        e.store_mut().set_markets(vec![market()]);
+        e
+    };
+    for (on_v3, kind, price, reduce_only, passes) in [
+        (true, "market", None, true, true),
+        (true, "limit", Some(9500.0), true, true),
+        (true, "stop_market", Some(9000.0), true, true),
+        (true, "take_profit_market", Some(9600.0), true, true),
+        (true, "market", None, false, false),
+        (false, "market", None, true, false),
+    ] {
+        let case = format!("v3 {on_v3} {kind} reduceOnly {reduce_only}");
+        let mut e = if on_v3 { v3() } else { engine() };
+        let sent = command(&mut e, place());
+        let lost = write(&sent, Method::Post, "/order").clone();
+        let failed = answer(&mut e, &lost, 503, "upstream timeout");
+        let error = terminal(&failed).expect("one terminal").unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{case}: {error:?}");
+        let mut order = json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1.0,"reduceOnly":reduce_only});
+        if let Some(price) = price {
+            order["price"] = json!(price);
+        }
+        let close = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: COMMAND,
+                orders: vec![serde_json::from_value(order).unwrap()],
+            },
+        );
+        let posted = close.requests.iter().any(|r| r.method == Method::Post);
+        assert_eq!(posted, passes, "{case}: {:?}", close.requests);
+        if passes {
+            assert!(terminal(&close).is_none(), "{case}");
+        } else {
+            let error = terminal(&close).expect("one terminal").unwrap_err();
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{case}: {error:?}");
+            assert!(error.legacy_text().contains("confirm"), "{case}: {error:?}");
+        }
+    }
+}
+
 /// A fresh read with a rejected row is not a clean snapshot, so it cannot
 /// prove the uncertain order absent; the symbol stays fenced.
 #[test]
@@ -1073,13 +1130,18 @@ impl safe_cex_engine::signing::Signer for Refusing {
 /// and the business signature itself is what refuses.
 #[test]
 fn a_refused_write_signature_is_not_sent() {
+    let secret = "07".repeat(32);
     for (options, immediate) in [
         Options {
             key: Some("synthetic-key".into()),
             secret: Some("synthetic-secret".into()),
             ..Options::default()
         },
-        Options::v3_wallet(),
+        Options {
+            key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+            secret: Some(secret),
+            ..Options::v3_wallet()
+        },
     ]
     .into_iter()
     .flat_map(|options| [(options.clone(), true), (options, false)])

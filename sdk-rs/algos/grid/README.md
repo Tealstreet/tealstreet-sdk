@@ -114,7 +114,7 @@ What the code settles where the contract leaves room:
   (also when that answer comes after the grid gave up waiting), a fill or cancel of its exact order ID
   is reported, or our cancel by its order ID is answered with "cancelled" or "never placed, already
   canceled, or filled" (`stop_cancelled`). Hyperliquid's look-up says "unknown" even about orders that
-  rest, so a look-up and a later list that both miss a stop prove nothing.
+  rest, so a look-up and a later list that both miss a stop prove nothing, also after its expiry.
 - **Such a stop is missing** (`State::Missing`): it protects nothing but keeps its place, so there are
   never more than four that could be live. It is saved, and stays missing on another server.
   - *With room* another goes at once. The missing one is cancelled once a list shows that one
@@ -128,13 +128,18 @@ What the code settles where the contract leaves room:
     step (`prove_missing`). A missing one goes by itself only without room for another, as there must
     never be five, or if none can be sent, or when nothing is left to protect.
   - Its cancel goes again every 8 s while it has no answer.
-  - *Without an order ID* nothing can be proven. It is looked up by client ID with each list until
-    that gives its ID, and then cancelled. Until then the grid stays paused, also beside another stop,
-    and can't be resumed. A look-up counts only while at most one open order has that client ID, as an
-    edit by the user makes a second one. If it says that the order ended, it gives only the ID: the
-    cancel is the proof.
-    So one stop command that is lost on its way pauses the grid for good: nothing ever names that
-    stop. The position keeps its stop, but the pause cancels the closing orders like any other.
+  - *Without an order ID* it is looked up by client ID with each list until that gives its ID, and
+    then cancelled. Until it is settled the grid stays paused, also beside another stop, and can't be
+    resumed. A look-up counts only while at most one open order has that client ID, as an edit by the
+    user makes a second one. If it says that the order ended, it gives only the ID: the cancel is the
+    proof.
+  - *Without an order ID it can also be cancelled by its client ID* (`goes_by_client_id`). "It has
+    ended" proves that only once it can't arrive any more: its expiry has passed, or, if it had none,
+    the exchange has answered its placement (`answered`). A connection that broke off without an
+    answer proves nothing, and a restored grid doesn't know of an answer. There a stop without an
+    expiry keeps the grid paused until the exchange names it; the user is told and can stop the grid.
+    While an open order has the client ID, no such cancel goes: it could hit the user's edited one.
+  - *Once it is settled* the user is told and can resume. The grid doesn't resume by itself.
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
     an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
     to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
@@ -143,9 +148,36 @@ What the code settles where the contract leaves room:
     waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
     another server may trade already.
   - **Before grids are switched on** (`TEALSTREET_GRID_STARTS`) an ended grid's missing stop has to
-    survive a restart of the server, and stops have to expire on the exchange if they arrive late.
-    Today a restart forgets such a stop, as clients keep no copy of a grid that ended; the user was
-    told when it ended.
+    survive a restart of the server. Today a restart forgets it, as clients keep no copy of a grid
+    that ended; the user was told when it ended.
+- **A shared stop expires** (`expiresAfter`; lead, 2026-12-31), so a command that is lost on its way
+  doesn't leave the grid in doubt for good: 10 s after it was sent (`STOP_LIFE_MS`) Hyperliquid must
+  refuse it. No other order has an expiry.
+  - *The time is Hyperliquid's own*, from the account's state (`AlgoStore::exchange_time`), never our
+    server's. Without one from the last 30 s the stop has no expiry.
+  - *No expiry for an hour after Hyperliquid said that the account is out of requests*: a write that
+    arrives late costs five. How many are left before that is not known.
+  - *Its cancel proves its end, not the expiry* (lead, 2026-12-31). The expiry only makes sure that it
+    can't arrive after that answer. Hyperliquid may have accepted it in time, and a list and a look-up
+    can both lag behind. So once Hyperliquid's own time is 5 s past the expiry (`EXPIRY_MARGIN_MS`),
+    and a list and a look-up asked for after that miss it (`is_expired`), it is missing and is
+    cancelled by its client ID: at once when all places are taken, else as other missing stops are.
+    The grid reads the position to learn that time. It pauses only if that cancel gets no answer.
+  - *An expiry says nothing about a stop that was there.* It is dropped once the stop is accepted or
+    found, and the rules above hold.
+  - *The saved copy has it*, so another server can prove it too.
+  - *Refused as expired*, it is sent again with a new expiry, like after any passing error: nothing is
+    wrong with the stop. The wait before that is 250 ms, and 500 ms after a second in a row, as each
+    costs five requests. *After two in a row the next has no expiry* (`EXPIRED_STOPS`; lead,
+    2026-12-31): the clocks are apart or the connection is slow, and the position must not be closed
+    at market for that. It follows the rules for a stop without an expiry. If it is refused too, that
+    counts as any other refusal. Stops have an expiry again once the exchange has accepted one.
+  - *Too late before it even left* (`Placement::NeverLeft`): it waited behind other writes until its own
+    expiry was near. The exchange refused nothing, so it doesn't count as one of the four tries before a
+    close at market. The next has no expiry at once, and waits as long as any other order. That one
+    counts if it doesn't leave either.
+  - Tested on mainnet (2026-12-31; `venues/hyperliquid/README.md`): a late stop never becomes an order,
+    and one that rests stays after its expiry.
 - **A stop that fired has closed nothing yet** (`Guard::triggered`): its close can be refused. The
   position is read first, and if it is unchanged it gets a stop again.
 - **A refused stop is dropped while another waits for its answer or covers everything**

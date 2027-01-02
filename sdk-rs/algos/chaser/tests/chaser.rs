@@ -3,9 +3,13 @@
 //! tests, against a fake account port on a paused clock.
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
+use safe_cex_algos::{
+    AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, PriceLink, PriceState,
+    Scope,
+};
 use safe_cex_chaser::{
     ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
 };
@@ -743,6 +747,225 @@ async fn a_chase_with_no_market_data_says_so_once_and_a_ticking_one_does_not() {
     .await;
 }
 
+const CLOSE_ONE: &str =
+    r#"{"symbol":"BTCUSDT","size":1,"side":"buy","maxAttempts":10,"delay":0,"reduceOnly":true}"#;
+
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_opens_waits_for_live_updates_and_one_that_closes_goes_on() {
+    local(async {
+        for (payload, moves) in [(BUY_ONE, false), (CLOSE_ONE, true)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.store.borrow_mut().positions.push(Position {
+                side: PositionSide::Short,
+                ..long(5.0)
+            });
+            let (_factory, _cx) = start(&port, payload);
+            settle(1_100).await;
+            let missing = |stale| {
+                port.store.borrow_mut().loaded = Some(safe_cex_engine::model::Loaded {
+                    orders: true,
+                    orders_stale: stale,
+                    ..Default::default()
+                });
+            };
+            missing(true);
+            settle(31_000).await;
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 1 + usize::from(moves), "{payload}");
+            let paused = |port: &FakePort| {
+                (warnings(port).iter())
+                    .filter(|text| text.contains("is paused"))
+                    .count()
+            };
+            assert_eq!(paused(&port), usize::from(!moves));
+            missing(false);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 2, "it follows the price again");
+            assert_eq!(paused(&port), usize::from(!moves));
+        }
+    })
+    .await;
+}
+
+/// The price connection is down while the lock says so; BTCUSDT was quoted at 1.
+fn price_link(port: &FakePort, state: PriceState) -> Arc<Mutex<PriceState>> {
+    let state = Arc::new(Mutex::new(state));
+    let link = state.clone();
+    let mut store = port.store.borrow_mut();
+    store.price_link = PriceLink::new(move || *link.lock().unwrap());
+    store.quoted_at.insert("BTCUSDT".into(), 1.0);
+    state
+}
+
+fn pauses(port: &FakePort) -> usize {
+    (warnings(port).iter())
+        .filter(|text| text.contains("is paused"))
+        .count()
+}
+
+/// TEAL-1577: only the connection that brings prices is down; the account's updates are current.
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_on() {
+    local(async {
+        for (payload, moves) in [(BUY_ONE, false), (CLOSE_ONE, true)] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            port.store.borrow_mut().positions.push(Position {
+                side: PositionSide::Short,
+                ..long(5.0)
+            });
+            let link = price_link(&port, PriceState::Up);
+            let (_factory, _cx) = start(&port, payload);
+            settle(1_100).await;
+            assert_eq!(
+                port.placements().len(),
+                1,
+                "a quiet price is not an old one"
+            );
+            *link.lock().unwrap() = PriceState::Down;
+            port.set_ticker(101.0, 101.5);
+            settle(5_000).await;
+            assert_eq!(port.placements().len(), 1 + usize::from(moves), "{payload}");
+            assert_eq!(pauses(&port), 0, "not told before 30 seconds");
+            settle(28_000).await;
+            assert_eq!(pauses(&port), usize::from(!moves));
+            *link.lock().unwrap() = PriceState::Up;
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 2, "it follows the price again");
+            assert_eq!(port.placements()[1], (101.0, 1.0));
+            let told = warnings(&port).join("\n");
+            assert_eq!(told.contains("no current price"), !moves, "{told}");
+            assert_eq!(told.contains("its price is current again"), !moves);
+            assert!(!told.contains("live updates"), "the account has them");
+        }
+    })
+    .await;
+}
+
+/// The venue drops a chase's new order, and a fill of it arrives while the chase waits: the rest
+/// goes out at most a second after the price is back, one tick further as after any such drop.
+/// The price itself need not change.
+#[tokio::test(start_paused = true)]
+async fn a_new_order_dropped_during_a_wait_is_replaced_with_what_is_left() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let link = price_link(&port, PriceState::Up);
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1_100).await;
+        *link.lock().unwrap() = PriceState::Down;
+        port.update_order("o1", |order| order.status = OrderStatus::Canceled);
+        settle(5_000).await;
+        port.update_order("o1", |order| (order.filled, order.remaining) = (0.4, 0.6));
+        settle(5_000).await;
+        assert_eq!(port.placements().len(), 1);
+        *link.lock().unwrap() = PriceState::Up;
+        let back = tokio::time::Instant::now();
+        while port.placements().len() == 1 && back.elapsed() < Duration::from_secs(60) {
+            settle(10).await;
+        }
+        assert_eq!(port.placements(), [(100.0, 1.0), (99.5, 0.6)]);
+        let took = back.elapsed();
+        assert!(took <= Duration::from_millis(1_050), "{took:?}");
+        settle(2_000).await;
+        assert!(port.completes().is_empty() && port.placements().len() == 2);
+        port.update_order("o2", |order| {
+            (order.status, order.filled, order.remaining) = (OrderStatus::Closed, 0.6, 0.0);
+        });
+        settle(2_000).await;
+        assert_eq!(port.placements().len(), 2);
+        assert_eq!(port.completes().len(), 1, "0.4 and 0.6 are all of it");
+    })
+    .await;
+}
+
+/// The trader, or another device, cancels the chase's order while the price is old: the chase ends
+/// then, and nothing more goes out when the price is back. Also where no price moved since the
+/// order was placed, so that the chase never looked at it before.
+#[tokio::test(start_paused = true)]
+async fn an_order_the_trader_cancels_during_a_wait_ends_the_chase() {
+    for (looked_at, filled) in [(true, 0.0), (false, 0.0), (false, 0.4)] {
+        local(async {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            let link = price_link(&port, PriceState::Up);
+            let (_factory, _cx) = start(&port, BUY_ONE);
+            settle(1_100).await;
+            if looked_at {
+                port.set_ticker(99.0, 101.0);
+                settle(1_500).await;
+            }
+            *link.lock().unwrap() = PriceState::Down;
+            settle(10_000).await;
+            assert!(port.completes().is_empty());
+            port.update_order("o1", |order| {
+                order.status = OrderStatus::Canceled;
+                (order.filled, order.remaining) = (filled, 1.0 - filled);
+            });
+            settle(2_000).await;
+            assert_eq!(
+                port.completes()[0]["stopReason"],
+                "Its order was cancelled outside the chase",
+                "the price is still old"
+            );
+            *link.lock().unwrap() = PriceState::Up;
+            port.set_ticker(98.0, 99.0);
+            settle(60_000).await;
+            assert_eq!(port.placements().len(), 1, "{looked_at} {filled}");
+        })
+        .await;
+    }
+}
+
+/// TEAL-1577: a new connection counts for a symbol only once it has brought that symbol's price.
+#[tokio::test(start_paused = true)]
+async fn a_chase_that_waited_out_a_drop_goes_on_exactly_once() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let link = price_link(&port, PriceState::Down);
+        // It ended with its connection.
+        let ended = [("BTCUSDT".to_owned(), f64::NEG_INFINITY)];
+        port.store.borrow_mut().quoted_at.extend(ended);
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(10_000).await;
+        assert_eq!(port.placements().len(), 0);
+        *link.lock().unwrap() = PriceState::Up;
+        settle(10_000).await;
+        assert_eq!(
+            port.placements().len(),
+            0,
+            "connected, but no price for it yet"
+        );
+        let quoted = ("BTCUSDT".to_owned(), 60.0);
+        port.store.borrow_mut().quoted_at.extend([quoted]);
+        settle(60_000).await;
+        assert_eq!(port.placements(), [(100.0, 1.0)], "it goes on, once");
+        assert_eq!(pauses(&port), 0);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_symbol_that_never_had_a_price_is_waited_for() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let _link = price_link(&port, PriceState::Up);
+        port.store.borrow_mut().quoted_at.clear();
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(10_000).await;
+        assert_eq!(port.placements().len(), 0);
+        let quoted = ("BTCUSDT".to_owned(), 60.0);
+        port.store.borrow_mut().quoted_at.extend([quoted]);
+        settle(1_000).await;
+        assert_eq!(port.placements().len(), 1);
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_chase_keeps_its_row_until_its_completion_is_out() {
     local(async {
@@ -940,6 +1163,33 @@ async fn a_wrapped_engine_reduce_only_refusal_ends_the_chase_on_its_first_placem
         assert_eq!(port.completes().len(), 1);
     })
     .await;
+}
+
+/// A TWAP asks for this, so that it starts no further chase.
+#[tokio::test(start_paused = true)]
+async fn a_chase_tells_that_the_account_setup_refused_it() {
+    for setup in [true, false] {
+        local(async {
+            let port = FakePort::new("hyperliquid");
+            let refusal = VenueError::new("refused")
+                .kind(ErrorKind::InvalidInput)
+                .outcome(Outcome::NotSent);
+            let refusal = if setup {
+                refusal.cause_code(safe_cex_engine::ErrorCause::AccountSetup)
+            } else {
+                refusal
+            };
+            let tries = refuse_placements(&port, refusal);
+            let (factory, _cx) = start(&port, BUY_ONE);
+            let id = factory.book().active_chasers()[0].id.clone();
+            settle(30_000).await;
+            assert_eq!(tries.get(), 1);
+            let progress = factory.book().progress(&id).unwrap();
+            assert!(progress.ended);
+            assert_eq!(progress.account_refused, setup);
+        })
+        .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

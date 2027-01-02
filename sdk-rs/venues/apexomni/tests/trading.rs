@@ -1,4 +1,8 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
+#[path = "trading/filled_part_stop.rs"]
+mod filled_part_stop;
+#[path = "trading/stop_first.rs"]
+mod stop_first;
 mod support;
 #[path = "trading/unknown_hook.rs"]
 mod unknown_hook;
@@ -2501,17 +2505,18 @@ fn unlisted_coded_placement_fence_clears_on_the_next_read() {
     );
 }
 
-/// A resting reduce-only sell stop at 55000 on the index, guarding a long.
+/// A resting sell stop at 55000 on the index beside a long. It is not reduce-only, so its edit still cancels first and
+/// can put it back; a reduce-only one no longer does (TEAL-1158, `trading/stop_first.rs`).
 fn resting_stop(e: &mut TestEngine, socket: SocketId, filled: f64) {
-    resting_stop_of(e, socket, filled, "STOP_MARKET");
+    resting_stop_of(e, socket, filled, "STOP_LIMIT", false);
 }
-fn resting_stop_of(e: &mut TestEngine, socket: SocketId, filled: f64, kind: &str) {
+fn resting_stop_of(e: &mut TestEngine, socket: SocketId, filled: f64, kind: &str, reduces: bool) {
     ws(
         e,
         socket,
         NOW + 5.0,
         &format!(
-            r#"{{"topic":"ws_zk_accounts_v3","type":"snapshot","contents":{{"orders":[{{"id":"stop","symbol":"BTC-USDT","side":"SELL","type":"{kind}","status":"UNTRIGGERED","size":"10","price":"54725","triggerPrice":"55000","triggerPriceType":"INDEX","reduceOnly":true,"cumSuccessFillSize":"{filled}","updatedAt":{}}}]}}}}"#,
+            r#"{{"topic":"ws_zk_accounts_v3","type":"snapshot","contents":{{"orders":[{{"id":"stop","symbol":"BTC-USDT","side":"SELL","type":"{kind}","status":"UNTRIGGERED","size":"10","price":"54725","triggerPrice":"55000","triggerPriceType":"INDEX","reduceOnly":{reduces},"cumSuccessFillSize":"{filled}","updatedAt":{}}}]}}}}"#,
             NOW + 5.0
         ),
     );
@@ -2580,13 +2585,12 @@ fn to_stop_replacement(e: &mut TestEngine) -> HttpRequest {
 }
 
 #[test]
-fn a_stale_crossed_changed_or_flat_stop_at_the_final_claim_cancels_nothing() {
+fn a_stale_crossed_or_changed_stop_at_the_final_claim_cancels_nothing() {
     use safe_cex_engine::Outcome;
     for (case, why) in [
         ("stale", "index price reference is stale"),
         ("crossed", "already crossed the index price"),
         ("filled", "changed or filled before cancellation"),
-        ("flat", "no position for it to protect"),
     ] {
         let (mut e, socket) = ready_with_socket();
         resting_stop(&mut e, socket, 0.0);
@@ -2598,10 +2602,9 @@ fn a_stale_crossed_changed_or_flat_stop_at_the_final_claim_cancels_nothing() {
             "crossed" => e
                 .store_mut()
                 .update_ticker("BTCUSDT", |t| t.index = 55900.0),
-            "filled" => {
+            _ => {
                 e.store_mut().update_order("stop", |o| o.filled = 1.0);
             }
-            _ => e.store_mut().set_positions(vec![]),
         }
         let out = actions(&mut e);
         assert!(
@@ -2675,7 +2678,6 @@ fn a_refused_stop_replacement_puts_the_original_back_once() {
         ("triggerPriceType", "INDEX"),
         ("side", "SELL"),
         ("size", "10"),
-        ("reduceOnly", "true"),
     ] {
         assert_eq!(fields[key], value, "{key}: the original, not the edit");
     }
@@ -3018,7 +3020,7 @@ impl Signer for RefusesLaterPlacements {
 fn a_stop_edit_and_its_put_back_keep_the_native_order_type() {
     for kind in ["STOP_MARKET", "STOP_LIMIT"] {
         let (mut e, socket) = ready_with_socket();
-        resting_stop_of(&mut e, socket, 0.0, kind);
+        resting_stop_of(&mut e, socket, 0.0, kind, false);
         let cancel = amend_to(&mut e, "stop", 56000.0).remove(0);
         response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
         prove_cancel_of(&mut e, "stop", "CANCELED");
@@ -4004,8 +4006,9 @@ fn a_separate_leg_is_never_larger_than_the_position() {
     let leg = without_reconcile_read(http(out)).remove(0);
     assert_eq!(form(&leg)["type"], "STOP_MARKET");
     assert_eq!(form(&leg)["size"], "2");
-    // The client id names the order it belongs to.
-    assert!(form(&leg)["clientOrderId"].starts_with("apexomni-parent-"));
+    // The client id ties it to its order with the engine's mark, no longer with the order's ID, so the
+    // stop for a filled part is never placed twice (`filled_part::tied_id`, TEAL-1431).
+    assert!(form(&leg)["clientOrderId"].starts_with("apexomni-f9"));
 }
 
 #[test]

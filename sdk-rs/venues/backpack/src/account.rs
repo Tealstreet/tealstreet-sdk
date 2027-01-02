@@ -371,11 +371,18 @@ impl Backpack {
     pub(crate) fn order_stream_time(&self, id: &str) -> f64 {
         self.account.order_times.get(id).copied().unwrap_or(0.0)
     }
+    /// The registry passes the signer as `identity` and no raw `key`.
+    fn provider_only(&self) -> bool {
+        self.options.identity.is_some() && self.options.key.is_none()
+    }
+    /// Whether account reads load orders, positions and balance. Only without them are the
+    /// empty lists the whole truth (TEAL-1555).
+    pub(crate) fn has_account(&self) -> bool {
+        !self.options.public_data_only
+            && (self.provider_only() || self.options.key.as_ref().is_some_and(|k| !k.is_empty()))
+    }
     pub(crate) fn account_start(&mut self, cx: &mut Cx<'_, Pending>) {
-        let provider_only = self.options.identity.is_some() && self.options.key.is_none();
-        if self.options.public_data_only
-            || (!provider_only && self.options.key.as_ref().is_none_or(String::is_empty))
-        {
+        if !self.has_account() {
             return;
         }
         self.account.credentials = match (&self.options.key, &self.options.secret) {
@@ -397,7 +404,7 @@ impl Backpack {
             },
             _ => None,
         };
-        self.account.active = provider_only || self.account.credentials.is_some();
+        self.account.active = self.provider_only() || self.account.credentials.is_some();
         if self.account.active {
             cx.store.set_hedged(true);
             self.leverage_settings(cx);

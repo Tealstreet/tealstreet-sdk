@@ -1,6 +1,6 @@
 //! Order selectors, price-only bump and the batch ladder allocator.
 use crate::outcome::Legs;
-use crate::placement::{Placement, n, number, prepare_order, price};
+use crate::placement::{Batch, Placement, n, number, price};
 use crate::{Action, Evaluation, failed, priced, resolve, rows};
 use serde_json::{Value, json};
 const FILTERS: &[&str] = &[
@@ -176,16 +176,16 @@ fn scale(symbol: &str, args: &[String], store: &Value) -> Result<Evaluation, Str
     let b = price(&args[8], last)?;
     let low = a.min(b);
     let increment = (a.max(b) - low) / (count - 1) as f64;
-    let mut orders = Vec::with_capacity(count);
+    let mut batch = Batch::default();
     for i in 0..count {
         let mut order = json!({"symbol":target,"side":side,"type":"limit","amount":total/count as f64,"price":low+i as f64*increment,"reduceOnly":reduce});
         if !taker {
             order["timeInForce"] = json!("PostOnly");
         }
-        orders.push(prepare_order(order, store)?);
+        batch.add(order, store)?;
     }
     Ok(Evaluation::Batch {
-        orders,
+        batch,
         success: "Created orders {ids}".into(),
     })
 }

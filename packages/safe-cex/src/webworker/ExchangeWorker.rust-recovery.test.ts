@@ -475,6 +475,7 @@ describe('Rust worker engine ownership', () => {
         'BTCUSDT',
       ]);
       worker.handlePayload({ op: 'ui:state', data: { tickerInterest: ['BTCUSDT', 'ETHUSDT'] } });
+      worker.handlePayload({ op: 'ui:state', data: { page: 'second', tickerInterest: ['SOLUSDT'] } });
       worker.handlePayload({ op: 'ui:state', data: { activeSymbols: ['BTCUSDT'] } });
     };
     const boundary = messages.length;
@@ -499,7 +500,7 @@ describe('Rust worker engine ownership', () => {
     expect(worker.store).not.toBe(oldStore);
     expect(worker.store.balance.total).toBe(10);
     expect(worker.exchange?.getActiveTickerSymbols()).toContain('BTCUSDT');
-    expect((worker.exchange as RustEngineExchange).getTickerInterest()).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect((worker.exchange as RustEngineExchange).getTickerInterest()).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
     expect((worker.exchange as RustEngineExchange).getTickerReceipts()).toEqual(['BTCUSDT']);
     expect(
       (worker.exchange as RustEngineExchange).getOptionInterest(),

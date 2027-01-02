@@ -155,6 +155,7 @@ struct State {
     attempts: u32,
     stopped: bool,
     stop_reason: String,
+    account_refused: bool,
     current: Vec<String>,
     orders_released: bool,
     /// The orders it let go: a hosted nuke names them, and never cancels them again.
@@ -230,6 +231,15 @@ pub struct Chase {
     pub position_seen: Cell<Option<f64>>,
     /// Ticker changes seen, to tell a chase that has stopped getting market data.
     pub tickers_seen: Cell<u64>,
+    /// It opens, and the account's live updates are missing: its order stays, and is not moved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub waits_for_updates: Cell<bool>,
+    /// A re-quote was due while the chase waited for a price or updates: looked at again after.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub held_back: Cell<bool>,
+    /// When the last placement was answered, and whether its order was seen dropped right after.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub landed: Cell<Option<(Instant, bool)>>,
     /// A placement is on the wire: its order may land, so nothing finishes the chase yet.
     placing: Cell<bool>,
     placing_ended: Notify,
@@ -280,6 +290,12 @@ impl Chase {
             verify_fills: Cell::new(false),
             position_seen: Cell::new(None),
             tickers_seen: Cell::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            waits_for_updates: Cell::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            held_back: Cell::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            landed: Cell::new(None),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
@@ -372,6 +388,15 @@ impl Chase {
             state.stop_reason = reason.into();
         }
         self.wake.notify_one();
+    }
+
+    /// The account's setup refused its order, as it would refuse any other.
+    pub fn set_account_refused(&self) {
+        self.state.borrow_mut().account_refused = true;
+    }
+
+    pub fn account_refused(&self) -> bool {
+        self.state.borrow().account_refused
     }
 
     fn recalculate(state: &mut State, size: f64) {
@@ -740,6 +765,23 @@ impl Chase {
 
     pub fn take_fresh_order(&self) -> bool {
         std::mem::replace(&mut self.state.borrow_mut().fresh_order, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_fresh_order(&self) -> bool {
+        self.state.borrow().fresh_order
+    }
+
+    /// Its order is gone: whether the venue dropped it as it landed. Once seen so it stays so,
+    /// until the next placement. A later cancel is somebody's.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dropped_on_landing(&self, within_ms: u128) -> bool {
+        let Some((at, seen)) = self.landed.get() else {
+            return false;
+        };
+        let dropped = seen || at.elapsed().as_millis() <= within_ms;
+        self.landed.set(Some((at, dropped)));
+        dropped
     }
 
     pub fn set_fresh_order(&self, fresh: bool) {

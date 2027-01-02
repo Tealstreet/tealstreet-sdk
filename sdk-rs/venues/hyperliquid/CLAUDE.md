@@ -4,6 +4,10 @@ Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
 triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
 still owns the REST order census. See the README's order stream guidance.
 
+Whether an engine has an account is decided by its signer, never by `key`: a hosted engine is built
+without `key` (TEAL-1553). With neither `key` nor main wallet named, the signer's owner is looked up
+first. Until it is known the lists stay not loaded, and a failed lookup is an error, never an empty account.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -84,6 +88,14 @@ A plain cancel answered "never placed, already canceled, or filled" reads the or
 `orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
 with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
 README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+A cancel goes by client ID wherever the order has one of its own (TEAL-1596): an edit changes the order ID, and the
+old one then reads `canceled` though the order rests. README "A cancel names the client ID". Tests name
+the cancelled orders with `support::cancelled_oids`.
+
+**Hold an account's writes only on proof that its signer is not the main wallet's (TEAL-1487).** Before the first clear
+answer, an unclear one blocks nothing; after a confirmed mismatch, an unclear one unblocks nothing. README "Every engine
+checks that". A test's stand-in exchange must answer `userRole` (`{"role":"missing"}` is neutral): one that panics on it
+in a spawned task leaves the test waiting forever.
 
 **Never fill in the other half of a leverage or margin change from the store (TEAL-1470).** HL's action carries
 both, and only the account's own answer is current. `trading/setting_read.rs` reads it first and refuses when it cannot. In tests answer

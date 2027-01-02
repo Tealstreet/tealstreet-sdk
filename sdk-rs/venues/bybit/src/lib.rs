@@ -867,6 +867,15 @@ impl BybitLinear {
         }
     }
 
+    /// The account state `symbol` belongs to, whichever category is selected.
+    pub(crate) fn account_of(&self, symbol: &str) -> &account::AccountState {
+        let category = self.category_for(symbol);
+        self.products
+            .iter()
+            .find(|state| state.category == category)
+            .map_or(&self.account, |state| &state.account)
+    }
+
     fn category_enabled(&self, category: Category) -> bool {
         self.category == category || self.products.iter().any(|state| state.category == category)
     }
@@ -3874,9 +3883,13 @@ impl Venue for BybitLinear {
             }
             state.bound.extend(account.position_bound.iter().cloned());
             state
+                .created
+                .extend(account.created.iter().map(|(id, time)| (id.clone(), *time)));
+            state
                 .trailing_profit
                 .extend(account.trailing_profit.iter().cloned());
         }
+        state.streams = self.streamed_tickers();
         Some(state.encode())
     }
 
@@ -3885,6 +3898,7 @@ impl Venue for BybitLinear {
             cx.venue_state_unreadable("Unreadable Bybit venue state from the data source");
             return;
         };
+        cx.store.set_source_streams(state.streams);
         let accounts = std::iter::once((self.category, &mut self.account)).chain(
             self.products
                 .iter_mut()
@@ -3919,6 +3933,11 @@ impl Venue for BybitLinear {
                 account.held_mode = held;
             }
             account.position_bound = state.bound.iter().cloned().collect();
+            account.created = state
+                .created
+                .iter()
+                .map(|(id, time)| (id.clone(), *time))
+                .collect();
             account.trailing_profit = state.trailing_profit.iter().cloned().collect();
         }
         for key in released {
@@ -4367,8 +4386,8 @@ impl Venue for BybitLinear {
         }
     }
 
-    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        self.stale_tickers(store, now)
+    fn ticker_stale(&self, store: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        self.ticker_stale(store, symbol, now)
     }
 
     fn on_ticker_interest(

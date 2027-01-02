@@ -1071,8 +1071,8 @@ impl Venue for BitgetFutures {
             _ => safe_cex_engine::unsupported_venue_action(cx, command),
         }
     }
-    fn stale_tickers(&self, store: &safe_cex_engine::Store, now: f64) -> Vec<String> {
-        self.stale_symbols(store, now)
+    fn ticker_stale(&self, store: &safe_cex_engine::Store, symbol: &str, now: f64) -> bool {
+        self.ticker_stale(store, symbol, now)
     }
     fn on_ticker_interest(
         &mut self,
@@ -1081,14 +1081,19 @@ impl Venue for BitgetFutures {
     ) {
         self.set_ticker_interest(cx, interest);
     }
-    fn export_venue_state(&self) -> Option<Vec<u8>> {
-        Some(venue_state::encode(
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = venue_state::encode(
             self.account.detected,
             self.account.uta,
             &self.account.plans,
             &self.account.trailing,
             &self.account.execution_prices,
-        ))
+            &self.account.closing,
+        );
+        if let Some(streams) = self.streamed_tickers(store) {
+            venue_state::encode_streams(&mut state, &streams);
+        }
+        Some(state)
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account_mode_event(cx);
@@ -1105,11 +1110,29 @@ impl Venue for BitgetFutures {
         self.account.plans = state.plans;
         self.account.trailing = state.trailing;
         self.account.execution_prices = state.execution_prices;
+        self.account.closing = state.closing;
+        cx.store.set_source_streams(state.streams);
         // Writes waiting on detection may now plan.
         self.wake_trading(cx);
     }
     fn guard_order_mutations(&self) -> bool {
         true
+    }
+    /// One `modify-tpsl-order` or `modify-strategy-order` moves a stop or take profit. Classic position
+    /// and close plans only close by their kind; a UTA one must have said so in its own row.
+    fn moves_stop_in_place(
+        &self,
+        _store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        match self.account.plans.get(&order.id).map(String::as_str) {
+            Some("uta_tpsl") => self.account.closing.contains(&order.id),
+            Some("pos_loss" | "pos_profit" | "loss_plan" | "profit_plan") => {
+                !self.account.uta && order.parent_id.is_none()
+            }
+            _ => false,
+        }
     }
     // reconcile_uncertain reads the orders at once; the engine re-asks until a
     // fresh read clears the fence.

@@ -14,7 +14,7 @@ use safe_cex_engine::ticker_interest::{
     StreamedTickers, TickerInterest, account_symbols, price_is_old, priced, unread,
 };
 use safe_cex_engine::{Cx, ErrorKind, Level, Method, Response, Store, TimerId, VenueError};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// How often the rows that do not stream are read, and while a list of every market is open.
 const REFRESH_MS: f64 = 5_000.0;
@@ -182,23 +182,22 @@ impl BitgetFutures {
         self.schedule_ticker_refresh(cx);
     }
 
-    /// The stored price is old and nothing streams it.
-    pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
-        self.ticker_interest.interest.is_some()
-            && store
-                .market_index(symbol)
-                .is_some_and(|market| !self.ticker_interest.heard(market))
-            && price_is_old(store, symbol, now)
+    /// What a frame-fed engine may take as live; `None` while every ticker streams.
+    pub(crate) fn streamed_tickers<'a>(&self, store: &'a Store) -> Option<BTreeSet<&'a str>> {
+        self.ticker_interest.interest.as_ref()?;
+        let markets = store.markets().iter().zip(&self.ticker_interest.heard);
+        let heard = markets.filter(|(_, heard)| **heard);
+        Some(heard.map(|(market, _)| market.symbol.as_str()).collect())
     }
 
-    pub(crate) fn stale_symbols(&self, store: &Store, now: f64) -> Vec<String> {
-        if self.ticker_interest.interest.is_none() {
-            return Vec::new();
-        }
-        let rows = store.tickers().iter().map(|ticker| &ticker.symbol);
-        rows.filter(|symbol| self.ticker_stale(store, symbol, now))
-            .cloned()
-            .collect()
+    /// The stored price is old and nothing streams it.
+    pub(crate) fn ticker_stale(&self, store: &Store, symbol: &str, now: f64) -> bool {
+        let streams = store.source_streams(symbol).or_else(|| {
+            self.ticker_interest.interest.as_ref()?;
+            let market = store.market_index(symbol)?;
+            Some(self.ticker_interest.heard(market))
+        });
+        streams == Some(false) && price_is_old(store, symbol, now)
     }
 
     /// What the host named and what the account cannot go without.
@@ -488,7 +487,8 @@ impl BitgetFutures {
         let Ok(context) = cx.admit_http_command(policy) else {
             return;
         };
-        if !self.ticker_stale(cx.store, &symbol, cx.now) {
+        // The stream that brought a streamed symbol's price may have ended (TEAL-1577).
+        if !self.ticker_stale(cx.store, &symbol, cx.now) && !cx.store.awaits_quote(&symbol) {
             let _ = cx.done_context(&context, "null".into());
             return;
         }
@@ -524,7 +524,8 @@ impl BitgetFutures {
         response: Option<&Response<'_>>,
     ) {
         let Read { context, symbol } = read;
-        if self.store_read_price(cx, &symbol, response) {
+        let stream_is_newer = !cx.store.awaits_quote(&symbol);
+        if self.store_read_price(cx, &symbol, response, stream_is_newer) {
             let _ = cx.done_context(&context, "null".into());
         } else {
             let error = unread("Bitget", &symbol).kind(ErrorKind::Network);
@@ -533,15 +534,17 @@ impl BitgetFutures {
     }
 
     /// Takes a one-symbol answer into the store. False when nothing current prices `symbol`.
+    /// `stream_is_newer`: a symbol the stream brings keeps the stream's price.
     pub(crate) fn store_read_price(
         &self,
         cx: &mut Cx<'_, Pending>,
         symbol: &str,
         response: Option<&Response<'_>>,
+        stream_is_newer: bool,
     ) -> bool {
         // The stream may have answered while the read was out, and is newer.
         let market = cx.store.market_index(symbol);
-        if market.is_some_and(|market| self.ticker_interest.heard(market)) {
+        if stream_is_newer && market.is_some_and(|market| self.ticker_interest.heard(market)) {
             return true;
         }
         let ticker = response

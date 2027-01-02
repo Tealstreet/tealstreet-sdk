@@ -1,7 +1,7 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "agentGuidance": false,
-  "globalDependencies": [".github/scripts/test-duration-reporter.mjs", ".github/scripts/test-ci.mjs"],
+  "globalDependencies": [".github/scripts/test-duration-reporter.mjs", ".github/scripts/test-ci.mjs", ".github/scripts/test-tasks.mjs"],
   "tasks": {
     "build": {
       "outputs": ["dist/**"],

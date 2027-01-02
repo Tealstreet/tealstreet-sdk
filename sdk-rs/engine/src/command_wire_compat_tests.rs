@@ -205,6 +205,11 @@ mod legacy {
         ReadPositions {
             command: u32,
         },
+        #[cfg(feature = "command-ticker-interest")]
+        ReadTicker {
+            command: u32,
+            symbol: String,
+        },
         CancelAccountOrders {
             command: u32,
         },
@@ -487,6 +492,11 @@ mod legacy {
                 CommandIn::ReadPositions { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::ReadPositions,
+                },
+                #[cfg(feature = "command-ticker-interest")]
+                CommandIn::ReadTicker { command, symbol } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::ReadTicker { symbol },
                 },
                 CommandIn::CancelAccountOrders { command } => Self::Venue {
                     command,
@@ -815,6 +825,11 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("op", r#""setTickerInterest""#),
             ("symbols", r#"["BTCUSDT"]"#),
             ("all", "true"),
+        ],
+        vec![
+            ("op", r#""readTicker""#),
+            ("command", "25"),
+            ("symbol", r#""BTCUSDT""#),
         ],
     ]);
     #[cfg(feature = "command-builder-fee")]

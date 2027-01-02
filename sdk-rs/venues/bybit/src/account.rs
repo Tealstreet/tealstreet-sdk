@@ -25,6 +25,8 @@ const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
 /// Code-less auth refusals in a row after which the stream is reported at error,
 /// as the key's only for unrecognised words: a private stream is never silent.
 const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
+/// A request signed too long ago, by its REST code.
+const LAPSED_CODE: &str = "10002";
 const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
@@ -215,6 +217,8 @@ pub struct Mapped {
     /// A position TP/SL (`tpslMode` Full or Partial), rather than an
     /// opening trigger. Full stops have zero amount in the store.
     pub position_bound: bool,
+    /// When Bybit created it. The stop and the take profit one fill creates share it.
+    pub created: Option<u64>,
     /// A futures trailing take-profit (`TrailingProfit`): shown as a take
     /// profit at its trigger, but Bybit offers no way to edit it in place.
     pub trailing_profit: bool,
@@ -487,6 +491,8 @@ pub struct AccountState {
     /// Bybit permits different position modes on different symbols.
     pub position_modes: HashMap<String, bool>,
     pub position_bound: HashSet<String>,
+    /// Creation times of position TP/SL rows, by ID (`trading/pair.rs`).
+    pub created: HashMap<String, u64>,
     /// Ids of futures trailing take-profits, which amends refuse.
     pub trailing_profit: HashSet<String>,
     /// Frame-fed: the mode this engine switched to, held over the data source
@@ -1157,6 +1163,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     Some(Mapped {
         orders,
         position_bound,
+        created: present(&o.created_time).and_then(|time| time.parse().ok()),
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
         price_typed,
@@ -2975,8 +2982,15 @@ impl BybitLinear {
                 if op == "auth" {
                     // Each refusal's own clock read decides the next one.
                     let verified = std::mem::take(&mut self.account.auth_clock_verified);
-                    let refusal = AuthRefusal::of(message);
-                    if let Some(code) = frame.venue_code() {
+                    let venue_code = frame.venue_code();
+                    // Tealstreet's demo exchange gives the lapse its REST code (TEALSTREET-NEXT-FR9).
+                    let lapsed = venue_code.as_deref() == Some(LAPSED_CODE);
+                    let refusal = if lapsed {
+                        AuthRefusal::Lapsed
+                    } else {
+                        AuthRefusal::of(message)
+                    };
+                    if let Some(code) = venue_code.clone().filter(|_| !lapsed) {
                         error = error.venue_code(code);
                         cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
                     } else {
@@ -3006,6 +3020,9 @@ impl BybitLinear {
                         let mut fields = vec![("authRefusal", refusal.as_str().into())];
                         if matches!(refusal, AuthRefusal::KeyInvalid) {
                             fields.push(("kind", ErrorKind::AuthInvalid.as_str().into()));
+                        }
+                        if let Some(code) = venue_code {
+                            fields.push(("venueCode", code.into()));
                         }
                         cx.event(level, code, error.message, fields);
                     }
@@ -3056,7 +3073,7 @@ impl BybitLinear {
     ) {
         let status = row.order_status.as_ref();
         note_unknown_order_trigger(cx, row);
-        self.note_unpriced_tpsl(&mapped);
+        self.note_unpriced_tpsl(cx.store, &mapped);
         if self.stale_terminal_snapshot(&mapped) {
             return;
         }
@@ -3119,13 +3136,15 @@ impl BybitLinear {
         }
     }
 
-    fn note_unpriced_tpsl(&mut self, mapped: &Mapped) {
+    fn note_unpriced_tpsl(&mut self, store: &Store, mapped: &Mapped) {
         // The spot TP/SL itself is the parent row; legs carry their own kind.
         let Some(order) = mapped.orders.first() else {
             return;
         };
         // An unstreamed ticker's price is up to a refresh old: retype on its first tick.
-        if mapped.unpriced_tpsl || (mapped.price_typed && self.ticker_unstreamed(&order.symbol)) {
+        if mapped.unpriced_tpsl
+            || (mapped.price_typed && self.ticker_unstreamed(store, &order.symbol))
+        {
             self.account.unpriced_tpsl.insert(order.id.clone());
         } else {
             self.account.unpriced_tpsl.remove(&order.id);
@@ -3159,8 +3178,12 @@ impl BybitLinear {
         let id = &mapped.orders[0].id;
         if mapped.position_bound {
             self.account.position_bound.insert(id.clone());
+            if let Some(created) = mapped.created {
+                self.account.created.insert(id.clone(), created);
+            }
         } else if !self.account.position_bound.is_empty() {
             self.account.position_bound.remove(id);
+            self.account.created.remove(id);
         }
         if mapped.trailing_profit {
             self.account.trailing_profit.insert(id.clone());
@@ -3560,7 +3583,7 @@ impl BybitLinear {
                     }
                 } else if let Some(mapped) = mapped {
                     note_unknown_order_trigger(cx, &row);
-                    self.note_unpriced_tpsl(&mapped);
+                    self.note_unpriced_tpsl(cx.store, &mapped);
                     rows.push(mapped);
                 }
             }
@@ -4071,6 +4094,7 @@ impl BybitLinear {
             .map(|o| (o.id.clone(), o.symbol.clone()))
             .collect();
         let mut bound_new: Vec<(String, String)> = Vec::new();
+        let mut created_new: Vec<(String, u64)> = Vec::new();
         let mut trailing_new: Vec<(String, String)> = Vec::new();
         let mut priced: Vec<(String, String)> = Vec::new();
         let mut orders = Vec::new();
@@ -4085,11 +4109,11 @@ impl BybitLinear {
                 continue;
             }
             // Rows parsed before a seed or tick that has since landed are relabelled here.
-            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed()) {
+            if mapped.unpriced_tpsl || (mapped.price_typed && self.tickers_narrowed(cx.store)) {
                 let kind = priced_tpsl_kind(&mapped.orders[0], cx.store);
                 let order = &mut mapped.orders[0];
                 order.kind = kind.unwrap_or(order.kind);
-                if kind.is_some() && !self.ticker_unstreamed(&order.symbol) {
+                if kind.is_some() && !self.ticker_unstreamed(cx.store, &order.symbol) {
                     priced.push((order.id.clone(), order.symbol.clone()));
                 } else {
                     // Queued here, for its first tick: another read may have cleared it.
@@ -4098,6 +4122,9 @@ impl BybitLinear {
             }
             let identity = || (mapped.orders[0].id.clone(), mapped.orders[0].symbol.clone());
             if mapped.position_bound {
+                if let Some(created) = mapped.created {
+                    created_new.push((mapped.orders[0].id.clone(), created));
+                }
                 bound_new.push(identity());
             }
             if mapped.trailing_profit {
@@ -4197,6 +4224,9 @@ impl BybitLinear {
                 );
             };
             replace(&mut self.account.position_bound, bound_new);
+            self.account.created.extend(created_new);
+            let bound = &self.account.position_bound;
+            self.account.created.retain(|id, _| bound.contains(id));
             replace(&mut self.account.trailing_profit, trailing_new);
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {

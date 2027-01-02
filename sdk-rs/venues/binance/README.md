@@ -461,7 +461,19 @@ first, so it would lose the other side with nothing placed for it. An amend, of 
 size, of any order in a list is therefore refused NotSent, and both orders keep resting.
 Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
 absent field means no list. The last order left of an OTO is still refused, because the row
-does not say whether its partner has finished. Cancelling is unchanged.
+does not say whether its partner has finished.
+
+A frame-fed engine learns the membership from `VENUE_STATE` (the kind byte of the Spot rows,
+TEAL-1561). When a source does not say, an edit first reads the order (`GET /api/v3/order`,
+2 s at most, beside the price band's read) and is refused NotSent if that fails. Every other
+Spot edit sends what it always did. Orders with our own client-ID prefix need no read: we place no lists.
+
+A cancel that names one linked order but not its open partner is refused NotSent and names the
+partner. Both named together, and Cancel all, go out as before. With the membership unknown the
+cancel goes out at once. The answer is either that order, whose `orderListId` is then read
+(`GET /api/v3/orderList`) for the partners our store still shows open, or the whole list with
+its `orderReports`. Either way the trader is warned of every other order that ended. That read
+only names them: the cancel's own result never depends on it.
 
 ### Price band before a cancel-replace
 
@@ -507,6 +519,35 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
   (as before this check).
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
+
+## A close beside resting closing limits
+
+In one-way mode Binance refuses a reduce-only order with `-4118` when it and an open order on the
+same side would together be larger than the position ([USD-M error
+codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code): it
+"would create an opposite-side position and lead to insufficient margin").
+
+Measured on Portfolio Margin USD-M on 2027-01-01, each resting order for the whole size: only a
+resting limit causes the refusal, for a close of all or half of the position. Beside a stop alone
+or a take profit alone the close fills, and that order stays open. With all three resting, the
+close fills once the limit alone is cancelled. In hedge mode the close is not refused. Plain
+USD-M and COIN-M take the same code path but are not measured.
+
+- **A market close of the whole position** (sent alone, as every close button, hotkey, script,
+  CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
+  never a stop or take profit, and the close is sent once more with the same client order ID.
+  The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
+  and no other. An `orders.replaced` notice says how many limits went.
+- A cancel that is refused or unanswered ends the command: the close is not sent again and the
+  error says that the position is still open (on a 5xx the engine's `UNKNOWN_AFTER_REFUSAL`
+  stands, and the caller reads the position). So does a second refusal. An unanswered close,
+  first or second, is never repeated; after the second the error says that the position may
+  still be open. A limit that is already gone does not hold the close.
+- **A limit on that side that is not reduce-only** may be there to open the other way. It is
+  never cancelled; the error names it.
+- **Any other reduce-only order** is refused, never cut, and the error names the limits.
+- Without a limit on that side in the store, and for a close split over the market's maximum size or
+  sent in a batch, Binance's own refusal stands.
 
 ## Bounded fill and order history
 
