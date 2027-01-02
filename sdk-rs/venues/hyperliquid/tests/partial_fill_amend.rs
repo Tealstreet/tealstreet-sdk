@@ -39,6 +39,7 @@ impl Seen {
             .map(|w| match w["type"].as_str() {
                 Some("batchModify") => w["modifies"][0]["order"]["s"].as_str().unwrap(),
                 Some("order") => w["orders"][0]["s"].as_str().unwrap(),
+                Some("cancel" | "cancelByCloid") => "cancel",
                 other => other.unwrap(),
             })
             .collect()
@@ -358,7 +359,9 @@ fn a_fill_that_leaves_nothing_cancels_the_new_order() {
     };
     let (e, seen) = drive(script, Some(85.), None);
     assert_eq!(seen.sizes(), ["180", "cancel"], "{seen:?}");
-    assert_eq!(seen.writes[1]["cancels"][0]["o"], 12);
+    // The new order kept the client ID.
+    let cloid = &seen.writes[0]["modifies"][0]["order"]["c"];
+    assert_eq!(&seen.writes[1]["cancels"][0]["cloid"], cloid);
     assert!(
         seen.warned("filled further while it was being changed"),
         "{seen:?}"

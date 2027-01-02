@@ -461,7 +461,19 @@ first, so it would lose the other side with nothing placed for it. An amend, of 
 size, of any order in a list is therefore refused NotSent, and both orders keep resting.
 Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
 absent field means no list. The last order left of an OTO is still refused, because the row
-does not say whether its partner has finished. Cancelling is unchanged.
+does not say whether its partner has finished.
+
+A frame-fed engine learns the membership from `VENUE_STATE` (the kind byte of the Spot rows,
+TEAL-1561). When a source does not say, an edit first reads the order (`GET /api/v3/order`,
+2 s at most, beside the price band's read) and is refused NotSent if that fails. Every other
+Spot edit sends what it always did. Orders with our own client-ID prefix need no read: we place no lists.
+
+A cancel that names one linked order but not its open partner is refused NotSent and names the
+partner. Both named together, and Cancel all, go out as before. With the membership unknown the
+cancel goes out at once. The answer is either that order, whose `orderListId` is then read
+(`GET /api/v3/orderList`) for the partners our store still shows open, or the whole list with
+its `orderReports`. Either way the trader is warned of every other order that ended. That read
+only names them: the cancel's own result never depends on it.
 
 ### Price band before a cancel-replace
 
@@ -513,9 +525,13 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 In one-way mode Binance refuses a reduce-only order with `-4118` when it and an open order on the
 same side would together be larger than the position ([USD-M error
 codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code): it
-"would create an opposite-side position and lead to insufficient margin"). Measured on Portfolio Margin USD-M on 2027-01-01 with a
-limit, a stop and a take profit for the whole size resting together. Plain USD-M and COIN-M
-take the same code path but are not measured. In hedge mode the same close went through.
+"would create an opposite-side position and lead to insufficient margin").
+
+Measured on Portfolio Margin USD-M on 2027-01-01, each resting order for the whole size: only a
+resting limit causes the refusal, for a close of all or half of the position. Beside a stop alone
+or a take profit alone the close fills, and that order stays open. With all three resting, the
+close fills once the limit alone is cancelled. In hedge mode the close is not refused. Plain
+USD-M and COIN-M take the same code path but are not measured.
 
 - **A market close of the whole position** (sent alone, as every close button, hotkey, script,
   CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,

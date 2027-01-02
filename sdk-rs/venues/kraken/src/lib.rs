@@ -1266,7 +1266,8 @@ impl Venue for Kraken {
                             } else {
                                 self.traded_last.remove(&symbol);
                             }
-                            cx.store.update_ticker(&symbol, |t| *t = row);
+                            // The row keeps live prices heard while the read was out.
+                            cx.store.carry_ticker(&symbol, |t| *t = row);
                         }
                     }
                 }

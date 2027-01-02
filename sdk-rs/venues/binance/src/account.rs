@@ -142,7 +142,7 @@ struct OrdersJoin {
     limit_stops: Vec<(String, String, bool)>,
     position_sides: Vec<(String, String, Option<String>)>,
     /// Spot: `(symbol, id, belongs to a Binance order list)`.
-    linked: Vec<(String, String, bool)>,
+    linked: Vec<(String, String, OrderList)>,
 }
 
 impl OrdersJoin {
@@ -281,8 +281,9 @@ pub struct AccountState {
     /// The client algo ID of USD-M and COIN-M algo orders by algo ID, which their rows lack: it
     /// ties a stop to its entry. From the last open-algo snapshot and the updates since.
     pub(crate) algo_clients: HashMap<String, String>,
-    /// Spot orders in a Binance order list: cancelling one cancels the whole list.
-    pub(crate) linked: HashSet<String>,
+    /// Which Binance order list a Spot order is in: cancelling one cancels the whole list.
+    /// An order this lacks is not known to be in one or outside one.
+    pub(crate) lists: HashMap<String, OrderList>,
     /// The native hedge side of open rows; `reduceOnly` alone does not prove it.
     order_position_sides: HashMap<String, &'static str>,
     /// Rows a -2011 marked gone, with how many later snapshots still listed them.
@@ -405,9 +406,25 @@ pub fn executes_at_limit(native: &str, spot: bool) -> bool {
     }
 }
 
-/// Binance sends -1 for an order outside any list.
-fn in_order_list(list: Option<i64>) -> bool {
-    list.is_some_and(|id| id >= 0)
+/// A Spot order's place in Binance's order lists (OCO, OTO, OTOCO, OPO, OPOCO).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrderList {
+    Outside,
+    /// Orders with the same number end together. Binance's own IDs are never negative; the
+    /// numbers a data source's state gives are.
+    In(i64),
+    /// In a list, and the source could not say with which orders.
+    Unnumbered,
+}
+
+impl OrderList {
+    /// Binance sends -1 for an order outside any list.
+    pub(crate) fn of(list: Option<i64>) -> Self {
+        match list {
+            Some(id) if id >= 0 => Self::In(id),
+            _ => Self::Outside,
+        }
+    }
 }
 
 pub fn order_side(text: &str) -> OrderSide {
@@ -1464,8 +1481,8 @@ impl BinanceFutures {
                         executes_at_limit(&o.kind, spot),
                     ));
                     if spot {
-                        let in_list = in_order_list(o.order_list_id);
-                        linked.push((o.symbol.to_string(), id.clone(), in_list));
+                        let list = OrderList::of(o.order_list_id);
+                        linked.push((o.symbol.to_string(), id.clone(), list));
                     }
                     position_sides.push((
                         o.symbol.to_string(),
@@ -2075,9 +2092,9 @@ impl BinanceFutures {
             .map(|(_, id, limit)| (id, limit))
             .collect();
         self.note_limit_stops(limit_stops);
-        for (symbol, id, in_list) in join.linked {
+        for (symbol, id, list) in join.linked {
             if admitted(&symbol) {
-                self.note_linked(&id, in_list);
+                self.account.lists.insert(id, list);
             }
         }
         for (symbol, id, position_side) in join.position_sides {
@@ -2147,8 +2164,8 @@ impl BinanceFutures {
             .order_position_sides
             .retain(|id, _| cx.store.order(id).is_some());
         self.account
-            .linked
-            .retain(|id| cx.store.order(id).is_some());
+            .lists
+            .retain(|id, _| cx.store.order(id).is_some());
     }
 
     /// Counts this fresh snapshot against rows a -2011 marked gone: one no longer
@@ -3762,15 +3779,6 @@ impl BinanceFutures {
         }
     }
 
-    /// A reused id takes its latest order's membership.
-    fn note_linked(&mut self, id: &str, in_list: bool) {
-        if in_list {
-            self.account.linked.insert(id.to_owned());
-        } else {
-            self.account.linked.remove(id);
-        }
-    }
-
     fn on_spot_order(&mut self, cx: &mut Cx<'_, Pending>, event: SpotEvent<'_>) {
         if event.c.is_empty() || event.s.is_empty() {
             return;
@@ -3890,7 +3898,9 @@ impl BinanceFutures {
         {
             let Some(kind) = kind else { return };
             let price = num::parse(&event.p);
-            self.note_linked(&id, in_order_list(event.order_list));
+            // A reused id takes its latest order's membership.
+            let list = OrderList::of(event.order_list);
+            self.account.lists.insert(id.clone(), list);
             cx.store.upsert_order(Order {
                 id: id.clone(),
                 parent_id: None,
