@@ -1,5 +1,6 @@
 //! Commands are validated in full before the first write and submitted once.
 use crate::{Kraken, Pending, sign};
+use safe_cex_engine::beside::{self, Kind, Work};
 use safe_cex_engine::classify::{
     self, CodeTable, Intent, Key, Native, NativeCode, Released, Row, Verdict,
 };
@@ -15,18 +16,27 @@ use std::collections::{HashSet, VecDeque};
 #[derive(Default)]
 pub struct Trading {
     queue: VecDeque<Job>,
-    active: Option<Job>,
-    waiting: bool,
-    deferred_failures: Vec<(safe_cex_engine::request_context::Context, VenueError)>,
+    /// The commands under way, each with one request out at most.
+    jobs: Vec<Job>,
+    /// Commands that ended unproven, whose followers are still to be looked at.
+    unproven: Vec<Work>,
 }
 impl Trading {
-    pub(super) fn command(&self) -> Option<CommandId> {
-        self.active.as_ref().map(|job| job.command)
+    fn job(&mut self, command: CommandId) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|job| job.command == command)
+    }
+    fn take(&mut self, wanted: impl Fn(&Job) -> bool) -> Option<Job> {
+        let index = self.jobs.iter().position(wanted)?;
+        Some(self.jobs.swap_remove(index))
     }
 }
 struct Job {
     command: CommandId,
     root: Option<safe_cex_engine::request_context::Context>,
+    /// What it does, for the rule on what may pass an unanswered write.
+    work: Work,
+    /// Its request is out.
+    waiting: bool,
     steps: VecDeque<Step>,
     ids: Vec<String>,
     canceled_ids: Vec<String>,
@@ -69,6 +79,7 @@ struct Prepared {
     order: Order,
 }
 pub struct Request {
+    pub(super) command: CommandId,
     step: Step,
     settings_revision: u64,
     pub(super) context: Option<safe_cex_engine::request_context::Context>,
@@ -145,45 +156,28 @@ struct Cancel<'a> {
 }
 
 impl Kraken {
-    pub(super) fn active_trading_command(&self) -> Option<CommandId> {
-        self.trading.active.as_ref().map(|job| job.command)
-    }
-    pub(super) fn trading_root(&self) -> Option<&safe_cex_engine::request_context::Context> {
-        self.trading
-            .active
-            .as_ref()
-            .and_then(|job| job.root.as_ref())
+    pub(super) fn trading_root(
+        &self,
+        command: CommandId,
+    ) -> Option<&safe_cex_engine::request_context::Context> {
+        let job = self
+            .trading
+            .jobs
+            .iter()
+            .find(|job| job.command == command)?;
+        job.root.as_ref()
     }
     pub(super) fn discard_provider_trade(
         &mut self,
         owner: safe_cex_engine::request_context::Owner,
     ) {
-        if self
-            .trading_root()
-            .is_some_and(|root| root.owner() == owner)
-        {
-            self.trading.active = None;
-            self.trading.waiting = false;
-            let failures = &mut self.trading.deferred_failures;
-            self.trading.queue.retain(|job| {
-                if blocks_after_uncertainty(job)
-                    && let Some(root) = &job.root
-                {
-                    failures.push((root.clone(), queued_uncertainty()));
-                    false
-                } else {
-                    true
-                }
-            });
+        let owned = |job: &Job| job.root.as_ref().is_some_and(|root| root.owner() == owner);
+        if let Some(job) = self.trading.take(owned) {
+            self.trading.unproven.push(job.work);
         }
-        self.trading
-            .queue
-            .retain(|job| job.root.as_ref().is_none_or(|root| root.owner() != owner));
+        self.trading.queue.retain(|job| !owned(job));
     }
     pub(super) fn trading_finish_deferred(&mut self, cx: &mut Cx<'_, Pending>) {
-        for (root, error) in std::mem::take(&mut self.trading.deferred_failures) {
-            let _ = cx.fail_context(&root, error);
-        }
         self.trading_pump(cx);
     }
     pub(crate) fn trading_command(&mut self, cx: &mut Cx<'_, Pending>, command: &Command) -> bool {
@@ -298,9 +292,18 @@ impl Kraken {
                     } else {
                         None
                     };
+                    let capabilities = safe_cex_engine::Venue::capabilities(self);
+                    let mut work = Work::of(command, cx.store, &|order| {
+                        capabilities.reduce_only_enforced(cx.store, order)
+                    });
+                    work.more = places_or_edits(&steps);
+                    // A leverage read changes nothing that a close or a cancel depends on.
+                    work.holds &= !matches!(command, Command::FetchLeverage { .. });
                     self.trading.queue.push_back(Job {
                         command: id,
                         root,
+                        work,
+                        waiting: false,
                         steps,
                         ids: Vec::new(),
                         canceled_ids: Vec::new(),
@@ -618,19 +621,44 @@ impl Kraken {
             },
         }]))
     }
-    fn trading_pump(&mut self, cx: &mut Cx<'_, Pending>) {
-        if self.trading.waiting {
-            return;
+    /// The command to send the next request of: one under way, or the queued one that may go now.
+    fn next_job(&mut self, store: &safe_cex_engine::Store) -> Option<usize> {
+        if let Some(index) = self.trading.jobs.iter().position(|job| !job.waiting) {
+            return Some(index);
         }
-        loop {
-            if self.trading.active.is_none() {
-                self.trading.active = self.trading.queue.pop_front();
+        let under_way: Vec<_> = self.trading.jobs.iter().map(|job| &job.work).collect();
+        let queue: Vec<_> = self.trading.queue.iter().map(|job| &job.work).collect();
+        let index = beside::next(&under_way, &queue, store, true)?;
+        let job = self.trading.queue.remove(index)?;
+        self.trading.jobs.push(job);
+        Some(self.trading.jobs.len() - 1)
+    }
+    /// Openings and edits asked for before a write ended unproven are not sent after it. Closes and
+    /// stops, cancels, settings and reads remain.
+    fn drop_after_unproven(&mut self, cx: &mut Cx<'_, Pending>) {
+        for unproven in std::mem::take(&mut self.trading.unproven) {
+            for job in std::mem::take(&mut self.trading.queue) {
+                let others = std::iter::once(&unproven);
+                if !places_or_edits(&job.steps)
+                    || job.work.kind == Kind::Closes
+                    || job.work.may_pass(others, cx.store, true)
+                {
+                    self.trading.queue.push_back(job);
+                } else {
+                    fail_job(cx, &job, queued_uncertainty());
+                }
             }
-            let Some(job) = self.trading.active.as_mut() else {
+        }
+    }
+    fn trading_pump(&mut self, cx: &mut Cx<'_, Pending>) {
+        loop {
+            self.drop_after_unproven(cx);
+            let Some(index) = self.next_job(cx.store) else {
                 return;
             };
+            let job = &mut self.trading.jobs[index];
             let Some(mut step) = job.steps.pop_front() else {
-                let job = self.trading.active.take().unwrap();
+                let job = self.trading.jobs.swap_remove(index);
                 let result = serde_json::to_string(&job.ids).unwrap();
                 if let Some(root) = &job.root {
                     let _ = cx.done_context(root, result);
@@ -640,6 +668,7 @@ impl Kraken {
                 continue;
             };
             let command = job.command;
+            job.work.more = !job.steps.is_empty();
             if let Step::Setting {
                 symbol,
                 leverage,
@@ -709,7 +738,7 @@ impl Kraken {
                 Step::Leverage { symbol } => {
                     if let Some((leverage, margin)) = self.account_setting(symbol) {
                         let data = leverage_result(cx, symbol, leverage, margin);
-                        self.trading_finish(cx, Ok(data));
+                        self.trading_finish(cx, command, Ok(data));
                         continue;
                     }
                     (
@@ -719,7 +748,7 @@ impl Kraken {
                     )
                 }
             };
-            self.trading.waiting = true;
+            self.trading.jobs[index].waiting = true;
             if let Step::Place(prepared) = &step {
                 cx.command_progress(
                     command,
@@ -741,23 +770,23 @@ impl Kraken {
                 path,
                 form,
                 Pending::Trade(Request {
+                    command,
                     step,
                     settings_revision: self.account_settings_revision(),
                     context: None,
                 }),
             ) {
-                self.trading_finish(cx, Err(not_sent(error)));
-                continue;
+                self.trading_finish(cx, command, Err(not_sent(error)));
             }
-            return;
         }
     }
     pub(crate) fn note_trading_request(
         &mut self,
+        command: CommandId,
         request: safe_cex_engine::RequestId,
         managed: bool,
     ) {
-        if let Some(job) = self.trading.active.as_mut() {
+        if let Some(job) = self.trading.job(command) {
             job.telemetry_request = Some(request);
             job.telemetry_status = None;
             job.telemetry_managed = managed;
@@ -771,16 +800,14 @@ impl Kraken {
         response: Response<'_>,
     ) {
         let context = request.context.clone();
-        let before = self
-            .trading
-            .active
-            .as_ref()
-            .map_or(0, |job| job.ids.len() + job.canceled_ids.len());
+        let command = request.command;
+        let Some(job) = self.trading.job(command) else {
+            return;
+        };
+        let before = job.ids.len() + job.canceled_ids.len();
+        job.telemetry_status = Some(response.status);
+        job.telemetry_native_response = true;
         let ok = (200..300).contains(&response.status);
-        if let Some(job) = self.trading.active.as_mut() {
-            job.telemetry_status = Some(response.status);
-            job.telemetry_native_response = true;
-        }
         let leverage_read = request.step.is_read();
         let intent = match &request.step {
             Step::Place(_) => Intent::Place,
@@ -839,21 +866,19 @@ impl Kraken {
                         .filter(|status| matches!(*status, "BAD_REQUEST" | "unauthorized")));
                     return Err(classified_failure(&response, intent, code, message));
                 }
-                self.trading_apply(cx, request.step, request.settings_revision, r)
+                self.trading_apply(cx, command, request.step, request.settings_revision, r)
             })
             .map_err(|error| {
                 let partial = self
                     .trading
-                    .active
-                    .as_ref()
+                    .job(command)
                     .is_some_and(|job| job.effective || !job.ids.is_empty());
                 trading_failure(error, partial)
             });
         if let Some(context) = context.as_ref().filter(|_| !leverage_read) {
             let ids = self
                 .trading
-                .active
-                .as_ref()
+                .job(command)
                 .map(|job| {
                     job.ids
                         .iter()
@@ -884,16 +909,13 @@ impl Kraken {
                     else {
                         self.trading_finish(
                             cx,
+                            command,
                             Err(unproven("Kraken write evidence is unavailable")),
                         );
                         return;
                     };
-                    let prior_effects = before > 0
-                        || self
-                            .trading
-                            .active
-                            .as_ref()
-                            .is_some_and(|job| job.effective);
+                    let prior_effects =
+                        before > 0 || self.trading.job(command).is_some_and(|job| job.effective);
                     safe_cex_engine::classify::WriteFact::Failed {
                         fact: if error.outcome == Some(Outcome::Rejected) && !prior_effects {
                             fact
@@ -906,15 +928,19 @@ impl Kraken {
                 }
             };
             if let Err(reason) = cx.http_write_fact(context, fact, None) {
-                self.trading_finish(cx, Err(reason.venue_error().outcome(Outcome::Unknown)));
+                self.trading_finish(
+                    cx,
+                    command,
+                    Err(reason.venue_error().outcome(Outcome::Unknown)),
+                );
                 return;
             }
         }
         match result {
-            Ok(Some(result)) => self.trading_finish(cx, Ok(result)),
+            Ok(Some(result)) => self.trading_finish(cx, command, Ok(result)),
             Ok(None) => {
-                self.trading.waiting = false;
-                if let Some(job) = self.trading.active.as_mut() {
+                if let Some(job) = self.trading.job(command) {
+                    job.waiting = false;
                     job.effective = true;
                 }
             }
@@ -923,7 +949,7 @@ impl Kraken {
                 if leverage_read {
                     error.outcome = None;
                 }
-                self.trading_finish(cx, Err(error))
+                self.trading_finish(cx, command, Err(error))
             }
         }
         if self.identities.is_none() {
@@ -933,6 +959,7 @@ impl Kraken {
     fn trading_apply(
         &mut self,
         cx: &mut Cx<'_, Pending>,
+        command: CommandId,
         step: Step,
         settings_revision: u64,
         reply: Reply,
@@ -961,8 +988,7 @@ impl Kraken {
                 }
                 if self
                     .trading
-                    .active
-                    .as_ref()
+                    .job(command)
                     .is_some_and(|j| j.ids.contains(&status.order_id))
                 {
                     return Err(unproven("Kraken placement returned duplicate order ID"));
@@ -992,12 +1018,7 @@ impl Kraken {
                 } else {
                     self.account_order_removed(cx, &p.order.id);
                 }
-                self.trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .ids
-                    .push(status.order_id);
+                self.trading.job(command).unwrap().ids.push(status.order_id);
             }
             Step::CancelSymbol(_) => {
                 let status = reply
@@ -1043,7 +1064,7 @@ impl Kraken {
                         && seen.insert(status.order_id.clone())
                     {
                         cancelled = true;
-                        if let Some(job) = self.trading.active.as_mut() {
+                        if let Some(job) = self.trading.job(command) {
                             if gone {
                                 let end =
                                     (status.status == "filled").then_some(OrderEnd::Filled(None));
@@ -1121,12 +1142,7 @@ impl Kraken {
                 if status.status == "filled" {
                     self.account_order_removed(cx, &original.id);
                 }
-                self.trading
-                    .active
-                    .as_mut()
-                    .unwrap()
-                    .ids
-                    .push(status.order_id);
+                self.trading.job(command).unwrap().ids.push(status.order_id);
             }
             Step::Setting {
                 symbol,
@@ -1161,9 +1177,13 @@ impl Kraken {
         }
         Ok(None)
     }
-    fn trading_finish(&mut self, cx: &mut Cx<'_, Pending>, result: Result<String, VenueError>) {
-        self.trading.waiting = false;
-        if let Some(job) = self.trading.active.take() {
+    fn trading_finish(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) {
+        if let Some(job) = self.trading.take(|job| job.command == command) {
             match result {
                 Ok(result) => {
                     if let Some(root) = &job.root {
@@ -1201,20 +1221,7 @@ impl Kraken {
                     }
                     fail_job(cx, &job, error);
                     if unknown {
-                        // Admission preceded this uncertainty; never pump those
-                        // placements or edits. Cancels, settings and reads remain.
-                        let failures = &mut self.trading.deferred_failures;
-                        self.trading.queue.retain(|queued| {
-                            if !blocks_after_uncertainty(queued) {
-                                return true;
-                            }
-                            if let Some(root) = &queued.root {
-                                failures.push((root.clone(), queued_uncertainty()));
-                            } else {
-                                fail_job(cx, queued, queued_uncertainty());
-                            }
-                            false
-                        });
+                        self.trading.unproven.push(job.work);
                     }
                 }
             }
@@ -1235,7 +1242,7 @@ impl Kraken {
         } else {
             error.outcome(Outcome::Unknown)
         };
-        self.trading_finish(cx, Err(error));
+        self.trading_finish(cx, request.command, Err(error));
         if self.identities.is_none() {
             self.trading_pump(cx);
         }
@@ -1243,10 +1250,10 @@ impl Kraken {
     pub(crate) fn trading_sign_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        _request: Request,
+        request: Request,
         error: VenueError,
     ) {
-        self.trading_finish(cx, Err(error.outcome(Outcome::NotSent)));
+        self.trading_finish(cx, request.command, Err(error.outcome(Outcome::NotSent)));
         if self.identities.is_none() {
             self.trading_pump(cx);
         }
@@ -1260,8 +1267,8 @@ fn fail_job(cx: &mut Cx<'_, Pending>, job: &Job, error: VenueError) {
         cx.fail(job.command, error);
     }
 }
-fn blocks_after_uncertainty(job: &Job) -> bool {
-    job.steps
+fn places_or_edits(steps: &VecDeque<Step>) -> bool {
+    steps
         .iter()
         .any(|step| matches!(step, Step::Place(_) | Step::Edit { .. }))
 }

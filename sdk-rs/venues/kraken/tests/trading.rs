@@ -2534,7 +2534,7 @@ fn futures_definitive_refusals_advance_queued_writes() {
 }
 
 #[test]
-fn futures_unknown_or_partial_result_keeps_queued_cancels_and_settings() {
+fn futures_cancel_passes_an_unknown_or_partial_result_and_settings_survive_it() {
     use safe_cex_engine::Outcome;
     for partial in [false, true] {
         let (mut e, _) = ready();
@@ -2580,9 +2580,15 @@ fn futures_unknown_or_partial_result_keeps_queued_cancels_and_settings() {
         ] {
             command(&mut e, next);
         }
+        let sent = requests(&mut e);
+        assert_eq!(sent.len(), 1, "only the cancel passes the active write");
+        assert!(sent[0].url.ends_with("cancelorder"));
+        cancel_ack(&mut e, &sent[0], "safety-cancel");
+        let cancelled = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
         assert!(
-            requests(&mut e).is_empty(),
-            "all later jobs wait for the active write"
+            cancelled
+                .iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 904, .. })))
         );
         if partial {
             ack(&mut e, &first, "accepted-entry", "placed");
@@ -2621,23 +2627,7 @@ fn futures_unknown_or_partial_result_keeps_queued_cancels_and_settings() {
                 Action::Notice(Notice::CommandFailed { command, error })
                     if *command == refused && error.outcome == Some(Outcome::NotSent))));
         }
-        let writes: Vec<_> = settled
-            .iter()
-            .filter_map(|a| match a {
-                Action::Http(r) if r.method != Method::Get => Some(r),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(writes.len(), 1);
-        assert!(writes[0].url.ends_with("cancelorder"));
-        cancel_ack(&mut e, writes[0], "safety-cancel");
-        let after_cancel = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
-        assert!(
-            after_cancel
-                .iter()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 904, .. })))
-        );
-        let setting = after_cancel
+        let setting = settled
             .iter()
             .find_map(|a| match a {
                 Action::Http(r)

@@ -318,6 +318,13 @@ edits as `NotSent`, including after partial acceptance. Queued cancellations,
 account settings and leverage reads remain available; refused writes never
 resume automatically after reconciliation.
 
+A Futures close, stop, target or cancel does not wait for an opening order that
+nobody answered (TEAL-1372; rule in `engine/src/beside.rs`, described in
+`sdk-rs/README.md`). Up to four commands are under way, each with its own
+request, so a late answer goes to the order that asked. A queued order that only
+closes, and that the rule lets past the unknown write, is sent instead of
+refused; openings and other edits behind it are still refused.
+
 All Futures Unknown trading failures include reconciliation guidance, including
 HTTP 200 native server errors and unproven cancellation statuses. Batch errors
 retain an unknown leg's message and native diagnostics together when a later

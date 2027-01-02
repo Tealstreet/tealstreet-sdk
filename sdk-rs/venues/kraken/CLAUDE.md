@@ -40,5 +40,8 @@ the resting order (`postWouldExecute`, `iocWouldNotExecute`) or another order's 
 Kraken names the index trigger differently by direction: `sendorder` takes `index`, order rows answer
 `spot`. Both are `IndexPrice`; `mark` and `last` are the same each way.
 
+Futures sends several commands at a time where `engine/src/beside.rs` allows it (TEAL-1372): every answer is matched
+by `request.command`, never by "the active job". Futures requests are signed without a nonce, so their order is free.
+
 Futures book sizes are Kraken's plain contracts, never multiplied by `contractSize` (TEAL-1400). Every contract
 listed on 2026-12-30 had size 1, so the old scaling changed nothing then.
