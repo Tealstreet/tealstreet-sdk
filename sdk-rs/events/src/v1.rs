@@ -1003,9 +1003,17 @@ pub struct AlgoStoppedT1 {
 pub struct RiskAutoStopFailedT0 {
     pub symbol: String,
     pub side: PositionSide,
-    /// Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other): `notSent`, `venueRejected`
-    /// or `unconfirmed`.
+    /// Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other).
     pub reason: ReasonCode,
+    /// The server found the side so when it started on it: another may have told this already (TEAL-1080).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "true"))]
+    pub still_open: bool,
+    /// Names the position a past-max-loss reason is about, opaquely: another size or entry price is
+    /// another mark, so a `stillOpen` on a new position is never taken for a repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub position: Option<String>,
 }
 
 /// `risk.autoStop.failed`: the engine proved the stop was never sent.
@@ -1014,11 +1022,26 @@ pub const AUTO_STOP_NOT_SENT: &str = "notSent";
 pub const AUTO_STOP_VENUE_REJECTED: &str = "venueRejected";
 /// `risk.autoStop.failed`: no answer, an unreadable one, or one that may have rested.
 pub const AUTO_STOP_UNCONFIRMED: &str = "unconfirmed";
+/// `risk.autoStop.failed`: no stop keeps the trade within its max loss (TEAL-1080).
+pub const AUTO_STOP_NO_FIT: &str = "noFit";
+/// `risk.autoStop.failed`: the stop the max loss asks for would sit past liquidation (TEAL-1080).
+pub const AUTO_STOP_PAST_LIQUIDATION: &str = "pastLiquidation";
+/// `risk.autoStop.failed`: the venue took the move, and the stop still rests past the max loss (TEAL-1080).
+pub const AUTO_STOP_NOT_MOVED: &str = "notMoved";
+/// The reasons news-gateway did not know before TEAL-1080: a box tells one it refuses as `unconfirmed`.
+pub const AUTO_STOP_PAST_MAX_LOSS_REASONS: [&str; 3] = [
+    AUTO_STOP_NO_FIT,
+    AUTO_STOP_PAST_LIQUIDATION,
+    AUTO_STOP_NOT_MOVED,
+];
 /// The closed set of `risk.autoStop.failed` reasons (TEAL-984); consumers' copy keys on these.
-pub const AUTO_STOP_FAILED_REASONS: [&str; 3] = [
+pub const AUTO_STOP_FAILED_REASONS: [&str; 6] = [
     AUTO_STOP_NOT_SENT,
     AUTO_STOP_VENUE_REJECTED,
     AUTO_STOP_UNCONFIRMED,
+    AUTO_STOP_NO_FIT,
+    AUTO_STOP_PAST_LIQUIDATION,
+    AUTO_STOP_NOT_MOVED,
 ];
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -1046,14 +1069,25 @@ pub const AUTO_STOP_ORDERS_UNCONFIRMED: &str = "ordersUnconfirmed";
 /// The closed set of `risk.autoStop.paused` reasons; consumers' copy keys on these.
 pub const AUTO_STOP_PAUSE_REASONS: [&str; 1] = [AUTO_STOP_ORDERS_UNCONFIRMED];
 
-/// `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again.
+/// `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again, or, with a
+/// reason, what it names is over.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RiskAutoStopResumedT0 {
     pub symbol: String,
     pub side: PositionSide,
+    /// Absent: the pause. Otherwise closed (`AUTO_STOP_RESUMED_REASONS`, `validate` refuses any other).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<ReasonCode>,
 }
+
+/// `risk.autoStop.resumed`: the stop a `noFit`, `pastLiquidation` or `notMoved` spoke of is within the
+/// max loss again (TEAL-1080).
+pub const AUTO_STOP_WITHIN_MAX_LOSS: &str = "withinMaxLoss";
+/// The closed set of `risk.autoStop.resumed` reasons; consumers' copy keys on these.
+pub const AUTO_STOP_RESUMED_REASONS: [&str; 1] = [AUTO_STOP_WITHIN_MAX_LOSS];
 
 /// What a refused trigger order was there to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1773,6 +1807,12 @@ impl AccountBody {
                 check(
                     AUTO_STOP_FAILED_REASONS.contains(&t0.reason.as_str()),
                     Invalid::Reason,
+                )?;
+                check(
+                    t0.position.as_deref().is_none_or(|mark| {
+                        mark.len() == 16 && mark.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }),
+                    Invalid::Bounds,
                 )
             }
             Self::RiskAutoStopPaused { t0 } => {
@@ -1782,7 +1822,15 @@ impl AccountBody {
                     Invalid::Reason,
                 )
             }
-            Self::RiskAutoStopResumed { t0 } => symbol(&t0.symbol),
+            Self::RiskAutoStopResumed { t0 } => {
+                symbol(&t0.symbol)?;
+                check(
+                    t0.reason
+                        .as_deref()
+                        .is_none_or(|reason| AUTO_STOP_RESUMED_REASONS.contains(&reason)),
+                    Invalid::Reason,
+                )
+            }
             Self::RiskGateRefused { t0, .. } => reason(&t0.reason),
             Self::AccountKeyRefused { t0 } => check(
                 t0.venue_code
@@ -3095,6 +3143,8 @@ mod tests {
                     symbol: "BTCUSDT".into(),
                     side: PositionSide::Long,
                     reason: reason.into(),
+                    still_open: false,
+                    position: None,
                 },
                 t1: T1::Absent,
             };
@@ -3131,14 +3181,43 @@ mod tests {
             assert_eq!(paused(reason), Ok(()), "{reason}");
         }
         assert_eq!(paused("notSent"), Err(Invalid::Reason));
-        let resumed = AccountBody::RiskAutoStopResumed {
+        let resumed = |reason: Option<&str>| AccountBody::RiskAutoStopResumed {
             t0: RiskAutoStopResumedT0 {
                 symbol: "BTCUSDT".into(),
                 side: PositionSide::Short,
+                reason: reason.map(Into::into),
             },
         };
-        assert!(resumed.is_stored());
-        assert_eq!(with(resumed), Ok(()));
+        assert!(resumed(None).is_stored());
+        assert_eq!(with(resumed(None)), Ok(()));
+        for reason in AUTO_STOP_RESUMED_REASONS {
+            assert_eq!(with(resumed(Some(reason))), Ok(()), "{reason}");
+        }
+        assert_eq!(with(resumed(Some("notSent"))), Err(Invalid::Reason));
+    }
+
+    // TEAL-1080: the new fields are absent unless set, so what was sent before reads as it did.
+    #[test]
+    fn an_auto_stop_notice_names_its_new_fields_only_when_set() {
+        let mut failed = RiskAutoStopFailedT0 {
+            symbol: "BTCUSDT".into(),
+            side: PositionSide::Long,
+            reason: AUTO_STOP_NO_FIT.into(),
+            still_open: false,
+            position: None,
+        };
+        let plain = serde_json::json!({ "symbol": "BTCUSDT", "side": "long", "reason": "noFit" });
+        assert_eq!(serde_json::to_value(&failed).unwrap(), plain);
+        assert_eq!(
+            serde_json::from_value::<RiskAutoStopFailedT0>(plain).unwrap(),
+            failed
+        );
+        failed.still_open = true;
+        assert_eq!(serde_json::to_value(&failed).unwrap()["stillOpen"], true);
+        let resumed = serde_json::json!({ "symbol": "BTCUSDT", "side": "long" });
+        let read: RiskAutoStopResumedT0 = serde_json::from_value(resumed.clone()).unwrap();
+        assert_eq!(read.reason, None);
+        assert_eq!(serde_json::to_value(&read).unwrap(), resumed);
     }
 
     // TEAL-1318: a refused stop names a closed reason, and the venue's minimum only beside its own.

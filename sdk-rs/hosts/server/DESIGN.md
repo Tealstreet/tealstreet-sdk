@@ -2063,9 +2063,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
 - **Risk events (TEAL-984).** A stop placement that fails sends `risk.autoStop.failed`
   `{symbol, side, reason}` (T1 the stop price) over the event link
   (`AlgoNotify::push_risk`; `DELEGATED_RETENTION.md` "Host notification lane"). Reasons
-  are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept) and
+  are closed: `notSent` (the engine proved it unsent), `venueRejected` (refused, no order kept),
   `unconfirmed` (no answer, an unreadable one, one that may have rested, or a stop taken and not listed
-  15 s later: its side is held); the
+  15 s later: its side is held) and the three of "Past the max loss" below; the
   set is closed in the events crate (`AUTO_STOP_FAILED_REASONS`, enforced by `validate`). Once per
   position side, so a retry loop never pushes each attempt; a stop never listed is told once each
   ("A stop taken and never listed"). The side is armed again when it holds
@@ -2082,6 +2082,20 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   admission: a maintaining page joined, the key went back to a client, or a newer revision arrived
   (the resident replans, and a failure then is not fenced). `risk.gate.refused` belongs to the
   automated-opening gate (TEAL-985), which is not on this box yet.
+- **Past the max loss (TEAL-1080, `resident_past_loss.rs`).** `risk.autoStop.failed` also tells what the
+  maintainer warns of: `noFit` (no stop keeps the max loss), `pastLiquidation` (the one that would sits
+  past liquidation) and `notMoved` (the venue took a move and the stop still rests past the max loss).
+  The first two go out once they have stood for 15 s, or for 5 s where no stop rests at all; the
+  maintainer already waited 15 s for the third, whose stop does rest. Each goes once per side, and again only after it was over. It is over with one
+  `risk.autoStop.resumed` (`withinMaxLoss`) once the side has shown a loss stop and no warning for
+  `RIGHT_AFTER_MS`, or without a word when the side is flat or excluded, or Auto SL is off. A `notMoved`
+  on a side already told `failed` sends nothing, but its end is told. What was told is kept in
+  `HeldSides`, in memory, so a same-box rebuild repeats nothing. It does not reach another box: a
+  resident that finds a side wrong when it starts says so with `stillOpen: true`, and news-gateway,
+  which stores every event, drops it only where the same reason is still open for that side on the
+  same `position` mark (size and entry price); in doubt it sends. An older news-gateway refuses the
+  three reasons (`invalid`): the outbox then sends that event once more as `unconfirmed`
+  (`in_known_words`), so the notice is never lost.
 - **Holds.** The maintainer keeps the web's 15 s loosening hold, 30 s own-write hold and its skip
   of attached legs, against writers it cannot see (a LOCAL page).
 - **Distance refusals (TEAL-971).** A stop the venue refuses for its distance is re-priced

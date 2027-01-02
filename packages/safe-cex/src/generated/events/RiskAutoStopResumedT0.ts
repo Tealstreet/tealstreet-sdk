@@ -2,6 +2,11 @@
 import type { PositionSide } from "./PositionSide";
 
 /**
- * `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again.
+ * `risk.autoStop.resumed`: the side a `risk.autoStop.paused` named is maintained again, or, with a
+ * reason, what it names is over.
  */
-export type RiskAutoStopResumedT0 = { symbol: string, side: PositionSide, };
+export type RiskAutoStopResumedT0 = { symbol: string, side: PositionSide, 
+/**
+ * Absent: the pause. Otherwise closed (`AUTO_STOP_RESUMED_REASONS`, `validate` refuses any other).
+ */
+reason?: string, };

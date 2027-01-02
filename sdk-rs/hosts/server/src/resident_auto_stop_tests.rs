@@ -10038,7 +10038,11 @@ async fn a_minute_long_order_list_wait_tells_the_pause_and_its_end() {
     clock.set(1_125_000.0);
     world.resident.round(true).await;
     let resumed = AccountBody::RiskAutoStopResumed {
-        t0: RiskAutoStopResumedT0 { symbol, side },
+        t0: RiskAutoStopResumedT0 {
+            symbol,
+            side,
+            reason: None,
+        },
     };
     assert!(
         *world.risk.borrow() == [paused, resumed],
@@ -11480,3 +11484,6 @@ async fn a_stop_blofin_replaces_on_a_move_is_known_by_its_row() {
     world.round(true).await;
     assert!(world.resident.held().is_empty(), "its row settles it");
 }
+
+#[path = "resident_past_loss_tests.rs"]
+mod past_loss_tests;
