@@ -784,8 +784,13 @@ fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
         cancel_named(&mut e, "101", "BTC", own_orders);
         let r = take_http(&mut e);
         let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-        assert_eq!(p["action"]["cancels"][0]["a"], 10001, "{own_orders}");
-        assert_eq!(p["action"]["cancels"][0]["o"], 101, "{own_orders}");
+        assert_eq!(p["action"]["cancels"][0]["asset"], 10001, "{own_orders}");
+        let cloid = e.store().order("101").unwrap().client_order_id.clone();
+        assert!(cloid.is_some());
+        assert_eq!(
+            p["action"]["cancels"][0]["cloid"].as_str(),
+            cloid.as_deref()
+        );
     }
 }
 
@@ -802,8 +807,14 @@ fn cancel_uses_the_same_shifted_native_asset_id_and_removes_acknowledged_order()
     );
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    assert_eq!(p["action"]["cancels"][0]["a"], 10001);
-    assert_eq!(p["action"]["cancels"][0]["o"], 101);
+    assert_eq!(p["action"]["type"], "cancelByCloid");
+    assert_eq!(p["action"]["cancels"][0]["asset"], 10001);
+    let cloid = e.store().order("101").unwrap().client_order_id.clone();
+    assert!(cloid.is_some());
+    assert_eq!(
+        p["action"]["cancels"][0]["cloid"].as_str(),
+        cloid.as_deref()
+    );
     acknowledge(
         &mut e,
         &r,
@@ -2189,7 +2200,7 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
     size_only(&mut e);
     let cancel = take_http(&mut e);
     let body: serde_json::Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["action"]["type"], "cancel");
+    assert_eq!(body["action"]["type"], "cancelByCloid");
     acknowledge(&mut e, &cancel, 5001., &serde_json::json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[status]}}}).to_string());
     let actions = prepared_now(&mut e);
     let actions = support::advance_packet_timers(&mut e, actions, 20_000.);
@@ -2574,4 +2585,116 @@ fn currency_balances_are_current_again_once_listed_after_a_reconnect() {
     let frame = format!(r#"{{"channel":"spotState","data":{{"spotState":{STATE}}}}}"#);
     support::message(&mut e, socket, 9001., &frame);
     assert!(e.store().currency_balances_current(), "streamed whole");
+}
+
+/// TEAL-1553: a hosted engine is built with its signer and without the account's key.
+fn hosted(key: Option<&str>, main: Option<&str>) -> Engine<Hyperliquid> {
+    let mut e = support::private_engine(
+        Options {
+            key: key.map(Into::into),
+            application_id: main.map(Into::into),
+            ..Options::default()
+        },
+        AGENT_SECRET.into(),
+        true,
+    );
+    e.set_public_feed_policy(PublicFeedPolicy::Direct).unwrap();
+    e.start(1000.0);
+    let r = take_http(&mut e);
+    assert_eq!(support::kind(&r), "spotMetaAndAssetCtxs");
+    support::reply(&mut e, &r, 200, META);
+    e
+}
+const AGENT_SECRET: &str = "0x0123456789012345678901234567890123456789012345678901234567890123";
+const MAIN: &str = "0x2222222222222222222222222222222222222222";
+const RESTING: &str = r#"[{"coin":"@1","oid":77,"side":"B","limitPx":"0.0008","origSz":"20000","sz":"20000","timestamp":1,"orderType":"Limit","tif":"Gtc","reduceOnly":false,"isTrigger":false,"isPositionTpsl":false,"triggerPx":"0.0","triggerCondition":"N/A","children":[],"cloid":null}]"#;
+
+/// Answers every read until none is left; returns the bodies, and the sockets with what they carried.
+fn settle(
+    e: &mut Engine<Hyperliquid>,
+    role: &str,
+) -> (Vec<String>, Vec<Option<SocketChannel>>, String) {
+    let (mut reads, mut channels, mut sent) = (Vec::new(), Vec::new(), String::new());
+    for _ in 0..20 {
+        let actions = e.drain_plain().collect::<Vec<_>>();
+        if actions.is_empty() {
+            break;
+        }
+        for action in actions {
+            match action {
+                Action::WsConnect {
+                    socket, channel, ..
+                } => {
+                    channels.push(channel);
+                    e.handle(1000.0, Event::WsOpened { socket });
+                }
+                Action::WsSend { text, .. } => sent.push_str(&text),
+                Action::Http(r) => {
+                    let body = match support::kind(&r).as_str() {
+                        "frontendOpenOrders" => RESTING,
+                        "spotClearinghouseState" => {
+                            r#"{"balances":[{"coin":"USDC","token":0,"hold":"16","total":"50"}]}"#
+                        }
+                        "userRole" => role,
+                        _ => "[]",
+                    };
+                    reads.push(r.body.clone().unwrap_or_default());
+                    support::reply(e, &r, 200, body);
+                }
+                _ => {}
+            }
+        }
+    }
+    (reads, channels, sent)
+}
+
+#[test]
+fn a_hosted_account_streams_and_shows_its_orders_without_its_key() {
+    for key in [None, Some("")] {
+        let mut e = hosted(key, Some(MAIN));
+        assert!(!e.store().loaded().orders, "nothing was read yet");
+        let (_, channels, sent) = settle(&mut e, r#"{"role":"missing"}"#);
+        assert_eq!(channels, [Some(SocketChannel::Private)]);
+        assert!(sent.contains("spotState") && sent.contains(MAIN), "{sent}");
+        let ids: Vec<_> = e.store().orders().iter().map(|o| o.id.clone()).collect();
+        assert_eq!(ids, ["77"]);
+    }
+}
+
+#[test]
+fn an_account_named_by_its_signer_alone_is_looked_up_first() {
+    let mut e = hosted(None, None);
+    let loaded = e.store().loaded();
+    assert!(!loaded.orders && !loaded.positions, "not an empty account");
+    let role = format!(r#"{{"role":"agent","data":{{"user":"{MAIN}"}}}}"#);
+    let (reads, channels, sent) = settle(&mut e, &role);
+    assert!(reads[0].contains("userRole"), "{reads:?}");
+    assert_eq!(channels, [Some(SocketChannel::Private)]);
+    assert!(sent.contains("spotState") && sent.contains(MAIN), "{sent}");
+    assert_eq!(e.store().orders().len(), 1);
+}
+
+#[test]
+fn an_account_nobody_knows_is_an_error_and_never_an_empty_one() {
+    let mut e = hosted(None, None);
+    let mut errors = Vec::new();
+    for _ in 0..10 {
+        for action in e.drain_plain().collect::<Vec<_>>() {
+            match action {
+                Action::Http(r) => support::reply(&mut e, &r, 200, r#"{"role":"missing"}"#),
+                Action::Notice(Notice::Event(event))
+                    if event.level == safe_cex_engine::Level::Error =>
+                {
+                    errors.push(event.message)
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        errors.iter().any(|m| m.contains("could not be resolved")),
+        "{errors:?}"
+    );
+    let loaded = e.store().loaded();
+    assert!(!loaded.orders && !loaded.positions);
 }

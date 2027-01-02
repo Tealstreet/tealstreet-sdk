@@ -51,6 +51,12 @@ pub struct Options {
 }
 safe_cex_crypto::redacted_debug!(Options);
 
+impl Options {
+    pub(crate) fn signs(&self) -> bool {
+        (self.credentials.as_ref()).is_some_and(|identity| identity.signing_ref().is_ok())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Builder {
     pub b: String,
@@ -186,6 +192,7 @@ struct Connection {
     private_bootstrap_misses: u8,
     /// Why this account's streams deliver nothing, until they do.
     account_outage: Option<socket_codec::AccountOutage>,
+    missing_updates: Option<socket_codec::MissingUpdates>,
     /// Subscribe (true) and unsubscribe frames encoded for the current socket and not
     /// yet answered, oldest first, and whether the engine's ledger shows each was sent.
     /// The venue answers every sent frame, in order, with an ack or an error.
@@ -329,11 +336,9 @@ impl Hyperliquid {
         }
     }
     pub fn new_spot(mut options: Options) -> Self {
-        options.public_data_only |= options.key.as_deref().is_none_or(str::is_empty)
-            || options
-                .credentials
-                .as_ref()
-                .is_none_or(|identity| identity.signing_ref().is_err());
+        // The signer decides, never the key: a hosted account is built without its key.
+        options.public_data_only |= !options.signs();
+        options.key = options.key.filter(|key| !key.is_empty());
         Self {
             spot: true,
             spot_markets: false,
@@ -1468,13 +1473,15 @@ impl Venue for Hyperliquid {
     fn halves_unsent_cancels() -> bool {
         true
     }
-    /// One signed action cancels any number of orders and answers for each.
+    /// One signed action cancels any number of orders and answers for each. It names them all by
+    /// client ID or all by order ID.
     fn cancel_group(
         &self,
-        _order: &safe_cex_engine::model::Order,
+        order: &safe_cex_engine::model::Order,
     ) -> safe_cex_engine::cancel_split::CancelGroup {
+        let named = (order.client_order_id.as_deref()).is_some_and(account::valid_cloid);
         safe_cex_engine::cancel_split::CancelGroup {
-            key: 1,
+            key: if named { 1 } else { 2 },
             max: usize::MAX,
             one_symbol: false,
         }
@@ -1692,6 +1699,7 @@ impl Venue for Hyperliquid {
                         request,
                         account::Request::Builder { .. }
                             | account::Request::CancelCheck { .. }
+                            | account::Request::CancelList { .. }
                             | account::Request::ChangeSetting { .. }
                             | account::Request::ChangeRole { .. }
                     )
@@ -1781,10 +1789,10 @@ impl Venue for Hyperliquid {
         );
         if self.spot
             && !self.options.public_data_only
+            && let Some(key) = self.options.key.as_deref()
             && !self
                 .sealed_agent()
-                .zip(self.options.key.as_deref())
-                .is_some_and(|(agent, key)| agent.eq_ignore_ascii_case(key))
+                .is_some_and(|agent| agent.eq_ignore_ascii_case(key))
         {
             cx.notice(
                 safe_cex_engine::Level::Error,
@@ -1793,6 +1801,10 @@ impl Venue for Hyperliquid {
             );
             cx.deactivate();
             return;
+        }
+        // Named neither by key nor by main wallet, the account is the signer's: it is looked up.
+        if self.unresolved() && self.options.key.is_none() && !cx.frame_fed() {
+            self.options.key = self.sealed_agent();
         }
         if self.spot {
             self.spot_meta(cx);
@@ -2443,6 +2455,7 @@ impl Venue for Hyperliquid {
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
         self.candle_discovery_timer(cx, timer);
         self.private_snapshot_timer(cx, timer);
+        self.missing_updates_timer(cx, timer);
         self.account_timer(cx, timer);
         self.trade_timer(cx, timer);
         self.small_stop_timer(cx, timer);

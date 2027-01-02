@@ -1962,7 +1962,7 @@ impl Venue for Lighter {
                     && trading::protection::accepted_envelope(response.body);
                 for (symbol, ticker, mark) in rows {
                     if self.ticker_sources.get(&symbol).copied().unwrap_or(0) <= revision {
-                        cx.store.update_ticker(&symbol, |t| *t = ticker);
+                        cx.store.carry_ticker(&symbol, |t| t.clone_from(&ticker));
                         if genuine && let Some((value, at)) = mark {
                             self.observe_mark(&symbol, Some(value), at);
                         }

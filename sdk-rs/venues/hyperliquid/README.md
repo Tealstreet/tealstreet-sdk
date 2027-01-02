@@ -167,6 +167,30 @@ row goes either way, since HL proved the order is not open. Amends, stop moves a
 jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
 ended, not as left open.
 
+**A cancel names the client ID** (`cancel_cloid`, TEAL-1596). An edit rests an order under a new order ID
+and ends the old one as `canceled`, so a cancel by order ID that crosses an edit from another window,
+device or server finds nothing and the old ID still reads cancelled. The client ID stays through an edit:
+- every cancel here (single, all, a close's, a stop move's, a filled part's stop, an algo's own) goes as
+  `cancelByCloid` when each of its orders has a client ID no other open order has. Of two open orders
+  with one client ID Hyperliquid ends the newer (live 2027-01-02), so those go by order ID.
+  `cancel_group` keeps orders with and without a client ID in separate requests;
+- a "never placed" answer then reads `orderStatus` by client ID, which names the newest order that had
+  it: an edited order that filled reads `filled`, where its old ID reads `canceled` (live 2027-01-02);
+- an order without a client ID (placed on Hyperliquid's own site) still goes by order ID, and so does an
+  entry whose filled part gets a stop first: only the order that was read is protected, so an edit of
+  it since must not go with the cancel. The same holds for an entry the read lists with fills under a new ID;
+- a cancel that finds nothing and reads `canceled` is no proof either way: an edit that leaves the client ID
+  out drops it (live 2027-01-02). The dex's open orders are then read once, for at most 2 s, before
+  the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
+  ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
+  "may still be open". It is never cancelled on that match: several orders can share the time;
+- an order whose status could not be read "may still be open". Only `unknownOid`, asked again until the bound because it can
+  lag an edit by half a second, keeps the "already closed" words: no such order ever rested;
+- an entry with a filled part is looked for the same way, but only after the stop for what filled has gone
+  out. That read only adds the warning;
+- a whole-stop move looks for an old stop it could not find the same way, and says both may be open unless that
+  proves it gone. Whether it fired or was cancelled does not matter there.
+
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
 once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing
@@ -254,7 +278,7 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
 - Nothing waits for later arrivals. A lone order, or one whose queue is empty, goes
   exactly as before. Only commands already parked behind the write join it.
 - A command joins only if its whole job is of the founder's class (`batch_class`): plain
-  orders, or reduce-only stops of their own size, on the founder's DEX, each
+  orders, or reduce-only stops of their own size without an expiry, on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
   edits, brackets and other triggers never join. A job with a client ID that is held by
   then never joins either, since that ID refuses the whole action (TEAL-48); it
@@ -302,7 +326,10 @@ Hyperliquid can refuse an account's topics while reads still answer. Orders and 
 answer: a read alone never makes them current.
 - Auto SL, grids and hosts go by those flags, as after a lost stream; Auto SL still places a missing first stop after
   its wait. Chase and TWAP do not read them. Orders a trader sends are never held back by them.
-- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes. The trader is told once.
+- The account asks again on a new socket after 30 s, then each time later, up to 5 minutes.
+- The trader is told once per outage, after 30 s without the account's stream, whatever ended it
+  (`account.updates_missing`). `account.updates_back`, with the same `since`, says that it streams again. Warnings that
+  hosts show are the engine's `log::code::SHOWN`; any other warning reaches only the log.
 - A perps socket that opens but brings no account state is treated the same. Spot is read again every 10 s, so silence
   alone leaves it current.
 - A refused setting topic (`activeAssetData`) or market topic loses only itself, with its own notice.
@@ -619,6 +646,33 @@ never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
 
+## A grid's stop: expiry and cancel by client ID
+
+- **Only a grid's own shared stop can carry `expiresAfter`.** The server sets it for a client ID
+  (`client_order_id::set_expiry`), so no client can ask for one. The check of the signed statement
+  admits it only on an action with one reduce-only `sl` order whose client ID has `GRID_MARKER`. Every
+  other action is signed and sent as before, byte for byte.
+- **The hash** ends in `0x00` and the expiry as eight big-endian bytes, after the vault part. The
+  vectors in `sign.rs` were computed with `harness/hyperliquid-protocol.mjs`.
+- **It always goes alone** (`batch_class`). The expiry is per action, so other stops would expire with
+  it. Stops queued behind it still share an action past it.
+- **It never leaves within a second of its expiry** (`EXPIRY_LEAD_MS`). Then it counts as not sent
+  (Timeout/NotSent), and the grid sends the next without an expiry.
+- **`Store::exchange_time`** is the newest `time` of the account's state, and only one within a minute
+  of our clock counts. It also notes when Hyperliquid last said that the account is out of requests.
+- **A device that signs for the server** checks the same statement. One with an older version refuses a
+  stop with an expiry.
+- **Measured on mainnet** (2026-12-31, one try each): a write 1 s before its expiry was accepted, one
+  0.5 s before it was refused with "Action already expired". That never becomes an order and costs five
+  requests. It is a Timeout/Rejected, so the grid sends the stop again. A stop that rests stays after
+  its expiry.
+- **"Order was never placed, already canceled, or filled"** is the same answer for a cancelled stop, an
+  ID never used and an expired placement. It counts only with the placement's answer, or once the
+  expiry and the margin have passed.
+- **`cancelByCloid`** goes only for an `own_orders` cancel of an ID with `GRID_MARKER` that no open
+  order has. Its result is read by the same client ID, and an unknown order counts as ended, not as
+  cancelled.
+
 ## Cancelling a partly filled entry (TEAL-1267)
 
 An entry's attached stop (`normalTpsl` child) works only once the entry has filled whole, and
@@ -932,8 +986,8 @@ the 10% and the margin are read from `safe_cex_engine::order_minimum::HYPERLIQUI
   and the adding limits in the same command. A move that would land there is refused before the cancel, so the old stop stays.
 - `mark_whole` decides once, when the command arrives, whether a reduce-only stop closes the whole
   position, and takes its size away if so. The check and the wire (`s: "0"`, `positionTpsl`) both read
-  that. Market orders in the command count as filled whether or not the fill was seen; limits do not,
-  so a limit that closes the rest never makes a smaller stop whole.
+  that. The rule is shared with KuCoin (`engine/src/whole_stop.rs`). Market orders in the command count as filled
+  whether or not the fill was seen; limits do not, so a limit that closes the rest never makes a smaller stop whole.
 - A stop with `attachedStopScope: "order"` keeps its size, so it never counts as whole: under the minimum it is
   refused even when it covers everything open. On an entry the scope changes nothing.
 - While the position list is incomplete or stale a new stop is not refused, but a move of a sized one

@@ -107,6 +107,8 @@ impl Harness {
             .iter()
             .filter(|timer| !before.contains(timer))
             .map(|(_, at)| at - self.now)
+            // The wait before the trader is told that the stream stays away.
+            .filter(|delay| *delay != 30_000.)
             .collect();
         assert_eq!(fresh.len(), 1, "one retry timer: {fresh:?}");
         fresh[0]

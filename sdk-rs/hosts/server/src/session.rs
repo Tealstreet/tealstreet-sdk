@@ -4520,8 +4520,8 @@ fn notice_to_msg(
                     json!([notice["message"]])
                 };
                 let _ = out.send(envelope::msg(name, "warning", data));
-            } else if notice["code"] == safe_cex_engine::log::code::ORDER_PART_UNPROTECTED
-                || notice["code"] == safe_cex_engine::log::code::STOP_TOO_SMALL
+            } else if (notice["code"].as_str())
+                .is_some_and(|code| safe_cex_engine::log::code::SHOWN.contains(&code))
             {
                 // Text alone: older apps read the code as nothing and still show this.
                 let data = json!([notice["message"]]);
@@ -8511,6 +8511,14 @@ mod tests {
         let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert_eq!(warning["d"]["op"], "warning");
         assert_eq!(warning["d"]["data"], json!(["m"]));
+
+        for code in safe_cex_engine::log::code::SHOWN {
+            let shown = json!({"type":"event","level":"warn","code":code,"message":"m"});
+            notice_to_msg(&out, "acct", &shown, &pending);
+            sent.try_recv().unwrap();
+            let warning: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            assert_eq!(warning["d"]["op"], "warning", "{code}");
+        }
 
         // Any other warning or code stays on `engine-event` only.
         for event in [

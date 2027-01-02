@@ -23,6 +23,7 @@ pub struct Snapshot {
         Option<std::sync::Arc<std::collections::VecDeque<safe_cex_engine::model::FilledStopGroup>>>,
     pub positions: Vec<Position>,
     pub unified_account: bool,
+    pub second_positions: Vec<safe_cex_engine::model::SecondPosition>,
     #[cfg(not(target_arch = "wasm32"))]
     pub positions_requested_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -32,6 +33,9 @@ pub struct Snapshot {
     /// The rows changed or added since the last read; the others stand, unless
     /// `all_tickers` says these are the whole table.
     pub tickers: Vec<Ticker>,
+    /// `Store::quoted_at` of each of `tickers`, in their order.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub quoted_at: Vec<f64>,
     pub all_tickers: bool,
     /// `None` when unchanged since the last read.
     pub catalogue: Option<Catalogue>,
@@ -40,6 +44,8 @@ pub struct Snapshot {
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_stale_symbols: Vec<Box<str>>,
     pub account_orders_read_at: Option<f64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub exchange_time: safe_cex_engine::model::ExchangeTime,
     #[cfg(not(target_arch = "wasm32"))]
     pub orders_read_covers: Vec<safe_cex_engine::model::OrdersReadCover>,
     pub coins: Option<Vec<CoinBalance>>,
@@ -86,12 +92,17 @@ pub fn project(
         filled_stop_groups: store.filled_stop_groups(),
         positions: store.public_positions(),
         unified_account: store.unified_account(),
+        second_positions: store.second_positions().to_vec(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_requested_at: store.positions_requested_at(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_undated: store.positions_undated(),
         #[cfg(not(target_arch = "wasm32"))]
         positions_except: store.positions_complete_except().to_vec(),
+        #[cfg(not(target_arch = "wasm32"))]
+        quoted_at: (tickers.iter())
+            .map(|ticker| store.quoted_at(&ticker.symbol).unwrap_or(f64::NEG_INFINITY))
+            .collect(),
         tickers,
         all_tickers,
         catalogue: since
@@ -114,6 +125,8 @@ pub fn project(
         account_orders_read_at: store
             .account_read_cover()
             .or_else(|| store.account_orders_listed_at()),
+        #[cfg(not(target_arch = "wasm32"))]
+        exchange_time: store.exchange_time,
         #[cfg(target_arch = "wasm32")]
         account_orders_read_at: store.account_read_cover(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -159,6 +172,8 @@ pub fn apply(
     let positions = store.positions != snapshot.positions;
     #[cfg(not(target_arch = "wasm32"))]
     let balance = balance_changed(store, &snapshot);
+    #[cfg(not(target_arch = "wasm32"))]
+    note_quotes(store, &snapshot);
     let mut unequal_tickers = store.engine_read.map_or(0, |read| read.unequal_tickers);
     #[cfg_attr(not(feature = "ticker-interest"), allow(unused_mut))]
     let mut tickers = apply_tickers(
@@ -186,9 +201,11 @@ pub fn apply(
     #[cfg(not(target_arch = "wasm32"))]
     {
         store.orders_read_covers = snapshot.orders_read_covers;
+        store.exchange_time = snapshot.exchange_time;
     }
     store.positions = snapshot.positions;
     store.unified_account = snapshot.unified_account;
+    store.second_positions = snapshot.second_positions;
     if let Some(catalogue) = snapshot.catalogue {
         apply_catalogue(store, catalogue);
     }
@@ -245,6 +262,21 @@ fn balance_changed(store: &AlgoStore, snapshot: &Snapshot) -> bool {
     !same_rows
         || store.loaded.is_some_and(|held| held.balance) != loaded
         || (loaded && store.balance.as_ref().map(bits) != Some(bits(&snapshot.balance)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_quotes(store: &mut AlgoStore, snapshot: &Snapshot) {
+    if snapshot.all_tickers {
+        store.quoted_at.clear();
+    }
+    for (ticker, at) in snapshot.tickers.iter().zip(&snapshot.quoted_at) {
+        match store.quoted_at.get_mut(&ticker.symbol) {
+            Some(held) => *held = *at,
+            None => {
+                store.quoted_at.insert(ticker.symbol.clone(), *at);
+            }
+        }
+    }
 }
 
 /// Whether any ticker differs from the last read. `all`: `rows` are the whole table.
@@ -466,6 +498,7 @@ mod tests {
             filled_stop_groups: Default::default(),
             positions: Vec::new(),
             unified_account: false,
+            second_positions: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             positions_requested_at: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -473,6 +506,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             positions_except: Vec::new(),
             tickers: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            quoted_at: Vec::new(),
             all_tickers: true,
             balance: Balance::default(),
             loaded: Loaded {
@@ -491,6 +526,8 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             currency_balances: None,
             account_orders_read_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            exchange_time: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             orders_read_covers: Vec::new(),
             #[cfg(feature = "ticker-interest")]
@@ -584,6 +621,45 @@ mod tests {
         assert_eq!(covers(false, true, &["ETHUSDT"]), [true, false, false]);
         assert_eq!(covers(false, true, &[]), [false; 3], "misses it can't name");
         assert_eq!(covers(true, false, &[]), [false; 3], "not loaded");
+    }
+
+    /// TEAL-1577: judged by the engine's own time and by the connection, never by when it was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_price_is_current_only_from_the_connection_that_is_up() {
+        use crate::PriceState::{Down, Up};
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(Down));
+        let link = state.clone();
+        let mut store = AlgoStore {
+            price_link: crate::PriceLink::new(move || *link.lock().unwrap()),
+            ..AlgoStore::default()
+        };
+        let now = crate::executor::now_ms();
+        let row = |symbol: &str| Ticker {
+            symbol: symbol.into(),
+            last: 1.0,
+            ..Ticker::default()
+        };
+        let read = Snapshot {
+            tickers: vec![row("MOVES"), row("QUIET"), row("EMPTY")],
+            quoted_at: vec![now, now - 60_000.0, f64::NEG_INFINITY],
+            ..snapshot(false, false)
+        };
+        apply(&mut store, read, Vec::new(), false);
+        for (link, old) in [
+            (Down, ["QUIET", "EMPTY", "UNKNOWN"].as_slice()),
+            (Up, &["EMPTY", "UNKNOWN"]),
+        ] {
+            *state.lock().unwrap() = link;
+            for symbol in ["MOVES", "QUIET", "EMPTY", "UNKNOWN"] {
+                assert_eq!(
+                    store.price_is_old(symbol),
+                    old.contains(&symbol),
+                    "{symbol} {link:?}"
+                );
+            }
+        }
     }
 
     /// TEAL-1002: a first stop waits on this change, and most reads bring in no new row.

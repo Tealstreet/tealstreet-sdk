@@ -153,6 +153,13 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
   onto a symbol: "Open orders are still loading" while the store's orders are
   unloaded, otherwise "isn’t among your open orders".
+- **A stop and a take profit from one fill end together (TEAL-1550, live 2027-01-01, linear).** Cancelling either by
+  its ID ends both, and neither Amend Order (same price, one tick away and back, size) nor Set Trading Stop with
+  `"0"` parts them; an amended size changes both. Bybit's rows never name the pair: both have the same `createdTime`,
+  symbol, side and size. So a cancel first adds the half that stays again through Set Trading Stop, as an order of its
+  own with a new ID, and is sent only after Bybit accepts that (`src/trading/pair.rs`). Refused or unanswered, nothing is
+  cancelled. An unknown creation time counts as a pair. A size change of a paired half is refused, and a price change uses
+  Amend Order alone. The cancel answer names every order Bybit ended: a half missing from our list of kept ones is told.
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop

@@ -1165,16 +1165,41 @@ impl Venue for Okx {
         self.account_after_uncertain_write(cx);
     }
 
-    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread. The page needs the level to
-    /// refuse a hedge switch a spot-mode account cannot take.
+    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread, then the `SecondPosition` rows as JSON if there
+    /// are any; older readers skip them. The page needs the level to refuse a hedge switch a spot-mode
+    /// account cannot take.
     fn export_venue_state(&self) -> Option<Vec<u8>> {
-        Some(vec![1, self.account.account_level])
+        let mut state = vec![1, self.account.account_level];
+        let second = self.account.second_rows();
+        if !second.is_empty() {
+            state.extend(serde_json::to_vec(&second).unwrap_or_default());
+        }
+        Some(state)
+    }
+    /// An empty list says "none", so it goes out only while the position list is whole and current.
+    /// Otherwise nothing follows the level, as from an older server: the page can't tell.
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = self.export_venue_state()?;
+        if state.len() == 2 && self.account.lists_every_position(store) {
+            state.extend_from_slice(b"[]");
+        }
+        Some(state)
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
-        match state {
-            [1, 0, ..] => {}
-            [1, level, ..] => self.account.account_level = *level,
-            _ => cx.venue_state_unreadable("Unreadable OKX venue state from the data source"),
+        let [1, level, second @ ..] = state else {
+            return cx.venue_state_unreadable("Unreadable OKX venue state from the data source");
+        };
+        if *level != 0 {
+            self.account.account_level = *level;
+        }
+        let second = if second.is_empty() {
+            Ok(Vec::new())
+        } else {
+            serde_json::from_slice(second)
+        };
+        match second {
+            Ok(second) => cx.store.set_second_positions(second),
+            Err(_) => cx.venue_state_unreadable("Unreadable OKX venue state from the data source"),
         }
     }
 
