@@ -134,6 +134,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(user_drain_proof).with_state(proof.clone()),
         )
         .route(
+            "/proof/user-stop",
+            post(user_stop)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/proof/user-idle-release",
             post(user_idle_release).with_state(proof.clone()),
         )
@@ -500,6 +506,40 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UserStopRequest {
+    user_id: String,
+}
+
+async fn user_stop(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let request = match serde_json::from_slice::<UserStopRequest>(&body) {
+        Ok(request) if !request.user_id.is_empty() && request.user_id.len() <= 512 => request,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Some(task) = proof.registry.stop_user(&request.user_id) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    let stopped = task.await.unwrap_or(false);
+    Log::info(&format!(
+        "user stop user_tag={} stopped={stopped}",
+        crate::accounts::user_tag(&request.user_id)
+    ));
+    let mut response = axum::Json(json!({ "stopped": stopped })).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -2520,6 +2560,91 @@ mod tests {
         });
         let (address, server) = on_loopback(routes(app.clone(), proof)).await;
         (app, address, server)
+    }
+
+    #[tokio::test]
+    async fn user_stop_needs_access_ends_every_job_and_leaves_no_latch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let init = crate::envelope::InitPayload {
+                    account_name: "acct".into(),
+                    exchange_name: "bybit".into(),
+                    key: "test".into(),
+                    ..Default::default()
+                };
+                let account = |user: &str| {
+                    let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+                    crate::accounts::testing::trading_account_signed_by(
+                        &registry, user, &init, link,
+                    )
+                };
+                let (target, other) = (account("u"), account("other"));
+                // The engine loads first: a chase needs its market.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let chase = json!({"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,
+                    "reduceOnly":false,"delay":500,"origin":"web"})
+                .to_string();
+                for account in [&target, &other] {
+                    crate::accounts::testing::algo_op(account, "chaser:start", &chase);
+                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !(target.running.any() && other.running.any()) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("both chases run");
+
+                let (_app, address, server) = serve_fixture(registry.clone()).await;
+                let client = reqwest::Client::new();
+                let post = |token: Option<String>, body: serde_json::Value| {
+                    let mut call = client
+                        .post(format!("http://{address}/proof/user-stop"))
+                        .body(body.to_string());
+                    if let Some(token) = token {
+                        call = call.header("Cf-Access-Jwt-Assertion", token);
+                    }
+                    call.send()
+                };
+                let token = || Some(crate::access::tests::token(json!({}), "test"));
+                let refused = post(None, json!({"userId":"u"})).await.unwrap();
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                for invalid in [
+                    json!({}),
+                    json!({"userId":""}),
+                    json!({"userId":"u","all":true}),
+                ] {
+                    let refused = post(token(), invalid).await.unwrap();
+                    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+                }
+                let move_id = registry.start_user_drain("u", 60_000)["drainId"].clone();
+                let busy = post(token(), json!({"userId":"u"})).await.unwrap();
+                assert_eq!(busy.status(), StatusCode::CONFLICT);
+                assert_eq!(registry.user_drains.status("u")["drainId"], move_id);
+                assert!(registry.user_drains.cancel("u", move_id.as_str().unwrap()));
+                assert!(target.running.any(), "nothing stopped so far");
+
+                // The second one is a repeat: nothing runs any more.
+                for _ in 0..2 {
+                    let stopped = post(token(), json!({"userId":"u"})).await.unwrap();
+                    assert_eq!(stopped.status(), StatusCode::OK);
+                    assert_eq!(stopped.headers()[header::CACHE_CONTROL], "no-store");
+                    let stopped: serde_json::Value = stopped.json().await.unwrap();
+                    assert_eq!(stopped, json!({"stopped":true}));
+                    assert!(!target.running.any());
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while registry.user_drains.get("u").admit().is_err() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("no latch is left");
+                }
+                assert!(other.running.any(), "another user's chase goes on");
+                server.abort();
+            })
+            .await;
     }
 
     #[tokio::test]

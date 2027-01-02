@@ -4695,6 +4695,30 @@ impl Registry {
         }))
     }
 
+    /// Ends everything `user` runs here and lets them back in afterwards: the forced drain under a
+    /// latch of its own, removed once their sockets have left. `None` while another latch is
+    /// installed. True once nothing of theirs runs, which does not wait for the sockets;
+    /// detached like the forced drain.
+    pub(crate) fn stop_user(self: &Arc<Self>, user: &str) -> Option<tokio::task::JoinHandle<bool>> {
+        let id = self.user_drains.start_stop(user)?;
+        let forced = self.force_user_drain(user, &id);
+        let registry = self.clone();
+        let user = user.to_owned();
+        Some(tokio::spawn(async move {
+            let settled = match forced {
+                Some(forced) => forced.await.unwrap_or(false),
+                None => false,
+            };
+            // Kept until the sockets are gone, or one could start a job on its way out.
+            tokio::spawn(async move {
+                while !registry.user_drains.release_stop(&user, &id) {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+            settled
+        }))
+    }
+
     pub fn drain_state(&self) -> Drain {
         *self.drain.borrow()
     }
@@ -5679,6 +5703,16 @@ pub mod testing {
     /// and is counted, and every command is answered at once. Call in a `LocalSet`.
     pub fn trading_account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
         let link = SignerLink::new(0, Arc::new(|_| false));
+        trading_account_signed_by(registry, user, init, link)
+    }
+
+    /// The same, signing through `link`: with a live one its algos run without a page.
+    pub(crate) fn trading_account_signed_by(
+        registry: &Registry,
+        user: &str,
+        init: &InitPayload,
+        link: Arc<SignerLink>,
+    ) -> Arc<Account> {
         let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
         let venue = HeldLoad {
             placed: Arc::default(),
