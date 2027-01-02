@@ -1,0 +1,185 @@
+//! A `closeOrder` stop names no side in one-way mode: fired against a position the other way, it
+//! closes that one (TEAL-1543). KuCoin removes such a stop with its position, so only one that was
+//! placed after that position had gone is left to be cancelled here.
+use super::*;
+use safe_cex_engine::log::code;
+use safe_cex_engine::{Level, Store};
+
+/// How long a list may be behind a market order that went out just before the stop.
+const SETTLE_MS: f64 = 2_000.0;
+
+const MOST: usize = 64;
+
+/// A stop this engine sent as `closeOrder`, known by its client order ID alone: one placed on
+/// KuCoin's site never has a record.
+#[derive(Clone)]
+pub(super) struct SideStop {
+    client_order_id: String,
+    symbol: String,
+    side: OrderSide,
+    /// The position it closes was open when it was prepared, or has been since.
+    shown: bool,
+    /// When it was first seen resting, last seen with its position, or last not cancelled.
+    seen: Option<f64>,
+    /// The trader knows that KuCoin did not confirm a cancel.
+    told: bool,
+}
+#[derive(Default)]
+pub(crate) struct State(VecDeque<SideStop>);
+
+pub struct Request {
+    id: String,
+    stop: SideStop,
+    kind: OrderType,
+    /// KuCoin knew no such order, so the stop book is asked too.
+    fallback: bool,
+}
+
+/// Whether the open position is the one an order of this side closes; None without one.
+fn closes_open(store: &Store, symbol: &str, side: OrderSide) -> Option<bool> {
+    let closes = if side == OrderSide::Sell {
+        PositionSide::Long
+    } else {
+        PositionSide::Short
+    };
+    let mut open = store
+        .positions()
+        .iter()
+        .filter(|position| position.symbol == symbol && position.contracts > 0.0);
+    open.next().map(|position| position.side == closes)
+}
+
+impl Kucoin {
+    /// Kept with the step: only a stop that is really sent is remembered.
+    pub(super) fn side_stop(
+        store: &Store,
+        order: &PlaceOrderOpts,
+        client: &str,
+    ) -> Option<SideStop> {
+        (!store.hedged()).then(|| SideStop {
+            client_order_id: client.into(),
+            symbol: order.symbol.clone(),
+            side: order.side,
+            shown: closes_open(store, &order.symbol, order.side) == Some(true),
+            seen: None,
+            told: false,
+        })
+    }
+
+    pub(super) fn side_stop_sent(&mut self, stop: Option<&SideStop>) {
+        let Some(stop) = stop else { return };
+        let stops = &mut self.trading.side_stops.0;
+        stops.retain(|old| old.client_order_id != stop.client_order_id);
+        // One that KuCoin refused is never listed, so those go first.
+        if stops.len() >= MOST {
+            let unseen = stops.iter().position(|old| old.seen.is_none());
+            stops.remove(unseen.unwrap_or(0));
+        }
+        stops.push_back(stop.clone());
+    }
+
+    /// After every list of positions. Only a current one that was asked for once the stop rested counts.
+    pub(crate) fn side_stops_check(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.trading.side_stops.0.is_empty()
+            || !self.account.mode_known
+            || cx.store.hedged()
+            || !whole_stop::is_known(cx.store)
+            || self.trading.active
+            || self.trading.protective.busy()
+        {
+            return;
+        }
+        let Some(asked) = cx.store.positions_requested_at() else {
+            return;
+        };
+        let mut wrong = Vec::new();
+        self.trading.side_stops.0.retain_mut(|stop| {
+            let listed = cx.store.order_by_client_id(&stop.client_order_id);
+            let Some(order) = listed.filter(|order| {
+                order.close == Some(true)
+                    && matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            }) else {
+                return stop.seen.is_none();
+            };
+            let seen = *stop.seen.get_or_insert(cx.now);
+            if asked < seen || !cx.store.positions_complete_for(&stop.symbol) {
+                return true;
+            }
+            match closes_open(cx.store, &stop.symbol, stop.side) {
+                // KuCoin may still list a position that has just closed, so the stop stays watched.
+                Some(true) => {
+                    stop.shown = true;
+                    stop.seen = Some(cx.now);
+                    return true;
+                }
+                // A stop sent for a position still to come waits for it.
+                None if !stop.shown => return true,
+                _ if asked < seen + SETTLE_MS => return true,
+                _ => {}
+            }
+            wrong.push(Request {
+                id: order.id.clone(),
+                stop: stop.clone(),
+                kind: order.kind,
+                fallback: false,
+            });
+            false
+        });
+        for request in wrong {
+            let path = cancel(&request.id, &api_symbol(cx.store, &request.stop.symbol)).path;
+            self.signed(cx, Method::Delete, &path, None, Pending::SideStop(request));
+        }
+    }
+
+    pub(crate) fn side_stop_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut asked: Request,
+        status: u16,
+        body: &str,
+    ) {
+        let word = if asked.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop loss"
+        };
+        let symbol = &asked.stop.symbol;
+        let message = if crate::success(status, body).is_ok() {
+            self.account_order_terminal(cx, &asked.id);
+            format!(
+                "Your {symbol} {word} was cancelled because the position it was for is no longer open."
+            )
+        } else if status == 404
+            && serde_json::from_str::<Envelope>(body)
+                .is_ok_and(|row| matches!(row.code, "404" | "404000"))
+        {
+            // Gone from both books: it ended on its own, and nothing was cancelled here.
+            if !asked.fallback {
+                asked.fallback = true;
+                let path = format!("/api/v1/stopOrders/{}", encode(&asked.id));
+                self.signed(cx, Method::Delete, &path, None, Pending::SideStop(asked));
+            }
+            return;
+        } else {
+            // A cancel by order ID can be repeated: the next list that still shows the stop decides.
+            let mut stop = asked.stop.clone();
+            stop.seen = Some(cx.now);
+            let told = std::mem::replace(&mut stop.told, true);
+            self.side_stop_sent(Some(&stop));
+            if told {
+                return;
+            }
+            format!(
+                "The position your {symbol} {word} was for is no longer open, but KuCoin didn’t \
+                 confirm cancelling the {word}. It may still be open and could close a position you \
+                 open in the other direction. Check your open orders."
+            )
+        };
+        let fields = vec![
+            ("symbol", asked.stop.symbol.into()),
+            ("orderId", asked.id.into()),
+            ("orderType", asked.kind.as_str().into()),
+        ];
+        cx.event(Level::Warn, code::STOP_WITHOUT_POSITION, message, fields);
+    }
+}

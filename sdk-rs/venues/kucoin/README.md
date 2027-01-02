@@ -129,6 +129,9 @@ it closes what is open when it fires. Measured live 2027-01-01, in one-way and i
 | `closeOrder`, the position closed by hand | KuCoin cancels the order itself |
 | Sized, larger than the position           | cancelled whole, position stays |
 
+A `closeOrder` stop that fires while its position is gone never opens anything. In hedge mode and on a flat coin KuCoin
+cancels it. In one-way mode it closes an opposite position if one is open.
+
 KuCoin accepts a `closeOrder` stop while no position is open yet. When one of two fires, it cancels the other.
 
 - A reduce-only stop or take profit at least as large as the position is sent as `closeOrder`. The rule is shared with
@@ -136,9 +139,32 @@ KuCoin accepts a `closeOrder` stop while no position is open yet. When one of tw
   `attachedStopScope: "order"` keeps its size, and so does a smaller one.
 - A size edit decides again; one of a whole-position stop with its own limit price is refused. A price edit keeps what
   the stop was, and so does putting the old stop back.
+- An edit of a stop or take profit that can only close places the new one first and then cancels the old one by its ID,
+  so the position is never without one. If KuCoin refuses the new one, the old one stays. If the new one is not
+  confirmed, the old one is kept and nothing is cancelled. If the cancel is not confirmed, the error names the new
+  order and says that the old one may still be open; two sized ones can then close up to the sum of their sizes. If the
+  old one fired before its cancel, the edit fails with a message that names the new one, which still rests. Right after a cancel KuCoin may answer `orderNotExist` for the
+  cancelled order for up to about 0.7 s, so that answer is read again like an order that still rests (30 reads, 100 ms
+  apart), and only other failed reads give up after three. Two `closeOrder` stops, two sized ones, and one of each were
+  measured to rest beside each other. A leg of an entry, one of a pair, and an edit whose new order would not be
+  reduce-only (also a whole-position stop given a size) are still cancelled before they are replaced.
+- A stop placed while the position list is marked outdated keeps its size (`mark_whole`).
+- KuCoin cancels a resting `closeOrder` stop when its position closes or turns around, but not one that arrives after
+  that. In one-way mode `src/trading/side_stop.rs` therefore cancels such a stop when a complete list, asked at least 2 s
+  after the stop was first listed or last had its position, shows that position gone. It reports `STOP_WITHOUT_POSITION`.
+  A cancel KuCoin does not confirm is told once and sent again by the next such list: it names one order ID, so it can
+  be repeated. Only stops this engine sent are cancelled: one from KuCoin's site, or from before a reload, stays. So does
+  one placed before any position, until a position was seen. An account with a position on an unlisted market has no
+  complete list, so nothing is cancelled. Until the cancel, a stop left resting can still fire against a position opened
+  the other way.
+- Measured in one-way mode: a `closeOrder` sell stop placed with no position stays when a long or a short is opened, and
+  KuCoin cancels it within 0.2 s of that position being closed, for the short too.
+- `GET /api/v1/stopOrders` lists a resting `closeOrder` stop with `status: "done"` and size 0. Only `cancelExist` and
+  `stopTriggered` say it has ended.
 - KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
-  `tradeOrders`, without a reason. While the position is shown open that is reported as `CHILD_LEG_FAILED` with
-  `fired: true`. A stop cancelled before it fires is called `cancel`, on `advancedOrders`, and stays silent.
+  `tradeOrders`, without a reason. While the position is shown open that is reported as `STOP_CANCELLED_ON_FIRING`,
+  with the size still open when the list is complete and up to date. A stop cancelled before it fires is called
+  `cancel`, on `advancedOrders`, and stays silent.
 - The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
   cancelled the same way; the message covers it.
 
