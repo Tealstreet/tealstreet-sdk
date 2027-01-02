@@ -783,7 +783,8 @@ impl Paradex {
             c.high = c.high.max(price);
             c.low = c.low.min(price);
             c.close = price;
-            c.volume += size.max(0.);
+            // Paradex's own candles give volume in dollars only, so the live one counts dollars too.
+            c.volume += size.max(0.) * price;
             state.revision = state.revision.wrapping_add(1);
             state.last_trade = cx.now;
             if state.last != Some(c) {

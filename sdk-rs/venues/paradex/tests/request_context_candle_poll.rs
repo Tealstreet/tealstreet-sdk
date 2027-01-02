@@ -512,7 +512,7 @@ fn revision_change_suppresses_publication_but_not_completion_cleanup() {
     trade(&mut e, NOW + 1.);
     assert_eq!(
         candles(&mut e, NOW + 1.),
-        vec![[1699999980000., 111., 111., 111., 111., 2.]]
+        vec![[1699999980000., 111., 111., 111., 111., 222.]]
     );
     let out = reply(&mut e, NOW + 2., &r, 200, KLINES);
     no_candles(&mut e, NOW + 2.);
