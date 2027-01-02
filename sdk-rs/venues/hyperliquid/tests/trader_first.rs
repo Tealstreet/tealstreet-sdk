@@ -137,8 +137,9 @@ impl Run {
         self.answered[write] = true;
         let action = self.action(write);
         let kind = action["type"].clone();
-        let statuses: Vec<Value> = if kind == "cancel" {
-            vec![json!("success"); action["cancels"].as_array().unwrap().len()]
+        let cancels = action["cancels"].as_array();
+        let statuses: Vec<Value> = if let Some(cancels) = cancels {
+            vec![json!("success"); cancels.len()]
         } else {
             let rows = action.get("orders").unwrap_or(&action["modifies"]);
             (0..rows.as_array().unwrap().len())
@@ -152,6 +153,8 @@ impl Run {
         };
         let kind = if kind == "batchModify" {
             json!("order")
+        } else if cancels.is_some() {
+            json!("cancel")
         } else {
             kind
         };
@@ -169,6 +172,14 @@ impl Run {
         let body: Value =
             serde_json::from_str(self.writes[write].1.body.as_deref().unwrap()).unwrap();
         body["action"].clone()
+    }
+    /// What the write says, with the order IDs of the orders a cancel names.
+    fn says(&self, write: usize) -> String {
+        let action = self.action(write);
+        match action.get("cancels") {
+            Some(_) => format!("{:?}", cancelled_oids(&action)),
+            None => action.to_string(),
+        }
     }
     fn send(&mut self, command: Command) {
         self.e.handle_command(self.now, command, None).unwrap();
@@ -200,12 +211,12 @@ impl Run {
     /// The write that carries the trader's action, found by what only it says.
     fn trader(&self, mark: &str) -> usize {
         (0..self.writes.len())
-            .find(|write| self.action(*write).to_string().contains(mark))
+            .find(|write| self.says(*write).contains(mark))
             .unwrap_or_else(|| panic!("{mark} never left"))
     }
     /// Runs on until a write with this mark has left.
     fn until(&mut self, mark: &str) {
-        while !(0..self.writes.len()).any(|write| self.action(write).to_string().contains(mark)) {
+        while !(0..self.writes.len()).any(|write| self.says(write).contains(mark)) {
             self.later(10.);
         }
     }
@@ -245,7 +256,7 @@ fn actions() -> Vec<(&'static str, Command, &'static str)> {
             ),
             "\"Ioc\"",
         ),
-        ("cancel", cancel(TRADER, "9", false), "\"o\":9}"),
+        ("cancel", cancel(TRADER, "9", false), "[9]"),
         // The grid's own order, but the trader's own wish.
         ("cancel a grid order", cancel(TRADER, "505", false), "505"),
         ("stop", place(own_stop), "\"71\""),
@@ -297,7 +308,7 @@ fn the_traders_own_actions_keep_their_order() {
     run.later(50.);
     run.send(cancel(2, "505", false));
     run.later(20_000.);
-    assert_eq!([run.trader("\"o\":9}"), run.trader("505")], [1, 2]);
+    assert_eq!([run.trader("[9]"), run.trader("505")], [1, 2]);
     run.all_done();
 }
 
@@ -361,7 +372,7 @@ fn a_grids_stop_goes_ahead_of_what_the_grid_only_tidies() {
     run.grid_stops("BTC", 1);
     run.later(20_000.);
     // The first cancel had left already.
-    assert_eq!(run.trader("\"o\":9}"), 1);
+    assert_eq!(run.trader("[9]"), 1);
     assert_eq!(run.trader(&grid_id(0)), 2);
     assert!(run.trader(&grid_id(60)) > 2);
     run.all_done();
@@ -409,7 +420,7 @@ fn a_grid_leaves_the_last_free_place_to_the_trader() {
     });
     run.later(1_000.);
     assert_eq!(run.writes.len(), 4);
-    assert_eq!(run.trader("\"o\":8}"), 3);
+    assert_eq!(run.trader("[8]"), 3);
 }
 
 /// The trader's action jumps in between, the grid's own writes keep their order, and every
@@ -429,8 +440,8 @@ fn the_grids_own_order_holds_and_each_command_gets_its_own_answer() {
         let (mut stops, mut cancels) = (vec![], vec![]);
         for write in 0..run.writes.len() {
             let action = run.action(write);
-            for cancel in action["cancels"].as_array().into_iter().flatten() {
-                cancels.push(cancel["o"].as_u64().unwrap());
+            if action.get("cancels").is_some() {
+                cancels.extend(cancelled_oids(&action));
             }
             for (row, order) in action["orders"]
                 .as_array()
@@ -472,7 +483,7 @@ fn a_cancel_the_grid_already_sends_answers_the_trader_too() {
         run.send(cancel(2, "505", false));
         run.later(20_000.);
         let named: Vec<_> = (0..run.writes.len())
-            .filter(|write| run.action(*write).to_string().contains("505"))
+            .filter(|write| run.says(*write).contains("505"))
             .collect();
         assert_eq!(named.len(), 1, "asked after {asked} ms");
         assert_eq!(named[0] + 1 - before, writes, "asked after {asked} ms");
@@ -498,7 +509,7 @@ fn a_cancel_of_several_shares_only_the_running_one() {
     });
     run.later(20_000.);
     assert_eq!(run.writes.len(), 2);
-    assert_eq!([run.trader("505"), run.trader("\"o\":9}")], [0, 1]);
+    assert_eq!([run.trader("505"), run.trader("[9]")], [0, 1]);
     assert_eq!(run.results.len(), 2);
     run.all_done();
 }
@@ -550,7 +561,7 @@ fn a_cancel_all_hurries_the_cancels_the_grid_already_sends() {
     });
     run.later(20_000.);
     let named: Vec<_> = (0..run.writes.len())
-        .filter(|write| run.action(*write).to_string().contains("505"))
+        .filter(|write| run.says(*write).contains("505"))
         .collect();
     assert_eq!(named, [before], "one write, the next to leave");
 }
@@ -591,7 +602,7 @@ fn a_script_holds_up_a_first_stop_for_a_second_at_most() {
             }
             // Everything else of the grid's still waits for the script to stop.
             assert!((0..run.writes.len()).all(|write| {
-                run.writes[write].0 >= ended || run.action(write)["type"] != "cancel"
+                run.writes[write].0 >= ended || run.action(write).get("cancels").is_none()
             }));
         }
     }

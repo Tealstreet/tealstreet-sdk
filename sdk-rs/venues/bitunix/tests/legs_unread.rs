@@ -732,3 +732,40 @@ fn another_entrys_change_does_not_make_an_early_answer_count() {
         assert_eq!(sent["slPrice"], "80", "{sent}");
     }
 }
+
+/// The same on the account's own list: asked for right after one entry's change, and answered only after
+/// another entry has changed as well, it still says nothing about the first one's legs.
+#[test]
+fn another_entrys_change_does_not_make_an_early_account_list_count() {
+    let (mut e, socket) = startup();
+    event(&mut e, socket, &created("elsewhere", STOP_ONLY));
+    let (timer, at) = (prepared_now(&mut e).iter())
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == now(&e) + 1_000.0 => {
+                Some((*timer, *at_ms))
+            }
+            _ => None,
+        })
+        .expect("a list is due");
+    let update = created("elsewhere", STOP_ONLY).replace("CREATE", "UPDATE");
+    let other = |message: &str| message.replace(ENTRY, "other").replace("elsewhere", "b");
+    let told = |e: &mut TestEngine, at: f64, text: &str| {
+        e.handle(at, Event::WsMessage { socket, text });
+        prepared_now(e);
+    };
+    told(&mut e, at - 100.0, &update);
+    e.handle(at, Event::TimerFired { timer });
+    let list = (requests(&mut e).into_iter())
+        .find(|r| r.url.contains("/trade/get_pending_orders"))
+        .expect("the list");
+    told(&mut e, at + 400.0, &other(&created("elsewhere", STOP_ONLY)));
+    told(&mut e, at + 500.0, &other(&update));
+    reply(&mut e, list.id, &listed(None, Some("80")));
+    prepared_now(&mut e);
+    assert_eq!(e.store().order("fresh__sl").unwrap().price, 80.0);
+
+    edit(&mut e, ENTRY, Some(92.0), None);
+    let read = read_of_entry(&mut e);
+    reply(&mut e, read.id, &listed(None, Some("82")));
+    assert_eq!(body(&requests(&mut e).remove(0))["slPrice"], "82");
+}
