@@ -1562,12 +1562,17 @@ async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
         reason: Reason::BalancesStale,
         ..stale()
     };
+    let unpriced = || Refusal {
+        reason: Reason::SizeUnavailable,
+        ..stale()
+    };
     let fenced = || Refusal {
         reason: Reason::Fenced,
         ..stale()
     };
     // What each plan answers, what a read in between is for and how it ends, and the result.
     let (positions, coins) = (Some(Reason::PositionsStale), Some(Reason::BalancesStale));
+    let price = Some(Reason::SizeUnavailable);
     for (first, second, asked, reread, result) in [
         (Ok(closed()), Err(other()), None, Ok(()), Ok(closed())),
         (Err(other()), Ok(closed()), None, Ok(()), Err(other())),
@@ -1580,6 +1585,14 @@ async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
             coins,
             Ok(()),
             Err(balances()),
+        ),
+        (Err(unpriced()), Ok(closed()), price, Ok(()), Ok(closed())),
+        (
+            Err(unpriced()),
+            Err(unpriced()),
+            price,
+            Ok(()),
+            Err(unpriced()),
         ),
         // The fence is the reason, not the list it kept from being read.
         (
@@ -1595,7 +1608,7 @@ async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
         let planned = plan_current(
             || std::future::ready(Ok(answers.borrow_mut().pop().unwrap())),
             |stale| {
-                assert_eq!(read.replace(Some(stale)), None, "once");
+                assert_eq!(read.replace(Some(stale.reason)), None, "once");
                 std::future::ready(reread)
             },
         )

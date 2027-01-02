@@ -219,7 +219,10 @@ impl BitgetFutures {
             return;
         }
         let wanted = self.wanted_tickers(cx.store);
-        let changed = self.ticker_interest.streamed.follow(cx, wanted).0;
+        let (changed, dropped) = self.ticker_interest.streamed.follow(cx, wanted);
+        for symbol in &dropped {
+            cx.store.stop_quote(symbol);
+        }
         // A postponed symbol the account now holds need not wait.
         if changed || self.ticker_interest.postponed {
             self.sync_ticker_topics(cx);

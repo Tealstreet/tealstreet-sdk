@@ -63,6 +63,11 @@ pub enum AlgoInput {
     ReadPositions {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Ask the exchange for one market's price, which then also streams for a while (TEAL-1575).
+    ReadPrice {
+        symbol: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// The hub's `replay` (§10.4): re-read the venue's fills for a window an
@@ -3345,6 +3350,15 @@ pub(crate) async fn run_with_identity(
                         let port = port.clone();
                         cx.spawn(async move {
                             let read = venue_answer(&port, VenueAction::ReadPositions, None).await;
+                            let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
+                        });
+                    }
+                }
+                Some(AlgoInput::ReadPrice { symbol, reply }) => {
+                    if running.io_allowed() {
+                        let port = port.clone();
+                        cx.spawn(async move {
+                            let read = venue_answer(&port, VenueAction::ReadTicker { symbol }, None).await;
                             let _ = reply.send(read.map(drop).map_err(|error| error.message.to_string()));
                         });
                     }

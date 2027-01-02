@@ -298,6 +298,9 @@ impl BybitLinear {
         }
         let wanted = self.wanted_tickers(cx);
         let (changed, dropped) = self.ticker_interest.streamed.follow(cx, wanted);
+        for symbol in &dropped {
+            cx.store.stop_quote(symbol);
+        }
         self.ticker_interest.dropped.extend(dropped);
         if changed {
             self.sync_ticker_feeds(cx);
