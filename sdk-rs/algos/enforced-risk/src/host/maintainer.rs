@@ -3980,6 +3980,17 @@ fn shrink_by_replacing(
     let rests = |o: &Order| view.remaining_of(o);
     let mut by_size = group.parts.clone();
     by_size.sort_by(|a, b| rests(b).total_cmp(&rests(a)));
+    if view.price_is_old {
+        // the farthest gets smaller first
+        by_size.sort_by(|a, b| {
+            let (a, b) = (stop_trigger_of(a), stop_trigger_of(b));
+            let far = |at: Option<f64>| match side {
+                PositionSide::Long => -at.unwrap_or(f64::NEG_INFINITY),
+                PositionSide::Short => at.unwrap_or(f64::INFINITY),
+            };
+            far(a).total_cmp(&far(b))
+        });
+    }
     let near_enough = |o: &Order, than: &Order| {
         let (at, own) = (stop_trigger_of(o), stop_trigger_of(than));
         own.is_some_and(|own| {
@@ -6705,6 +6716,8 @@ impl SidePass {
         };
         // of the others, only those at least as near as it count
         let at = stop_trigger_of(&stop).unwrap_or(f64::NAN);
+        // what replaced it may rest farther, at a price that is old by now
+        let price = if ctx.view.price_is_old { at } else { price };
         if !self.others_stand_in_for(ctx, &stop, &plan, price, at) {
             // one as near that covers less grows below, and this one rests until then
             let own = self.own_stops_now(ctx, &plan);
@@ -6919,7 +6932,9 @@ impl SidePass {
         price: f64,
     ) -> bool {
         let at = stop_trigger_of(stop);
-        shares_size(view, stop)
+        // at an old price it counts where it rests
+        !view.price_is_old
+            && shares_size(view, stop)
             && self.sized_down(view, plan, stop).is_some()
             && at.is_some()
             && past_price(self.side, at, price, &plan.market)
@@ -7262,8 +7277,12 @@ impl SidePass {
         ctx.maintainer.last_sent_price.remove(&self.k);
         if ctx.maintainer.arrivals_by_id
             && !self.fresh(ctx).is_some_and(|(plan, planned)| {
-                // never let go of a nearer stop for the closed trade's price (TEAL-1071)
-                let price = self.held_stop_price(ctx, &plan, planned);
+                // never let go of a nearer stop for the closed trade's price (TEAL-1071), or for an old one
+                let price = if ctx.view.price_is_old {
+                    stop_trigger_of(&stop).unwrap_or(f64::NAN)
+                } else {
+                    self.held_stop_price(ctx, &plan, planned)
+                };
                 self.replacement_covers(ctx, &stop, &plan, price)
             })
         {
@@ -7279,6 +7298,7 @@ impl SidePass {
             }
             if let Some((plan, price)) = planned {
                 together = self.gathered_with(ctx, &stop, plan, price);
+                together = self.none_nearer_lost(ctx, plan, together, Some(&stop));
             }
         }
         let mut orders = vec![Rc::clone(&stop)];
@@ -7477,6 +7497,63 @@ impl SidePass {
         let held = self.position_size(&ctx.view, &plan.market);
         !small.is_empty()
             && held.is_some_and(|held| size_of(&ctx.view, &others) < held * (1.0 - 1e-9))
+    }
+
+    /// Of `orders`, those that may go while the price is old: an old price never costs the side a nearer stop. One goes
+    /// only where own stops that stay and rest as near hold the whole position without it. One whose trigger cannot be
+    /// read is not judged, so it stays and holds nothing.
+    fn none_nearer_lost(
+        &self,
+        ctx: &PassContext<'_, '_>,
+        plan: &SidePlan,
+        mut orders: Vec<Rc<Order>>,
+        going: Option<&Order>,
+    ) -> Vec<Rc<Order>> {
+        let view = &ctx.view;
+        if !view.price_is_old {
+            return orders;
+        }
+        let (gone, going_too) = (
+            &ctx.maintainer.consolidate_cancelled,
+            &ctx.maintainer.replaced_pending_cancel,
+        );
+        let mut left = self.own_stops_now(ctx, plan);
+        left.retain(|o| {
+            let key = side_entry(&self.k, &o.id);
+            going.is_none_or(|going| o.id != going.id)
+                && is_working(o)
+                && !fires_too_small(view, o)
+                && !gone.contains(&key)
+                && !going_too.contains(&key)
+        });
+        let position = self.position_size(view, &plan.market);
+        // the farthest first, so that the nearest are what is left
+        orders.sort_by(|a, b| self.nearest_first(b, a));
+        orders.retain(|o| {
+            let as_near: Vec<Rc<Order>> = (left.iter())
+                .filter(|other| {
+                    other.id != o.id && rests_as_near(other, o, self.side, &plan.market)
+                })
+                .cloned()
+                .collect();
+            let held = as_near.iter().any(|other| is_full_stop(other))
+                || position.is_some_and(|size| size_of(view, &as_near) >= size * (1.0 - 1e-9));
+            if held {
+                left.retain(|other| other.id != o.id);
+            }
+            held
+        });
+        orders
+    }
+
+    /// By trigger, the nearest to the market first; a stop without one last, and the lowest id between equal ones.
+    fn nearest_first(&self, a: &Order, b: &Order) -> Ordering {
+        let far = |o: &Order| match (stop_trigger_of(o), self.side) {
+            (Some(at), PositionSide::Long) => -at,
+            (Some(at), PositionSide::Short) => at,
+            (None, _) => f64::INFINITY,
+        };
+        far(a).total_cmp(&far(b)).then_with(|| by_venue_id(a, b))
     }
 
     /// TS: othersStandInFor. Whether the side's other stops stand in for `stop`: what replaced it does for its size,
@@ -7930,16 +8007,20 @@ impl SidePass {
             is_full_stop(whole) || !replaces_sized_stop(view.exchange_name) || keeps_sized
         });
         // While the price is old no stop moves. Its size still follows the position, so whatever is resized, joins
-        // or goes is judged by where the side's stop rests.
-        let price = if view.price_is_old {
-            let own = self.own_parts(ctx, &plan).parts;
-            let rests = kept
-                .as_ref()
-                .or(own.last())
-                .and_then(|o| stop_trigger_of(o));
-            rests.unwrap_or(price)
+        // or goes is judged by where the side's nearest stop rests.
+        let nearest = |full: Option<bool>| {
+            let own = self.own_stops_now(ctx, &plan).into_iter();
+            own.filter(|o| is_working(o) && !self.replaced.contains(&o.id))
+                .filter(|o| full.is_none_or(|full| is_full_stop(o) == full))
+                .min_by(|a, b| self.nearest_first(a, b))
+        };
+        let (kept, price) = if view.price_is_old {
+            let kept = kept.map(|kept| nearest(Some(is_full_stop(&kept))).unwrap_or(kept));
+            let rests = kept.clone().or_else(|| nearest(None));
+            let rests = rests.and_then(|o| stop_trigger_of(&o));
+            (kept, rests.unwrap_or(price))
         } else {
-            price
+            (kept, price)
         };
         // a whole stop has no minimum: it is placed first, and only then are the small parts cancelled
         let is_part_too_small = kept.as_ref().is_some_and(|kept| !is_full_stop(kept))
@@ -8112,6 +8193,7 @@ impl SidePass {
             .into_iter()
             .filter(|o| !gathers || self.may_gather(ctx, o, &plan, at))
             .collect();
+        let extras = self.none_nearer_lost(ctx, &plan, extras, None);
         let shrink = parts_plan.shrink;
         if extras.is_empty() && shrink.is_none() {
             ctx.maintainer.forget_consolidation(&m);

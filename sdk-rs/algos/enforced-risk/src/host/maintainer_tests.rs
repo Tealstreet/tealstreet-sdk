@@ -6297,6 +6297,85 @@ fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
     assert!(world.placed().is_empty());
 }
 
+/// Passes at an old price until nothing is left to settle.
+fn look_on_an_old_price(world: &mut World) {
+    world.price_is_old = true;
+    for _ in 0..4 {
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    }
+}
+
+// TEAL-1577: of stops at different prices the nearest is kept, whichever has the lowest id
+#[test]
+fn an_old_price_never_costs_a_shrunk_coinbase_position_its_nearer_stop() {
+    for (far, near) in [("a", "b"), ("b", "a")] {
+        let parts = [(far, 0.5, 57_000.0), (near, 0.6, 57_500.0)];
+        let mut world = coinbase(resident(), 0.5, &parts);
+        look_on_an_old_price(&mut world);
+        assert_eq!(world.cancelled(), [far], "{near} is nearer");
+        world.clear();
+        world.set_orders(vec![sized(near, 0.6, 57_500.0)]);
+        look_on_an_old_price(&mut world);
+        assert_eq!(world.placed()[0], (57_500.0, 0.5), "then its size follows");
+    }
+    // the farther one gets smaller where neither can go
+    let parts = [("a", 0.6, 57_500.0), ("b", 0.6, 57_000.0)];
+    let mut world = coinbase(resident(), 1.0, &parts);
+    look_on_an_old_price(&mut world);
+    assert_eq!(world.placed()[0], (57_000.0, 0.4));
+    // between equal ones the lowest id stays
+    let parts = [("b", 0.5, 57_000.0), ("a", 0.5, 57_000.0)];
+    let mut world = coinbase(resident(), 0.5, &parts);
+    look_on_an_old_price(&mut world);
+    assert_eq!(world.cancelled().len(), 1);
+}
+
+// TEAL-1577: the whole stop is not at the max loss just because it is compared with itself
+#[test]
+fn an_old_price_cancels_no_stop_nearer_than_the_whole_one() {
+    for venue in ["bybit", "woo", "okx", "hyperliquid", "bitget", "blofin"] {
+        let near = || sized("near", 0.4, 57_500.0);
+        let mut world = world_on(venue, 1.0, vec![on(venue, "whole", 57_000.0), near()]);
+        look_on_an_old_price(&mut world);
+        let gone = world.cancelled();
+        assert!(!gone.contains(&"near".to_owned()), "{venue}: {gone:?}");
+        assert!(!gone.contains(&"whole".to_owned()), "{venue}: {gone:?}");
+        // one that rests farther than a stop for the whole position is no loss
+        let far = sized("far", 0.4, 56_000.0);
+        let mut world = world_on(venue, 1.0, vec![on(venue, "whole", 57_000.0), far]);
+        look_on_an_old_price(&mut world);
+        let gone = world.cancelled();
+        assert!(!gone.contains(&"whole".to_owned()), "{venue}: {gone:?}");
+    }
+}
+
+// TEAL-1577: what cannot be told apart stays
+#[test]
+fn an_old_price_cancels_nothing_beside_a_stop_without_a_readable_trigger() {
+    let parts = [("a", 1.0, 57_000.0), ("b", 1.0, 0.0)];
+    let mut world = coinbase(resident(), 1.0, &parts);
+    look_on_an_old_price(&mut world);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
+}
+
+// TEAL-1577: a move that began at a current price ends only at one, where it lets go of a nearer stop
+#[test]
+fn a_replacement_listed_after_the_price_grew_old_keeps_the_nearer_old_stop() {
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 59_000.0)]);
+    world.pass();
+    let Some((at, size)) = world.placed().first().copied() else {
+        panic!("it moves farther: {:?}", world.sent);
+    };
+    assert!(at < 59_000.0);
+    world.set_orders(vec![sized("old", 1.0, 59_000.0), sized("stop", size, at)]);
+    look_on_an_old_price(&mut world);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
+    world.price_is_old = false;
+    world.pass();
+    assert_eq!(world.cancelled(), ["old"]);
+}
+
 // TEAL-1577: a stop for the part that grew joins the others where they rest
 #[test]
 fn a_part_added_on_an_old_price_goes_where_the_stop_rests() {
