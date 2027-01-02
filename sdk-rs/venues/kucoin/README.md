@@ -217,8 +217,11 @@ therefore makes it smaller. Measured with real orders, 2027-01-01:
 | Attached stop made smaller by this SDK, then fires             | closes the position, its take profit ends too  |
 | A filled limit entry's attached legs in the list               | 30 to 40 ms later, own IDs, no `clientOid`     |
 
-- The capability `resizesOversizedStops` says so. `filledPartsDue` names the stops that are due, and the holder of the
-  account's Auto SL lease sends `coverFilledPart` for each, one at a time, whether Auto SL is on or off.
+- The capability `resizesOversizedStops` says so. `filledPartsDue` names the stops that are due, and the host sends
+  `coverFilledPart` for each, one at a time. Two devices may do so for the same stop.
+- Right before the smaller stop goes out, KuCoin's open stops for the coin are read. Nothing is placed if the old stop is
+  no longer listed, if a stop is listed that our own list does not have yet, or if the list cannot be read whole. Two
+  devices within about 0.1 s of each other can still both place one.
 - A stop is due once the position has not changed for 3 s, or 30 s after the stop became too large if it keeps changing.
   The position list must be current and asked at least 3 s after the last fill. After 30 s, one asked since then is
   enough. A stop first seen or edited in the last 10 s is left alone.

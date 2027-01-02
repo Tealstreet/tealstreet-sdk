@@ -126,16 +126,42 @@ struct Run {
     restore_taken: bool,
     request_id: safe_cex_engine::RequestId,
     response_status: Option<u16>,
-    /// The in-flight band read, then whether the band admitted the replacement.
-    band: Option<Context>,
-    band_checked: bool,
+    /// The in-flight read before the plan, then whether it admitted the replacement.
+    ahead: Option<Context>,
+    ahead_checked: bool,
 }
-/// KuCoin's live limit-price band, read before a guarded limit amend's plan (TEAL-242).
-pub struct BandRead {
+/// What one edit reads before its plan.
+enum Ahead {
+    /// KuCoin's live limit-price band, for a guarded limit amend (TEAL-242).
+    Band(Band),
+    /// The coin's open stops, for a smaller stop: another device may just have placed one (TEAL-1543).
+    Stops { old: String, path: String },
+}
+impl Ahead {
+    fn path(&self) -> String {
+        match self {
+            Ahead::Band(band) => band.path(),
+            Ahead::Stops { path, .. } => path.clone(),
+        }
+    }
+    fn check(&self, store: &safe_cex_engine::Store, status: u16, body: &str) -> Result<(), String> {
+        match self {
+            Ahead::Band(band) => band.check(status, body),
+            Ahead::Stops { old, .. } => fit_stops::only_known(store, status, body, old),
+        }
+    }
+    fn unreadable(&self) -> String {
+        match self {
+            Ahead::Band(band) => band.unreadable(),
+            Ahead::Stops { .. } => fit_stops::UNREADABLE.into(),
+        }
+    }
+}
+pub struct AheadRead {
     command: CommandId,
     preflight: Preflight,
     context: Context,
-    band: Band,
+    what: Ahead,
 }
 pub struct Request {
     command: CommandId,
@@ -446,8 +472,8 @@ impl Kucoin {
                 restore_taken: false,
                 request_id: safe_cex_engine::RequestId(0),
                 response_status: None,
-                band: None,
-                band_checked: false,
+                ahead: None,
+                ahead_checked: false,
             },
         );
         if !self.account_metadata_ready(cx, &symbol) {
@@ -615,7 +641,15 @@ impl Kucoin {
             };
             let step =
                 new.unwrap_or_else(|| cancel(&parent.id, &api_symbol(cx.store, &parent.symbol)));
-            let band = Band::of(cx, &opts);
+            let ahead = if fits(&run) {
+                let coin = api_symbol(cx.store, &parent.symbol);
+                Some(Ahead::Stops {
+                    old: parent.id.clone(),
+                    path: format!("/api/v1/stopOrders?status=active&symbol={coin}&pageSize=100"),
+                })
+            } else {
+                Band::of(cx, &opts).map(Ahead::Band)
+            };
             run.replacement = Some(Replacement {
                 amended: (run.original.side, run.original.kind),
                 id: parent.id,
@@ -626,17 +660,17 @@ impl Kucoin {
                 read_retries: 0,
             });
             run.stop = Some(stop);
-            Ok((step, band))
+            Ok((step, ahead))
         })();
-        let (step, band) = match result {
+        let (step, ahead) = match result {
             Ok(step) => step,
             Err(error) => {
                 let _ = cx.fail_preflight(preflight, not_sent(error));
                 return;
             }
         };
-        if let Some(band) = band.filter(|_| !run.band_checked) {
-            self.protective_band_start(cx, command, run, preflight, band);
+        if let Some(ahead) = ahead.filter(|_| !run.ahead_checked) {
+            self.protective_ahead_start(cx, command, run, preflight, ahead);
             return;
         }
         let (plan, slot) = match cx.admit_serial_plan(
@@ -660,76 +694,94 @@ impl Kucoin {
         self.trading.protective.runs.insert(command, run);
         self.protective_issue(cx, command, plan, slot, at, step);
     }
-    fn protective_band_start(
+    fn protective_ahead_start(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
         mut run: Run,
         preflight: &Preflight,
-        band: Band,
+        what: Ahead,
     ) {
-        let context = match cx.preflight_public_read_context(
-            preflight,
-            Policy {
-                operation: Operation::Read,
-                credential: None,
-                timeout_ms: READ.timeout_ms,
-                pacing: None,
-                retry: RetryPolicy::Never,
-            },
-            CallTerms {
-                wait_ms: 0,
-                timeout_ms: READ.timeout_ms,
-                attempts: 1,
-                retry_window: RetryWindow::FreshAttempt,
-            },
-        ) {
+        let signer = matches!(what, Ahead::Stops { .. }).then(|| run.read.clone());
+        let policy = Policy {
+            operation: Operation::Read,
+            credential: signer.as_ref().map(|(slot, key)| slot.authority(key)),
+            timeout_ms: READ.timeout_ms,
+            pacing: None,
+            retry: RetryPolicy::Never,
+        };
+        let terms = CallTerms {
+            wait_ms: 0,
+            timeout_ms: READ.timeout_ms,
+            attempts: 1,
+            retry_window: RetryWindow::FreshAttempt,
+        };
+        let context = match signer {
+            Some(_) => cx.preflight_read_context(preflight, policy, terms),
+            None => cx.preflight_public_read_context(preflight, policy, terms),
+        };
+        let context = match context {
             Ok(context) => context,
             Err(error) => {
                 let _ = cx.fail_preflight(preflight, error.venue_error().outcome(Outcome::NotSent));
                 return;
             }
         };
-        let path = band.path();
-        let unreadable = band.unreadable();
-        run.band = Some(context.clone());
+        let path = what.path();
+        let unreadable = what.unreadable();
+        run.ahead = Some(context.clone());
         self.trading.protective.runs.insert(command, run);
-        let read = BandRead {
+        let pending = Pending::Ahead(AheadRead {
             command,
             preflight: preflight.clone(),
             context: context.clone(),
-            band,
-        };
-        if cx
-            .request_managed(
+            what,
+        });
+        let url = format!("{}{}", crate::REST, crate::encoded_path(&path));
+        let sent = if let Some((_, key)) = signer {
+            let broker = self.options.broker.as_ref();
+            let recipe = crate::sign::dispatch::Http::new(
+                key,
+                Method::Get,
+                crate::REST,
+                path,
+                None,
+                broker.map(crate::sign::BrokerOptions::descriptor),
+            );
+            cx.request_signed_managed(
                 context,
                 None,
                 Method::Get,
-                format!("{}{}", crate::REST, crate::encoded_path(&path)),
+                url,
                 None,
-                Pending::Band(read),
+                Box::new(recipe),
+                pending,
             )
-            .is_err()
-        {
+            .is_ok()
+        } else {
+            cx.request_managed(context, None, Method::Get, url, None, pending)
+                .is_ok()
+        };
+        if !sent {
             self.trading.protective.runs.remove(&command);
             let _ = cx.fail_preflight(preflight, not_sent(unreadable));
         }
     }
-    /// The run still waiting on exactly this band read.
-    fn band_run(&mut self, read: &BandRead) -> Option<Run> {
+    /// The run still waiting on exactly this read.
+    fn ahead_run(&mut self, read: &AheadRead) -> Option<Run> {
         let runs = &mut self.trading.protective.runs;
         runs.get(&read.command)
             .filter(|run| {
                 run.preflight.owner() == read.preflight.owner()
-                    && run.band.as_ref() == Some(&read.context)
+                    && run.ahead.as_ref() == Some(&read.context)
             })
             .is_some()
             .then(|| runs.remove(&read.command).unwrap())
     }
-    pub(crate) fn protective_band_response(
+    pub(crate) fn protective_ahead_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: BandRead,
+        read: AheadRead,
         status: u16,
         body: &str,
     ) {
@@ -739,10 +791,10 @@ impl Kucoin {
         {
             return;
         }
-        let Some(mut run) = self.band_run(&read) else {
+        let Some(mut run) = self.ahead_run(&read) else {
             return;
         };
-        if let Err(message) = read.band.check(status, body) {
+        if let Err(message) = read.what.check(cx.store, status, body) {
             let _ = cx.fail_preflight(&read.preflight, not_sent(message));
             return;
         }
@@ -750,24 +802,24 @@ impl Kucoin {
             let _ = cx.fail_preflight(&read.preflight, error.venue_error());
             return;
         }
-        run.band = None;
-        run.band_checked = true;
+        run.ahead = None;
+        run.ahead_checked = true;
         self.trading.protective.runs.insert(read.command, run);
         self.protective_ready(cx, &read.preflight);
     }
-    pub(crate) fn protective_band_failed(
+    pub(crate) fn protective_ahead_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
-        read: BandRead,
+        read: AheadRead,
         error: VenueError,
     ) {
-        if self.band_run(&read).is_some() {
+        if self.ahead_run(&read).is_some() {
             let error = if error.kind == Some(ErrorKind::RateLimited)
                 && error.outcome == Some(Outcome::NotSent)
             {
                 error
             } else {
-                not_sent(read.band.unreadable())
+                not_sent(read.what.unreadable())
             };
             let _ = cx.fail_preflight(&read.preflight, error);
         }

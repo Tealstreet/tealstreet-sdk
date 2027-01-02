@@ -1,6 +1,6 @@
 //! Our own stops that became larger than their position (TEAL-1543). KuCoin cancels such a stop whole
 //! when it fires and leaves the position open, so a smaller one takes its place, and only then the old
-//! one goes. `filledPartsDue` names them; the holder of the account's Auto SL lease sends each.
+//! one goes. `filledPartsDue` names them and the host sends each; two hosts may do so at the same time.
 use super::entry_stops::{LISTED_MS, SETTLE_MS, bounded, fields};
 use super::*;
 use safe_cex_engine::log::code;
@@ -72,6 +72,44 @@ fn step(store: &Store, symbol: &str) -> f64 {
     store
         .market(symbol)
         .map_or(1.0, |market| market.precision.amount)
+}
+pub(super) const UNREADABLE: &str =
+    "KuCoin's open stops couldn't be read, so your stop was not changed";
+/// Whether KuCoin lists `old` and no stop that our own list does not have yet. Such a stop may be
+/// the smaller one from another device; once it is in our list, `smaller` decides again.
+pub(super) fn only_known(store: &Store, status: u16, body: &str, old: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        id: &'a str,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Listed<'a> {
+        total_num: usize,
+        #[serde(borrow)]
+        items: Vec<Row<'a>>,
+    }
+    let listed = serde_json::from_str::<Envelope<'_>>(body)
+        .ok()
+        .filter(|row| (200..300).contains(&status) && row.code == "200000")
+        .and_then(|row| serde_json::from_str::<Listed<'_>>(row.data?.get()).ok())
+        .filter(|listed| listed.total_num == listed.items.len())
+        .ok_or(UNREADABLE)?;
+    if !listed.items.iter().any(|row| row.id == old) {
+        return Err("KuCoin no longer lists this stop, so no smaller one was placed".into());
+    }
+    let known = |id: &str| {
+        store
+            .orders()
+            .iter()
+            .any(|o| o.id.split("__").next() == Some(id))
+    };
+    if listed.items.iter().any(|row| !known(row.id)) {
+        return Err(
+            "Another stop was just placed for this coin, so this one was not changed".into(),
+        );
+    }
+    Ok(())
 }
 /// What an order on `side` could close, in lots.
 fn open_lots(store: &Store, symbol: &str, side: OrderSide) -> f64 {

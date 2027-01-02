@@ -3,6 +3,8 @@ use super::*;
 use safe_cex_engine::{Notice, VenueAction};
 
 const DUE: u32 = 900;
+/// The read of a coin's stops right before a smaller one goes out.
+const FRESH: &str = "/stopOrders?status=active&symbol=XBTUSDTM";
 const LIMIT: &str = r#"{"symbol":"BTCUSDT","type":"limit","price":99,"side":"buy","amount":20,"stopLoss":80,"takeProfit":120}"#;
 
 /// A resting stop for a size, as KuCoin lists it.
@@ -84,8 +86,15 @@ fn new_stop(h: &mut Harness, hedged: bool) -> (HttpRequest, serde_json::Value) {
     sent(h, hedged).unwrap_or_else(|| panic!("no new stop was sent: {:?}", h.failures))
 }
 
-/// Answers the reads before a write until the new stop goes out.
 fn sent(h: &mut Harness, hedged: bool) -> Option<(HttpRequest, serde_json::Value)> {
+    sent_beside(h, hedged, &stops(&[ours(20)]))
+}
+/// Answers the reads before a write until the new stop goes out. `fresh` are KuCoin's stops then.
+fn sent_beside(
+    h: &mut Harness,
+    hedged: bool,
+    fresh: &str,
+) -> Option<(HttpRequest, serde_json::Value)> {
     let mode = format!(
         r#"{{"code":"200000","data":{{"positionMode":{}}}}}"#,
         u32::from(hedged)
@@ -101,6 +110,7 @@ fn sent(h: &mut Harness, hedged: bool) -> Option<(HttpRequest, serde_json::Value
                 "getCrossUserLeverage",
                 r#"{"code":"200000","data":{"leverage":5}}"#,
             ),
+            (FRESH, fresh),
         ] {
             if requested(h, path) > 0 {
                 h.reply(path, body);
@@ -467,6 +477,40 @@ fn every_other_stop_is_left_alone() {
             settle(&mut h, 100.0);
             assert_eq!(placements(&h), 0, "{name}");
         }
+    }
+}
+
+/// Two devices may send the same command within seconds of each other.
+#[test]
+fn a_stop_from_another_device_keeps_a_second_one_from_going_out() {
+    let twin = || sized("other", "ts-fit-other", 10);
+    let old = stops(&[ours(20)]);
+    for (fresh, words) in [
+        (stops(&[ours(20), twin()]), "was just placed"),
+        (stops(&[twin()]), "no longer lists this stop"),
+        (
+            old.replace(r#""totalNum":1"#, r#""totalNum":101"#),
+            "couldn't be read",
+        ),
+        (
+            r#"{"code":"400100","msg":"no"}"#.to_owned(),
+            "couldn't be read",
+        ),
+    ] {
+        let mut h = oversized(&old, &long(10));
+        fit(&mut h, "old");
+        assert!(sent_beside(&mut h, false, &fresh).is_none(), "{words}");
+        let error = failed(&h);
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{words}");
+        assert!(error.message.contains(words), "{}", error.message);
+        assert_eq!(requested(&h, "/orders/old"), 0, "{words}");
+        assert!(notices(&h).is_empty(), "{:?}", notices(&h));
+
+        // Once the other one is in our own list, nothing is due while it covers the position.
+        watch(&mut h, &stops(&[ours(20), twin()]), &long(10), 6_000.0);
+        assert!(nothing(&mut h), "{words}");
+        watch(&mut h, &old, &long(10), 6_000.0);
+        assert_eq!(due(&mut h)["due"][0]["id"], "old", "{words}");
     }
 }
 
