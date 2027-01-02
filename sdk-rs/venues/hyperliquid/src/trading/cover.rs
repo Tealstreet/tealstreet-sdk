@@ -68,6 +68,8 @@ pub(super) struct Cover {
     gone: Option<(Order, Vec<Guard>)>,
     /// The entry's end as its own stream row told it: its ID and what filled.
     ended: Option<(String, f64)>,
+    /// The entry's cancel found nothing under its order ID, which an edit may have changed.
+    unsure: bool,
     wait: Option<Wait>,
     reading: Option<CoverRead>,
     /// When that read was asked for.
@@ -103,7 +105,8 @@ impl Cover {
     pub(super) fn note_cancelled(&mut self, order: &Order) {
         self.plan.note_cancelled(order);
     }
-    pub(super) fn note_gone(&mut self) {
+    pub(super) fn note_gone(&mut self, by_cloid: bool) {
+        self.unsure = !by_cloid;
         self.plan.note_gone();
     }
     pub(super) fn ended_first(&mut self, error: VenueError) {
@@ -195,6 +198,7 @@ impl Hyperliquid {
                 dexes,
                 gone: None,
                 ended: None,
+                unsure: false,
                 wait: None,
                 reading: None,
                 asked: 0.,
@@ -228,6 +232,7 @@ impl Hyperliquid {
             plan: engine_cover::Cover::new(RULES, Purpose::Keep, vec![entry], Vec::new()),
             gone: None,
             ended: None,
+            unsure: false,
             wait: None,
             reading: None,
             asked: 0.,
@@ -807,6 +812,10 @@ impl Hyperliquid {
         let Some(entry) = cover.plan.now.as_ref().map(|part| part.entry.clone()) else {
             return;
         };
+        if std::mem::take(&mut cover.unsure) && total < entry.amount {
+            let error = cancel_check::maybe_open(&entry.symbol, false);
+            cover.plan.ended_first(error);
+        }
         let next = cover
             .plan
             .closed(total, lot(cx, &entry), stops, cx.now, |tag| mint(cx, tag));

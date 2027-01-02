@@ -137,6 +137,12 @@ pub enum Request {
         id: String,
         check: crate::trading::AmendRead,
     },
+    /// One dex's open orders, for a cancel by order ID whose order an edit may have renumbered
+    /// (TEAL-1596).
+    CancelList {
+        dex: String,
+        check: crate::trading::AmendRead,
+    },
     /// The setting a leverage or margin change leaves as it is.
     ChangeSetting {
         symbol: String,
@@ -189,6 +195,7 @@ impl Request {
             | Self::AmendFinal { .. }
             | Self::Cover { .. }
             | Self::CancelCheck { .. }
+            | Self::CancelList { .. }
             | Self::ChangeSetting { .. }
             | Self::ChangeRole { .. }
             | Self::AmendMark { .. } => (ReadPriority::Foreground, false),
@@ -217,6 +224,7 @@ impl Request {
             Self::AmendFinal { .. } => "amendFinal",
             Self::Cover { .. } => "cancelStop",
             Self::CancelCheck { .. } => "cancelCheck",
+            Self::CancelList { .. } => "cancelList",
             Self::ChangeSetting { .. } => "changeSetting",
             Self::ChangeRole { .. } => "changeRole",
             Self::AmendMark { .. } => "amendMark",
@@ -645,6 +653,7 @@ impl Hyperliquid {
                 | Request::AmendFinal { .. }
                 | Request::Cover { .. }
                 | Request::CancelCheck { .. }
+                | Request::CancelList { .. }
                 | Request::AmendMark { .. }
                 | Request::ChangeSetting { .. }
                 | Request::ChangeRole { .. }
@@ -1532,6 +1541,21 @@ impl Hyperliquid {
         );
         self.account.fence_read = false;
     }
+    /// The open orders on `dex`, as a fence read.
+    pub(crate) fn read_cancel_list(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        dex: String,
+        check: crate::trading::AmendRead,
+    ) {
+        let mut body = serde_json::json!({"type": "frontendOpenOrders", "user": self.user()});
+        if !dex.is_empty() {
+            body["dex"] = dex.as_str().into();
+        }
+        self.account.fence_read = true;
+        self.read_body(cx, body.to_string(), Request::CancelList { dex, check });
+        self.account.fence_read = false;
+    }
     /// Full-precision depth provides amend evidence without a UI subscription.
     pub(crate) fn read_amend_quote(
         &mut self,
@@ -2265,11 +2289,12 @@ impl Hyperliquid {
                         row.order.oid.to_string() == id
                             || row.order.cloid.as_deref() == Some(id.as_str())
                     });
-                let read = row
-                    .as_ref()
-                    .map(|row| (row.status.as_ref(), row.order.orig_sz, row.order.sz))
-                    .ok_or("the order read was unreadable");
+                let read = row.as_ref().ok_or("the order read was unreadable");
                 self.cancel_check_read(cx, &id, check, read);
+            }
+            Request::CancelList { dex, check } => {
+                let rows = serde_json::from_str::<Vec<OrderRow>>(raw).ok();
+                self.cancel_list_read(cx, &dex, check, rows.as_deref());
             }
             Request::AmendMark {
                 id,
@@ -2755,6 +2780,7 @@ impl Hyperliquid {
             Request::CancelCheck { id, check } => {
                 self.cancel_check_read(cx, &id, check, Err(error))
             }
+            Request::CancelList { dex, check } => self.cancel_list_read(cx, &dex, check, None),
             Request::ChangeSetting { read, .. } | Request::ChangeRole { read, .. } => {
                 self.change_setting_read(cx, read, None);
             }

@@ -89,8 +89,7 @@ fn unknown_then(e: &mut Engine<Hyperliquid>, actions: &[Action], rows: &[Value])
 }
 fn assert_cancels(actions: &[Action], oid: u64) -> HttpRequest {
     let cancel = one(actions, "write");
-    let expected = json!({"type":"cancel","cancels":[{"a":0,"o":oid}]});
-    assert_eq!(body(&cancel)["action"], expected);
+    assert_eq!(cancelled_oids(&body(&cancel)["action"]), [oid]);
     cancel
 }
 fn assert_not_sent(actions: &[Action], text: &str) {

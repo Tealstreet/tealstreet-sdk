@@ -8,9 +8,12 @@ use safe_cex_engine::Outcome;
 use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::write_plan::ElementResult;
 
-const GONE: &str = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}"#;
+pub(super) const GONE: &str = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}"#;
 
-fn outcome(actions: &[Action], command: u32) -> Option<Result<(), &safe_cex_engine::VenueError>> {
+pub(super) fn outcome(
+    actions: &[Action],
+    command: u32,
+) -> Option<Result<(), &safe_cex_engine::VenueError>> {
     actions.iter().find_map(|a| match a {
         Action::Notice(Notice::CommandDone { command: id, .. }) if *id == command => Some(Ok(())),
         Action::Notice(Notice::CommandFailed { command: id, error }) if *id == command => {
@@ -163,6 +166,9 @@ fn each_order_of_a_batch_keeps_its_own_result() {
                 actions.extend(fire_timers(&mut e));
             }
         }
+        if outcome(&actions, 7).is_none() {
+            actions = support::answer_open_orders(&mut e, &actions, &[]);
+        }
         let error = outcome(&actions, 7).expect("ends").unwrap_err();
         assert_eq!(error.outcome, Some(whole), "{nine}/{ten}: {error:?}");
         assert_eq!(error.cause_code, cause, "{nine}/{ten}");
@@ -188,6 +194,7 @@ fn an_order_already_cancelled_resolves_quietly() {
         let (mut e, read, _) = cancel_gone();
         answer_final(&mut e, &read, "canceled", 1., open);
         let actions = fire_timers(&mut e);
+        let actions = support::answer_open_orders(&mut e, &actions, &[]);
         assert!(
             matches!(outcome(&actions, 7), Some(Ok(()))),
             "{open}: {actions:?}"

@@ -2,17 +2,27 @@
 //! that the order is no longer open. Its own final status says whether it was cancelled or
 //! filled. Until it does, the cancel's outcome is unknown, so a caller never places a filled
 //! order again (TEAL-1262).
+//!
+//! An edit ends the order under its ID as "canceled" and rests it under a new one. A cancel by
+//! client ID follows it; one by order ID reads the open orders before it says "cancelled"
+//! (TEAL-1596).
 use super::*;
+use crate::wire::{OrderRow, OrderUpdate};
 use safe_cex_engine::error::{already_filled, closed_unconfirmed};
 use safe_cex_engine::request_context::PendingCancel;
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
 
 const RETRY_MS: f64 = 200.;
+/// The longest a cancel waits for the open orders.
+const LIST_MS: f64 = 2_000.;
 
 pub(crate) struct GoneCheck {
     check: AmendRead,
     timer: TimerId,
     rows: Vec<Gone>,
+    by_cloid: bool,
+    /// The dexes whose open orders are still to answer, once they are asked for.
+    lists: Option<Vec<String>>,
     receipt: Option<PendingCancel>,
     /// Why the cancel fails, once every row is settled. A parked plan ends from its callback.
     error: Option<VenueError>,
@@ -27,14 +37,46 @@ impl GoneCheck {
 }
 struct Gone {
     order: Order,
+    /// What its status is read by: the ID the cancel named.
+    named: String,
+    /// What an order that replaced it would look like, until the open orders rule that out.
+    trace: Option<Trace>,
     /// The order's row in the cancel's write.
     row: usize,
     retry: Option<TimerId>,
     ended: Option<Ended>,
 }
+struct Trace {
+    dex: String,
+    coin: String,
+    side: String,
+    oid: u64,
+    cloid: Option<String>,
+    ended_at: f64,
+}
+impl Trace {
+    /// Whether this open order may be the cancelled one after an edit, or proves the list old. An
+    /// edit ends the old ID and rests the new one in the same block, so at one time.
+    fn may_be(&self, row: &OrderRow<'_>) -> bool {
+        let same = row.coin == self.coin
+            && row.side == self.side
+            && row.oid > self.oid
+            && (row.timestamp == self.ended_at
+                || (row.timestamp > self.ended_at
+                    && row.cloid.as_deref() == self.cloid.as_deref()));
+        let child = |raw: &&serde_json::value::RawValue| {
+            serde_json::from_str::<OrderRow>(raw.get()).is_ok_and(|row| self.may_be(&row))
+        };
+        same || row.oid == self.oid || row.children.iter().flatten().any(child)
+    }
+}
 #[derive(Clone, Copy)]
 enum Ended {
     Cancelled,
+    /// Ended under its ID, and another order may be the same one after an edit.
+    Edited,
+    /// Ended under its ID, and the open orders did not answer.
+    Unlisted,
     /// Filled, with `(filled, size)` when its final status gives them.
     Filled(Option<(f64, f64)>),
     /// A trigger order that fired: nothing says what its execution filled.
@@ -63,6 +105,22 @@ impl Job {
 
 /// HL's words stay in the message: readers matching them still see the order ended.
 pub(super) const SAID: &str = "Hyperliquid: Order was never placed, already canceled, or filled";
+
+/// An order that may rest under a new ID. The app keeps "may still be open" on screen.
+pub(super) fn maybe_open(symbol: &str, edited: bool) -> VenueError {
+    let text = if edited {
+        format!(
+            "Your {symbol} order may still be open: it looks like it was changed in another window or device just before the cancel. Check Open Orders and cancel it there."
+        )
+    } else {
+        format!(
+            "Your {symbol} order may still be open: Hyperliquid did not confirm the cancel. Check Open Orders."
+        )
+    };
+    let mut error = unproven(text);
+    error.presents = true;
+    error
+}
 
 impl Hyperliquid {
     /// Holds a plain cancel whose orders HL called already gone until their final status is
@@ -101,19 +159,28 @@ impl Hyperliquid {
             owner: job.custody.as_ref().unwrap().owner(),
             deadline: cx.now + AMEND_READ_MS,
         };
-        let ids: Vec<String> = missed.iter().map(|(_, order)| order.id.clone()).collect();
+        let by_cloid = job.cancel_by_cloid;
+        let named = |order: &Order| {
+            let cloid = order.client_order_id.clone().filter(|_| by_cloid);
+            cloid.unwrap_or_else(|| order.id.clone())
+        };
+        let ids: Vec<String> = missed.iter().map(|(_, order)| named(order)).collect();
         job.gone = Some(GoneCheck {
             check,
             timer: cx.set_timer(AMEND_READ_MS),
             rows: missed
                 .into_iter()
                 .map(|(row, order)| Gone {
+                    named: named(&order),
+                    trace: None,
                     order,
                     row,
                     retry: None,
                     ended: None,
                 })
                 .collect(),
+            by_cloid,
+            lists: None,
             receipt,
             error: None,
         });
@@ -122,13 +189,13 @@ impl Hyperliquid {
         }
         true
     }
-    /// One gone order's final status: `(status, original size, unfilled size)`.
+    /// One gone order's final status.
     pub(crate) fn cancel_check_read(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         id: &str,
         check: AmendRead,
-        read: Result<(&str, f64, f64), &str>,
+        read: Result<&OrderUpdate<'_>, &str>,
     ) {
         (self.trading).bring_job(|job| job.gone.as_ref().is_some_and(|gone| gone.check == check));
         let Some(gone) = self
@@ -143,11 +210,12 @@ impl Hyperliquid {
         let Some(row) = gone
             .rows
             .iter_mut()
-            .find(|row| row.order.id == id && row.ended.is_none())
+            .find(|row| row.named == id && row.ended.is_none())
         else {
             return;
         };
-        let ended = match read {
+        let status = read.map(|read| (read.status.as_ref(), read.order.orig_sz, read.order.sz));
+        let ended = match status {
             Ok(("filled", orig, open)) => {
                 let known = orig.is_finite() && orig > 0. && open == 0.;
                 Ended::Filled(known.then_some((orig, orig)))
@@ -166,6 +234,91 @@ impl Hyperliquid {
             _ => Ended::Unread,
         };
         row.ended = Some(ended);
+        if let (Ended::Cancelled, false, Ok(read)) = (ended, gone.by_cloid, read) {
+            row.trace = Some(Trace {
+                dex: cx
+                    .store
+                    .market(&row.order.symbol)
+                    .and_then(|market| market.id.split_once(':'))
+                    .map_or_else(String::new, |(dex, _)| dex.to_owned()),
+                coin: read.order.coin.to_string(),
+                side: read.order.side.to_string(),
+                oid: read.order.oid,
+                cloid: read.order.cloid.as_deref().map(str::to_owned),
+                ended_at: read.status_timestamp,
+            });
+        }
+        self.settle_gone(cx);
+    }
+    /// Once every order has ended, reads the open orders of those an edit may have renumbered.
+    /// `true` while it waits for them.
+    fn list_edited(&mut self, cx: &mut Cx<'_, Pending>) -> bool {
+        let Some(gone) = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.gone.as_mut())
+        else {
+            return false;
+        };
+        if let Some(lists) = &gone.lists {
+            return !lists.is_empty();
+        }
+        let mut dexes: Vec<String> = Vec::new();
+        for trace in gone.rows.iter().filter_map(|row| row.trace.as_ref()) {
+            if !dexes.contains(&trace.dex) {
+                dexes.push(trace.dex.clone());
+            }
+        }
+        gone.lists = Some(dexes.clone());
+        if dexes.is_empty() {
+            return false;
+        }
+        let check = gone.check;
+        cx.clear_timer(gone.timer);
+        gone.timer = cx.set_timer(LIST_MS.min((check.deadline - cx.now).max(0.)));
+        for dex in dexes {
+            self.read_cancel_list(cx, dex, check);
+        }
+        true
+    }
+    /// The open orders on `dex`, or `None` when they are not known.
+    pub(crate) fn cancel_list_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        dex: &str,
+        check: AmendRead,
+        rows: Option<&[OrderRow<'_>]>,
+    ) {
+        (self.trading).bring_job(|job| job.gone.as_ref().is_some_and(|gone| gone.check == check));
+        let Some(gone) = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.gone.as_mut())
+            .filter(|gone| gone.check == check && gone.error.is_none())
+        else {
+            return;
+        };
+        let Some(lists) = gone.lists.as_mut() else {
+            return;
+        };
+        let Some(at) = lists.iter().position(|waiting| waiting == dex) else {
+            return;
+        };
+        lists.swap_remove(at);
+        for row in &mut gone.rows {
+            let Some(trace) = row.trace.take_if(|trace| trace.dex == dex) else {
+                continue;
+            };
+            match rows {
+                Some(rows) if rows.iter().any(|open| trace.may_be(open)) => {
+                    row.ended = Some(Ended::Edited);
+                }
+                Some(_) => {}
+                None => row.ended = Some(Ended::Unlisted),
+            }
+        }
         self.settle_gone(cx);
     }
     /// The check's bound or one of its retries. `true` when the timer was the check's.
@@ -186,6 +339,12 @@ impl Hyperliquid {
                 }
                 row.ended = Some(Ended::Unread);
             }
+            for row in &mut gone.rows {
+                if row.trace.take().is_some() {
+                    row.ended = Some(Ended::Unlisted);
+                }
+            }
+            gone.lists = Some(Vec::new());
             self.settle_gone(cx);
             return true;
         }
@@ -194,7 +353,7 @@ impl Hyperliquid {
             return false;
         };
         row.retry = None;
-        let id = row.order.id.clone();
+        let id = row.named.clone();
         self.read_cancel_check(cx, &id, check);
         true
     }
@@ -205,14 +364,22 @@ impl Hyperliquid {
         let Some(gone) = job.gone.as_mut() else {
             return;
         };
-        if gone.rows.iter().any(|row| row.ended.is_none()) {
+        if gone.rows.iter().any(|row| row.ended.is_none()) || self.list_edited(cx) {
             return;
         }
+        let Some(job) = self.trading.active.as_mut() else {
+            return;
+        };
+        let Some(gone) = job.gone.as_mut() else {
+            return;
+        };
         cx.clear_timer(gone.timer);
         let mut errors = Vec::new();
         for row in &gone.rows {
             let error = match row.ended {
                 Some(Ended::Filled(amount)) => already_filled(&row.order.symbol, amount),
+                Some(Ended::Edited) => maybe_open(&row.order.symbol, true),
+                Some(Ended::Unlisted) => maybe_open(&row.order.symbol, false),
                 Some(Ended::Triggered) => closed_unconfirmed(&row.order.symbol, SAID, true),
                 Some(Ended::Unread) | None => closed_unconfirmed(&row.order.symbol, SAID, false),
                 Some(Ended::Cancelled) => {

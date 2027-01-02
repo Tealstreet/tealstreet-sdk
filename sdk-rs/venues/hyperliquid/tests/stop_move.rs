@@ -194,10 +194,7 @@ fn the_old_stop_is_cancelled_only_once_a_list_shows_the_new_one() {
         let actions = m.until(5000.);
         let sent = writes(&actions);
         assert_eq!(sent.len(), 1, "{actions:?}");
-        assert_eq!(
-            action(sent[0]),
-            json!({"type":"cancel","cancels":[{"a":0,"o":9}]})
-        );
+        assert_eq!(cancelled_oids(&action(sent[0])), [9]);
         let cancel = sent[0].clone();
         let actions = m.answer(&cancel, CANCELLED);
         assert!(done(&actions), "{actions:?}");
@@ -373,11 +370,11 @@ fn a_closed_position_is_cleaned_up_only_on_a_fresh_read() {
         m.clock.0.extend(actions);
         let actions = m.until(4000.);
         let cancel = writes(&actions)[0].clone();
-        let mut oids = vec![json!({"a":0,"o":9})];
+        let mut oids = vec![9];
         if !still_open {
-            oids.push(json!({"a":0,"o":12}));
+            oids.push(12);
         }
-        assert_eq!(action(&cancel), json!({"type":"cancel","cancels":oids}));
+        assert_eq!(cancelled_oids(&action(&cancel)), oids);
         let two = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success","success"]}}}"#;
         let actions = m.answer(&cancel, if still_open { CANCELLED } else { two });
         assert_eq!(done(&actions), still_open);
@@ -425,10 +422,26 @@ fn other_orders_go_out_while_a_new_stop_is_awaited() {
     m.show();
     let actions = m.until(5000.);
     let cancel = writes(&actions)[0].clone();
-    assert_eq!(action(&cancel)["cancels"][0]["o"], 9);
+    assert_eq!(cancelled_oids(&action(&cancel)), [9]);
     // Already gone when the cancel lands: the move still ends cleanly.
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
     assert!(done(&m.answer(&cancel, gone)));
+}
+
+/// An old stop without a client ID may rest under a new order ID after an edit elsewhere (TEAL-1596).
+#[test]
+fn an_old_stop_the_cancel_could_not_find_may_still_be_open() {
+    let mut m = moving(&Value::Null);
+    m.accept();
+    m.show();
+    let actions = m.until(5000.);
+    let cancel = writes(&actions)[0].clone();
+    assert_eq!(cancelled_oids(&action(&cancel)), [9]);
+    let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
+    let actions = m.answer(&cancel, gone);
+    let error = failure(&actions).expect("the old stop is not proven gone");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
 #[test]
@@ -476,7 +489,7 @@ fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
         reply(&mut e, read, 200, &text);
         let actions = prepared_now(&mut e);
         let cancel = writes(&actions)[0].clone();
-        assert_eq!(action(&cancel)["type"], "cancel");
+        assert_eq!(cancelled_oids(&action(&cancel)), [9]);
         reply(&mut e, &cancel, 200, CANCELLED);
         let actions = prepared_now(&mut e);
         let actions = advance_packet_timers(&mut e, actions, 2334.);
@@ -503,7 +516,7 @@ fn a_new_stop_listed_after_the_amend_bound_still_cancels_the_old_one() {
         1,
         "the old stop's cancel is released: {actions:?}"
     );
-    assert_eq!(action(sent[0])["cancels"][0]["o"], 9);
+    assert_eq!(cancelled_oids(&action(sent[0])), [9]);
     let cancel = sent[0].clone();
     assert!(done(&m.answer(&cancel, CANCELLED)));
     assert!(m.e.store().order("9").is_none());
@@ -679,7 +692,7 @@ fn one_check_decides_whether_a_stop_can_be_moved_in_place() {
             assert!(error.message.contains("The old stop is still active."));
             assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
         } else {
-            assert_eq!(action(writes(&actions)[0])["type"], "cancel");
+            assert_eq!(cancelled_oids(&action(writes(&actions)[0])), [9]);
         }
     }
 }

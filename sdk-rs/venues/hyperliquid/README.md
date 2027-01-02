@@ -167,6 +167,22 @@ row goes either way, since HL proved the order is not open. Amends, stop moves a
 jobs read their own orders and are unchanged. TWAP and the chaser treat an `ORDER_GONE` row as
 ended, not as left open.
 
+**A cancel names the client ID** (`cancel_cloid`, TEAL-1596). An edit rests an order under a new order ID
+and ends the old one as `canceled`, so a cancel by order ID that crosses an edit from another window,
+device or server finds nothing and the old ID still reads cancelled. The client ID stays through an edit:
+- every cancel here (single, all, a close's, a stop move's, a filled part's stop, an algo's own) goes as
+  `cancelByCloid` when each of its orders has a client ID no other open order has. Of two open orders
+  with one client ID Hyperliquid ends the newer (live 2027-01-02), so those go by order ID.
+  `cancel_group` keeps orders with and without a client ID in separate requests;
+- a "never placed" answer then reads `orderStatus` by client ID, which names the newest order that had
+  it: an edited order that filled reads `filled`, where its old ID reads `canceled` (live 2027-01-02);
+- an order without a client ID (placed on Hyperliquid's own site) still goes by order ID. If that finds
+  nothing and its status is `canceled`, the dex's open orders are read once, for at most 2 s, before
+  the cancel resolves. An edit ends the old ID and rests the new one at the same millisecond, with a higher
+  ID. A row that fits, a list that still has the old ID, or no answer makes the cancel Unknown with
+  "may still be open". It is never cancelled on that match: several orders can share the time. An entry with a
+  filled part and a whole-stop move say the same without the list.
+
 **A whole-position stop moves by placing the new one first** (`trading/stop_move.rs`, TEAL-1158).
 Whole stops rest side by side on HL (live, TEAL-1182), so the old one is cancelled only
 once an order list shows the new one; `waitingForTrigger`, or an `oid` in the answer, proves nothing

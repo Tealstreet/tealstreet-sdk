@@ -15,6 +15,8 @@ pub(super) struct StopMove {
     to: f64,
     stage: Stage,
     wait: Option<Wait>,
+    /// The cancel found nothing under the old stop's order ID, which an edit may have changed.
+    unsure: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -40,6 +42,9 @@ impl StopMove {
     }
     pub(super) fn waits_on(&self, timer: TimerId) -> bool {
         self.wait.as_ref().is_some_and(|wait| wait.timer == timer)
+    }
+    pub(super) fn note_gone(&mut self, by_cloid: bool) {
+        self.unsure |= !by_cloid;
     }
     pub(super) fn end_wait(&mut self) -> Option<TimerId> {
         self.wait.take().map(|wait| wait.timer)
@@ -187,6 +192,7 @@ impl Hyperliquid {
             to: opts.price.unwrap_or(0.),
             stage: Stage::Placing,
             wait: None,
+            unsure: false,
         });
         job.steps.pop_front();
         job.journal = write_plan::Journal::new(&job.steps);
@@ -280,6 +286,7 @@ impl Hyperliquid {
     /// The cancel landed on a side proven flat: the move itself did not happen.
     pub(super) fn stop_move_outcome(job: &Job) -> Result<(), VenueError> {
         match &job.stop_move {
+            Some(moving) if moving.unsure => Err(told(moving.unconfirmed())),
             Some(moving) if moving.stage == Stage::Flat => Err(told(format!(
                 "Your {} position closed while its stop was moving, so its stops were removed.",
                 moving.old.symbol

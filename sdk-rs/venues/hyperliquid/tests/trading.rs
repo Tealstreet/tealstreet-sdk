@@ -608,7 +608,7 @@ fn amend_cancels_then_replaces_with_fresh_cloid_and_tp_to_sl_only() {
         }),
     );
     let r = write(&mut e);
-    assert_eq!(body(&r)["action"]["type"], "cancel");
+    assert_eq!(body(&r)["action"]["type"], "cancelByCloid");
     reply(
         &mut e,
         &r,
@@ -1307,11 +1307,8 @@ fn resting_core_ack_can_be_canceled_before_websocket_update() {
     );
     let actions = fire_timers(&mut e);
     let cancel = action_write(&actions);
-    assert_eq!(body(cancel)["action"]["type"], "cancel");
-    assert_eq!(
-        body(cancel)["action"]["cancels"][0],
-        serde_json::json!({"a":0,"o":9})
-    );
+    assert_eq!(body(cancel)["action"]["type"], "cancelByCloid");
+    assert_eq!(body(cancel)["action"]["cancels"][0]["asset"], 0);
 }
 
 #[test]
@@ -1527,6 +1524,7 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 let read = cancel_after_fill::status_read(&actions).expect("its final status");
                 support::answer_final(&mut e, &read, "canceled", 1., 1.);
                 actions = fire_timers(&mut e);
+                actions = support::answer_open_orders(&mut e, &actions, &[]);
                 assert!(
                     !actions
                         .iter()
@@ -2280,7 +2278,7 @@ fn a_take_profit_limit_is_read_and_moved_as_a_take_profit() {
         ),
     );
     let cancel = write(&mut e);
-    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
     reply(
         &mut e,
         &cancel,
@@ -2506,6 +2504,8 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/cancel_after_edit.rs"]
+mod cancel_after_edit;
 #[path = "trading/cancel_after_fill.rs"]
 mod cancel_after_fill;
 #[path = "trading/cancel_several.rs"]

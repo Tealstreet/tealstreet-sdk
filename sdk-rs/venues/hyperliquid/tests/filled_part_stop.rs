@@ -63,10 +63,7 @@ fn action(r: &HttpRequest) -> Value {
     serde_json::from_str::<Value>(r.body.as_deref().unwrap()).unwrap()["action"].clone()
 }
 fn cancelled_ids(r: &HttpRequest) -> Vec<u64> {
-    let action = action(r);
-    assert_eq!(action["type"], "cancel", "{action}");
-    let rows = action["cancels"].as_array().unwrap();
-    rows.iter().map(|c| c["o"].as_u64().unwrap()).collect()
+    cancelled_oids(&action(r))
 }
 fn read(actions: &[Action], name: &str) -> Option<HttpRequest> {
     actions.iter().find_map(|a| match a {
@@ -643,6 +640,17 @@ fn a_small_part_that_grows_during_the_cancel_gets_one_stop_for_all_of_it() {
         said(&actions),
         "Your BTC-PERP buy at 99 was cancelled after 0.15 filled. A separate stop at 80 covers the filled part."
     );
+}
+
+/// Without a client ID an edit elsewhere leaves the same answers, and the order rests (TEAL-1596).
+#[test]
+fn an_entry_its_cancel_could_not_find_may_still_be_open() {
+    let (mut run, actions) = bare(GONE);
+    let last = read(&actions, "orderStatus").unwrap();
+    let actions = run.answer(&last, &ended("canceled", "2.9"));
+    let error = failure(&actions).expect("never called cancelled");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
 #[test]
@@ -1358,7 +1366,7 @@ fn second_cancelled(size: &str, open: &str, filled: &str, held: &str) -> (Run, V
     assert!(said(&actions).contains("cancelled after 1 filled"));
     let sent = writes(&actions);
     assert_eq!(sent.len(), 1, "{actions:?}");
-    let cancel = if action(&sent[0])["type"] == "cancel" {
+    let cancel = if action(&sent[0]).get("cancels").is_some() {
         sent[0].clone()
     } else {
         let (place, cloid) = run.separate(&actions, filled);
@@ -1890,7 +1898,7 @@ fn looks(run: &mut Run, rows: &[Value], history: &[Value]) -> (Option<String>, V
         assert!(done(&actions), "{actions:?}");
         return (None, Vec::new());
     };
-    if action(&sent)["type"] == "cancel" {
+    if action(&sent).get("cancels").is_some() {
         let ids = cancelled_ids(&sent);
         let ok = vec!["success"; ids.len()];
         let body = json!({"status":"ok","response":{"type":"cancel","data":{"statuses":ok}}});

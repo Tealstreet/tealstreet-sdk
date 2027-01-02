@@ -784,8 +784,7 @@ fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
         cancel_named(&mut e, "101", "BTC", own_orders);
         let r = take_http(&mut e);
         let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-        assert_eq!(p["action"]["cancels"][0]["a"], 10001, "{own_orders}");
-        assert_eq!(p["action"]["cancels"][0]["o"], 101, "{own_orders}");
+        assert_eq!(p["action"]["cancels"][0]["asset"], 10001, "{own_orders}");
     }
 }
 
@@ -802,8 +801,8 @@ fn cancel_uses_the_same_shifted_native_asset_id_and_removes_acknowledged_order()
     );
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    assert_eq!(p["action"]["cancels"][0]["a"], 10001);
-    assert_eq!(p["action"]["cancels"][0]["o"], 101);
+    assert_eq!(p["action"]["type"], "cancelByCloid");
+    assert_eq!(p["action"]["cancels"][0]["asset"], 10001);
     acknowledge(
         &mut e,
         &r,
@@ -2189,7 +2188,7 @@ fn spot_cancel_status_trace(status: serde_json::Value, unknown: bool) {
     size_only(&mut e);
     let cancel = take_http(&mut e);
     let body: serde_json::Value = serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["action"]["type"], "cancel");
+    assert_eq!(body["action"]["type"], "cancelByCloid");
     acknowledge(&mut e, &cancel, 5001., &serde_json::json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[status]}}}).to_string());
     let actions = prepared_now(&mut e);
     let actions = support::advance_packet_timers(&mut e, actions, 20_000.);
