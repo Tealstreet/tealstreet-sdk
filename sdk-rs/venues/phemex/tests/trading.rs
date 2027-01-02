@@ -2620,6 +2620,47 @@ fn a_duplicate_id_or_routing_code_is_never_called_refused() {
     }
 }
 
+/// Seen live 2027-01-02 as 11084 `TE_STOP_LOSS_ORDER_DUPLICATED`: called unknown, it held back the trader's next orders.
+#[test]
+fn a_stop_or_take_profit_the_position_already_has_is_refused_and_holds_nothing_back() {
+    for (code, message) in [
+        (11083, "TE_TAKE_PROFIT_ORDER_DUPLICATED"),
+        (11084, "TE_STOP_LOSS_ORDER_DUPLICATED"),
+    ] {
+        let mut e = rejection_engine(vec![]);
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![opts("second-stop")],
+            },
+        );
+        let create = writes(&a)[0].clone();
+        let a = respond(
+            &mut e,
+            &create,
+            json!({"code":code,"msg":message,"data":null}),
+        );
+        let error = failure(&a);
+        assert_eq!(
+            (error.outcome, error.kind, error.venue_code.as_deref()),
+            (
+                Some(safe_cex_engine::Outcome::Rejected),
+                Some(safe_cex_engine::ErrorKind::Rejected),
+                Some(code.to_string().as_str())
+            )
+        );
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 72,
+                orders: vec![opts("next-entry")],
+            },
+        );
+        assert_eq!(writes(&a).len(), 1, "{code}: the next order goes out");
+    }
+}
+
 // An unlisted code stays unknown, but the fence must not wait out the signature's expiry.
 #[test]
 fn an_answered_unknown_code_reads_orders_at_once() {
@@ -2687,7 +2728,7 @@ fn documented_create_business_errors_do_not_fence_cancel_all() {
     // Official business-rejection definitions, never duplicate/routing/internal errors:
     // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
     for code in [
-        11001, 11027, 11034, 11035, 11036, 11053, 11055, 11056, 11058, 11081, 11082,
+        11001, 11027, 11034, 11035, 11036, 11053, 11055, 11056, 11058, 11081, 11082, 11083, 11084,
     ] {
         for null in [false, true] {
             let a = cancel_all_after_create_result(|_| {

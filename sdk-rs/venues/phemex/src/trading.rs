@@ -238,6 +238,12 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // The position already has a take profit (11083) or a stop loss (11084); this one was not added.
+        Row {
+            key: Key::Range(11083, 11084),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
         Row {
             key: Key::Int(11011),
             verdict: Verdict::Refused(ErrorKind::Rejected),
@@ -729,6 +735,15 @@ fn reject(cx: &mut Cx<'_, Pending>, preflight: &Preflight, error: VenueError) {
 /// Refused before any request was sent.
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(safe_cex_engine::Outcome::NotSent)
+}
+
+/// A refusal that proves nothing was placed, with the type and code the table gave it.
+fn proven_refusal(message: String, classified: Option<&VenueError>) -> VenueError {
+    VenueError {
+        kind: classified.and_then(|error| error.kind),
+        venue_code: classified.and_then(|error| error.venue_code.clone()),
+        ..VenueError::new(message).outcome(safe_cex_engine::Outcome::Rejected)
+    }
 }
 
 fn trading_capacity_refusal() -> VenueError {
@@ -2726,6 +2741,7 @@ impl PhemexPerpetuals {
             .then(|| serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).ok())
             .flatten();
         let mut classified_http_error = None;
+        let mut classified_refusal = None;
         let result = (|| {
             if !(200..300).contains(&response.status) {
                 return Err(format!("HTTP {}: {}", response.status, response.body));
@@ -2753,7 +2769,7 @@ impl PhemexPerpetuals {
             }
             if code != 0 {
                 // Only documented balance/parameter/risk rejects with no order data
-                // prove no placement. Duplicate/routing/internal errors stay unknown.
+                // prove no placement. Duplicate-ID/routing/internal errors stay unknown.
                 // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
                 let call = &request.call;
                 self.trading.answered = true;
@@ -2781,6 +2797,8 @@ impl PhemexPerpetuals {
                         | 11058
                         | 11081
                         | 11082
+                        | 11083
+                        | 11084
                         | 11150
                         | 20004
                         | 39999
@@ -3078,6 +3096,7 @@ impl PhemexPerpetuals {
                     if !(200..300).contains(&response.status) {
                         classified_http_error = Some(fact.error().clone());
                     }
+                    classified_refusal = Some(fact.error().clone());
                     WriteFact::Failed {
                         fact,
                         known_effects,
@@ -3185,8 +3204,7 @@ impl PhemexPerpetuals {
                             .clone()
                             .map(reduce_only_abort)
                             .unwrap_or_else(|| {
-                                VenueError::new(message.clone())
-                                    .outcome(safe_cex_engine::Outcome::Rejected)
+                                proven_refusal(message.clone(), classified_refusal.as_ref())
                             });
                         job.record_placement(
                             &order.client_order_id,
@@ -3291,12 +3309,12 @@ impl PhemexPerpetuals {
                     self.finish_failed_trade(cx, request, reduce_only_abort(code), false);
                     return;
                 }
-                let outcome = if resolved {
-                    Outcome::Rejected
-                } else {
-                    Outcome::Unknown
-                };
-                self.trade_failed(cx, request, error, outcome)
+                if resolved {
+                    let error = proven_refusal(error, classified_refusal.as_ref());
+                    self.finish_failed_trade(cx, request, error, false);
+                    return;
+                }
+                self.trade_failed(cx, request, error, Outcome::Unknown)
             }
         }
     }
