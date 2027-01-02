@@ -2465,6 +2465,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                         .and_then(|extra| extra.blofin_broker_id),
                     testnet: options.testnet,
                     public_data_only: options.public_data_only,
+                    coin_margined: false,
                     identities: identities.clone(),
                 }),
                 entropy,
