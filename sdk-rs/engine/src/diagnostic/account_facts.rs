@@ -43,7 +43,7 @@ fn digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn uuid(text: &str) -> bool {
+pub(super) fn uuid(text: &str) -> bool {
     let parts: Vec<_> = text.split('-').collect();
     parts.len() == 5
         && parts

@@ -60,7 +60,8 @@ fn redact_run(run: &str, out: &mut String) {
             out.push('/');
         }
         let body = segment.trim_end_matches('=');
-        if body.len() >= 32 && body.chars().all(key_char) {
+        // A UUID that is a key is already gone; any other names an order or a request.
+        if body.len() >= 32 && body.chars().all(key_char) && !account_facts::uuid(body) {
             out.push_str("[redacted]");
         } else {
             out.push_str(segment);
