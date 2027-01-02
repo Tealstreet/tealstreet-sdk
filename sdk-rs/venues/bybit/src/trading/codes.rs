@@ -131,6 +131,8 @@ pub(crate) const BYBIT: CodeTable = CodeTable {
         // to zero, notional below the minimum, a trigger on the wrong side,
         // invalid symbols, and spot size and precision limits.
         row(Key::Int(110003), Verdict::Refused(ErrorKind::InvalidInput)),
+        // At most 20 partial stops and take profits on one position (live 2027-01-02).
+        row(Key::Int(110061), Verdict::Refused(ErrorKind::InvalidInput)),
         row(
             Key::Range(110092, 110094),
             Verdict::Refused(ErrorKind::InvalidInput),

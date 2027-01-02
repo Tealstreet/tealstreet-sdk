@@ -253,6 +253,9 @@ pub mod code {
     /// An entry was placed again without the stop loss it had, because that stop was cancelled.
     /// Hosts show it to the user, with its `symbol`.
     pub const ORDER_WITHOUT_STOP: &str = "order.without_stop";
+    /// The venue cancelled a stop loss or take profit as it fired, so it did not close the position.
+    /// Hosts show it to the user, with its `symbol` and `orderId`.
+    pub const STOP_CANCELLED_ON_FIRING: &str = "order.stop_cancelled_on_firing";
     /// An account's live updates have been missing for a while (TEAL-1517). Hosts show it to the
     /// user. Once per outage, whose start is `since`; `ACCOUNT_UPDATES_BACK` ends it.
     pub const ACCOUNT_UPDATES_MISSING: &str = "account.updates_missing";
@@ -260,10 +263,11 @@ pub mod code {
     pub const ACCOUNT_UPDATES_BACK: &str = "account.updates_back";
     /// Warnings a host passes on as text for its user; any other warning reaches only the log.
     /// `rust.exchange.ts` holds the same list for a page's own engine.
-    pub const SHOWN: [&str; 5] = [
+    pub const SHOWN: [&str; 6] = [
         ORDER_PART_UNPROTECTED,
         STOP_TOO_SMALL,
         ORDER_WITHOUT_STOP,
+        STOP_CANCELLED_ON_FIRING,
         ACCOUNT_UPDATES_MISSING,
         CLOSE_AFTER_LEAVE,
     ];
