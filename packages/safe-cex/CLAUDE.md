@@ -2233,6 +2233,10 @@ move where the exchange edits it in place (TEAL-1409,
 `fetchUnconfirmedOrders` after it (it cancels nothing, never rejects, and `cannotTell` proves nothing). A fenced refusal is
 always `notSent`, and the same order may be sent again once orders are re-read.
 Match the code, not the message. Only break-even's replacement stop retries on it.
+**A close or a stop it refuses is sent once more after a fresh position read** (`readForHeldClose`): the engine
+(`close_read.rs`) then cuts it to what that read left open. It stays refused when the read fails, comes after 2 s or
+is older than the unconfirmed order, and when that order may be a close itself: a second one could open the other
+side where the exchange does not keep to reduce-only. Spot has no position read, so its sells still wait.
 A plain cancel that finds its order already gone never fences; it only asks for the read (TEAL-1279).
 A blocked placement emits no exchange `error`: its caller gets the rejection and reports it.
 

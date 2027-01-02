@@ -91,3 +91,18 @@ test('an older engine names nothing and takes no hold', () => {
   assert.equal(rig({}).unansweredOrders(), undefined);
   assert.equal(rig({}).holdOrders('BTCUSDT', 0, 0), false);
 });
+
+test('a position read reaches the engine as JSON, and an older or disposed engine takes none', () => {
+  const calls = [];
+  const positionsRead = (...args) => {
+    calls.push(args);
+    return true;
+  };
+  const host = rig({ positionsRead });
+  const read = { skipped: [], open: [{ symbol: 'BTCUSDT', side: 'long', contracts: 2 }] };
+  assert.equal(host.positionsRead(7, read), true);
+  assert.deepEqual(calls, [[7, JSON.stringify(read)]]);
+  host.dispose();
+  assert.equal(host.positionsRead(7, read), false);
+  assert.equal(rig({}).positionsRead(7, read), false);
+});

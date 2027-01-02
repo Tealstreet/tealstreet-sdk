@@ -227,6 +227,10 @@ trait AnyEngine {
         _apart: &str,
     ) {
     }
+    /// `Engine::positions_read`: a position read a held close is sized from.
+    fn positions_read(&mut self, _asked_at: f64, _body: &str) -> bool {
+        false
+    }
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -485,6 +489,9 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64, apart: &str) {
         Engine::hold_orders(self, now, symbol, lands_by, ends_at, apart);
+    }
+    fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        Engine::positions_read(self, asked_at, body)
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1678,6 +1685,13 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = stopsApart)]
     pub fn stops_apart(&self, symbol: &str) -> String {
         self.inner.stops_apart(symbol)
+    }
+
+    /// A `readPositions` answer as JSON, asked for at `askedAt` on the host clock: for a moment it
+    /// lets a close or a stop out that an unconfirmed order holds back. False when unusable.
+    #[wasm_bindgen(js_name = positionsRead)]
+    pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        self.inner.positions_read(asked_at, body)
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine

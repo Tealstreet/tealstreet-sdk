@@ -479,6 +479,8 @@ const NUKE_FLAT_SETTLE_MS = 2_000;
 const NUKE_READ_SETTLE_MS = 500;
 /** How long a nuke waits for the read a held close is sized from. */
 const NUKE_HELD_READ_MS = 10_000;
+/** How long a close held back by an unconfirmed order waits for the read it is sized from. */
+const HELD_CLOSE_READ_MS = 2_000;
 const NUKE_NOT_CONFIRMED = 'Nuke couldn’t confirm all positions were closed';
 const describeOpen = (positions: Pick<Position, 'symbol' | 'side' | 'contracts'>[]) =>
   positions.map((p) => `${p.symbol} ${p.side} ${p.contracts}`).join(', ');
@@ -4468,10 +4470,52 @@ export class RustEngineExchange extends BaseExchange {
     if (capabilities.stpControls) for (const order of orders) this.validateAsterStp(order.stpMode);
     for (const order of orders) this.attemptedPlacementSymbols.add(order.symbol);
     assertCurrent();
-    const send = () =>
-      this.writeCommand<string[]>(timing, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
+    const sendTimed = (claimed: typeof timing) =>
+      this.writeCommand<string[]>(claimed, { op: 'placeOrders', orders }, undefined, undefined, assertCurrentData);
+    const onlyCloses = orders.length > 0 && orders.every((order) => order.reduceOnly || order.close);
+    const send = async () => {
+      try {
+        return await sendTimed(timing);
+      } catch (error) {
+        if (!onlyCloses || !capabilities.freshPositions || !isOrderFenced(error)) throw error;
+        if (!(await this.readForHeldClose())) throw error;
+        assertCurrent();
+        // Nothing went out before: the engine refused it, and now sends no more than is open.
+        return sendTimed(claimWriteTiming('placeOrders'));
+      }
+    };
     const isConfirmed = this.frameFed ? confirmsOnPage(this.name) : this.options.confirmPlacements;
     return isConfirmed && decidesAfterAnswer(this.name) ? this.confirmPlaced(orders, send, assertCurrent) : send();
+  };
+
+  private heldCloseRead: Promise<boolean> | undefined;
+
+  /**
+   * An unconfirmed order holds back every new one on its coin. A close needs no order list: what is open is
+   * read afresh and handed to this engine, which then lets a close or a stop of that size out. Closes that
+   * wait together share one read. False when nothing usable came in time.
+   */
+  private readForHeldClose = (): Promise<boolean> => {
+    if (this.heldCloseRead) return this.heldCloseRead;
+    const askedAt = this.engineNow();
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<undefined>((resolve) => {
+      limit = setTimeout(() => resolve(undefined), HELD_CLOSE_READ_MS);
+    });
+    const read = Promise.race([this.readPositions(), late])
+      .then(
+        (answer) => isFreshPositionsRead(answer) && (this.host?.positionsRead?.(askedAt, answer) ?? false),
+        (error: unknown) => {
+          this.log(`${this.name} could not read positions for a close: ${errorMessage(error)}`, LogSeverity.Warning);
+          return false;
+        },
+      )
+      .finally(() => {
+        clearTimeout(limit);
+        this.heldCloseRead = undefined;
+      });
+    this.heldCloseRead = read;
+    return read;
   };
 
   /** Resolves once the order stream has connected, or the wait is over: the order is sent either way. */
