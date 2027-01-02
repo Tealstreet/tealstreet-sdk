@@ -361,6 +361,18 @@ After destination ownership is confirmed, the router's same-owner reconnect
 path needs no transfer proof. The NX consumer is PR #8936. No endpoint transfers
 algo state or replays writes, and no server deployment is performed by this PR.
 
+### Stopping everything of one user
+
+`POST /proof/user-stop {userId}` ends every chase, TWAP, grid and DELEGATED resident of that user on this box,
+closes their sockets and answers `{stopped:boolean}`. It is the forced user drain under a latch of its own, which
+is removed once their sockets have left, so the user can connect again. The answer does not wait for that. A drain
+started meanwhile takes the latch over and keeps it. Resting orders and positions follow the
+forced drain's rules. `stopped:false` means something still ran at the deadline: new starts stay refused while their
+sockets are open, and a repeat goes on with the same stop. 409 means that the stop is still running or that another
+latch is installed. Ask again in both cases; a repeat with nothing left answers true. A caller that disconnects does not abort it.
+It uses the same Access verifier, request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public
+router must return 404 for it.
+
 ### Lazy owner moves and idle-release lease
 
 Rebalancing is lazy: move on reconnect, unless capacity or urgency requires an

@@ -108,6 +108,16 @@ const REPLAN_RECHECK: &str = "\u{1}";
 const LOST_RECHECK: &str = "lost-stop";
 /// How long an orders list asked for a lost stop is waited for before it is asked again.
 const LOST_REASK_MS: f64 = 30_000.0;
+/// The `rechecks` key that wakes the resident once a first stop's price was read again (TEAL-1577).
+const PRICE_RECHECK: &str = "price";
+/// A stop that waits this long to move for want of a current price is told, once.
+const PRICE_WAIT_TOLD_MS: f64 = 30_000.0;
+/// Looks at such a stop are a second apart; past this, another wait has begun.
+const PRICE_WAIT_OVER_MS: f64 = 10_000.0;
+/// How long a first stop waits for its price to be read again.
+const PRICE_READ: Duration = Duration::from_secs(2);
+/// A first stop goes at the best older price for this long after such a read, whatever it brought.
+const PRICE_READ_KEPT_MS: f64 = 10_000.0;
 /// The `rechecks` key of the next look for filled parts without a stop (TEAL-1292).
 const COVER_RECHECK: &str = "\u{2}";
 /// How long until that look when the last one could not be answered or acted on.
@@ -928,6 +938,13 @@ fn refuses_auto_stops(venue: &str) -> bool {
     venue == "coinbasespot"
 }
 
+/// One side's stop that should move and waits for a current price.
+struct PriceWait {
+    since: f64,
+    seen: f64,
+    told: bool,
+}
+
 /// The resident's Auto SL maintainer for one account, run on its algo host's thread.
 pub(crate) struct Resident {
     port: Rc<dyn AccountPort>,
@@ -987,6 +1004,10 @@ pub(crate) struct Resident {
     /// Symbols holding a position that had no positive price at the last round: the ticker that
     /// first prices one wakes the maintainer, which otherwise ignores tickers.
     unpriced: BTreeSet<String>,
+    /// When each symbol's old price was last read again for a first stop.
+    price_reads: BTreeMap<String, f64>,
+    /// Since when, and until when last seen, each side's stop waits for a current price to move.
+    price_waits: BTreeMap<String, PriceWait>,
     /// The balances as the last round read them: while one is no reading, the frame that changes
     /// that wakes the next (TEAL-1039).
     balances: BalanceReads,
@@ -1557,6 +1578,7 @@ fn proven_flat(
         live_book: None,
         remaining_native: &remaining_native,
         count_may_be_low: false,
+        price_is_old: false,
     };
     side_open(&view, symbol, side) == Some(false)
 }
@@ -1807,6 +1829,8 @@ impl Resident {
             rechecks: BTreeMap::new(),
             planned_held: BTreeSet::new(),
             unpriced: BTreeSet::new(),
+            price_reads: BTreeMap::new(),
+            price_waits: BTreeMap::new(),
             balances: BalanceReads {
                 account: BalanceRead::Read,
                 not_finite: BTreeSet::new(),
@@ -3048,6 +3072,7 @@ impl Resident {
             live_book: None,
             remaining_native: &remaining,
             count_may_be_low: false,
+            price_is_old: false,
         };
         self.maintainer
             .note_shared_stops(&self.owner, &self.account, &view, now);
@@ -3295,6 +3320,7 @@ impl Resident {
             live_book: snapshot.book.as_ref(),
             remaining_native: &remaining,
             count_may_be_low: self.landed.count_may_be_low(symbol, pass.side()),
+            price_is_old: self.port.store().price_is_old(symbol),
         };
         let mut ctx = PassContext {
             pricing: &CorePricing,
@@ -3380,8 +3406,29 @@ impl Resident {
                     side_name(side)
                 ));
             }
+            Event::MoveWaitsForPrice { symbol, side } => {
+                let side = format!("{symbol} {}", side_name(side));
+                self.tell_price_wait(side, now);
+            }
             Event::Record(record) => self.on_record(&record),
             Event::NearLiquidation { .. } => {}
+        }
+    }
+
+    fn tell_price_wait(&mut self, side: String, now: f64) {
+        self.price_waits
+            .retain(|_, wait| now - wait.seen < PRICE_WAIT_OVER_MS);
+        let wait = self.price_waits.entry(side.clone()).or_insert(PriceWait {
+            since: now,
+            seen: now,
+            told: false,
+        });
+        wait.seen = now;
+        if now - wait.since >= PRICE_WAIT_TOLD_MS && !std::mem::replace(&mut wait.told, true) {
+            let notice = format!(
+                "{side}: auto stop loss can't move your stop, because the exchange has sent no current price for 30 seconds. Your stop stays at its price, its size follows your position, and it moves by itself once there is a price."
+            );
+            self.port.emit("warning", json!(notice).to_string());
         }
     }
 
@@ -3984,6 +4031,46 @@ impl Resident {
         sent
     }
 
+    /// Whether a side without a stop first asks for its price (TEAL-1577). It gets its stop on the best older one
+    /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first. A stop that rests
+    /// waits in the planner (`StoreView::price_is_old`). A part for a position that grew asks too, and like every write
+    /// the host turns away before sending, is planned again with nothing on its way.
+    async fn asks_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
+        let Action::PlaceStop {
+            symbol,
+            replaces: None,
+            ..
+        } = action
+        else {
+            return false;
+        };
+        let symbol = symbol.clone();
+        if !self.port.store().price_is_old(&symbol) {
+            return false;
+        }
+        let now = executor::now_ms();
+        let asked = self.price_reads.get(&symbol);
+        if asked.is_some_and(|at| (0.0..PRICE_READ_KEPT_MS).contains(&(now - at))) {
+            return false;
+        }
+        let read = self.port.command(Command::Venue {
+            command: self.port.next_command_id(),
+            action: VenueAction::ReadTicker {
+                symbol: symbol.clone(),
+            },
+        });
+        // Most venues have no such read and say so at once.
+        let _ = self
+            .while_taking_inputs(state, tokio::time::timeout(PRICE_READ, read))
+            .await;
+        let now = executor::now_ms();
+        self.price_reads
+            .retain(|_, at| now - *at < PRICE_READ_KEPT_MS);
+        self.price_reads.insert(symbol, now);
+        self.rechecks.insert(PRICE_RECHECK.to_owned(), now);
+        true
+    }
+
     async fn send(&mut self, state: &mut AutoStopState, action: Action) -> SendResult {
         match &action {
             Action::Pause { delay_ms } => {
@@ -4023,6 +4110,9 @@ impl Resident {
                 };
             }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
+        }
+        if self.asks_for_price(state, &action).await {
+            return SendResult::AccountChanged;
         }
         let written: Vec<&str> = match &action {
             Action::Amend { order, .. } => vec![order.symbol.as_str()],

@@ -263,18 +263,50 @@ fn gone(run: &Run, message: impl Into<String>, restored: bool) -> VenueError {
     error.presents = true;
     error
 }
+/// The old order fired before its cancel: the new one rests beside what that left of the position.
+fn old_fired(store: &safe_cex_engine::Store, run: &Run, new: &str) -> VenueError {
+    let order = protection_order(run);
+    let symbol = &order.symbol;
+    let (side, kind) = protection_name(order);
+    let size = run
+        .replacement
+        .as_ref()
+        .filter(|new| new.options.close != Some(true) && new.options.amount > 0.0)
+        .map_or_else(String::new, |new| {
+            let coins = new.options.amount * crate::account::contract_size(store, symbol);
+            let base = store.market(symbol).map_or("", |m| m.base.as_str());
+            let coins = safe_cex_engine::num::significant15(coins);
+            format!(" for {} {base}", safe_cex_engine::num::format(coins))
+        });
+    let mut error = VenueError::new(format!(
+        "Your old {kind} for your {symbol} {side} position fired before it could be cancelled. The new one{size} may still be open. Check your position and open orders."
+    ))
+    .partial_ids(&[new.to_string()]);
+    error.presents = true;
+    error
+}
 fn words(run: &Run, at: At) -> String {
     let order = protection_order(run);
     let symbol = &order.symbol;
     let (side, kind) = protection_name(order);
     if run.first {
+        let sized = run.original.close != Some(true)
+            && run
+                .replacement
+                .as_ref()
+                .is_some_and(|new| new.options.close != Some(true));
+        let both = if sized {
+            " If both fire, they can close up to the sum of their sizes."
+        } else {
+            ""
+        };
         return if at == At::Place {
             format!(
-                "The new {kind} for your {symbol} {side} position wasn’t confirmed, so the old one was kept. Both may still be open. Check your open orders before editing again."
+                "The new {kind} for your {symbol} {side} position wasn’t confirmed, so the old one was kept. Both may still be open.{both} Check your open orders before editing again."
             )
         } else {
             format!(
-                "Your new {kind} for your {symbol} {side} position is in place, but cancelling the old one wasn’t confirmed, so it may still be open. Check your open orders."
+                "Your new {kind} for your {symbol} {side} position is in place, but cancelling the old one wasn’t confirmed, so it may still be open.{both} Check your open orders."
             )
         };
     }
@@ -542,11 +574,11 @@ impl Kucoin {
                 .as_ref()
                 .and_then(|e| e.filled_in_placement_units)
                 .unwrap_or(parent.filled / crate::account::contract_size(cx.store, &parent.symbol));
-            // only orders that can only close may rest beside each other
+            // only orders that can only close may rest beside each other, so the new one decides
             run.first = !leg
                 && run.related.len() == 1
                 && advanced(run.original.kind)
-                && (run.original.reduce_only || run.original.close == Some(true));
+                && (opts.reduce_only == Some(true) || opts.close == Some(true));
             if fits(&run) && !run.first {
                 return Err("KuCoin stop has other orders attached; it was not changed".into());
             }
@@ -808,6 +840,7 @@ impl Kucoin {
         if let Some(receipt) = &pending.step.receipt {
             cx.command_progress(pending.command, vec![receipt.clone()]);
         }
+        self.side_stop_sent(pending.step.side_stop.as_ref());
         let command = pending.command;
         let places = pending.at == At::Place;
         match cx.request_signed_managed(
@@ -1012,9 +1045,13 @@ impl Kucoin {
             self.protective_next(cx, pending, run, At::Proof, step, 100);
         } else {
             let _ = cx.inherit_plan_uncertainty(&pending.plan);
-            let error = unknown(format!(
-                "KuCoin cancel was sent but could not be confirmed: {message}. Check Open Orders"
-            ));
+            let error = unknown(if run.first {
+                words(&run, At::Proof)
+            } else {
+                format!(
+                    "KuCoin cancel was sent but could not be confirmed: {message}. Check Open Orders"
+                )
+            });
             native_unknown(cx, pending.command, &run, &error);
             let _ = cx.fail_plan(&pending.plan, error);
         }
@@ -1084,10 +1121,7 @@ impl Kucoin {
             (200..300).contains(&status) && envelope.as_ref().is_some_and(|e| e.code == "200000");
         if pending.at == At::Proof {
             // right after a cancel KuCoin may deny the order for a moment, then show it cancelled
-            if envelope
-                .as_ref()
-                .is_some_and(|e| e.code == "100001" && e.msg == "error.getOrder.orderNotExist")
-            {
+            if envelope.as_ref().is_some_and(Envelope::order_unknown) {
                 self.protective_proof_again(cx, &pending, run);
                 return;
             }
@@ -1136,6 +1170,11 @@ impl Kucoin {
                         let old = &run.replacement.as_ref().unwrap().id;
                         let step = cancel(old, &api_symbol(cx.store, &run.original.symbol));
                         run.placed = Some(id);
+                        let named = cx.present_plan_failure(&pending.plan, words(&run, At::Cancel));
+                        if let Err(error) = named {
+                            let _ = cx.fail_plan(&pending.plan, error.venue_error());
+                            return;
+                        }
                         self.protective_next(cx, &pending, run, At::Cancel, step, 20);
                         return;
                     }
@@ -1223,6 +1262,7 @@ impl Kucoin {
             let id = run.replacement.as_ref().unwrap().id.clone();
             let step = Step {
                 receipt: None,
+                side_stop: None,
                 method: Method::Delete,
                 path: format!("/api/v1/stopOrders/{}", encode(&id)),
                 body: None,
@@ -1386,8 +1426,12 @@ impl Kucoin {
         }
         self.account_order_terminal(cx, &replacement.id);
         run.cancelled = true;
-        // a fill of the old stop only closed: the new one rests either way
         if let Some(id) = run.placed.take() {
+            if filled > replacement.filled {
+                let error = old_fired(cx.store, &run, &id);
+                let _ = cx.fail_plan(&pending.plan, error);
+                return;
+            }
             let finished = cx
                 .finish_plan_call(&pending.plan, &pending.slot, &pending.context)
                 .and_then(|_| cx.done_plan(&pending.plan, json(&[id])));

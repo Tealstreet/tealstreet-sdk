@@ -245,7 +245,7 @@ impl Kucoin {
     /// The size in lots that `id` gets, as the account stands now.
     pub(super) fn fit_size(&self, store: &Store, now: f64, id: &str) -> Result<f64, String> {
         let mut watched = self.trading.fit_stops.watched.iter();
-        let row = watched.find(|row| row.id == id && !row.sent);
+        let row = watched.find(|row| row.id == id && row.ours && !row.sent);
         store
             .order(id)
             .filter(|stop| sized_stop(stop))

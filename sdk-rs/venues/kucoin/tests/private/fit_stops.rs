@@ -43,11 +43,19 @@ fn one(id: &str, again: bool) -> serde_json::Value {
     serde_json::json!([{ "id": id, "again": again }])
 }
 
+/// Without an answer to its pings the account's stream would be closed after 10 s.
+fn pong(h: &mut Harness) {
+    let socket = h.socket;
+    let text = r#"{"type":"pong"}"#;
+    h.event(Event::WsMessage { socket, text });
+}
+
 /// Reads the account for this long, and asks after each read, as the owner of the stops does.
 fn watch(h: &mut Harness, stops: &str, positions: &str, ms: f64) {
     let end = h.now + ms;
     while h.now < end {
         due(h);
+        pong(h);
         read_account(h, stops, positions);
     }
 }
@@ -55,6 +63,7 @@ fn watch(h: &mut Harness, stops: &str, positions: &str, ms: f64) {
 /// An account whose stop has been larger than its position for long enough.
 fn oversized(stops: &str, positions: &str) -> Harness {
     let mut h = listed(positions);
+    pong(&mut h);
     read_account(&mut h, stops, positions);
     watch(&mut h, stops, positions, 10_000.0);
     h

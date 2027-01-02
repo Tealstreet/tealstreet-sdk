@@ -473,6 +473,7 @@ mod lists {
                 live_book: None,
                 remaining_native: &|_| None,
                 count_may_be_low: false,
+                price_is_old: false,
             };
             let key = SideKey::new(ACCOUNT, symbol, PlannedStopSide::Long);
             PlannedStopObservation::of_lists(&view, &state(), &key, stop_state)

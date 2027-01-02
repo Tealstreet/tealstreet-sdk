@@ -4471,6 +4471,29 @@ fn a_stop_that_is_not_reduce_only_still_leaves_before_its_replacement() {
     assert_eq!(h.take("/api/v1/orders/old").method, Method::Delete);
 }
 
+/// A whole-position stop given a size is an ordinary order again. Without reduce-only that one
+/// could open a position, so it must never rest beside the old one.
+#[test]
+fn a_resized_whole_stop_without_reduce_only_leaves_before_its_replacement() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    h.engine.store_mut().update_order("old", |o| {
+        o.close = Some(true);
+        o.reduce_only = false;
+    });
+    // The stop's own price, 100, is not reached yet.
+    h.fresh_ticker(90.0);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "old".into(),
+        price: None,
+        amount: Some(5.0),
+    });
+    h.metadata(false, "CROSS");
+    assert_eq!(writes(&h).len(), 1, "{:?}", writes(&h));
+    assert_eq!(h.take("/api/v1/orders/old").method, Method::Delete);
+}
+
 #[test]
 fn a_refused_new_stop_leaves_the_old_one_resting() {
     let mut h = Harness::new();
@@ -4524,19 +4547,7 @@ fn an_unconfirmed_new_stop_never_cancels_the_old_one() {
 
 #[test]
 fn a_cancel_refused_because_the_old_stop_has_ended_is_a_finished_edit() {
-    for (fallback, row) in [
-        (false, OLD_CANCELLED),
-        (true, OLD_CANCELLED),
-        (
-            false,
-            r#"{"id":"old","isActive":false,"cancelExist":false,"size":6,"filledSize":6}"#,
-        ),
-        // a fired whole-position stop has no size
-        (
-            false,
-            r#"{"id":"old","isActive":false,"cancelExist":false,"size":0,"filledSize":4}"#,
-        ),
-    ] {
+    for fallback in [false, true] {
         let mut h = Harness::new();
         closing_resting(&mut h);
         amend_stop(&mut h, "old", 120.0);
@@ -4551,11 +4562,112 @@ fn a_cancel_refused_because_the_old_stop_has_ended_is_a_finished_edit() {
             h.response(&cancel, 200, NOT_CANCELLABLE);
         }
         h.pace();
-        old_reads(&mut h, row);
-        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()), "{fallback} {row}");
+        old_reads(&mut h, OLD_CANCELLED);
+        assert_eq!(h.done(1), Ok(r#"["new"]"#.into()), "{fallback}");
         assert!(h.failures.is_empty(), "{:?}", h.failures);
         assert!(writes(&h).is_empty(), "{:?}", writes(&h));
     }
+}
+
+#[test]
+fn an_old_stop_that_fired_before_its_cancel_is_told_with_the_new_one() {
+    for (whole, accepted, row) in [
+        (
+            false,
+            false,
+            r#"{"id":"old","isActive":false,"cancelExist":false,"size":6,"filledSize":6}"#,
+        ),
+        // part of it filled before the cancel took the rest
+        (
+            false,
+            true,
+            r#"{"id":"old","isActive":false,"cancelExist":true,"size":6,"filledSize":2}"#,
+        ),
+        // a fired whole-position stop has no size
+        (
+            true,
+            false,
+            r#"{"id":"old","isActive":false,"cancelExist":false,"size":0,"filledSize":4}"#,
+        ),
+    ] {
+        let mut h = Harness::new();
+        closing_resting(&mut h);
+        h.engine
+            .store_mut()
+            .update_order("old", |o| o.close = Some(whole));
+        amend_stop(&mut h, "old", 120.0);
+        let cancel = then_cancel(&mut h);
+        let answer = if accepted {
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#
+        } else {
+            NOT_CANCELLABLE
+        };
+        h.response(&cancel, 200, answer);
+        h.pace();
+        old_reads(&mut h, row);
+        h.pace();
+        let error = failure(&h);
+        assert!(
+            error.message.contains("fired before it could be cancelled")
+                && error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.message.contains("The new one for 0.006 BTC"), !whole);
+        assert_ne!(error.outcome, Some(Outcome::NotSent));
+        assert_eq!(error.protection, None);
+        assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+    }
+}
+
+#[test]
+fn a_cancel_that_never_left_still_names_the_new_stop() {
+    let mut h = Harness::new();
+    closing_resting(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    let request = new_first(&mut h);
+    refuse_writes(&mut h);
+    h.response(
+        &request,
+        200,
+        r#"{"code":"200000","data":{"orderId":"new"}}"#,
+    );
+    h.pace();
+    let error = failure(&h);
+    assert!(
+        error.message.contains("is in place") && error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    assert_ne!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
+    assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+}
+
+#[test]
+fn an_unreadable_old_stop_names_the_new_one() {
+    let mut h = Harness::new();
+    closing_resting(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    let cancel = then_cancel(&mut h);
+    h.response(&cancel, 200, NOT_CANCELLABLE);
+    h.pace();
+    for _ in 0..3 {
+        old_reads(&mut h, "null");
+        if h.failures.is_empty() {
+            h.advance(100.0);
+        }
+    }
+    let error = failure(&h);
+    assert!(
+        error.message.contains("is in place")
+            && error.message.contains("up to the sum of their sizes"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(error.partial.as_ref().unwrap().order_ids, ["new"]);
 }
 
 #[test]

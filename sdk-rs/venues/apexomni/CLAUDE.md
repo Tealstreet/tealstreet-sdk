@@ -3,6 +3,7 @@
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
+A reduce-only stop that stands by itself is the exception: its new order goes first (README "Moving a stop").
 
 Editing an order keeps the stop for the part that already filled: never cancel a partly filled entry
 for an edit before its separate legs are proven, and never let an `/v3/open-orders` read remove an
