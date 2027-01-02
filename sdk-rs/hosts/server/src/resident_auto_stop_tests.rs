@@ -5648,7 +5648,7 @@ async fn an_unknown_stop_past_the_max_loss_gets_a_nearer_one_at_once() {
     for (venue, off, at_once) in [
         ("kucoin", 2_000.0, true),
         ("kucoin", -200.0, false),
-        ("bybit", 2_000.0, false),
+        ("okx", 2_000.0, false),
     ] {
         let clock = ClockGuard::at(1_200_000.0);
         let (mut world, trigger) = placed_auto_1(venue).await;
