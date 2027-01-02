@@ -248,6 +248,8 @@ pub struct Outbox {
     settled: tokio::sync::Notify,
     /// §10.4 replay windows the hub asked for, for the router.
     pub(crate) replays: super::replay::Requests,
+    /// Who gets fill messages (`fills`).
+    pub(crate) fills: Arc<crate::accounts::sleep::FillNotices>,
 }
 
 impl Outbox {
@@ -259,6 +261,7 @@ impl Outbox {
             wake: tokio::sync::Notify::new(),
             settled: tokio::sync::Notify::new(),
             replays: Default::default(),
+            fills: Arc::default(),
         })
     }
 

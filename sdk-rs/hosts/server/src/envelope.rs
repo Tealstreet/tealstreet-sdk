@@ -345,6 +345,7 @@ impl RiskPolicy {
             owned: Value::Object(owned.collect()),
             mode_only,
             unsendable: self.unsendable,
+            keeps_records: false,
             lease: self
                 .lease
                 .clone()

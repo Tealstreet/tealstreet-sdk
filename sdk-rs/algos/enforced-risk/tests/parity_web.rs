@@ -498,7 +498,7 @@ fn planned_stops(input: &Wire) -> Wire {
             live_book: None,
             remaining_native: &|_| None,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
         };
         let mut result = Wire::Null;
         let mut warned = Vec::new();
@@ -728,7 +728,7 @@ fn placement_amount(input: &Wire) -> Wire {
         live_book: None,
         remaining_native: &remaining_native,
         count_may_be_low: false,
-        price_is_old: false,
+        stops_stay: false,
     };
     placement_amount_of(&view, &order, input.get("size").num().unwrap())
         .map_or(Wire::Null, Wire::Num)
@@ -1232,7 +1232,7 @@ impl Replay {
                 live_book: Some(&book),
                 remaining_native: &remaining_native,
                 count_may_be_low: false,
-                price_is_old: false,
+                stops_stay: false,
             },
             settings_current: true,
             now: T0 + self.now,

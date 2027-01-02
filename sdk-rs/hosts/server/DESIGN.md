@@ -74,6 +74,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                                                                                     |
 | `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup                                                                                |
 | `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY`                                     | unset          | Base64 of the router Worker's 32-byte Ed25519 automation dispatch key; unset or malformed refuses every `/proof/automation/dispatch` with 503 `unavailable`                                                                                                             |
+| `TEALSTREET_DELEGATED_SLEEP`                                                    | `0`            | `1` ends an unattended DELEGATED account the box has no job for after ten minutes and erases its key; `0` only counts them in `/health`. `DELEGATED_RETENTION.md` (TEAL-1581)                                                                                           |
 | `TEALSTREET_FARTHEST_BRACKET_URL`, `TEALSTREET_FARTHEST_BRACKET_TOKEN`          | unset          | The web app's box fold route and this box's bearer (TEAL-837). Unset or invalid refuses every governed automated order opening with `bracketUnacknowledged`; checked at the first one, not at startup. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md` |
 | `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                                                                                        |
 | `TEALSTREET_BOX_LEASE`                                                          | `off`          | `shadow` records what one lease for the whole box would have done, and decides nothing                                                                                                                                                                                  |
@@ -94,7 +95,8 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
-| `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
+| `TEALSTREET_RISK_POLICY_URL`                                                    | unset          | The web app's risk policy route, https. It needs `TEALSTREET_RISK_POLICY_TOKEN`, a key for this alone, since it can read any user's settings. Unset, the server learns a policy from clients alone; set without the key or no https URL the same, with one error line in the log and `riskPolicyRead: "misconfigured"` in `/health` ("The server reads the policy itself")                                                      |
+| `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those                              |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
 The production image compiles the `delegated-order-frames` feature but keeps its
@@ -203,7 +205,7 @@ blocks or fails a trading path.
 
 ## HTTP routes
 
-- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, typedOutcomes}`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings".
+- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, riskPolicyRead, typedOutcomes}`. `riskPolicyRead` is `on`, `off` or `misconfigured` and never changes `ok`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings". `delegatedSleep: {on, slept, unattended, idle, jobs}` counts the DELEGATED accounts nobody is connected to: those without a job, those with each job (one can have several), and how many were put to sleep since the process began (`DELEGATED_RETENTION.md`).
 - **`GET /capabilities` and `GET /account/capabilities`:** the same JSON as `getExchangeServerRuntimeCapabilities()`, with `"runtime":"rust"` added.
 - **`OPTIONS`** on the three routes above returns 204 with the existing public CORS headers.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
@@ -416,6 +418,12 @@ rows. The idle-release route never invokes the park or cancel path. Its on-box
 admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
+
+### User automations (TEAL-1581)
+
+`POST /proof/user-automations {userId,present,revision}` uses the same Access verifier, request limits and
+no-store/no-CORS policy as every `/proof/*` route. The router says with it that a user got or lost a
+webhook or price-alert command. Contract: `DELEGATED_RETENTION.md`.
 
 ### Live Activity position read (TEAL-268)
 
@@ -1548,7 +1556,9 @@ existing `serve()` behaviour and wire byte for byte:
   - `dispose()`, which stops the actor, closes its venue sockets and settles pending jobs as unknown.
 - **`connection()`:** the existing WebSocket wire becomes one consumer of `AccountHandle`. `hosts/server` is a second consumer.
 
-Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
+Sizing: an earlier range of accounts per region came from a CI replay. It does not match production
+and is no basis for sizing. CPU limits a server today, not connections or memory; the measured number
+of accounts per server is kept in TEAL-1575. What the runtime is built for:
 
 - **Runtime:** a multi-threaded tokio runtime for sockets, plus `TEALSTREET_ENGINE_THREADS` account threads. FrameServer's own example is single-threaded and caps the whole server at `max_connections` 256; neither limit applies here.
   - Each account still takes `ServerConfig` per-account limits.
@@ -1558,7 +1568,8 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
   - one public engine per venue and region;
   - account engines use `PublicFeedPolicy::Shared`, fed through `HostEvent::PublicFeedUpdate`;
   - markets are loaded once per venue.
-  - This halves the venue socket fleet and protects public rate limits on mass reconnect.
+  - This saves each account its public socket with its TLS and parsing, and protects public rate
+    limits on mass reconnect. Each account still applies every update to its own store.
 
 ### Per-user admission fairness and resident capacity
 
@@ -1585,8 +1596,8 @@ constructions and COSIGNED-to-DELEGATED upgrades. Existing-identity rejoins and
 settings successors reuse their slot. The sizing check on 2026-12-07 found a
 maximum of eight registered venue accounts per user, with p99 seven across 189
 users; among 101 users seen within 30 days, the maximum was eight and p99 six.
-The user limit leaves eight times that measured maximum; the box limit exceeds
-the existing 1200-account regional sizing by more than three times.
+The user limit leaves eight times that measured maximum. The box limit bounds memory use; it says
+nothing about how many accounts a server can carry.
 
 A full user quota refuses the new admission without removing live accounts.
 The closed refusal is `kind:"admission"`, `reason:"delegated-user-limit"`,
@@ -1929,6 +1940,44 @@ supplies no order authority; a COSIGNED one is ignored.
   authority passes while one is out.
 - **A max loss the resident froze** survives a delivery that never carried that trade's record, since
   only a page can save one. A page's own record wins, and Auto SL off ends it.
+
+### The server reads the policy itself
+
+With `TEALSTREET_RISK_POLICY_URL` (https) and its own key `TEALSTREET_RISK_POLICY_TOKEN` the server asks the web app
+for a user's policy and hands each DELEGATED account its own, so a change reaches an account no client is connected to
+(`src/risk_policy_read.rs`). Unset, clients alone report it, as above.
+
+- **The web route:** `POST {userId, accounts: [label]}` answers `{revision, accounts: {label: {mode, records?,
+  unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
+  the rules exist once. `named: false` marks an account the stored settings do not know by that name, perhaps because it
+  was renamed: the server takes the mode and keeps the records it has.
+- **Why it reads.** Not on a clock, but for the minute-by-minute tries during an outage. A read follows
+  `POST /proof/risk-policy` from the router, an account that starts, a client that joins one, and a client whose report
+  differs from the last read. One read at a time per user; a reason that comes up during one starts another after it.
+- **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. The router sends it
+  after each save, with the revision where the save raised one; an exclusion, a planned stop and the ownership record
+  raise none. Should the stored revision still be older, the server reads again after 0.25, 0.5, 1, 2 … 10 s, and never
+  takes the older one for it. The answer `{applied, revision, accounts}` comes after at most 3 s. `applied` is true once
+  every DELEGATED account of the user here has taken a policy whose read began after this message, or there is none; the
+  router asks again until it is. 404: this server does not read. The messages are in
+  `tests/data/risk-policy-messages.json`; the router's code and that file change together.
+- **`X-Tealstreet-Risk-Revision: <n>`** on an upgrade, believed only beside a valid Access JWT, names the newest revision
+  saved. A user who moves here while a save is on its way is then read until it shows, though the word went to the
+  server they left.
+- **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
+  follows at once.
+- **Nothing usable for a minute:** the account keeps its last policy and its resident is told (`Input::PolicyUnread`),
+  that account's alone. Its stops stay at their prices and their sizes follow the position, as at an old price
+  (`StoreView::stops_stay`); a side without one gets its stop by the last policy. The trader is told once. Auto SL on
+  with records that are missing, no objects or unparsable counts as nothing usable, since it could place a stop on a side
+  the trader excluded; the account is never given the mode without them, which would hand Auto SL to a client that is not
+  there. Off needs no records. An outage is then tried again every minute; bad records only for the next reason to read.
+- **Whose records:** an account is read by the name its last client used. Where another account's client used the same name
+  later, it is that one's, and the first takes the mode alone, asked for under a name no settings hold.
+- **A read overtaken by a new reason is dropped** before any account sees it, and another follows.
+- **Reads that work and never show the revision for a minute:** the save never landed. The stored policy stays, nobody is
+  alarmed, `applied` is true, and one more read follows after five minutes.
+- Nothing of a user is logged.
 
 ### Resident Auto SL (TEAL-835)
 

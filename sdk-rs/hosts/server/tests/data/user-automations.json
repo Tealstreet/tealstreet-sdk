@@ -1,0 +1,46 @@
+{
+  "source": "What the router tells an exchange server about a user's webhooks and price-alert commands (TEAL-1581). The same file is sdk-rs/hosts/server/tests/data/user-automations.json. Change both together.",
+  "headerName": "X-Tealstreet-Automations",
+  "headers": {
+    "none": "{\"present\":false,\"revision\":0}",
+    "some": "{\"present\":true,\"revision\":3}",
+    "unreadable": "{\"present\":true}"
+  },
+  "noticePath": "/proof/user-automations",
+  "notice": { "userId": "u", "present": false, "revision": 4 },
+  "answer": { "accepted": true, "revision": 4 },
+  "sequences": [
+    {
+      "name": "a lower revision after a higher one is ignored, and the answer names the one held",
+      "steps": [
+        { "notice": { "userId": "u", "present": true, "revision": 5 }, "answers": 5, "present": true },
+        { "header": "{\"present\":false,\"revision\":4}", "present": true },
+        { "notice": { "userId": "u", "present": false, "revision": 4 }, "answers": 5, "present": true }
+      ]
+    },
+    {
+      "name": "the same revision twice is taken again",
+      "steps": [
+        { "notice": { "userId": "u", "present": false, "revision": 4 }, "answers": 4, "present": false },
+        { "notice": { "userId": "u", "present": false, "revision": 4 }, "answers": 4, "present": false },
+        { "header": "{\"present\":false,\"revision\":4}", "present": false }
+      ]
+    },
+    {
+      "name": "without a revision, without a header or unreadable it is yes until the next message that has one",
+      "steps": [
+        { "header": "{\"present\":false,\"revision\":4}", "present": false },
+        { "header": "{\"present\":true}", "present": true },
+        { "header": "{\"present\":false,\"revision\":3}", "present": true },
+        { "header": "{\"present\":false,\"revision\":4}", "present": false },
+        { "header": null, "present": true },
+        { "header": "{\"present\":false,\"revision\":4}", "present": false },
+        { "header": "nonsense", "present": true }
+      ]
+    },
+    {
+      "name": "a user the server does not know is answered, and the answer is kept",
+      "steps": [{ "notice": { "userId": "u", "present": false, "revision": 7 }, "answers": 7, "present": false }]
+    }
+  ]
+}

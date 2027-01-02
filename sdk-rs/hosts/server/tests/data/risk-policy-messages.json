@@ -1,0 +1,48 @@
+{
+  "about": "The router's word that a user's risk policy changed, and the exchange server's answer. The router's code and this file change together. `revision` in an answer is the newest one the server read, 0 if none.",
+  "path": "/proof/risk-policy",
+  "headerName": "X-Tealstreet-Risk-Revision",
+  "headers": { "7": 7, "0": 0, "": null, "-1": null, "7.5": null, "abc": null },
+  "cases": [
+    {
+      "name": "a saved revision is read and taken",
+      "delegated": true,
+      "stored": [7],
+      "messages": [{ "userId": "A", "revision": 7 }],
+      "reads": 1,
+      "answer": { "applied": true, "revision": 7, "accounts": 1 }
+    },
+    {
+      "name": "a change that raises no revision",
+      "delegated": true,
+      "stored": [7],
+      "messages": [{ "userId": "A" }],
+      "reads": 1,
+      "answer": { "applied": true, "revision": 7, "accounts": 1 }
+    },
+    {
+      "name": "a revision that is not saved yet: asked again until applied is true",
+      "delegated": true,
+      "stored": [6],
+      "messages": [{ "userId": "A", "revision": 7 }],
+      "reads": 4,
+      "answer": { "applied": false, "revision": 6, "accounts": 1 }
+    },
+    {
+      "name": "two messages close together never share a read that began before the second",
+      "delegated": true,
+      "stored": [7, 8],
+      "messages": [{ "userId": "A", "revision": 7 }, { "userId": "A", "revision": 8 }],
+      "reads": 2,
+      "answer": { "applied": true, "revision": 8, "accounts": 1 }
+    },
+    {
+      "name": "a user without a Delegated account on this server",
+      "delegated": false,
+      "stored": [7],
+      "messages": [{ "userId": "A", "revision": 7 }],
+      "reads": 0,
+      "answer": { "applied": true, "revision": 0, "accounts": 0 }
+    }
+  ]
+}
