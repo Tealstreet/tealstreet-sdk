@@ -230,6 +230,12 @@ impl Port {
     fn settle(&self, command: CommandId, result: Result<String, VenueError>) {
         let mut again = Vec::new();
         let ended = (self.closes.borrow_mut()).ended(command, result, &mut again);
+        // One whose algo was stopped while it waited is not sent again.
+        again.retain(|close| {
+            let pending = self.pending.borrow();
+            let waiter = close.completion_id().and_then(|id| pending.get(&id));
+            waiter.is_some_and(|waiter| !waiter.is_closed())
+        });
         // The refusal ended the algo's watch over its order; the one sent again needs it.
         for close in &again {
             self.manages(close);

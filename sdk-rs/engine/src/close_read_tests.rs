@@ -452,7 +452,11 @@ fn what_is_only_listed_lets_out_a_first_stop_alone() {
         };
         (said, orders[0].amount)
     };
-    assert_eq!(say(&store, stop("XRP", 8.)), (Beside::Closes, 5.));
+    assert_eq!(
+        say(&store, stop("XRP", 8.)),
+        (Beside::Closes, 8.),
+        "never cut"
+    );
     assert_eq!(say(&store, close("XRP", 5.)).0, Beside::Fenced);
     let take_profit = order("XRP", "take_profit_market", "sell", 5., true);
     assert_eq!(say(&store, take_profit).0, Beside::Fenced);
@@ -630,9 +634,10 @@ fn a_close_pressed_before_its_position_was_listed_is_refused_where_two_can_be_op
         reads.last = found(1_100., "cross");
         // listed by the time the host sends it again: it was still pressed before that
         assert_eq!(press(&cross, &mut reads, 1_200.), said);
-        // pressed again, it is meant for the one listed now
+        // pressed again after the resend, it is meant for the one listed now
         if said == Beside::NotListed {
-            assert_eq!(press(&cross, &mut reads, 1_300.), Beside::Closes);
+            reads.last = found(3_500., "cross");
+            assert_eq!(press(&cross, &mut reads, 3_501.), Beside::Closes);
         }
         // a read that was there at the press: refused, and so is the one resend
         let mut reads = Reads {
@@ -642,8 +647,55 @@ fn a_close_pressed_before_its_position_was_listed_is_refused_where_two_can_be_op
         };
         assert_eq!(press(&unlisted, &mut reads, 1_200.), said);
         if said == Beside::NotListed {
+            // two that wait together are both refused
             assert_eq!(press(&cross, &mut reads, 1_300.), said);
-            assert_eq!(press(&cross, &mut reads, 1_400.), Beside::Closes);
+            assert_eq!(press(&cross, &mut reads, 1_400.), said);
         }
     }
+}
+
+/// Two closes of one command share a side; the first must not end what the second is held by.
+#[test]
+fn two_closes_of_one_command_pressed_too_early_are_both_refused_again() {
+    let locks = opening("XRP");
+    let mut reads = Reads {
+        last: found(900., "cross"),
+        both_modes: true,
+        ..Default::default()
+    };
+    let mut press = |store: &Store, now| {
+        let mut both = place(9, vec![close("XRP", 2.), close("XRP", 3.)]);
+        beside(store, &locks, &mut both, &mut reads, now)
+    };
+    assert_eq!(press(&listed_as(None), 1_000.), Beside::NotListed);
+    let cross = listed_as(Some(MarginType::Cross));
+    assert_eq!(press(&cross, 1_100.), Beside::NotListed);
+}
+
+/// A page's clock may stand still between a write's end and the next event.
+#[test]
+fn a_read_asked_for_before_a_write_ended_is_old_on_a_clock_that_stands_still() {
+    let say = |asked_first: bool| {
+        let mut locks = opening("XRP");
+        let mut reads = Reads::default();
+        locks.clock = 1_000.;
+        if asked_first {
+            reads.asking(1_000., locks.writes);
+        }
+        let passes = Admission {
+            only_closes: true,
+            ..Default::default()
+        };
+        let first = place(2, vec![stop("XRP", 5.)]);
+        (locks.admit_unscoped(&first, &store(), passes)).unwrap();
+        locks.settle_mark(2, false);
+        if !asked_first {
+            reads.asking(1_000., locks.writes);
+        }
+        reads.answered(Some(read(1_000., &[("XRP", "long", 5.)], &[])));
+        let mut command = place(9, vec![close("XRP", 5.)]);
+        beside(&store(), &locks, &mut command, &mut reads, 1_000.)
+    };
+    assert_eq!(say(true), Beside::Fenced);
+    assert_eq!(say(false), Beside::Closes);
 }

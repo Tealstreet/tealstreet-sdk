@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
@@ -9,7 +10,11 @@ const accounts: RustEngineExchange[] = [];
 afterEach(() => accounts.splice(0).forEach((exchange) => exchange.dispose()));
 
 const receive = (listen: boolean, fields: object = {}, code = 'order.partially_filled') => {
-  const exchange = new RustEngineExchange('hyperliquid', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+  const exchange = new RustEngineExchange(
+    'hyperliquid',
+    { key: '', secret: '', publicDataOnly: true },
+    new FrameStore(),
+  );
   accounts.push(exchange);
   const warning = vi.fn();
   if (listen) exchange.on('warning', warning);
@@ -60,16 +65,19 @@ it('shows a resting stop that is too small as a user warning, text alone', () =>
   expect(receive(false, ...small).log).toHaveBeenCalledOnce();
 });
 
-it.each(['order.without_stop', 'account.updates_missing'])('shows %s as a user warning, text alone', (code) => {
-  const { warning, log } = receive(true, { since: 1 }, code);
-  expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
-  expect(log).not.toHaveBeenCalled();
-});
+it.each(['order.without_stop', 'account.updates_missing', 'close.after_leave'])(
+  'shows %s as a user warning, text alone',
+  (code) => {
+    const { warning, log } = receive(true, { since: 1 }, code);
+    expect(warning).toHaveBeenCalledExactlyOnceWith('Only 1 of 2 was filled.');
+    expect(log).not.toHaveBeenCalled();
+  },
+);
 
 it('shows exactly the warnings the engine lists', () => {
   const codes = readFileSync(path.resolve(__dirname, '../../../../../sdk-rs/engine/src/log.rs'), 'utf8');
   const list = /SHOWN: \[&str; \d+\] = \[([^\]]*)\]/.exec(codes)![1]!;
   const shown = [...list.matchAll(/\w+/g)].map(([name]) => new RegExp(`${name}: &str = "([^"]+)"`).exec(codes)![1]!);
-  expect(shown).toHaveLength(4);
+  expect(shown).toHaveLength(5);
   for (const code of shown) expect(receive(true, {}, code).warning, code).toHaveBeenCalledOnce();
 });

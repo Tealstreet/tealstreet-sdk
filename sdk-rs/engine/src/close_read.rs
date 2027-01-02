@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 /// How long a read speaks for what is open, from when it was asked for.
 pub(crate) const FRESH_MS: f64 = 2_000.;
-/// The unconfirmed order may be a close itself, so a second one could open the other side.
 pub(crate) const NOT_LISTED: &str = "Your position wasn’t loaded yet, so nothing was sent. Check the position, then close it again.";
+/// The unconfirmed order may be a close itself, so a second one could open the other side.
 pub(crate) const EARLIER_CLOSE: &str =
     "Your earlier close isn’t confirmed yet. Check your open orders before closing again.";
 pub(crate) const NOTHING_OPEN: &str =
@@ -22,6 +22,8 @@ pub(crate) const NOTHING_OPEN: &str =
 #[cfg_attr(test, derive(Clone))]
 pub(crate) struct PositionsRead {
     asked_at: f64,
+    /// How many writes had ended when it was asked for; `None`: this engine did not see it asked.
+    writes: Option<u64>,
     answer: Answer,
     /// No read: what the store last listed. Only a position's first stop may rely on it.
     listed: bool,
@@ -64,6 +66,7 @@ impl PositionsRead {
         let answer = serde_json::from_str(body).ok()?;
         Some(Self {
             asked_at,
+            writes: None,
             answer,
             listed: false,
         })
@@ -84,6 +87,7 @@ impl PositionsRead {
             .collect();
         Self {
             asked_at: now,
+            writes: None,
             answer: Answer {
                 skipped: Vec::new(),
                 open,
@@ -96,7 +100,9 @@ impl PositionsRead {
     /// cannot tell.
     fn open(&self, locks: &OrderLocks, market: &Market, order: &PlaceOrderOpts) -> Option<f64> {
         let symbol = &order.symbol;
-        if self.answer.skipped.contains(symbol) || locks.wrote_after(symbol, self.asked_at) {
+        if self.answer.skipped.contains(symbol)
+            || (!self.is_listed() && locks.wrote_after(symbol, self.asked_at, self.writes))
+        {
             return None;
         }
         let inverse = market.is_inverse == Some(true);
@@ -106,6 +112,10 @@ impl PositionsRead {
         };
         let open: Option<f64> = self.rows(order).map(worth).sum();
         open.map(|open| order_minimum::per_contract(market, open))
+    }
+
+    fn is_listed(&self) -> bool {
+        self.listed
     }
 
     /// The margin modes it names, for the test that reads an engine's own answer.
@@ -126,6 +136,8 @@ impl PositionsRead {
 pub(crate) struct Reads {
     pub last: Option<PositionsRead>,
     meant: Vec<Meant>,
+    /// When each read was asked for, and how many writes had ended by then.
+    asked: Vec<(f64, u64)>,
     /// `Venue::holds_both_margin_modes`.
     pub both_modes: bool,
 }
@@ -169,8 +181,33 @@ struct Meant {
 
 /// No held close waits longer for its reads.
 const WAIT_MS: f64 = 5_000.;
+/// A close is sent again after one read, which takes `FRESH_MS` at most.
+const RESENT_MS: f64 = FRESH_MS + 500.;
+
+impl Meant {
+    /// Whether the closes it stands for may still be sent again.
+    fn counts(&self, now: f64) -> bool {
+        let waits = if self.listed.any { WAIT_MS } else { RESENT_MS };
+        now - self.at <= waits
+    }
+}
 
 impl Reads {
+    /// A position read goes out now.
+    pub(crate) fn asking(&mut self, now: f64, writes: u64) {
+        self.asked.retain(|(at, _)| now - at <= WAIT_MS);
+        self.asked.push((now, writes));
+    }
+
+    /// The answer to the read a host asked for at `asked_at` or just after.
+    pub(crate) fn answered(&mut self, read: Option<PositionsRead>) {
+        self.last = read.map(|mut read| {
+            let asked = self.asked.iter().find(|(at, _)| *at >= read.asked_at);
+            read.writes = asked.map(|(_, writes)| *writes);
+            read
+        });
+    }
+
     /// The last read, while it speaks for what is open.
     fn fresh(&self, now: f64) -> Option<&PositionsRead> {
         let fresh = |read: &&PositionsRead| (0. ..=FRESH_MS).contains(&(now - read.asked_at));
@@ -190,7 +227,7 @@ impl Reads {
             let listed = Listed::beside(store, order);
             let known = self.meant(order).map(|at| &mut self.meant[at]);
             match known {
-                Some(meant) if now - meant.at <= WAIT_MS && (judged || !meant.judged) => {
+                Some(meant) if meant.counts(now) && (judged || !meant.judged) => {
                     if judged {
                         meant.judged = true;
                     } else {
@@ -235,7 +272,7 @@ impl Reads {
         now: f64,
     ) -> Result<(), Beside> {
         let held = self.meant(order).map(|at| &self.meant[at]);
-        let held = held.filter(|meant| now - meant.at <= WAIT_MS);
+        let held = held.filter(|meant| meant.counts(now));
         let listed = held.map_or_else(|| Listed::beside(store, order), |held| held.listed.clone());
         let mut found = read.rows(order).filter_map(|row| row.margin_type);
         if held.is_some_and(|held| held.mixed)
@@ -251,13 +288,12 @@ impl Reads {
         Ok(())
     }
 
-    /// A close pressed too early was refused and its trader told. The host may send that one again
-    /// once; after that, one is pressed for what is listed then.
+    /// Closes pressed too early were refused. Each stays meant for nothing listed until the host's one
+    /// resend has come, however many wait on the same side; after that, one is pressed for what is listed then.
     fn not_listed(&mut self, store: &Store, orders: &[PlaceOrderOpts], now: f64) {
         for order in orders {
-            match self.meant(order) {
-                Some(at) => drop(self.meant.swap_remove(at)),
-                None => self.hold(store, std::slice::from_ref(order), false, now),
+            if !(self.meant(order)).is_some_and(|at| self.meant[at].counts(now)) {
+                self.hold(store, std::slice::from_ref(order), false, now);
             }
         }
     }
@@ -367,7 +403,8 @@ fn sizes(
             return Err(Beside::Fenced);
         }
         // Zero is a whole-position stop's own size.
-        sizes.push(if order.amount <= open {
+        // After no read the position may have grown unseen: a first stop is not cut without a word.
+        sizes.push(if order.amount <= open || read.listed {
             order.amount
         } else {
             let whole = num::floor_to_step(open, market.precision.amount);

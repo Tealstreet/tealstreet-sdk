@@ -1088,6 +1088,8 @@ struct Peer {
 struct Pending {
     join_command: crate::own_placements::JoinCommand,
     client: Option<u64>,
+    /// The symbols of a close sent again for a client that had left: nobody waits for its answer.
+    left: Option<String>,
     original: u32,
     /// A placement, or an amend of an order this account placed: the symbols
     /// its completion ids are recorded under as this account's own orders.
@@ -1424,6 +1426,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let _ = outgoing.try_send(Outgoing::Text(text));
         }
         self.replay_standing(client, &outgoing);
+        for text in self.untold_closes() {
+            let _ = outgoing.try_send(Outgoing::Text(text));
+        }
         self.peers.insert(
             client,
             Peer {
@@ -1575,6 +1580,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             );
                         }
                         completed = true;
+                    }
+                    if let Some(symbols) =
+                        (pending.as_ref()).and_then(|pending| pending.left.clone())
+                    {
+                        self.tell_left(&symbols, &error.message);
                     }
                     if let Some(pending) = pending
                         && let Some(client) = pending.client
@@ -2458,6 +2468,18 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             _ => {}
         }
+        self.enter_command(client, command, authority, fence, holds);
+    }
+
+    /// The rest of `send_command`, for which its client need not be there any more.
+    fn enter_command(
+        &mut self,
+        client: u64,
+        mut command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+        holds: bool,
+    ) {
         // Audits, fences and own-placement records read plain orders only, so a server takes no
         // sized one until they do (TEAL-1400).
         if let Command::PlaceSizedOrders { command, .. } | Command::AmendOrderSize { command, .. } =
@@ -2476,7 +2498,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.send(client, Outgoing::Text(self.bounded_done(command, text)));
             return;
         }
-        let close = (holds.then(|| self.close_to_hold(&command, &authority, &fence))).flatten();
+        let close =
+            (holds.then(|| self.close_to_hold(client, &command, &authority, &fence))).flatten();
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;
         let owned = self
@@ -2622,6 +2645,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     &self.pending.keys().copied().collect::<Vec<_>>(),
                 ),
                 client: Some(client),
+                left: None,
                 original,
                 own,
                 recorded: Vec::new(),

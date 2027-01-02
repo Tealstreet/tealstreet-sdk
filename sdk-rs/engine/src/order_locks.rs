@@ -19,7 +19,9 @@ pub(crate) struct OrderLocks {
     pub clock: f64,
     /// When a placement or amend on each symbol (`""`: unknown) last went out, was answered or
     /// turned Unknown: a position read asked for before that says nothing of it.
-    wrote: Vec<(String, f64)>,
+    wrote: Vec<(String, f64, u64)>,
+    /// How many writes ended; each in `wrote` has its number.
+    pub writes: u64,
     /// The venue reconciles an Unknown placement at once, so a later placement
     /// or amend on its symbol may wait for that read (`fence_uncertain_placements`).
     fence_placements: bool,
@@ -477,17 +479,26 @@ impl OrderLocks {
     }
 
     fn note_wrote(&mut self, symbols: Option<&[String]>) {
+        self.writes += 1;
         for symbol in symbols.unwrap_or(&[String::new()]) {
-            match self.wrote.iter_mut().find(|(name, _)| name == symbol) {
-                Some((_, at)) => *at = at.max(self.clock),
-                None => self.wrote.push((symbol.clone(), self.clock)),
+            match self.wrote.iter_mut().find(|(name, ..)| name == symbol) {
+                Some((_, at, write)) => {
+                    *at = at.max(self.clock);
+                    *write = self.writes;
+                }
+                None => (self.wrote).push((symbol.clone(), self.clock, self.writes)),
             }
         }
     }
 
     /// Whether a write that may be on `symbol` went out or ended after `at`.
-    pub fn wrote_after(&self, symbol: &str, at: f64) -> bool {
-        (self.wrote.iter()).any(|(name, wrote)| (name.is_empty() || name == symbol) && *wrote > at)
+    /// `writes`: how many had ended when it was asked for. Without it the clock decides, and that
+    /// may stand still between two events.
+    pub fn wrote_after(&self, symbol: &str, at: f64, writes: Option<u64>) -> bool {
+        (self.wrote.iter()).any(|(name, wrote, write)| {
+            (name.is_empty() || name == symbol)
+                && writes.map_or(*wrote > at, |writes| *write > writes)
+        })
     }
 
     /// Whether nothing on `symbol` that is unconfirmed or still without an answer can trade on

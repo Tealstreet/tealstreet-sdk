@@ -7628,7 +7628,7 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         {
             let read = close_read::PositionsRead::parse(asked_at, body);
-            self.io.core.close_reads.last = read;
+            self.io.core.close_reads.answered(read);
             self.io.core.close_reads.last.is_some()
         }
         #[cfg(not(feature = "order-locks"))]
@@ -9354,6 +9354,15 @@ impl<V: Venue> Engine<V> {
                         return;
                     }
                 };
+                #[cfg(feature = "order-locks")]
+                if let Command::Venue {
+                    action: VenueAction::ReadPositions,
+                    ..
+                } = &command
+                {
+                    let core = &mut cx.io.core;
+                    (core.close_reads).asking(now, core.order_locks.writes);
+                }
                 #[cfg(feature = "order-locks")]
                 let enforced = enforced_close(&self.venue, cx.store, &command);
                 #[cfg(feature = "order-locks")]
