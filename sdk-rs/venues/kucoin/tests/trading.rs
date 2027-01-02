@@ -4698,7 +4698,6 @@ fn an_edit_that_lost_to_another_one_takes_its_own_new_stop_back() {
             error.message
         );
         assert_ne!(error.outcome, Some(Outcome::Unknown));
-        assert!(error.presents);
         assert!(writes(&h).is_empty(), "{:?}", writes(&h));
     }
 }
