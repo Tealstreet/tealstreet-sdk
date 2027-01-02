@@ -103,7 +103,8 @@ fn failure(e: &mut Engine<Lighter>) -> String {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
+                    let text = safe_cex_engine::test_support::without_cause(&error.message);
+                    assert!(text.contains(ENGINE_UNKNOWN_TEXT) || text.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some(error.message)
             }
@@ -949,7 +950,8 @@ fn completion(e: &mut Engine<Lighter>) -> (String, Option<Outcome>) {
         .find_map(|a| match a {
             Action::Notice(Notice::CommandFailed { error, .. }) => {
                 if error.outcome == Some(Outcome::Unknown) {
-                    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT) || error.message.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
+                    let text = safe_cex_engine::test_support::without_cause(&error.message);
+                    assert!(text.contains(ENGINE_UNKNOWN_TEXT) || text.contains("The exchange reply didn’t confirm this change. Check your open orders before trying again."), "{error:?}");
                 }
                 Some((error.message, error.outcome))
             }

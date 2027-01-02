@@ -1272,3 +1272,20 @@ pub fn balances_are_read_again_after_a_reconnect<V: Venue>(
     }
     panic!("the venue never read its balances again");
 }
+
+/// An unconfirmed message without the exchange's reason the engine added (TEAL-1221), for tests
+/// that are about the sentence and its advice.
+pub fn without_cause(message: &str) -> String {
+    const SENTENCE: &str = "confirm this change";
+    let (body, action) = crate::error::split_action(message);
+    match body.find(&format!("{SENTENCE}: ")) {
+        Some(at) => {
+            let sentence = &body[..at + SENTENCE.len()];
+            action.map_or_else(
+                || sentence.to_owned(),
+                |action| format!("{sentence}. {action}"),
+            )
+        }
+        None => message.to_owned(),
+    }
+}

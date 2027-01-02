@@ -32,6 +32,8 @@ export const PLACEMENT_DECISION_WAIT_MS = 5_000;
 export const ORDER_STREAM_WAIT_MS = 3_000;
 
 const UNCONFIRMED = 'We couldn’t confirm this change. Check your open orders before trying again.';
+/** The engine's own form of it, which can name the exchange's reason before the action (TEAL-1221). */
+const SAYS_UNCONFIRMED = /confirm this change\b.*Check your open orders before trying again\./s;
 
 type Refusal = { id: string; type?: string; error: SerializedCommandError };
 type Decisions = { live: string[]; refused: Refusal[]; undecided: string[]; filled: ReadonlySet<string> };
@@ -170,7 +172,7 @@ export const placementFailure = (
     ...(entry ? [entry] : []),
     ...(live.length ? [`Placed: ${named(live)}.`] : []),
     ...(undecided.length ? [`${venue} hasn’t confirmed ${named(undecided)}.`] : []),
-    ...(undecided.length && !base?.message.includes(UNCONFIRMED) ? [UNCONFIRMED] : []),
+    ...(undecided.length && !SAYS_UNCONFIRMED.test(base?.message ?? '') ? [UNCONFIRMED] : []),
   ];
   const text = [...new Set(reasons)];
   const known = [...live, ...partlyFilled.map(({ id }) => id), ...undecided];

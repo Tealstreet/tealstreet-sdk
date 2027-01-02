@@ -1728,7 +1728,7 @@ fn write_failures_keep_classification_and_unknown_guidance() {
             error.message
         );
         assert_eq!(
-            error.message,
+            safe_cex_engine::test_support::without_cause(&error.message),
             "We couldn’t confirm this change. Check your open orders before trying again."
         );
     }
@@ -1833,9 +1833,11 @@ fn snapshot_pair_ack_fence(accepted: bool, stored: bool) {
         };
         assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
         assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
-        assert!(error.message.contains(
-            "We couldn’t confirm this change. Check your open orders before trying again."
-        ));
+        assert!(
+            safe_cex_engine::test_support::without_cause(&error.message).contains(
+                "We couldn’t confirm this change. Check your open orders before trying again."
+            )
+        );
     }
     assert_eq!(e.store().order("123").is_some(), stored);
     let late = if stored {

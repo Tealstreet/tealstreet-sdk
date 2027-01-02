@@ -194,7 +194,7 @@ fn check(path: Path, cases: &[Uncertain]) {
             ENGINE_UNKNOWN_TEXT
         };
         assert!(
-            error.message.contains(terminal_text),
+            safe_cex_engine::test_support::without_cause(&error.message).contains(terminal_text),
             "{label}: {}",
             error.message
         );

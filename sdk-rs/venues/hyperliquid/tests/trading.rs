@@ -119,8 +119,10 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                 } else {
                     ENGINE_UNKNOWN_TEXT
                 };
-                assert!(error.message.contains(standard), "{error:?}");
-                assert!(!error.message.contains("refused"), "{error:?}");
+                // Only the exchange's own quoted words may say "refused".
+                let text = safe_cex_engine::test_support::without_cause(&error.message);
+                assert!(text.contains(standard), "{error:?}");
+                assert!(!text.contains("refused"), "{error:?}");
                 assert!(!error.message.contains("no stop"), "{error:?}");
                 assert!(
                     !actions
@@ -1361,7 +1363,10 @@ fn unlisted_settings_error_fences_the_next_queued_command() {
         })
         .collect::<Vec<_>>();
     // A setting is no order, so its guidance names the setting (TEALSTREET-NEXT-ESS).
-    assert!(error.message.contains(SETTING_UNKNOWN_TEXT), "{error:?}");
+    assert!(
+        safe_cex_engine::test_support::without_cause(&error.message).contains(SETTING_UNKNOWN_TEXT),
+        "{error:?}"
+    );
     assert_unknown_publication(&serde_json::to_value(error).expect("error"), &events, 1);
     assert!(
         !actions

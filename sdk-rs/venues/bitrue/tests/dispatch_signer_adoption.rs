@@ -389,7 +389,7 @@ fn assert_unknown_setting_failure(h: &Harness, result: &[Action], provider_posts
             Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 82, error }) => {
                 assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
                 assert_eq!(
-                    error.message,
+                    safe_cex_engine::test_support::without_cause(&error.message),
                     // A 5xx write is the engine's unproven seal; no body is decoded. A setting's
                     // guidance names the setting (TEALSTREET-NEXT-ESS).
                     "The exchange reply didn’t confirm this change. Check the setting before trying again."

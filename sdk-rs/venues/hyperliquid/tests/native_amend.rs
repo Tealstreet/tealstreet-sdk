@@ -449,7 +449,11 @@ fn any_other_modify_refusal_is_unknown_and_never_resent() {
             Some(Outcome::Unknown),
             "{refusal}: {error:?}"
         );
-        assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+        assert!(
+            safe_cex_engine::test_support::without_cause(&error.message)
+                .contains(ENGINE_UNKNOWN_TEXT),
+            "{error:?}"
+        );
         assert!(
             matches!(rows(&error).as_slice(), [ElementResult::Unknown { .. }]),
             "{error:?}"

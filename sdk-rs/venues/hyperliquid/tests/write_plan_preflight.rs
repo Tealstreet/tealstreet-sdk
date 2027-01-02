@@ -320,10 +320,9 @@ fn runtime_failure_suffix(
         );
     } else {
         assert_eq!(error["outcome"], "unknown", "{error}");
+        let message = error["message"].as_str().expect("terminal message");
         assert!(
-            error["message"]
-                .as_str()
-                .expect("terminal message")
+            safe_cex_engine::test_support::without_cause(message)
                 .contains(support::ENGINE_UNKNOWN_TEXT),
             "{error}"
         );

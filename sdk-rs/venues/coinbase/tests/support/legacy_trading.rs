@@ -1046,6 +1046,7 @@ fn above_max_partial_batch(status: u16, body: &str, unknown: bool) {
         .filter(|event| event.code == "order.outcome_unknown")
         .collect();
     if unknown {
+        let message = safe_cex_engine::test_support::without_cause(&message);
         assert_eq!(failure.outcome, Some(Outcome::Unknown));
         assert_eq!(
             message,

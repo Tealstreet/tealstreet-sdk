@@ -1233,7 +1233,7 @@ fn dispatched_ambiguity_replacement_is_uncertain_without_restore_or_resend() {
             assert_eq!(error.outcome, Some(Outcome::Unknown));
             assert_eq!(error.protection, None);
             assert!(
-                error.message.contains(
+                safe_cex_engine::test_support::without_cause(&error.message).contains(
                     "We couldn’t confirm this change. Check your open orders before trying again."
                 ),
                 "{}",
