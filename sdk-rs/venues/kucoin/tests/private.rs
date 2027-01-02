@@ -6,7 +6,7 @@ mod entry_stops;
 mod support;
 use safe_cex_engine::model::{MarginType, OrderSide, OrderType, PositionMode, TimeInForce};
 use safe_cex_engine::{
-    Action, Command, Engine, Event, HttpRequest, Response, SocketChannel, SocketId,
+    Action, Command, Engine, Event, HttpRequest, Method, Response, SocketChannel, SocketId,
 };
 use safe_cex_venue_kucoin::Kucoin;
 use support::credentials::Options;
@@ -2644,6 +2644,52 @@ fn an_own_whole_stop_whose_position_is_gone_is_cancelled_once() {
         assert_eq!(cancelled_after(&mut h, &stops, &now), None);
         assert_eq!(side_stop_notices(&h).len(), 1);
     }
+}
+
+/// Both rest as KuCoin lists them, size 0 and "done", and neither outlives the position.
+#[test]
+fn two_own_whole_stops_are_both_open_and_both_cancelled() {
+    let mut h = Harness::new();
+    h.ready();
+    let mut rows = Vec::new();
+    for (command, id) in [(1, "own-stop-1"), (2, "own-stop-2")] {
+        h.event(Event::Command(Command::PlaceOrders {
+            command,
+            orders: vec![serde_json::from_str(WHOLE_LONG_STOP).unwrap()],
+        }));
+        let sent = h.actions.iter().position(|action| {
+            matches!(action, Action::Http(request) if request.method == Method::Post
+                && request.url.contains("/api/v1/orders"))
+        });
+        let Action::Http(placement) = h.actions.remove(sent.expect("the stop is sent")) else {
+            unreachable!()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(placement.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["closeOrder"], true, "{body}");
+        h.respond(&placement, 200, &STOP_PLACED.replace("own-stop", id));
+        h.pace();
+        let client = format!(r#""{}""#, body["clientOid"].as_str().unwrap());
+        rows.push(
+            WHOLE_STOP
+                .replace("whole-stop", id)
+                .replace(r#""own""#, &client),
+        );
+    }
+    let stops = Harness::page(&rows.join(","), 1).replace(r#""totalNum":1"#, r#""totalNum":2"#);
+    read_account(&mut h, &stops, NO_POSITION);
+    for id in ["own-stop-1", "own-stop-2"] {
+        assert!(h.engine.store().order(id).is_some(), "{id} is open");
+    }
+    cancelled_after(&mut h, &stops, NO_POSITION).expect("cancelled");
+    for id in ["own-stop-1", "own-stop-2"] {
+        let cancel = h.http(&format!("/api/v1/orders/{id}"));
+        assert_eq!(cancel.method, Method::Delete);
+        let done = format!(r#"{{"code":"200000","data":{{"cancelledOrderIds":["{id}"]}}}}"#);
+        h.respond(&cancel, 200, &done);
+        assert!(h.engine.store().order(id).is_none(), "{id} is gone");
+    }
+    assert_eq!(side_stop_notices(&h).len(), 2);
 }
 
 #[test]
