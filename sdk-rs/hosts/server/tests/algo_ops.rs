@@ -3,6 +3,11 @@
 //! on each test), through the server's algo host, asserting no refusal and the
 //! reply and event shapes the web's handlers read. The live e2e cannot exercise
 //! algos on a real account, so these are the gate.
+/// The algos' schedules on tokio's clock, paused or not.
+#[allow(dead_code)]
+#[path = "../../../algos/twap/tests/support/mod.rs"]
+mod clock;
+
 use safe_cex_engine::book::Book;
 use safe_cex_engine::model::{InstrumentClassification, Limits, Market, MinMax, Precision, Ticker};
 use safe_cex_engine::{Command, Cx, HttpRequest, Response, SocketId, TimerId, Venue};
@@ -2257,6 +2262,7 @@ async fn router_fence_parks_a_pending_slice_and_chase_without_any_cancel_or_repl
 /// gone. An opening chase and limit TWAP wait for it, however long; a reduce-only chase closes.
 #[tokio::test(start_paused = true)]
 async fn openings_wait_while_only_the_price_connection_is_down() {
+    let _clock = clock::ClockGuard::new();
     let limit_twap = || {
         let mut twap = web_twap();
         twap["useLimitOrders"] = true.into();
