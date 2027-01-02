@@ -63,8 +63,8 @@ impl Requests {
 /// each of its writes leaves, never kept while one is signed.
 pub(super) struct WriteGuard {
     authority: safe_cex_engine::CommandAuthority,
-    /// An edit may be a cancel and a placement. Once its first write left, the rest goes too: stopping in
-    /// between could leave the position without a stop.
+    /// An edit may be a cancel and a placement, in either order. Once its first write left, the rest goes too:
+    /// stopping in between could leave the position with two stops or with none.
     finishes: bool,
     /// The write that began it, or [`NONE_BEGUN`].
     begun: AtomicU64,

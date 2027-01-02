@@ -2379,8 +2379,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   Where the engine cannot keep that authority but names the command of every order write
   (`Venue::names_command_writes`: KuCoin Futures, TEAL-1617), the native host asks it itself, last before the
   write leaves, and keeps nothing while it is signed (`WriteGuard`). An edit is asked before its first write only:
-  stopping between its cancel and its placement could leave the position without a stop, so a page that takes over
-  meanwhile finds it finished. An order write that names no command is refused while a guarded command waits. No other
+  stopping between its two orders could leave two stops, or none where the cancel goes first, so a page that takes
+  over meanwhile finds it finished. An order write that names no command is refused while a guarded command waits. No other
   command is ever asked. Limit, on every venue: a write that goes directly is asked just before the HTTP client takes
   it. With no open connection the client opens one after that and does not ask again; the request's own limit (20 s)
   bounds the wait. A tunnelled write is asked as the open tunnel takes it. On a venue with neither (coinbase, grvt, kraken, mexc,
