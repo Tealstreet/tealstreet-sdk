@@ -132,11 +132,6 @@ fn seal(
     mark.blocks = true;
 }
 
-/// `Mark::settles_at` for a write that turned Unknown at `now`.
-fn settles_at(now: f64, settle_ms: f64) -> Option<f64> {
-    (settle_ms > 0.0 && now.is_finite()).then_some(now + settle_ms)
-}
-
 /// A stop or take profit order of its own, open now.
 fn standing_stop(store: &Store, order: &Order) -> bool {
     matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
@@ -617,7 +612,7 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == root && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
-            let at = (self.epoch, settles_at(self.clock, self.settle_ms));
+            let at = (self.epoch, self.settles_at());
             for symbol in &scope.symbols {
                 seal(&mut self.uncertain, symbol, at, Some(&scope.held));
             }
@@ -744,7 +739,7 @@ impl OrderLocks {
                 .find(|(id, scope)| *id == command && scope.placing && scope.sent)
         {
             self.epoch = self.epoch.saturating_add(1);
-            let at = (self.epoch, settles_at(self.clock, self.settle_ms));
+            let at = (self.epoch, self.settles_at());
             for symbol in &scope.symbols {
                 seal(&mut self.uncertain, symbol, at, Some(&scope.held));
             }
@@ -781,7 +776,7 @@ impl OrderLocks {
 
     fn seal_all(&mut self, symbols: Option<&[String]>, held: Option<&Held>) {
         self.epoch = self.epoch.saturating_add(1);
-        let at = (self.epoch, settles_at(self.clock, self.settle_ms));
+        let at = (self.epoch, self.settles_at());
         match symbols {
             Some(symbols) => {
                 for symbol in symbols {
@@ -941,6 +936,12 @@ impl OrderLocks {
             }
         }
         settled
+    }
+
+    /// `Mark::settles_at` for a write that turns Unknown now.
+    fn settles_at(&self) -> Option<f64> {
+        let waits = self.fence_placements && self.settle_ms > 0.0 && self.clock.is_finite();
+        waits.then_some(self.clock + self.settle_ms)
     }
 
     /// When the next hold settles.

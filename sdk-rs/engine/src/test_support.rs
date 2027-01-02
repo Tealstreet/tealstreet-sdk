@@ -288,9 +288,12 @@ pub fn seeded_entropy(seed: u64) -> crate::entropy::Entropy {
     )
 }
 
-/// Tests explicitly choose reproducible signing entropy as well as identities.
+/// Tests explicitly choose reproducible signing entropy as well as identities. Any fresh order
+/// read ends a hold here, where a real engine first waits (`settle_unknown_orders_for`).
 pub fn seeded_engine<V: Venue>(venue: V) -> Engine<V> {
-    Engine::new(venue, Some(seeded_entropy(0x7365_6564_6564_4944))).unwrap()
+    let mut engine = Engine::new(venue, Some(seeded_entropy(0x7365_6564_6564_4944))).unwrap();
+    engine.settle_unknown_orders_for(0.);
+    engine
 }
 
 /// Permanently exhaust the order-read admission domain for lifecycle controls.
