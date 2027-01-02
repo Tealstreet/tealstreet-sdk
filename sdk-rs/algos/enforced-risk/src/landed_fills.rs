@@ -30,7 +30,7 @@ use crate::cli_gate::{FillEventUnits, fill_event_units};
 use crate::core::exposure::WORKING_ENTRY;
 use crate::currency::native_position_size;
 use crate::host::closed_trade::SidePosition;
-use crate::port::{market_of, native_remaining_of, order_of, position_of};
+use crate::port::{market_of, native_filled_of, native_remaining_of, order_of, position_of};
 use crate::reservations::{ReservationLeg, noise, signed_move, valid_price, worse_price};
 use crate::types::{Market, Order, OrderSide, OrderStatus, PositionMode, PositionSide};
 
@@ -582,12 +582,8 @@ impl LandedFills {
                 if !opens || !(left.is_finite() && left > 0.0) {
                     continue;
                 }
-                let filled = if order.remaining > 0.0 && order.filled > 0.0 {
-                    left * order.filled / order.remaining
-                } else {
-                    0.0
-                };
-                let native_size = left + if filled.is_finite() { filled } else { 0.0 };
+                let filled = native_filled_of(&order, left).filter(|size| size.is_finite());
+                let native_size = left + filled.unwrap_or(0.0);
                 let key = (symbol.to_owned(), order.id.clone());
                 let filled = native_size - left;
                 resting.insert(
@@ -784,10 +780,8 @@ impl LandedFills {
             .iter()
             .map(|row| {
                 let order = Rc::new(order_of(row));
-                // native units scale with the row's own, as `reserve_resting_entries` converts them
-                let native_filled = (order.remaining > 0.0 && order.filled > 0.0)
-                    .then(|| remaining(&order) * order.filled / order.remaining)
-                    .filter(|size| size.is_finite());
+                let native_filled =
+                    native_filled_of(&order, remaining(&order)).filter(|size| size.is_finite());
                 Row {
                     order,
                     native_filled,
