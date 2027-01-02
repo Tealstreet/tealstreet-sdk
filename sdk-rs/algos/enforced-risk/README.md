@@ -312,8 +312,9 @@ flat, with no settle wait. Untested on a live account.
 
 **KuCoin's engine moves a stop that can only close by placing the new one first, then cancelling the old one** (TEAL-1543). Where
 that cancel was not confirmed both may rest. The host then calls `note_old_stop_unconfirmed`: the old one is `unneeded`, so it is
-never moved (that would place a third) and is cancelled if a current list still shows it 10 s later beside the new one. If the new
-one is gone, the old one is an ordinary stop again.
+never moved (that would place a third) and is cancelled if a current list still shows it 10 s later beside the new one. Where the
+new one moves again meanwhile, `note_stop_replaced` passes the record on, so the old one still goes and the newest stays. If the
+new one is gone, the old one is an ordinary stop again; one accepted and not listed yet is waited for, up to 10 s.
 
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once

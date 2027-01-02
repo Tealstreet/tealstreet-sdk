@@ -6978,6 +6978,17 @@ async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_o
                 Some(Command::AmendOrder { id, price, .. }) => (id.clone(), price.unwrap()),
                 other => panic!("{case}: {other:?}"),
             };
+            let cancelled = |world: &World| -> Vec<String> {
+                let sent = world.venue.sent.borrow();
+                let ids = sent.iter().flat_map(|command| match command {
+                    Command::CancelOrders { ids, .. } => ids.clone(),
+                    Command::CancelOrdersWithSymbols { orders, .. } => {
+                        orders.iter().map(|order| order.id.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                });
+                ids.collect()
+            };
             let (id, moved) = amended(&world);
             assert_eq!(id, "auto-1", "{case}");
 
@@ -6992,7 +7003,7 @@ async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_o
                 Then::Stays => {}
                 Then::PlanMovesBack => {
                     world.venue.store.borrow_mut().positions[0].entry_price = 60_000.0;
-                    for at in [1_206_000.0, 1_230_000.0] {
+                    for at in [1_206_000.0, 1_209_000.0] {
                         clock.set(at);
                         world.round(true).await;
                         if world.writes().last() == Some(&"amend") && world.writes().len() == 3 {
@@ -7007,18 +7018,12 @@ async fn a_kucoin_stop_whose_cancel_was_not_confirmed_goes_only_beside_the_new_o
             for at in [1_240_000.0, 1_241_000.0] {
                 clock.set(at);
                 world.round(true).await;
+                let gone = cancelled(&world);
+                let mut store = world.venue.store.borrow_mut();
+                store.orders.retain(|order| !gone.contains(&order.id));
             }
             let sent = world.venue.sent.borrow();
-            let cancelled: Vec<String> = sent
-                .iter()
-                .flat_map(|command| match command {
-                    Command::CancelOrders { ids, .. } => ids.clone(),
-                    Command::CancelOrdersWithSymbols { orders, .. } => {
-                        orders.iter().map(|order| order.id.clone()).collect()
-                    }
-                    _ => Vec::new(),
-                })
-                .collect();
+            let cancelled = cancelled(&world);
             let expected: &[&str] = match then {
                 Then::NewOneGone => &[],
                 _ => &["auto-1"],
