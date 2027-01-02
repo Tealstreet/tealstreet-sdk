@@ -1,5 +1,4 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
-import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { HeldClose, WasmEngineModule } from '../../exchanges/rust/rust.exchange';
 import type { ExchangeName, Market, Order, PlaceOrderOpts, Position, StoreData } from '../../types';
@@ -7,6 +6,7 @@ import type { TwapOptions } from '../../webworker/twap/TwapOptions';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { BaseExchange } from '../../exchanges/base';
 import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
@@ -622,9 +622,7 @@ describe('Rust native current-account reads', () => {
     ])('sends no close when the read %s', async (_, read, cause) => {
       const r = await stale();
       r.exchange.readPositions = read;
-      expect(await r.nuke()).toBe(
-        `Nuke couldn’t confirm all positions were closed: BTCUSDT close: not sent, ${cause}`,
-      );
+      expect(await r.nuke()).toBe(`Nuke couldn’t confirm all positions were closed: BTCUSDT close: not sent, ${cause}`);
       expect(r.closes()).toEqual([]);
     });
   });
@@ -975,13 +973,13 @@ describe('Rust native current-account reads', () => {
     const message = 'An earlier order hasn’t been confirmed.';
     const open = [{ symbol: 'BTCUSDT', side: PositionSide.Long, contracts: 2 }];
     /** An engine that refuses every placement until it is given a usable position read. */
-    const held = async () => {
-      const r = fixture();
+    const held = async (name?: 'blofin') => {
+      const r = fixture(name);
       await r.start();
       const plain = r.native.command;
       const given = vi.fn((_askedAt: number, _body: string) => true);
-      let anyway: string | undefined;
-      const closesAnyway = vi.fn((_now: number, symbols?: string) => void (anyway = symbols));
+      let anyway: number | undefined;
+      const closesAnyway = vi.fn((command: number) => void (anyway = command));
       Object.assign(r.native, { positionsRead: given, closesAnyway });
       const offers: HeldClose[] = [];
       r.exchange.on('close-held', (offer: HeldClose) => offers.push(offer));
@@ -990,7 +988,8 @@ describe('Rust native current-account reads', () => {
         const command = JSON.parse(json);
         if (command.op !== 'placeOrders') return plain(json, now);
         placed(command.orders);
-        if (anyway || given.mock.results.some(({ value }) => value === true)) return plain(json, now);
+        if (anyway === command.command || given.mock.results.some(({ value }) => value === true))
+          return plain(json, now);
         const detail = { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' };
         return JSON.stringify([{ op: 'done', command: command.command, error: message, detail }]);
       };
@@ -1041,13 +1040,88 @@ describe('Rust native current-account reads', () => {
     it('can be sent anyway when the read fails, once however often it is pressed', async () => {
       const r = await held();
       const offer = await offered(r);
-      expect(offer).toMatchObject({ orders: [close], reason: message, sizes: [{ ...shown, size: expect.closeTo(0.9) }] });
+      expect(offer).toMatchObject({
+        orders: [close],
+        reason: message,
+        sizes: [{ ...shown, size: expect.closeTo(0.9) }],
+      });
       const again = await offered(r);
       const presses = [offer, offer, again].map(({ closeAnyway, sizes }) => closeAnyway(sizes));
       await expect(Promise.all(presses)).resolves.toEqual([1, 2, 3].map(() => ({ orderIds: ['order-1'] })));
       await expect(offer.closeAnyway(offer.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
       expect(r.placed).toHaveBeenCalledTimes(3);
-      expect(r.closesAnyway.mock.calls.map(([, symbols]) => symbols)).toEqual(['BTCUSDT', undefined]);
+      expect(r.closesAnyway).toHaveBeenCalledOnce();
+    });
+
+    it('sends one of two open offers, also when the second is pressed after the first was answered', async () => {
+      const r = await held();
+      const [first, second] = [await offered(r), await offered(r)];
+      await expect(first.closeAnyway(first.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      await expect(second.closeAnyway(second.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.closesAnyway).toHaveBeenCalledOnce();
+    });
+
+    it('sends a stop and a close of one coin each for itself', async () => {
+      const r = await held();
+      const first = await offered(r);
+      const stop = { ...close, type: OrderType.StopLoss, price: 90 };
+      await expect(r.exchange.placeOrders([stop])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      const second = r.offers.at(-1)!;
+      for (const { closeAnyway, sizes } of [second, first])
+        await expect(closeAnyway(sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.closesAnyway).toHaveBeenCalledTimes(2);
+    });
+
+    it('holds a later offer until the list or a read shows what the earlier close did', async () => {
+      const r = await held();
+      const first = await offered(r);
+      await first.closeAnyway(first.sizes);
+      const later = await offered(r);
+      await expect(later.closeAnyway(later.sizes)).rejects.toMatchObject({
+        message: 'Your earlier close isn’t confirmed yet. Check your open orders before closing again.',
+        outcome: 'notSent',
+      });
+      expect(r.closesAnyway).toHaveBeenCalledOnce();
+      r.update({ positions: [{ ...position(), contracts: 0.5, notional: 50 }] });
+      r.exchange.syncAccountState();
+      const answer = await later.closeAnyway(later.sizes);
+      if (!('changed' in answer)) throw new Error('unreachable');
+      await expect(later.closeAnyway(answer.changed)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(r.closesAnyway).toHaveBeenCalledTimes(2);
+    });
+
+    it('can be pressed again after the exchange refused it', async () => {
+      const r = await held();
+      const offer = await offered(r);
+      const command = r.native.command;
+      const detail = { message: 'margin', outcome: 'rejected' };
+      r.native.command = (json) =>
+        JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: 'margin', detail }]);
+      await expect(offer.closeAnyway(offer.sizes)).rejects.toMatchObject({ outcome: 'rejected' });
+      r.native.command = command;
+      await expect(offer.closeAnyway(offer.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+    });
+
+    it('waits for the exchange to take it where that comes after the answer', async () => {
+      const r = await held('blofin');
+      const deliver = (_orders: unknown, send: () => unknown) => send();
+      const confirmed = vi.spyOn(r.exchange as any, 'confirmPlaced').mockImplementation(deliver as never);
+      (r.exchange as any).options.confirmPlacements = true;
+      const offer = await offered(r);
+      expect(confirmed).toHaveBeenCalledTimes(1);
+      await expect(offer.closeAnyway(offer.sizes)).resolves.toEqual({ orderIds: ['order-1'] });
+      expect(confirmed).toHaveBeenCalledTimes(2);
+    });
+
+    it('shares what is open between the closes of one command', async () => {
+      const r = await held();
+      r.update({ positions: [position()] });
+      r.exchange.syncAccountState();
+      r.read.mockRejectedValue(new Error('rate limited'));
+      const closes = [15, 15].map((amount) => ({ ...close, amount }));
+      await expect(r.exchange.placeOrders(closes)).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      const sizes = r.offers[0].sizes.map(({ size }) => size);
+      expect(sizes).toEqual([expect.closeTo(1.5), expect.closeTo(0.5)]);
     });
 
     it('sends nothing when the position changed since it was shown', async () => {

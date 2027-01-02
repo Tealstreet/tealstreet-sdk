@@ -107,13 +107,26 @@ test('a position read reaches the engine as JSON, and an older or disposed engin
   assert.equal(rig({}).positionsRead(7, read), false);
 });
 
-test('closes go out anyway for the symbols named, until told otherwise', () => {
+test('a close is sent anyway under its own command, and no other one is', async () => {
   const calls = [];
-  const host = rig({ closesAnyway: (...args) => calls.push(args) });
-  assert.equal(host.closesAnyway(['BTCUSDT', 'ETHUSDT']), true);
-  assert.equal(host.closesAnyway(), true);
-  assert.deepEqual(calls, [[5, 'BTCUSDT,ETHUSDT'], [5, undefined]]);
+  const done = (json) => JSON.stringify([{ op: 'done', command: JSON.parse(json).command, result: '[]' }]);
+  const engine = {
+    closesAnyway: (command) => calls.push(['anyway', command]),
+    command: (json) => {
+      calls.push(['command', JSON.parse(json).command]);
+      return done(json);
+    },
+  };
+  const host = rig(engine);
+  const place = { op: 'placeOrders', orders: [] };
+  await host.command(place, { anyway: true });
+  await host.command(place);
+  const [[, first]] = calls;
+  assert.deepEqual(calls, [['anyway', first], ['command', first], ['command', first + 1]]);
+  assert.equal(host.takesAnyway, true);
   host.dispose();
-  assert.equal(host.closesAnyway(['BTCUSDT']), false);
-  assert.equal(rig({}).closesAnyway(['BTCUSDT']), false);
+  assert.equal(host.takesAnyway, false);
+  const older = rig({});
+  assert.equal(older.takesAnyway, false);
+  await assert.rejects(older.command(place, { anyway: true }), { outcome: 'notSent' });
 });

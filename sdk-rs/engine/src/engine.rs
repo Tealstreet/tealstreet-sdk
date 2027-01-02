@@ -7628,7 +7628,7 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         {
             let read = close_read::PositionsRead::parse(asked_at, body);
-            self.io.core.close_reads.last = read;
+            self.io.core.close_reads.answered(read);
             self.io.core.close_reads.last.is_some()
         }
         #[cfg(not(feature = "order-locks"))]
@@ -7649,13 +7649,12 @@ impl<V: Venue> Engine<V> {
         }
     }
 
-    /// Like `positions_read` when the trader sends a held close anyway, for every close on `symbols`:
-    /// what is listed now. Neither the size nor what the unconfirmed order will do is known then.
-    pub fn closes_anyway(&mut self, _now: f64, _symbols: Vec<String>) {
+    /// The trader sends a held close anyway, as `command` and as no other: it goes out with what is listed
+    /// then. Neither the size nor what the unconfirmed order will do is known.
+    pub fn closes_anyway(&mut self, _command: CommandId) {
         #[cfg(feature = "order-locks")]
         {
-            let listed = close_read::PositionsRead::for_closes_anyway(&self.store, _now, _symbols);
-            self.io.core.close_reads.last = Some(listed);
+            self.io.core.close_reads.anyway = Some(_command);
         }
     }
 
@@ -9364,6 +9363,15 @@ impl<V: Venue> Engine<V> {
                     }
                 };
                 #[cfg(feature = "order-locks")]
+                if let Command::Venue {
+                    action: VenueAction::ReadPositions,
+                    ..
+                } = &command
+                {
+                    let core = &mut cx.io.core;
+                    (core.close_reads).asking(now, core.order_locks.writes);
+                }
+                #[cfg(feature = "order-locks")]
                 let enforced = enforced_close(&self.venue, cx.store, &command);
                 #[cfg(feature = "order-locks")]
                 let beside = if enforced {
@@ -9386,6 +9394,8 @@ impl<V: Venue> Engine<V> {
                     cx.refuse_before_entry(command.completion_id().unwrap_or_default(), refused);
                     return;
                 }
+                #[cfg(feature = "order-locks")]
+                let told = std::mem::take(&mut cx.io.core.close_reads.told);
                 #[cfg(feature = "order-locks")]
                 let admission = crate::order_locks::Admission {
                     only_closes: enforced
@@ -9506,10 +9516,6 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                #[cfg(feature = "order-locks")]
-                for told in std::mem::take(&mut cx.io.core.close_reads.told) {
-                    tell_close(&mut cx, told);
-                }
                 let options = self.venue.capabilities().options;
                 if options.is_none() {
                     let unsupported = match &command {
@@ -9547,6 +9553,10 @@ impl<V: Venue> Engine<V> {
                 }
                 #[cfg(feature = "cancel-split")]
                 cx.io.core.cancel_splits.admitted(&command, cx.store);
+                #[cfg(feature = "order-locks")]
+                for told in told {
+                    tell_close(&mut cx, told);
+                }
                 cx.io.begin_command_entry(command.completion_id());
                 let core = &mut cx.io.core;
                 tell_sent_sizes(

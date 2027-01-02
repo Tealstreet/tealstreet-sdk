@@ -3,6 +3,7 @@
 //! close once more; the engine then lets it out with no more than that (`close_read.rs`).
 use super::*;
 use safe_cex_engine::error::ErrorCause;
+use safe_cex_engine::log::code as log_code;
 use safe_cex_engine::model::OrderType;
 use safe_cex_engine::{CommandAuthority, VenueAction};
 
@@ -10,9 +11,12 @@ use safe_cex_engine::{CommandAuthority, VenueAction};
 const READ_MS: u32 = 2_000;
 /// Reads a stop waits for. After these a position's first stop goes out with the size last listed.
 const STOP_READS: u8 = 2;
+/// Notices kept for the next client.
+const MAX_UNTOLD: usize = 8;
 
 /// What is sent again, as its client gave it.
 pub(super) struct HeldClose {
+    client: u64,
     command: Command,
     authority: Option<CommandAuthority>,
     fence: Option<CommandFence>,
@@ -26,12 +30,15 @@ pub(super) struct HeldCloses {
     read: Option<(u32, f64)>,
     /// Reads that failed while the same stop waited.
     failed: u8,
+    /// Refusals of orders whose client left, told to the next one.
+    untold: Vec<Arc<str>>,
 }
 
 impl<V: Venue, T: Transport> Account<V, T> {
     /// A copy of `command`, if it can only close and the venue can be asked what is open.
     pub(super) fn close_to_hold(
         &self,
+        client: u64,
         command: &Command,
         authority: &Option<CommandAuthority>,
         fence: &Option<CommandFence>,
@@ -44,6 +51,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .all(|order| order.reduce_only == Some(true) || order.close == Some(true));
         (closes && self.host.engine.capabilities().fresh_positions).then(|| {
             Box::new(HeldClose {
+                client,
                 command: command.clone(),
                 authority: authority.clone(),
                 fence: fence.clone(),
@@ -145,14 +153,67 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     &pending.join_command,
                 );
             }
-            if let (Some(client), Some(close)) = (pending.client, pending.close) {
-                let HeldClose {
-                    command,
-                    authority,
-                    fence,
-                } = *close;
+            let Some(close) = pending.close else {
+                continue;
+            };
+            let HeldClose {
+                client,
+                command,
+                authority,
+                fence,
+            } = *close;
+            // Its client may be gone: a trader who locks the phone still wants the stop.
+            if pending.client.is_some() {
                 self.send_command(client, command, authority, fence, false);
+                continue;
+            }
+            let symbols = symbols_of(&command);
+            let next = self.next_command.checked_add(1);
+            let ended = (authority.as_ref()).is_some_and(|authority| authority().is_none());
+            if !ended && self.host.terminal.is_none() {
+                self.enter_command(client, command, authority, fence, false);
+            }
+            let sent = next.and_then(|id| self.pending.get_mut(&id));
+            match sent.filter(|sent| sent.original == pending.original) {
+                Some(sent) => {
+                    sent.client = None;
+                    sent.left = Some(symbols);
+                }
+                None => self.tell_left(&symbols, "It was not sent: the account changed."),
             }
         }
     }
+
+    /// What became of an order whose client left while it was held, if it did not go out: for the
+    /// account's clients, or for the next one that joins.
+    pub(super) fn tell_left(&mut self, symbols: &str, reason: &str) {
+        let message = format!("Your {symbols} order from before you disconnected: {reason}");
+        let message = safe_cex_engine::diagnostic::scrub(&message);
+        let text = encode_notice(ServerNotice::Event {
+            level: Level::Warn.as_str(),
+            code: log_code::CLOSE_AFTER_LEAVE,
+            message: message.as_str(),
+            fields: NoticeFields(&[]),
+        });
+        if self.peers.is_empty() {
+            self.closes.untold.truncate(MAX_UNTOLD - 1);
+            self.closes.untold.push(text);
+        } else {
+            self.broadcast(Outgoing::Text(text));
+        }
+    }
+
+    /// Notices of that kind nobody was there for.
+    pub(super) fn untold_closes(&mut self) -> Vec<Arc<str>> {
+        std::mem::take(&mut self.closes.untold)
+    }
+}
+
+fn symbols_of(command: &Command) -> String {
+    let Command::PlaceOrders { orders, .. } = command else {
+        return String::new();
+    };
+    let mut symbols: Vec<_> = orders.iter().map(|order| order.symbol.as_str()).collect();
+    symbols.dedup();
+    symbols.join(", ")
 }

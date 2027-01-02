@@ -3441,6 +3441,7 @@
     "nothing-left-to-close": "There is nothing left to close on this position. Nothing was sent.",
     "close-reduced-to-open": "Your {{symbol}} order was reduced to {{size}}, which is all that is open.",
     "close-position-may-grow": "Your {{symbol}} close was sent. An earlier order isn’t confirmed yet and may still add to this position.",
+    "order-from-before-disconnect": "Your {{symbol}} order from before you disconnected: {{reason}}",
     "close-anyway": "Close anyway",
     "place-order-anyway": "Place anyway",
     "close-held-title": "Your order wasn’t sent",
