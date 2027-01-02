@@ -9,6 +9,7 @@ mod identity;
 mod leverage;
 mod paths;
 mod protective;
+mod refused_trigger;
 mod sign;
 mod telemetry;
 mod ticker_interest;

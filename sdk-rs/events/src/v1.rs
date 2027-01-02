@@ -1055,13 +1055,19 @@ pub struct RiskAutoStopResumedT0 {
     pub side: PositionSide,
 }
 
-/// What a refused trigger order was there to do.
+/// What a refused trigger order was there to do. Text says "stop loss" or "take profit" only for the
+/// first two, and "TP/SL order" for the others: the trader reads from it which price was reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub enum StopKind {
     StopLoss,
     TakeProfit,
+    /// A stop and target in one order, and the venue does not say which of them triggered.
+    Pair,
+    /// A kind newer than this build. Never sent: it keeps the alert when a newer box names one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// `stop.refused`: the venue accepted a stop or take profit, then refused it as it triggered
@@ -3185,6 +3191,29 @@ mod tests {
             serde_json::json!({"symbol": "BTC", "side": "long", "stop": "stopLoss",
                 "reason": "belowMinimum", "minimumValue": 10.0, "autoStop": false})
         );
+    }
+
+    // TEAL-1318: a pair is never told as its stop, and a kind this build does not know keeps its alert.
+    #[test]
+    fn a_refused_stop_says_which_it_was_or_that_it_was_a_pair() {
+        for (sent, read, stored) in [
+            ("stopLoss", StopKind::StopLoss, "stopLoss"),
+            ("takeProfit", StopKind::TakeProfit, "takeProfit"),
+            ("pair", StopKind::Pair, "pair"),
+            ("trailingStop", StopKind::Unknown, "unknown"),
+            ("unknown", StopKind::Unknown, "unknown"),
+        ] {
+            let t0: StopRefusedT0 = serde_json::from_value(serde_json::json!({
+                "symbol": "BTC", "side": "long", "stop": sent, "reason": "other", "autoStop": false
+            }))
+            .expect(sent);
+            assert_eq!(t0.stop, read);
+            let mut event = fill();
+            event.body = AccountBody::StopRefused { t0 };
+            assert_eq!(event.validate(), Ok(()), "{sent}");
+            let kept = serde_json::to_value(event.stored().expect("stored")).unwrap();
+            assert_eq!(kept["t0"]["stop"], stored);
+        }
     }
 
     #[test]

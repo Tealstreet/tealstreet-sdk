@@ -2758,7 +2758,7 @@ impl BitgetFutures {
                 };
                 let mut useful = rows.is_empty();
                 for item in rows {
-                    let Ok(raw) = serde_json::from_str::<OrderRow>(item.get()) else {
+                    let Ok(mut raw) = serde_json::from_str::<OrderRow>(item.get()) else {
                         if self.foreign_stream_row(item.get(), false) {
                             continue;
                         }
@@ -2768,7 +2768,11 @@ impl BitgetFutures {
                     if self.account.uta && !raw.category.eq_ignore_ascii_case(self.product()) {
                         continue;
                     }
+                    let refused = self.refused_as_it_fired(channel, &raw);
                     let Ok(orders) = self.map_order(cx, &raw) else {
+                        if refused && let Some(order) = self.unlisted_trigger(cx, &mut raw) {
+                            self.tell_refused_trigger(cx, &raw, &[order]);
+                        }
                         self.reject_stream_order(cx, item.get());
                         continue;
                     };
@@ -2780,7 +2784,11 @@ impl BitgetFutures {
                         self.drop_reshaped_rows(cx, &orders);
                         self.whole_listed(&orders);
                     }
-                    self.note_exchange_cancel(cx, &raw, order);
+                    if refused {
+                        self.tell_refused_trigger(cx, &raw, &orders);
+                    } else {
+                        self.note_exchange_cancel(cx, &raw, order);
+                    }
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(
@@ -4036,7 +4044,7 @@ fn order_row_id(item: &str) -> Option<String> {
         .find(|s| !s.is_empty())
         .map(std::borrow::Cow::into_owned)
 }
-fn raw_status<'a>(raw: &'a OrderRow<'_>) -> &'a str {
+pub(crate) fn raw_status<'a>(raw: &'a OrderRow<'_>) -> &'a str {
     first_text(&[&raw.status, &raw.state, &raw.plan_status, &raw.order_status])
 }
 pub(crate) fn order_side(value: &str) -> Option<OrderSide> {
@@ -4103,7 +4111,7 @@ fn unsupported_trailing_exposure(raw: &OrderRow<'_>) -> bool {
 
 /// Whether a UTA strategy row itself says it can only close: in hedge mode by the side it names, in
 /// one-way mode, where `posSide` says nothing, by Bitget's own `reduceOnly`.
-fn closes_only(raw: &OrderRow<'_>, hedged: bool) -> bool {
+pub(crate) fn closes_only(raw: &OrderRow<'_>, hedged: bool) -> bool {
     let mode = first_text(&[&raw.pos_mode, &raw.hold_mode]);
     if if mode.is_empty() {
         hedged
