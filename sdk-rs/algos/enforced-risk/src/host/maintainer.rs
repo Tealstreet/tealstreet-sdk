@@ -3778,15 +3778,17 @@ fn placement_ownership_wait(
         }
         // asked for every one: that also has its owner looked up
         let pending = state.auto_stop_ownership_pending(o, account, view.exchange_name, now);
-        if let Some(pending) = pending.filter(|_| !past_max_loss(side, stop_trigger_of(o), price)) {
+        if let Some(pending) =
+            pending.filter(|_| !rests_past_max_loss(side, stop_trigger_of(o), price))
+        {
             wait = Some(math_min(wait.unwrap_or(pending), pending));
         }
     }
     wait
 }
 
-/// TS: pastMaxLoss. Farther than `price` by more than another device's own stop for the same target may be.
-fn past_max_loss(side: PositionSide, at: Option<f64>, price: f64) -> bool {
+/// TS: restsPastMaxLoss. Farther than `price` by more than another device's own stop for the same target may be.
+fn rests_past_max_loss(side: PositionSide, at: Option<f64>, price: f64) -> bool {
     let near = price.abs() * ADOPT_STANDING_STOP_BPS / 10_000.0 + 1e-12;
     at.is_some_and(|at| match side {
         PositionSide::Long => at < price - near,

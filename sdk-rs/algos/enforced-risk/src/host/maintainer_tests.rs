@@ -967,9 +967,16 @@ fn only_the_record_lets_the_unknown_stop_it_placed_beside_go() {
             world.advance(5_000.0);
             world.pass();
         }
-        let gone: &[&str] = if own { &["unknown"] } else { &[] };
-        assert_eq!(world.cancelled(), gone);
-        assert!(world.amends().is_empty(), "{:?}", world.amends());
+        let left: Vec<_> = (world.orders.iter())
+            .map(|o| (o.id.as_str(), o.price))
+            .collect();
+        if own {
+            assert_eq!(left.len(), 1, "one of its own two goes: {left:?}");
+            assert_eq!(left[0].1, 58_000.0);
+        } else {
+            assert_eq!(left, [("unknown", 57_000.0), ("stop", 58_000.0)]);
+            assert!(world.cancelled().is_empty() && world.amends().is_empty());
+        }
         assert_eq!(world.placed().len(), 1);
     }
 }
