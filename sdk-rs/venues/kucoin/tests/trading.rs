@@ -1532,15 +1532,16 @@ fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel()
     let other = r#"{"code":"200000","data":{"cancelledOrderIds":["other"]}}"#;
     let none = r#"{"code":"200000","data":{"cancelledOrderIds":[]}}"#;
     let missing = r#"{"code":"200000"}"#;
-    for (cancelled, first, count, denials) in [
-        (named, active, 30, 1),
-        (named, active, 31, 1),
-        (named, active, 29, 2),
-        (named, active, 1, 30),
-        (named, failed, 1, 31),
-        (other, denied, 0, 31),
-        (none, denied, 0, 31),
-        (missing, denied, 0, 31),
+    for (cancelled, before, other_read, count, denials) in [
+        (named, 0, active, 30, 1),
+        (named, 0, active, 31, 1),
+        (named, 0, active, 29, 2),
+        (named, 0, active, 1, 30),
+        (named, 1, active, 1, 29),
+        (named, 0, failed, 1, 31),
+        (other, 0, denied, 0, 31),
+        (none, 0, denied, 0, 31),
+        (missing, 0, denied, 0, 31),
     ] {
         let mut h = Harness::new();
         h.set_order("old", OrderType::Limit, 6.0);
@@ -1554,11 +1555,16 @@ fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel()
         h.in_band();
         h.reply("/orders/old", cancelled);
         h.pace();
-        for attempt in 1..=count + denials {
-            let (status, body) = if attempt <= count { first } else { denied };
+        let reads = before + count + denials;
+        for attempt in 1..=reads {
+            let (status, body) = if attempt > before && attempt <= before + count {
+                other_read
+            } else {
+                denied
+            };
             let read = h.take("/orders/old");
             h.response(&read, status, body);
-            if attempt < count + denials {
+            if attempt < reads {
                 h.advance(100.0);
             } else {
                 h.pace();
