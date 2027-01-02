@@ -7,6 +7,18 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-02 — combined is raised once for two KuCoin stop changes
+
+A KuCoin market entry's stop and take profit now go out as orders of their own (#5159, TEAL-1543), and #5181, which builds on
+it, makes a stop smaller once it is larger than its position. CI measured #5159 (`2a724446`) at
+[25655598 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53257782966/job/164929995216), 14638 B over the cap, and #5181
+(`d251f353`) at the size below, 33853 B over. This raises it once for both. The cap is rule 17 on the larger one: plus the
+131072 B reserve, rounded up to a KiB. The family caps stay.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | [25674813](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53257877474/job/164930089651) | 25640960 | 25806848 |
+
 ## 2027-01-01 — combined is raised once for the fixes of one evening
 
 Several engine fixes merge today, and each adds a little to this module. Master `c18bef1b` left about 10 KB under the cap, so #5079,
