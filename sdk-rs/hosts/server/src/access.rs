@@ -183,9 +183,9 @@ impl Verifier {
         if header.alg != Algorithm::RS256 {
             return None;
         }
-        let Some(kid) = header.kid.filter(|kid| !kid.is_empty() && kid.len() <= 256) else {
-            return None;
-        };
+        let kid = header
+            .kid
+            .filter(|kid| !kid.is_empty() && kid.len() <= 256)?;
         let mut keys = self.keys.lock().await;
         let usable = !keys.older_than(KEY_MAX_AGE) && keys.set.find(&kid).is_some();
         let due = keys.older_than(KEY_REFRESH_AFTER);
@@ -223,13 +223,10 @@ impl Verifier {
         if keys.older_than(KEY_MAX_AGE) {
             return None;
         }
-        let Some(key) = keys
+        let key = keys
             .set
             .find(&kid)
-            .and_then(|key| DecodingKey::from_jwk(key).ok())
-        else {
-            return None;
-        };
+            .and_then(|key| DecodingKey::from_jwk(key).ok())?;
         validate(token, &key, config)
     }
 }
