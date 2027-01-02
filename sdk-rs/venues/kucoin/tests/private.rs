@@ -2152,6 +2152,25 @@ fn other_order_endings_do_not_report_a_cancelled_close() {
 }
 
 #[test]
+fn a_first_event_that_cancels_an_order_after_it_rested_is_not_a_refusal() {
+    let limit = MARKET_CLOSE
+        .replace("\"type\":\"market\"", "\"type\":\"limit\",\"price\":100")
+        .replace("\"reduceOnly\":true", "\"reduceOnly\":false");
+    // The event's `ts` is 1610000000001 ms.
+    for (ordered, notices) in [("1609999999987000000", 1), ("1609999997801000000", 0)] {
+        let event = market_order_event("canceled", 0)
+            .replace("\"ts\":", &format!("\"orderTime\":{ordered},\"ts\":"));
+        for stream_first in [false, true] {
+            assert_eq!(
+                market_close_notices(&limit, &event, stream_first).len(),
+                notices,
+                "{event}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_replayed_cancel_of_a_repeated_client_order_id_is_reported_once() {
     let mut h = Harness::new();
     h.ready();

@@ -210,6 +210,8 @@ pub(crate) fn contract_size(store: &Store, symbol: &str) -> f64 {
         .and_then(|m| m.contract_size)
         .unwrap_or(1.0)
 }
+/// The longest KuCoin takes to cancel an order it refuses, with room to spare.
+const REFUSED_WITHIN_MS: f64 = 1_000.0;
 fn timestamp(value: f64) -> f64 {
     if value >= 1e17 {
         (value / 1e6).floor()
@@ -697,6 +699,14 @@ impl Kucoin {
             self.notice_cancelled_on_firing(cx, &order.id);
             return;
         };
+        // KuCoin stamps a refusal milliseconds after the order. One cancelled later had rested, even
+        // if the event that opened it never came.
+        let ordered = timestamp(row.order_time.get());
+        let rested = ordered > 0.0 && timestamp(row.ts.get()) - ordered > REFUSED_WITHIN_MS;
+        if rested {
+            cx.order_accepted(&order.id);
+            return;
+        }
         let side = if order.side == OrderSide::Buy {
             "buy"
         } else {
