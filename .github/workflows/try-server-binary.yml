@@ -29,7 +29,7 @@ jobs:
         run:
           - '-p safe-cex-native --lib managed_http'
           - '-p safe-cex-venue-kucoin --test trading'
-          - '-p safe-cex-exchange-server --lib -- resident_auto_stop --test-threads=2'
+          - '-p safe-cex-exchange-server --lib -- resident_auto_stop the_engine_decides --test-threads=2'
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.99.0 --profile minimal && rustup default 1.99.0

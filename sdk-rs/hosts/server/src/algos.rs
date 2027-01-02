@@ -3984,6 +3984,147 @@ mod tests {
         Port::on(account)
     }
 
+    /// An engine that keeps a command's send authority (`FENCES`), or names its writes so the host can ask
+    /// it (`NAMES`), or does neither.
+    struct Declares<const FENCES: bool, const NAMES: bool>;
+    impl<const FENCES: bool, const NAMES: bool> safe_cex_engine::Venue for Declares<FENCES, NAMES> {
+        type Pending = ();
+        fn fences_command_writes() -> bool {
+            FENCES
+        }
+        fn names_command_writes() -> bool {
+            NAMES
+        }
+        fn start(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>) {}
+        fn on_open(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::SocketId) {}
+        fn on_message(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: &str,
+        ) {
+        }
+        fn on_close(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: safe_cex_engine::SocketId,
+            _: u16,
+        ) {
+        }
+        fn on_response(
+            &mut self,
+            _: &mut safe_cex_engine::Cx<'_, ()>,
+            _: (),
+            _: safe_cex_engine::Response<'_>,
+        ) {
+        }
+        fn on_request_failed(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: safe_cex_engine::TimerId) {}
+        fn on_command(&mut self, _: &mut safe_cex_engine::Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&safe_cex_engine::book::Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1617: whether the server may maintain Auto SL is the engine's own word, through the real port and
+    /// every port around it. A page that offers to stand down hears `client` where it may not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_engine_decides_whether_a_page_may_stand_down() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                assert_eq!(writer_told(Declares::<false, false>, false).await, "client");
+                assert_eq!(writer_told(Declares::<true, false>, true).await, "resident");
+                assert_eq!(writer_told(Declares::<false, true>, true).await, "resident");
+            })
+            .await;
+    }
+
+    async fn writer_told(venue: impl safe_cex_engine::Venue + 'static, takes: bool) -> Value {
+        use crate::resident_auto_stop::{Gate, Input, Presence, Resident, WriteHold, tests};
+        let (account, _inbox) = crate::accounts::testing::account_on(
+            venue,
+            ("A", "main", "bybit"),
+            None,
+            "fingerprint".into(),
+            Arc::new(Running::new(Arc::new(tokio::sync::watch::channel(0).0))),
+        );
+        let port = Rc::new(test_port(&account));
+        let own_orders = Rc::new(stop::OwnOrdersPort(port.clone()));
+        let notify = crate::algo_notify::AlgoNotify::new(
+            crate::event_link::Outbox::new("exchange-01"),
+            crate::host_notify::Scope::new("A", "bybit", "main", "venue-account"),
+            Arc::new(|| true),
+            Arc::default(),
+        );
+        let tapped = crate::algo_notify::RejectTap {
+            port: own_orders.clone(),
+            tap: Rc::new(crate::algo_notify::Tap::new(notify, Default::default())),
+            algo: tealstreet_events::v1::AlgoType::Chase,
+        };
+        assert_eq!(port.fences_commands(), takes);
+        assert_eq!(own_orders.fences_commands(), takes);
+        assert_eq!(tapped.fences_commands(), takes);
+
+        *port.store.borrow_mut() = tests::long_store();
+        let gate = Gate {
+            may_write: Arc::new(|| true),
+            admit: Arc::new(|_, _, enqueue| {
+                enqueue();
+                Some(Box::new(()) as WriteHold)
+            }),
+            delivered: Arc::new(|| 0),
+            authority: crate::resident_auto_stop::authorizing(),
+            holds: Default::default(),
+        };
+        let told = Rc::new(RefCell::new(Vec::<Value>::new()));
+        let frames = told.clone();
+        let resident = Resident::new(
+            port.clone(),
+            "main",
+            "A",
+            gate,
+            Box::new(|| Presence {
+                live: true,
+                writing: false,
+                maintaining_holds: 0,
+            }),
+            Box::new(|| true),
+            Box::new(move |frame: String| {
+                frames
+                    .borrow_mut()
+                    .push(serde_json::from_str(&frame).unwrap())
+            }),
+            Rc::new(Cell::new(false)),
+            resident_marker(&port),
+            None,
+            Box::new(|_| {}),
+            Box::new(|| safe_cex_enforced_risk::host::maintainer::Connection {
+                connected: true,
+                closes: 0,
+            }),
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::task::spawn_local(resident.run(rx));
+        tx.send(Input::Deliver(Box::new(tests::delivery(1, true))))
+            .unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(Input::Joined).unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let told = told.borrow();
+        let writers = told
+            .iter()
+            .filter(|frame| frame["d"]["op"] == "auto-stop-writer");
+        writers.last().expect("the joiner is told who writes")["d"]["data"]["autoStopWriter"]
+            .clone()
+    }
+
     /// TEAL-1287: a placement waits for Paradex's decision, heard on the algo feed before or after
     /// its answer; another venue's answer stands at once.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
