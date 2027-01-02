@@ -69,7 +69,7 @@ pub trait AccountPort {
         let _ = command;
     }
     /// Whether [`Self::command_with_authority`] takes a command here at all: it refuses each one where
-    /// the venue's engine cannot fence its writes.
+    /// neither the venue's engine nor its host can fence its writes.
     #[cfg(not(target_arch = "wasm32"))]
     fn fences_commands(&self) -> bool {
         false
