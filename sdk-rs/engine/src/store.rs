@@ -1060,6 +1060,14 @@ impl Store {
         }
     }
 
+    /// `update` came from the feed just now: an unchanged price in it counts as reported too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hear_shared_ticker(&mut self, update: &crate::public_feed::PublicTicker) {
+        if let Some(index) = self.ticker_index(&update.symbol) {
+            self.note_repeated_quote(index, |row| update.apply(row));
+        }
+    }
+
     pub(crate) fn import_observation_times(&mut self, index: u32, times: [f64; 3]) {
         self.set_observation_times(index, times);
     }

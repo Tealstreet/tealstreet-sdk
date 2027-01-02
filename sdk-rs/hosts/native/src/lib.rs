@@ -52,7 +52,8 @@ pub use transport::{DrainFuture, Drained};
 use safe_cex_engine::socket_lifecycle::{InterestObservation, InterestObserver};
 use safe_cex_engine::store::QuoteSource;
 use safe_cex_engine::{
-    Action, Command, Engine, Event, Notice, RequestId, SocketId, TimerId, Venue, VenueError,
+    Action, Command, Engine, Event, Notice, PublicFeedPolicy, RequestId, SHARED_FEED, SocketId,
+    TimerId, Venue, VenueError,
 };
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -216,6 +217,10 @@ impl<V: Venue, T: Transport> Host<V, T> {
     pub fn new(mut engine: Engine<V>, transport: T) -> Self {
         engine.enable_websocket_write_host();
         let (events, inbox) = mpsc::unbounded_channel();
+        let socket_health = socket_health::SocketTracker::default();
+        if engine.public_feed_policy() == PublicFeedPolicy::Shared {
+            socket_health.feed_expected();
+        }
         Self {
             engine,
             transport,
@@ -223,7 +228,7 @@ impl<V: Venue, T: Transport> Host<V, T> {
             inbox,
             sockets: HashMap::new(),
             socket_writers: HashMap::new(),
-            socket_health: Default::default(),
+            socket_health,
             legacy_interest_observer: None,
             timers: HashMap::new(),
             managed_http: Default::default(),
@@ -492,6 +497,11 @@ impl<V: Venue, T: Transport> Host<V, T> {
             #[cfg(feature = "http-mutation-barriers")]
             HostEvent::HttpGroupWake(permit) => self.claim_http_group_resources(permit),
             HostEvent::PublicFeedUpdate(update) => {
+                // The provider sends an empty one while there is nothing to tell, so that silence
+                // means it is gone.
+                if self.socket_health.feed_heard() {
+                    engine.quotes_ended(SHARED_FEED);
+                }
                 if let Err(error) = engine.apply_public_feed(now, update) {
                     // A configuration error is observable through the normal notice path.
                     engine.report_public_feed_error(error);

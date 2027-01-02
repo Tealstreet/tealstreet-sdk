@@ -967,6 +967,8 @@ async fn an_account_handle_reads_books_and_takes_a_trusted_public_feed() {
         let (handle, _task) = safe_cex_native::spawn_account(Host::new(engine, Tape::default()), config()).unwrap();
         let books = handle.books(vec!["BTCUSDT".into(), "UNKNOWN".into()]).await.unwrap();
         assert!(books.is_empty(), "a shared-feed account has no book until the provider sends one");
+        use safe_cex_engine::price_state::PriceState;
+        assert_eq!(handle.price_state(), PriceState::Down, "nothing has come from it yet");
         let safe_cex_engine::command::HostInput::PublicFeedUpdate(update) =
             safe_cex_engine::command::decode_host_input(r#"{"op":"publicFeedUpdate","books":[{"symbol":"BTCUSDT","bids":[[88,2]],"asks":[[90,3]]}]}"#).unwrap() else { panic!("update") };
         assert!(handle.public_feed(update));
@@ -977,6 +979,7 @@ async fn an_account_handle_reads_books_and_takes_a_trusted_public_feed() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert_eq!(fed, vec![("BTCUSDT".to_owned(), vec![(88., 2.)], vec![(90., 3.)])], "the shared feed set the book");
+        assert_eq!(handle.price_state(), PriceState::Up);
     }).await;
 }
 

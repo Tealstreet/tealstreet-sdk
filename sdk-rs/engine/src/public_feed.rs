@@ -11,9 +11,16 @@ pub enum PublicFeedPolicy {
     Shared,
 }
 
+/// Where the prices of a shared feed come from, as if it were a socket of the account's own.
+pub const SHARED_FEED: crate::SocketId = crate::SocketId(u64::MAX);
+
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicFeedUpdate {
+    /// What the provider brought so far is no longer current: its own connection dropped. Takes
+    /// effect before the rest of this update. What it brings afterwards must be whole rows again.
+    #[serde(default)]
+    pub ended: bool,
     #[serde(default)]
     pub tickers: Vec<PublicTicker>,
     #[serde(default)]
