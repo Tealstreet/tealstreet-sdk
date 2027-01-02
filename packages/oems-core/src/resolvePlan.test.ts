@@ -618,6 +618,23 @@ describe('amend_order', () => {
     expect(result.commands[0].preview).toMatch(/remaining amount to 5/);
   });
 
+  it('takes the filled part as it is on an inverse order whose remaining size is in coins (TEAL-1641)', () => {
+    const inverse = {
+      ...context().orders[0],
+      account: 'bybit-hedge',
+      symbol: 'ETHUSD',
+      amount: 1_000,
+      filled: 100,
+      remaining: 0.3,
+      nativeRemaining: 900,
+      price: 3_000,
+    };
+    const result = resolve(plan({ kind: 'amend_order', account: 'bybit-hedge', orderId: 'o1', amount: 800 }), {
+      orders: [inverse],
+    });
+    expect(result.commands[0].args).toEqual(['o1', { update: { amount: 900 } }, 'bybit-hedge']);
+  });
+
   it('refuses an id the context does not hold', () => {
     const result = resolve(plan({ kind: 'amend_order', account: 'binance-main', orderId: 'nope', amount: 1 }));
     expect(result.rejections[0].reason).toMatch(/no open order nope/);

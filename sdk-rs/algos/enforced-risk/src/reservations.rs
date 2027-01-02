@@ -12,6 +12,7 @@ use safe_cex_num::{math_max, math_max_of, math_min};
 use serde::{Deserialize, Serialize};
 
 use crate::core::exposure::is_working_opening_order;
+use crate::port::native_filled_of;
 use crate::types::{
     Book, EntryStopReplacementScope, Fill, Order, OrderSide, OrderStatus, OrderType,
     ReservationRef, WorkingEntry, nullable,
@@ -1564,12 +1565,7 @@ pub fn reserve_resting_entries(
                 _ => order.price,
             },
         };
-        // native units scale with the row's own, so the row's filled converts by its remaining
-        let filled = if order.remaining > 0.0 && order.filled.is_finite() && order.filled > 0.0 {
-            (remaining * order.filled) / order.remaining
-        } else {
-            0.0
-        };
+        let filled = native_filled_of(order, remaining).unwrap_or(0.0);
         next.sends.push(Reservation {
             terms: ReservationTerms {
                 price,
