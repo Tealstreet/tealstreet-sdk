@@ -2511,6 +2511,15 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     fn handle(&mut self, command: Command) {
+        match (&self.feeds, &command) {
+            (Some(feeds), Command::UnsubscribeOrderBook { symbol }) => {
+                feeds.publisher.forget_book(symbol);
+            }
+            (Some(feeds), Command::UnsubscribeCandles { symbol, interval }) => {
+                feeds.publisher.forget_candles(symbol, *interval);
+            }
+            _ => {}
+        }
         if let Some(shared) = &mut self.shared {
             let SharedFeed { reader, named, .. } = shared;
             match &command {

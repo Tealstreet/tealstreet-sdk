@@ -207,17 +207,18 @@ impl Publisher {
         self.board.news.send_modify(|news| *news += 1);
     }
 
-    /// The source streams these no longer, so what it brought of them goes stale from now on.
-    pub fn forget(&self, topics: &Topics) {
+    /// The source streams this book no longer: whoever needs it next must not find its last state.
+    pub fn forget_book(&self, symbol: &str) {
         let mut state = self.board.state();
-        if state.term != self.term {
-            return;
-        }
-        for symbol in &topics.books {
+        if state.term == self.term {
             state.books.remove(symbol);
         }
-        for key in &topics.candles {
-            state.candles.remove(key);
+    }
+
+    pub fn forget_candles(&self, symbol: &str, interval: Interval) {
+        let mut state = self.board.state();
+        if state.term == self.term {
+            state.candles.remove(&(symbol.to_owned(), interval));
         }
     }
 }

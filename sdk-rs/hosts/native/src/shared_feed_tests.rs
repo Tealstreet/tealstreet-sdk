@@ -117,6 +117,14 @@ async fn books_and_candles_reach_those_who_need_them_and_go_with_the_last() {
     a.name(BTreeSet::new());
     drop((b, c));
     assert_eq!((board.wanted(), board.readers()), (Topics::default(), 1));
+    // Opened again later, it starts with what the source brings then.
+    source.publish(update(bring));
+    source.forget_book("A");
+    source.forget_candles("A", Interval::M1);
+    a.want_book("A", true);
+    a.want_candles("A", Interval::M1, true);
+    let again = a.take().unwrap().update;
+    assert!(again.books.is_empty() && again.candles.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
