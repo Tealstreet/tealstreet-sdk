@@ -2308,6 +2308,13 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     rejoin), so no id stays marked for another algo's later command; other algos' answers are
     unchanged. The engine's uncertain-placement fence cannot stand in, since it admits enforced
     reduce-only orders.
+- **An unknown stop past the max loss holds no placement up (TEAL-1643).** A stop with no record may be Auto SL's own
+  from another device, so nothing is placed beside it at first. The resident has no record to read and would wait the
+  whole 30 s (`OWNERSHIP_GIVE_UP_MS`). Where two closing stops rest side by side it places the nearer stop at once when
+  the unknown one is farther than the auto price by more than 5 bps (`placement_ownership_wait`; the page has the same
+  rule). Nothing is cancelled for it: only one recorded as Auto SL's own goes, as a surplus stop. The wait stays for one
+  within the max loss, and for every one where the side holds one whole stop (`holds_one_whole_stop`), since a second
+  there could replace the trader's.
 - **A first stop waits on an orders read (TEAL-1002, TEAL-1006).** A store shows a cancel at once
   but can show the stop that replaced it only after the next orders read (Hyperliquid answers a
   whole stop with no order id), so another device's place-before-cancel read as a side with no stop
