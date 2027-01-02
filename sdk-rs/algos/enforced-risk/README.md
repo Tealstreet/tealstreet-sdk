@@ -330,6 +330,12 @@ engine says whether it can prove a read (`OrdersRead::Unprovable`), never a list
 checks decide: a current list, the same picture for 3 s, and open stops covering the whole size without the one that goes.
 Only a host that reads orders (`reading_before_first_stop`) asks; for the others it is as if none could be proven.
 
+**KuCoin's engine moves a stop that can only close by placing the new one first, then cancelling the old one** (TEAL-1543). Where
+that cancel was not confirmed both may rest. The host then calls `note_old_stop_unconfirmed`: the old one is `unneeded`, so it is
+never moved (that would place a third) and is cancelled if a current list still shows it 10 s later beside the new one. Where the
+new one moves again meanwhile, `note_stop_replaced` passes the record on, so the old one still goes and the newest stays. If the
+new one is gone, the old one is an ordinary stop again; one accepted and not listed yet is waited for, up to 10 s.
+
 **Where a stop is moved by placing a new one (Hyperliquid, Bitrue), an accepted answer never proves the new one rests**
 (TEAL-1087): Hyperliquid answers the same for a stop that fires at once and is never listed. The old stop is cancelled only once
 the order list shows the new one, by its id, its client id, or its price and size (id match and wait shared with Hyperliquid's own
@@ -536,6 +542,10 @@ last sent price are forgotten when a pass finds the side flat, when Auto SL stop
 managing it, or when its symbol holds nothing on complete positions and current orders
 lists, since a filled stop leaves no side for a pass to see flat. The web maintainer family answers some writes
 with distance refusals, so the two hosts are held together.
+
+A whole stop the order list shows and then loses within `WHOLE_PENDING_MS` of its placing is not placed again before
+that time is over, where no read can prove it gone (KuCoin, TEAL-1543; `lost_stop_left`, only with `arriving_by_id`). One
+listed as ended, cancelled here or of a closed position is replaced at once. The web app's own maintainer has no such wait.
 
 ### A resting entry's max loss
 
