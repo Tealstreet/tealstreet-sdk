@@ -2381,7 +2381,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   A request already claimed may still reach the wire. On a venue whose command writes the engine
   cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
-  resident writes nothing there. The algo
+  resident never claims the account there (`cannot_write_here`): a page that offered to stand down
+  hears `client` and keeps placing the stops. With no page open nobody places them. The algo
   port settles the native host's own pre-dispatch refusals (`pending command limit reached`,
   `account command IDs exhausted`) as `notSent` at once; `command ID already pending` names an
   earlier command still in flight and settles nothing.
