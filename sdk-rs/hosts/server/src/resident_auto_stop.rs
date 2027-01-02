@@ -4930,12 +4930,10 @@ impl Resident {
                 }));
             }
         }
-        if !asks.is_empty() {
-            if self.port.capabilities().fresh_positions {
-                let read = self.read_positions();
-                self.side_reads
-                    .push(Box::pin(async move { (Vec::new(), now, read.await) }));
-            }
+        if !asks.is_empty() && self.port.capabilities().fresh_positions {
+            let read = self.read_positions();
+            self.side_reads
+                .push(Box::pin(async move { (Vec::new(), now, read.await) }));
         }
         for (symbol, side, price) in without {
             self.auto_stop_failed(state, &symbol, side, price, UNCONFIRMED);
