@@ -235,8 +235,8 @@ trait AnyEngine {
     fn spot_sells_own_coins(&self) -> bool {
         false
     }
-    /// `Engine::closes_anyway` for `symbols`; `None` ends it.
-    fn closes_anyway(&mut self, _now: f64, _symbols: Option<Vec<String>>) {}
+    /// `Engine::closes_anyway`, for the one `command`.
+    fn closes_anyway(&mut self, _command: CommandId) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -502,11 +502,8 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn spot_sells_own_coins(&self) -> bool {
         Engine::spot_sells_own_coins(self)
     }
-    fn closes_anyway(&mut self, now: f64, symbols: Option<Vec<String>>) {
-        match symbols {
-            Some(symbols) => Engine::closes_anyway(self, now, symbols),
-            None => Engine::forget_positions_read(self),
-        }
+    fn closes_anyway(&mut self, command: CommandId) {
+        Engine::closes_anyway(self, command);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1716,12 +1713,11 @@ impl WasmEngine {
         self.inner.spot_sells_own_coins()
     }
 
-    /// Until `undefined` ends it, or for a moment: closes on these comma-joined symbols go out with
-    /// the size listed now, though an unconfirmed order holds them back.
+    /// The close that comes as `command` goes out with the size listed then, though an unconfirmed
+    /// order holds it back. No other one does.
     #[wasm_bindgen(js_name = closesAnyway)]
-    pub fn closes_anyway(&mut self, now: f64, symbols: Option<String>) {
-        let symbols = symbols.map(|symbols| symbols.split(',').map(str::to_owned).collect());
-        self.inner.closes_anyway(now, symbols);
+    pub fn closes_anyway(&mut self, command: u32) {
+        self.inner.closes_anyway(command);
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine
