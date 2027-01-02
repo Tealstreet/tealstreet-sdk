@@ -828,7 +828,13 @@ impl Replay {
         let limits = input.get("market").get("limits").get("amount");
         Replay {
             state,
-            maintainer: MaintainerState::default(),
+            // KuCoin as on our servers, which hold back a second stop while the list has lost the first
+            // (TEAL-1543). The web app waits like that too.
+            maintainer: if input.get("venue").str().unwrap() == "kucoin" {
+                MaintainerState::arriving_by_id()
+            } else {
+                MaintainerState::default()
+            },
             exchange: input.get("venue").str().unwrap().to_string(),
             side: side_of(input.get("side")),
             market: input.get("market").read().unwrap(),
@@ -1226,7 +1232,13 @@ impl Replay {
                 orders_stale: self.loads.orders_stale,
                 positions_stale: self.loads.positions_stale,
                 account_orders_read_at: self.orders_read_at,
-                orders_read: &|_| OrdersRead::Pending,
+                orders_read: &|_| {
+                    if self.exchange == "kucoin" {
+                        OrdersRead::Unprovable
+                    } else {
+                        OrdersRead::Pending
+                    }
+                },
                 market: Some(&self.market),
                 amount_limits: self.amount_limits,
                 live_book: Some(&book),
