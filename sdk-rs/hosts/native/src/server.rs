@@ -1184,8 +1184,8 @@ struct Account<V: Venue, T: Transport> {
     disposal: Arc<OnceLock<DisposalCause>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     store_frames: safe_cex_store_frames::Emitter,
-    /// `Store::quotes_heard_again` at the last flush.
-    quotes_heard_again: u64,
+    /// `Store::quote_news` at the last flush.
+    quote_news: u64,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
@@ -1217,7 +1217,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             disposal: Arc::default(),
             store_inputs: Arc::default(),
             store_frames: Default::default(),
-            quotes_heard_again: 0,
+            quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
         }
@@ -2016,12 +2016,12 @@ impl<V: Venue, T: Transport> Account<V, T> {
         });
         if let Some(frame) = frame {
             let frame = self.decorate_store_frame(frame, false);
-            let heard = self.host.engine.store().quotes_heard_again();
-            let heard = std::mem::replace(&mut self.quotes_heard_again, heard) != heard;
+            let news = self.host.engine.store().quote_news();
+            let news = std::mem::replace(&mut self.quote_news, news) != news;
             if frame.len() > 16 {
                 self.broadcast(Outgoing::Frame(Arc::from(frame)));
-            } else if heard {
-                // Nothing for a page, but an algo may be waiting for this price.
+            } else if news {
+                // Nothing for a page, but an algo may wait for this price or price an order by it.
                 let listeners = self.peers.keys().copied();
                 let own: Vec<_> = listeners
                     .filter(|client| self.hearing_of(*client) == Hearing::Never)

@@ -139,15 +139,10 @@ impl SocketTracker {
         self.prices.clone()
     }
 
-    fn with_prices(&self, record: &Record, update: impl FnOnce(&mut PriceSockets)) {
-        if record.public_topics || record.channel == SocketChannel::Public {
-            update(
-                &mut self
-                    .prices
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            );
-        }
+    /// False for a socket that brings no prices.
+    fn with_prices(&self, record: &Record, update: impl FnOnce(&mut PriceSockets) -> bool) -> bool {
+        (record.public_topics || record.channel == SocketChannel::Public)
+            && update(&mut (self.prices.lock()).unwrap_or_else(|error| error.into_inner()))
     }
 
     fn with(&self, record: &Record, mut update: impl FnMut(&mut SocketStats)) {
@@ -178,7 +173,10 @@ impl SocketTracker {
             open: false,
             initialized: false,
         };
-        self.with_prices(&record, |prices| prices.connecting(socket, wall_ms()));
+        self.with_prices(&record, |prices| {
+            prices.connecting(socket, wall_ms());
+            false
+        });
         self.records.insert(socket, record);
     }
 
@@ -191,15 +189,8 @@ impl SocketTracker {
         self.with(&record, |stats| stats.open += 1);
     }
 
-    /// When the last gap in the prices ended or began, if there was one.
-    pub(crate) fn price_gap(&self) -> Option<f64> {
-        (self.prices.lock())
-            .unwrap_or_else(|error| error.into_inner())
-            .gap()
-    }
-
-    /// One write per frame; the first frame after open marks the socket initialized, and is
-    /// answered true.
+    /// One write per frame; the first frame after open marks the socket initialized. True when
+    /// the prices read before it are too old (`PriceSockets::received`).
     pub(crate) fn received(&mut self, socket: SocketId) -> bool {
         let Some(record) = self.records.get_mut(&socket) else {
             return false;
@@ -208,7 +199,7 @@ impl SocketTracker {
         record.initialized |= first;
         let record = record.clone();
         let now = wall_ms();
-        self.with_prices(&record, |prices| prices.received(socket, now));
+        let late = self.with_prices(&record, |prices| prices.received(socket, now));
         self.with(&record, |stats| {
             stats.last_received = now;
             if first {
@@ -216,16 +207,17 @@ impl SocketTracker {
                 stats.close_streak = 0;
             }
         });
-        first
+        late
     }
 
-    /// `code` is `None` for a socket the host closed without a venue close code.
-    pub(crate) fn closed(&mut self, socket: SocketId, code: Option<u16>) {
+    /// `code` is `None` for a socket the host closed without a venue close code. True when it had
+    /// brought prices, which end with it.
+    pub(crate) fn closed(&mut self, socket: SocketId, code: Option<u16>) -> bool {
         let Some(record) = self.records.remove(&socket) else {
-            return;
+            return false;
         };
         let now = wall_ms();
-        self.with_prices(&record, |prices| prices.closed(socket, now));
+        let ended = self.with_prices(&record, |prices| prices.closed(socket));
         self.with(&record, |stats| {
             stats.open -= u32::from(record.open);
             stats.initialized -= u32::from(record.initialized);
@@ -237,6 +229,7 @@ impl SocketTracker {
                 stats.close_streak += 1;
             }
         });
+        ended
     }
 
     pub(crate) fn clear(&mut self) {

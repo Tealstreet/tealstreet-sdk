@@ -7712,10 +7712,16 @@ impl<V: Venue> Engine<V> {
         self.venue.ticker_stale(&self.store, symbol, now)
     }
 
-    /// A connection that brought prices ended at `at` on the host's clock (`PriceState`).
+    /// A connection that brought prices ended (`Store::quotes_ended`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn hear_quotes_again(&mut self, at: f64) {
-        self.store.hear_quotes_again(at);
+    pub fn quotes_ended(&mut self, socket: SocketId) {
+        self.store.quotes_ended(socket);
+    }
+
+    /// The events until the next call are this connection's messages; `None`: anything else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_come_from(&mut self, socket: Option<SocketId>) {
+        self.store.quotes_come_from(socket);
     }
 
     /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.

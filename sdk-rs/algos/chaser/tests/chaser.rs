@@ -799,10 +799,6 @@ fn price_link(port: &FakePort, state: PriceState) -> Arc<Mutex<PriceState>> {
     state
 }
 
-const NEVER_DROPPED: PriceState = PriceState::Up {
-    since: f64::NEG_INFINITY,
-};
-
 fn pauses(port: &FakePort) -> usize {
     (warnings(port).iter())
         .filter(|text| text.contains("is paused"))
@@ -820,7 +816,7 @@ async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_o
                 side: PositionSide::Short,
                 ..long(5.0)
             });
-            let link = price_link(&port, NEVER_DROPPED);
+            let link = price_link(&port, PriceState::Up);
             let (_factory, _cx) = start(&port, payload);
             settle(1_100).await;
             assert_eq!(
@@ -835,11 +831,54 @@ async fn a_chase_that_opens_waits_for_a_current_price_and_one_that_closes_goes_o
             assert_eq!(pauses(&port), 0, "not told before 30 seconds");
             settle(28_000).await;
             assert_eq!(pauses(&port), usize::from(!moves));
-            *link.lock().unwrap() = NEVER_DROPPED;
+            *link.lock().unwrap() = PriceState::Up;
             settle(2_000).await;
             assert_eq!(port.placements().len(), 2, "it follows the price again");
-            assert_eq!(pauses(&port), usize::from(!moves));
+            assert_eq!(port.placements()[1], (101.0, 1.0));
+            let told = warnings(&port).join("\n");
+            assert_eq!(told.contains("no current price"), !moves, "{told}");
+            assert_eq!(told.contains("its price is current again"), !moves);
+            assert!(!told.contains("live updates"), "the account has them");
         }
+    })
+    .await;
+}
+
+/// The size is the one left when the order goes out, not the one before the wait.
+#[tokio::test(start_paused = true)]
+async fn a_fill_that_lands_while_a_chase_waits_for_a_price_is_taken_off_its_next_order() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.accept_placements();
+        let link = price_link(&port, PriceState::Up);
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1_100).await;
+        *link.lock().unwrap() = PriceState::Down;
+        port.update_order("o1", |order| order.status = OrderStatus::Canceled);
+        settle(5_000).await;
+        let fill = Fill {
+            id: None,
+            order_id: "o1".into(),
+            symbol: "BTCUSDT".into(),
+            side: OrderSide::Buy,
+            price: 100.0,
+            amount: 0.4,
+        };
+        port.publish(Change {
+            fills: vec![fill],
+            ..Change::default()
+        });
+        settle(5_000).await;
+        assert_eq!(port.placements().len(), 1);
+        *link.lock().unwrap() = PriceState::Up;
+        settle(2_000).await;
+        assert_eq!(port.placements(), [(100.0, 1.0), (100.0, 0.6)]);
+        port.update_order("o2", |order| {
+            (order.status, order.filled, order.remaining) = (OrderStatus::Closed, 0.6, 0.0);
+        });
+        settle(2_000).await;
+        assert_eq!(port.placements().len(), 2);
+        assert_eq!(port.completes().len(), 1, "0.4 and 0.6 are all of it");
     })
     .await;
 }
@@ -851,10 +890,13 @@ async fn a_chase_that_waited_out_a_drop_goes_on_exactly_once() {
         let port = FakePort::new("bybit");
         port.accept_placements();
         let link = price_link(&port, PriceState::Down);
+        // It ended with its connection.
+        let ended = [("BTCUSDT".to_owned(), f64::NEG_INFINITY)];
+        port.store.borrow_mut().quoted_at.extend(ended);
         let (_factory, _cx) = start(&port, BUY_ONE);
         settle(10_000).await;
         assert_eq!(port.placements().len(), 0);
-        *link.lock().unwrap() = PriceState::Up { since: 50.0 };
+        *link.lock().unwrap() = PriceState::Up;
         settle(10_000).await;
         assert_eq!(
             port.placements().len(),
@@ -864,7 +906,7 @@ async fn a_chase_that_waited_out_a_drop_goes_on_exactly_once() {
         let quoted = ("BTCUSDT".to_owned(), 60.0);
         port.store.borrow_mut().quoted_at.extend([quoted]);
         settle(60_000).await;
-        assert_eq!(port.placements().len(), 1, "it goes on, once");
+        assert_eq!(port.placements(), [(100.0, 1.0)], "it goes on, once");
         assert_eq!(pauses(&port), 0);
     })
     .await;
@@ -875,7 +917,7 @@ async fn a_symbol_that_never_had_a_price_is_waited_for() {
     local(async {
         let port = FakePort::new("bybit");
         port.accept_placements();
-        let _link = price_link(&port, NEVER_DROPPED);
+        let _link = price_link(&port, PriceState::Up);
         port.store.borrow_mut().quoted_at.clear();
         let (_factory, _cx) = start(&port, BUY_ONE);
         settle(10_000).await;

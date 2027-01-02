@@ -28,8 +28,7 @@ impl Transport for Quiet {
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let _ = events.send(HostEvent::WsOpened(socket));
-        // A connection that never brings anything would count as down.
-        let _ = events.send(HostEvent::WsMessage(socket, "pong".into()));
+        let _ = events.send(HostEvent::WsMessage(socket, "price".into()));
         mpsc::unbounded_channel().0
     }
     fn request(&self, _: HttpRequest, _: Events) {
@@ -2255,8 +2254,8 @@ async fn router_fence_parks_a_pending_slice_and_chase_without_any_cancel_or_repl
 }
 
 /// TEAL-1577: the account's own updates are current and only the connection that brings prices is
-/// gone. An opening chase and limit TWAP wait for it; a reduce-only chase closes anyway.
-#[tokio::test]
+/// gone. An opening chase and limit TWAP wait for it, however long; a reduce-only chase closes.
+#[tokio::test(start_paused = true)]
 async fn openings_wait_while_only_the_price_connection_is_down() {
     let limit_twap = || {
         let mut twap = web_twap();
@@ -2270,36 +2269,37 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
         let owner = Arc::new(safe_cex_exchange_server::twap_owner::Binding::new("u"));
         let algos = Algos::on(link.clone(), false, owner).await;
         link.event(HostEvent::WsOpened);
-        link.hears("pong");
-        // Older than any price an order may be sent on.
-        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        link.hears("price");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         link.event(|socket| HostEvent::WsClosed(socket, 1006));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let placed = || {
             let commands = algos.commands.lock().unwrap();
-            commands
-                .iter()
-                .filter(|command| command.starts_with("PlaceOrders"))
-                .count()
+            let placed = commands.iter().filter(|c| c.starts_with("PlaceOrders"));
+            placed.cloned().collect::<Vec<_>>()
         };
+        // The closing one is followed only as long as its first order is the newest.
+        let wait = Duration::from_secs(if waits { 600 } else { 1 });
         algos.op(op, data);
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(placed() == 0, waits, "{op}");
+        tokio::time::sleep(wait).await;
+        assert_eq!(placed().is_empty(), waits, "{op}");
         link.event(HostEvent::WsOpened);
         link.hears("pong");
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        assert_eq!(placed() == 0, waits, "{op}: connected, with no price yet");
+        tokio::time::sleep(wait).await;
+        assert_eq!(placed().is_empty(), waits, "{op}: no price yet");
         link.hears("price");
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(placed(), 1, "{op} goes on by itself, once");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let placed = placed();
+        assert_eq!(placed.len(), 1, "{op} goes on by itself, once: {placed:?}");
+        for sent in ["price: Some(60000.", "amount: 0.01"] {
+            assert!(placed[0].contains(sent), "{op}: {placed:?}");
+        }
     };
     LocalSet::new()
         .run_until(async {
-            tokio::join!(
-                run("chaser:start", web_chase(None), true),
-                run("twap:start", limit_twap(), true),
-                run("chaser:start", closing, false),
-            );
+            run("chaser:start", web_chase(None), true).await;
+            run("twap:start", limit_twap(), true).await;
+            run("chaser:start", closing, false).await;
         })
         .await;
 }

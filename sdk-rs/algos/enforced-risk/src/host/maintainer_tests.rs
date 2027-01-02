@@ -1054,6 +1054,56 @@ fn bitrue_places_before_cancelling() {
     assert!(world.amends().is_empty());
 }
 
+// TEAL-1577: an old price moves no stop on any venue, and holds up nothing else
+#[test]
+fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
+    for venue in ["bybit", "hyperliquid", "bitrue", "coinbase"] {
+        let mut world = bitrue();
+        world.exchange = venue.into();
+        world.venue = listing_venue();
+        world.price_is_old = true;
+        world.pass();
+        assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
+        let waits = |event: &Event| matches!(event, Event::MoveWaitsForPrice { .. });
+        assert!(world.events.iter().any(waits), "{venue}");
+        world.price_is_old = false;
+        world.pass();
+        assert!(!world.sent.is_empty(), "{venue}");
+    }
+}
+
+// TEAL-1577: a position that grew is covered at once, by stops where they rest
+#[test]
+fn a_stop_grows_on_an_old_price_without_moving() {
+    for venue in ["cryptocom", "bitrue"] {
+        let mut world = bitrue();
+        world.exchange = venue.into();
+        world.positions = vec![long(2.0)];
+        world.venue = listing_venue();
+        world.price_is_old = true;
+        world.pass();
+        match &world.sent[..] {
+            [
+                Action::Amend {
+                    price: None,
+                    amount: Some(amount),
+                    ..
+                },
+            ] if venue != "bitrue" => {
+                assert_eq!(*amount, 2.0);
+            }
+            [
+                Action::PlaceStop { price, amount, .. },
+                Action::Cancel { orders },
+            ] if venue == "bitrue" => {
+                assert_eq!((*price, *amount), (57_000.0, 2.0));
+                assert_eq!(orders[0].id, "a");
+            }
+            other => panic!("{venue}: {other:?}"),
+        }
+    }
+}
+
 // TS: "keeps the old stop and warns persistently when the venue refuses a second stop"
 #[test]
 fn bitrue_keeps_the_old_stop_when_a_second_is_refused() {
@@ -3033,6 +3083,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         live_book: Some(&book),
         remaining_native: &remaining_native,
         count_may_be_low: false,
+        price_is_old: false,
     };
     let legs = [Leg {
         price: 60_000.0,
@@ -4357,6 +4408,7 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
             live_book: Some(&book),
             remaining_native: &remaining_native,
             count_may_be_low: false,
+            price_is_old: false,
         };
         plan_side(
             &world.pricing,

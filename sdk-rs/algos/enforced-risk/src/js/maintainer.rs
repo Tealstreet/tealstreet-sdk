@@ -236,6 +236,7 @@ impl ViewData {
             live_book: self.books.get(symbol),
             remaining_native: remaining,
             count_may_be_low: self.unproven_fills.iter().any(|held| held == symbol),
+            price_is_old: false,
         }
     }
 }
@@ -531,6 +532,7 @@ fn event_wire(event: Event) -> Option<Wire> {
         Event::PassAgain { k } => timer("passAgain", k, None),
         // telemetry, and the resident's causal-read and turn-on events, which this host never enables
         Event::Record(_)
+        | Event::MoveWaitsForPrice { .. }
         | Event::ReadOrders { .. }
         | Event::FirstStopUnproven { .. }
         | Event::JudgedPending { .. } => return None,
@@ -546,6 +548,7 @@ fn event_wire(event: Event) -> Option<Wire> {
         | Event::CancelPastLossCheck { k }
         | Event::PassAgain { k } => k.clone(),
         Event::Record(_)
+        | Event::MoveWaitsForPrice { .. }
         | Event::ReadOrders { .. }
         | Event::FirstStopUnproven { .. }
         | Event::JudgedPending { .. } => return None,

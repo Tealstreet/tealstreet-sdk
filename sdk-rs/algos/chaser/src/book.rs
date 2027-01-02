@@ -1258,6 +1258,7 @@ impl ChaserBook {
             let symbol = &watched.options.symbol;
             let sells = watched.options.side == OrderSide::Sell;
             let mut missing = 0;
+            let mut back = "";
             loop {
                 book.cx.sleep_ms(1_000).await;
                 if watched.is_stopped() {
@@ -1268,17 +1269,27 @@ impl ChaserBook {
                     missing += 1;
                     if missing == NO_ACCOUNT_UPDATES_S {
                         watched.waits_for_updates.set(true);
+                        let (lacks, once) = if missing_account {
+                            back = "live updates are back";
+                            ("no live updates from the exchange", "they are back")
+                        } else {
+                            back = "its price is current again";
+                            ("no current price from the exchange", "there is one")
+                        };
+                        let resting = if watched.current_order_ids().is_empty() {
+                            ""
+                        } else {
+                            " Its order may still be open and can fill."
+                        };
                         book.warn(&format!(
-                            "Chase on {symbol} is paused: no live updates from the exchange for {NO_ACCOUNT_UPDATES_S} seconds. Its order may still be open and can fill. The chase goes on by itself once they are back."
+                            "Chase on {symbol} is paused: {lacks} for {NO_ACCOUNT_UPDATES_S} seconds.{resting} The chase goes on by itself once {once}."
                         ));
                     }
                     continue;
                 }
                 missing = 0;
                 if watched.waits_for_updates.replace(false) {
-                    book.warn(&format!(
-                        "Chase on {symbol} goes on: live updates are back."
-                    ));
+                    book.warn(&format!("Chase on {symbol} goes on: {back}."));
                     watched.verify_fills.set(true);
                     watched.mark_dirty(Dirty {
                         orders: true,
@@ -1847,17 +1858,18 @@ impl ChaserBook {
     /// What landed, even after a STOP: the caller makes it current for cleanup to cancel.
     async fn try_place_orders(&self, chase: &Rc<Chase>) -> Vec<String> {
         chase.set_placing(true);
-        let amount = chase.remaining();
-        let ids = self.place_until_resting(chase).await;
+        // As it was sent: a fill can land while the placement waits for a price.
+        let sent = Cell::new(0.0);
+        let ids = self.place_until_resting(chase, &sent).await;
         // A split order's parts are not known apart.
         if let [id] = ids.as_slice() {
-            chase.note_placed(id, amount);
+            chase.note_placed(id, sent.get());
         }
         chase.set_placing(false);
         ids
     }
 
-    async fn place_until_resting(&self, chase: &Rc<Chase>) -> Vec<String> {
+    async fn place_until_resting(&self, chase: &Rc<Chase>, sent: &Cell<f64>) -> Vec<String> {
         let max_tries = if self.store().venue == "binance" {
             20
         } else {
@@ -1919,6 +1931,7 @@ impl ChaserBook {
                     return Vec::new();
                 }
             };
+            sent.set(order.amount);
             let placed = self.place(order).await;
             // An accepted placement whose ids cannot be read may be live:
             // treat it as an unknown outcome, never as a refusal to retry.

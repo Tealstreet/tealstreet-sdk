@@ -2652,7 +2652,10 @@ fn a_twap_waits_for_a_current_price_where_its_parts_are_priced_from_one() {
             view.price_old.set(false);
             let (sent, told) = run_seconds(&mut book, &id, &mut env, &view, 5);
             assert_eq!(sent, 1, "the part that waited goes out, once");
-            assert_eq!(told, ["TWAP on BTCUSDT goes on: live updates are back."]);
+            assert_eq!(
+                told,
+                ["TWAP on BTCUSDT goes on: its price is current again."]
+            );
         }
     }
 }
