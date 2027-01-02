@@ -55,3 +55,10 @@ an average there is not the total in dollars over the size, and no difference of
 A stop may move while another order is unconfirmed only when it can only close (TEAL-1409, `moves_stop_in_place`): a classic
 position or partial TP/SL plan that is no leg of an entry, or a UTA stop whose own row says so (`Account::closing`, VENUE_STATE
 version 3; older versions still read and keep those stops held).
+
+A trigger refused as it fires (TEAL-1504, `src/refused_trigger.rs`) is `failed` on the unified `strategy-order` topic and
+`fail_execute` on Classic `orders-algo`. The first was recorded 2027-01-01 on a closing `trigger` order; no TP/SL has been
+recorded failing, and the Classic state is from Bitget's docs only. `fail_trigger` stays a plain cancel until one is seen.
+Bitget gives no reason, so it is always `other`, and a stop and target in one order name neither. Whether an order closes
+comes from the order side and position side (Classic: `tradeSide`), because `reduceOnly` read `NO` on a closing hedge order.
+A one-way unified `trigger` order without a reduce-only flag counts as an entry: nothing in its row says otherwise.
