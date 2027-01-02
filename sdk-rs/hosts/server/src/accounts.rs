@@ -2261,6 +2261,23 @@ fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
         && builder.fee_tenths_bps <= f64::from(u32::MAX)
 }
 
+/// Ends a user's forced drain when its task does, a panic included: `cancel` refuses a latch that
+/// is still forcing, so the user would be kept out until the next restart.
+struct Forcing {
+    registry: Arc<Registry>,
+    user: String,
+    id: String,
+}
+
+impl Drop for Forcing {
+    fn drop(&mut self) {
+        self.registry.user_drains.end_force(&self.user, &self.id);
+        self.registry
+            .algos_ended
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
 impl Registry {
     pub fn new(threads: EngineThreads, account_flush: Duration, resume_grace: Duration) -> Self {
         Self {
@@ -4667,7 +4684,13 @@ impl Registry {
         let accounts = self.user_drains.begin_force(user, id)?;
         let registry = self.clone();
         let (user, id) = (user.to_owned(), id.to_owned());
+        let forcing = Forcing {
+            registry: self.clone(),
+            user: user.clone(),
+            id: id.clone(),
+        };
         Some(tokio::spawn(async move {
+            let _forcing = forcing;
             let until = tokio::time::Instant::now() + crate::user_drain::FORCE_DEADLINE;
             let mut queued = Vec::new();
             for account in &accounts {
@@ -4700,7 +4723,7 @@ impl Registry {
             })
             .await;
             drop(accounts);
-            let settled = loop {
+            loop {
                 if registry.user_drains.status(&user)["algosDone"] == true {
                     break true;
                 }
@@ -4708,18 +4731,13 @@ impl Registry {
                     break false;
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
-            };
-            registry.user_drains.end_force(&user, &id);
-            registry
-                .algos_ended
-                .send_modify(|revision| *revision = revision.wrapping_add(1));
-            settled
+            }
         }))
     }
 
     /// Ends everything `user` runs here and lets them back in afterwards: the forced drain under a
-    /// latch of its own, removed once their sockets have left. `None` while another latch is
-    /// installed. True once nothing of theirs runs, which does not wait for the sockets;
+    /// latch of its own, removed once their sockets have left. A repeat goes on with that latch;
+    /// `None` while it is still forcing, or while another latch is installed. True once nothing of theirs runs, which does not wait for the sockets;
     /// detached like the forced drain.
     pub(crate) fn stop_user(self: &Arc<Self>, user: &str) -> Option<tokio::task::JoinHandle<bool>> {
         let id = self.user_drains.start_stop(user)?;

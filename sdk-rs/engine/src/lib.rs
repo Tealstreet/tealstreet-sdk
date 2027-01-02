@@ -64,6 +64,8 @@ pub mod order_worth;
 pub mod paging;
 mod placement_acks;
 mod position_output;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod price_state;
 pub mod protective_amend;
 mod protocol_clock;
 pub mod public_feed;
