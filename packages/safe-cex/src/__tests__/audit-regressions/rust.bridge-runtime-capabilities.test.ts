@@ -276,6 +276,8 @@ it('reads closing orders as able to open until a record says otherwise (TEAL-140
     const { capabilities } = make('phemex', {
       enforcesReduceOnly: enforces,
       closingOrdersOnlyClose: closes,
+      // Phemex's own record declares it.
+      closingStopsOnlyClose: false,
     }).exchange;
     expect(closingOrdersOnlyClose(capabilities)).toBe(enforces || closes);
     // The narrower answer never stands in for the whole one.
