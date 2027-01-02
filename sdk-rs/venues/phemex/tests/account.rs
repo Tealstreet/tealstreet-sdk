@@ -1442,7 +1442,7 @@ fn owned_position_outside_partial_catalogue_is_not_an_empty_success() {
 }
 
 #[test]
-fn owned_position_outside_settled_catalogue_is_skipped_as_an_error() {
+fn owned_position_outside_settled_catalogue_is_skipped_and_named_as_missing() {
     let (mut e, actions, _) = started();
     response(
         &mut e,
@@ -1453,8 +1453,9 @@ fn owned_position_outside_settled_catalogue_is_skipped_as_an_error() {
     );
     assert!(e.store().positions().is_empty());
     assert!(e.drain_actions().any(|action| matches!(action,
-        Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { level: safe_cex_engine::Level::Error, message, .. }))
+        Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { level: safe_cex_engine::Level::Warn, message, .. }))
             if message == "Phemex skipped MISSINGUSDT position on an unavailable market")));
+    assert!(e.unreadable_events().is_empty());
 }
 
 #[test]
@@ -1709,7 +1710,7 @@ fn one_malformed_row_keeps_its_stored_leg_while_valid_peers_commit() {
             "Phemex skipped unmappable ETHUSDC position row",
         ),
         (
-            safe_cex_engine::Level::Error,
+            safe_cex_engine::Level::Warn,
             "Phemex skipped MISSINGUSDC position on an unavailable market",
         ),
     ] {
@@ -1718,6 +1719,7 @@ fn one_malformed_row_keeps_its_stored_leg_while_valid_peers_commit() {
             "{message}"
         );
     }
+    assert!(logs.iter().any(|(_, m)| m == "Your ETHUSDC position can't be read right now, so what you see here may be out of date. Check it on the exchange."));
     assert!(
         !logs
             .iter()
@@ -1836,7 +1838,7 @@ fn row_report_duplicate_symbol_blocks_rearm_but_unrelated_rejection_does_not() {
         "Phemex skipped unmappable ETHUSDC position row".to_owned(),
     );
     let missing = (
-        Level::Error,
+        Level::Warn,
         "Phemex skipped MISSINGUSDC position on an unavailable market".to_owned(),
     );
     let actions = row_report_cycle(&mut e, &actions, NOW + 2_000., BTC, &rejected);

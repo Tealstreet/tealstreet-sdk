@@ -1407,7 +1407,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             let _ = outgoing.try_send(Outgoing::Text(failure.notice.clone()));
         }
         // Told once live; a client joining later still learns which orders hold the list stale.
-        for event in self.host.engine.unreadable_order_events() {
+        for event in self.host.engine.unreadable_events() {
             let text = encode_notice(ServerNotice::Event {
                 level: event.level.as_str(),
                 code: event.code,
@@ -5439,6 +5439,7 @@ mod tests {
             cx.order_unreadable("stop-1", "BTCUSDT");
             cx.order_unreadable("stop-2", "ETHUSDT");
             cx.order_readable("stop-2");
+            cx.position_unreadable("SOLUSDT");
         }
         fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
         fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
@@ -5623,7 +5624,7 @@ mod tests {
     /// TEAL-935 (reviewers A and B, #4482): an order told unreadable before a client joins is
     /// still named to that client, and one already cleared is not.
     #[tokio::test]
-    async fn an_outstanding_unreadable_order_reaches_clients_that_join_later() {
+    async fn outstanding_unreadable_rows_reach_clients_that_join_later() {
         let mut actor = Account::new(
             Host::new(
                 safe_cex_engine::test_support::seeded_engine(TellsUnreadable),
@@ -5646,6 +5647,13 @@ mod tests {
         assert_eq!(notice["code"], "orders.unreadable", "{notice}");
         assert_eq!(notice["fields"]["orderId"], "stop-1", "{notice}");
         assert_eq!(notice["fields"]["symbol"], "BTCUSDT", "{notice}");
+        let Some(Outgoing::Text(text)) = messages.recv().await else {
+            panic!("the unreadable position was not replayed");
+        };
+        let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(notice["code"], "positions.unreadable", "{notice}");
+        assert_eq!(notice["fields"]["symbol"], "SOLUSDT", "{notice}");
+        assert_eq!(notice["fields"]["shown"], false, "{notice}");
         assert!(
             messages.try_recv().is_err(),
             "the cleared order is not replayed"

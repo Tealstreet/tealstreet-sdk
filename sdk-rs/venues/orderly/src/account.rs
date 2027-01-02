@@ -1348,6 +1348,9 @@ impl Orderly {
                         .filter(|symbol| cx.store.market(symbol).is_none())
                         .unwrap_or_default();
                     skipped.push((symbol.clone(), pnl));
+                    if missing.is_empty() {
+                        cx.position_unreadable(symbol.as_deref().unwrap_or_default());
+                    }
                     let message = match &symbol {
                         Some(symbol) => format!("Orderly skipped unmappable position {symbol}"),
                         None => "Orderly skipped unmappable position without a symbol".into(),

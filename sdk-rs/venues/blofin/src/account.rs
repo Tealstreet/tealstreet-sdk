@@ -1738,9 +1738,9 @@ impl Blofin {
         let inst_id = row.inst_id.as_deref().unwrap_or_default();
         let skips = &mut self.account.position_skips;
         if inst_id.is_empty() {
-            let level = skip_level(!cx.store.positions().is_empty());
             let message = "BloFin skipped malformed position row without an instrument";
-            log_skip(cx, skips, "", level, message);
+            log_skip(cx, skips, "", Level::Warn, message);
+            cx.position_unreadable("");
             positions.reject(None);
             return;
         }
@@ -1761,9 +1761,9 @@ impl Blofin {
                 format!("{symbol}:short"),
             ],
         };
-        let level = skip_level(ids.iter().any(|id| cx.store.position(id).is_some()));
         let message = format!("BloFin skipped malformed position row {inst_id}");
-        log_skip(cx, skips, inst_id, level, message);
+        log_skip(cx, skips, inst_id, Level::Warn, message);
+        cx.position_unreadable(&symbol);
         for id in ids {
             positions.reject(Some(id));
         }
@@ -2787,7 +2787,7 @@ impl Blofin {
                                 }
                             }
                             Err(_) => {
-                                cx.notice(Level::Error, code::ROW_SKIPPED, "Malformed BloFin position row; retaining known position and balance totals");
+                                cx.notice(Level::Warn, code::ROW_SKIPPED, "Malformed BloFin position row; retaining known position and balance totals");
                                 self.lost_position_update(cx);
                                 #[derive(serde::Deserialize)]
                                 struct Identity<'a> {

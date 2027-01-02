@@ -1701,7 +1701,7 @@ fn risk_row(side: &str, amount: &str) -> String {
 }
 
 #[test]
-fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_maps() {
+fn a_skipped_position_row_is_logged_once_until_it_maps_and_told_to_the_user() {
     let mut h = ready();
     h.order_read_due();
     h.respond("/fapi/v1/openOrders", 200, OPEN_ORDERS);
@@ -1713,27 +1713,28 @@ fn a_skipped_position_row_with_no_stored_leg_is_an_error_logged_once_until_it_ma
         &format!("[{},{malformed}]", risk_row("LONG", "0.010")),
     );
     assert!(h.engine.store().position("BTCUSDT:short").is_none());
-    assert_eq!(h.errors, [message]);
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
+    // The long leg on the same market is listed, so the market is shown but may be out of date.
+    assert_eq!(h.engine.unreadable_events()[0].code, "positions.unreadable");
     // The same skip on the next poll is not reported again.
     advance_to_position_read(
         &mut h,
         &format!("[{},{malformed}]", risk_row("LONG", "0.010")),
     );
-    assert_eq!(h.errors.len(), 1);
     assert_eq!(h.logs.iter().filter(|m| *m == message).count(), 1);
 
-    // Once the leg maps, a recurrence is reported again, as a warning over its stored copy.
+    // Once the leg maps, a recurrence is reported again.
     let both = format!(
         "[{},{}]",
         risk_row("LONG", "0.010"),
         risk_row("SHORT", "-0.020")
     );
     advance_to_position_read(&mut h, &both);
+    assert!(h.engine.unreadable_events().is_empty());
     advance_to_position_read(
         &mut h,
         &format!("[{},{malformed}]", risk_row("LONG", "0.010")),
     );
-    assert_eq!(h.errors.len(), 1);
     assert_eq!(h.logs.iter().filter(|m| *m == message).count(), 2);
 }
 
@@ -1777,8 +1778,8 @@ fn a_skipped_position_row_holds_the_startup_snapshot_while_the_catalogue_is_part
     h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
     assert!(h.engine.store().loaded().positions);
     assert_eq!(
-        h.errors,
-        ["Binance skipped malformed positionRisk row BTCUSDT"]
+        h.engine.unreadable_events()[0].message,
+        "Your BTCUSDT position can't be read right now, so it isn't shown here. Check it on the exchange."
     );
 }
 

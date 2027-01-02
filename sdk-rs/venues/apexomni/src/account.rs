@@ -1039,6 +1039,10 @@ impl ApexOmni {
                         let legs = [PositionSide::Long, PositionSide::Short]
                             .map(|side| position_id(&symbol, side))
                             .into();
+                        // Of an unlisted one the list itself says that it is missing.
+                        if missing.is_empty() {
+                            cx.position_unreadable(symbol.trim());
+                        }
                         reject(cx, rows, "position", &symbol, legs, missing);
                     }
                 }

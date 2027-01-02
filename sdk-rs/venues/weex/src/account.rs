@@ -286,6 +286,11 @@ impl State {
 }
 /// The symbol of a position row on no listed market, else "".
 fn missing_position(item: &str, store: &Store) -> String {
+    position_symbol(item)
+        .filter(|symbol| store.market(symbol).is_none())
+        .unwrap_or_default()
+}
+fn position_symbol(item: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Row<'a> {
         #[serde(borrow)]
@@ -293,9 +298,7 @@ fn missing_position(item: &str, store: &Store) -> String {
     }
     serde_json::from_str::<Row<'_>>(item)
         .ok()
-        .filter(|row| store.market(&row.symbol).is_none())
         .map(|row| row.symbol.into_owned())
-        .unwrap_or_default()
 }
 /// The store ID a malformed row would have produced, when it can be known.
 fn row_identity(kind: Kind, item: &str, account: &State, store: &Store) -> Option<String> {
@@ -645,6 +648,9 @@ impl WeexFutures {
         if parsed.is_none() {
             if matches!(request.kind, Kind::Positions) {
                 let missing = missing_position(item, cx.store);
+                if missing.is_empty() {
+                    cx.position_unreadable(&position_symbol(item).unwrap_or_default());
+                }
                 request.skipped.missing.push(missing);
             }
             // Balance and config rows need no identity: a malformed USDT row
@@ -821,10 +827,9 @@ impl WeexFutures {
             _ => ("order:", "order"),
         };
         let stored = |id: Option<&str>| {
+            // The user hears of a position in plain words, so its line stays a warning.
             if positions {
-                id.map_or(!cx.store.positions().is_empty(), |id| {
-                    cx.store.position(id).is_some()
-                })
+                true
             } else {
                 cx.store.orders().iter().any(|o| {
                     !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)

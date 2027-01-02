@@ -1117,7 +1117,7 @@ fn decoded_position_rearms_skip_memory_before_the_snapshot_finishes() {
         .collect();
     assert_eq!(
         levels,
-        [safe_cex_engine::Level::Warn, safe_cex_engine::Level::Error]
+        [safe_cex_engine::Level::Warn, safe_cex_engine::Level::Warn]
     );
     assert_eq!(h.engine.store().positions()[0].contracts, 2.0);
 }

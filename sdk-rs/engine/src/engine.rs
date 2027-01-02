@@ -767,21 +767,55 @@ const UNREADABLE_ORDERS_TOLD: usize = 32;
 /// The `orders.unreadable` event for one working order the venue reports but the SDK can't read.
 /// Auto SL and risk checks wait on the account's order list until it ends or reads.
 fn unreadable_order_event(id: &str, symbol: &str) -> LogEvent {
-    let market = if symbol.is_empty() {
-        "an unknown market"
+    let order = if symbol.is_empty() {
+        "one of your orders".to_owned()
     } else {
-        symbol
+        format!("one of your {symbol} orders")
     };
     LogEvent {
         level: Level::Warn,
         code: log_code::ORDERS_UNREADABLE,
         message: format!(
-            "Tealstreet can't read order {id} on {market}, so this account's open orders can't be \
-             confirmed. Check that order on the exchange."
+            "We can't read {order} right now, and Auto SL waits because of it. Check that order \
+             on the exchange."
         ),
         fields: vec![
             ("orderId", Value::from(id)),
             ("symbol", Value::from(symbol)),
+        ],
+    }
+}
+
+/// A position told `positions.unreadable`, and the list count it was told at.
+struct UnreadablePosition {
+    symbol: String,
+    shown: bool,
+    listings: u64,
+}
+
+/// The `positions.unreadable` event for one position the venue lists but the SDK can't read.
+fn unreadable_position_event(symbol: &str, shown: bool) -> LogEvent {
+    let message = if symbol.is_empty() {
+        "One of your positions can't be read right now. Check your positions on the exchange."
+            .to_owned()
+    } else if shown {
+        format!(
+            "Your {symbol} position can't be read right now, so what you see here may be out of \
+             date. Check it on the exchange."
+        )
+    } else {
+        format!(
+            "Your {symbol} position can't be read right now, so it isn't shown here. Check it on \
+             the exchange."
+        )
+    };
+    LogEvent {
+        level: Level::Warn,
+        code: log_code::POSITIONS_UNREADABLE,
+        message,
+        fields: vec![
+            ("symbol", Value::from(symbol)),
+            ("shown", Value::from(shown)),
         ],
     }
 }
@@ -2599,6 +2633,8 @@ struct IoCore {
     unreadable_orders: Vec<(String, String)>,
     /// More were reported than `UNREADABLE_ORDERS_TOLD`, so `unreadable_orders` misses some.
     unreadable_orders_cut: bool,
+    /// Positions reported `positions.unreadable` and not yet cleared.
+    unreadable_positions: Vec<UnreadablePosition>,
     exchange_cancels: crate::exchange_cancel::Reported,
     /// Cancels whose success waits for how an already-gone order ended (TEAL-1262).
     #[cfg(feature = "gone-orders")]
@@ -2901,6 +2937,7 @@ impl Default for IoCore {
             accepted_orders: Default::default(),
             unreadable_orders: Vec::new(),
             unreadable_orders_cut: false,
+            unreadable_positions: Vec::new(),
             exchange_cancels: Default::default(),
             #[cfg(feature = "gone-orders")]
             gone_orders: Default::default(),
@@ -4462,6 +4499,31 @@ impl<P> Cx<'_, P> {
                 ("symbol", Value::from(symbol)),
             ],
         );
+    }
+
+    /// A list being read has a row for a position on `symbol` (or its market id; empty: unknown) that the SDK can't
+    /// read. The user is told once, until a later list reads every row (TEAL-1557).
+    pub fn position_unreadable(&mut self, symbol: &str) {
+        let listed = self.store.market_by_id(symbol).map(|m| m.symbol.clone());
+        let symbol = listed.as_deref().unwrap_or(symbol);
+        let listings = self.store.positions_listings();
+        let known = &mut self.io.core.unreadable_positions;
+        if let Some(known) = known.iter_mut().find(|known| known.symbol == symbol) {
+            known.listings = listings;
+            return;
+        }
+        if known.len() >= UNREADABLE_ORDERS_TOLD {
+            return;
+        }
+        let shown =
+            (self.store.positions().iter()).any(|row| row.symbol == symbol && row.contracts != 0.0);
+        known.push(UnreadablePosition {
+            symbol: symbol.to_owned(),
+            shown,
+            listings,
+        });
+        let event = unreadable_position_event(symbol, shown);
+        self.event(event.level, event.code, event.message, event.fields);
     }
 
     /// Retain the order freshness marker after a venue publishes an incomplete list.
@@ -7452,15 +7514,15 @@ impl<V: Venue> Engine<V> {
         &self.io.core.health
     }
 
-    /// The `orders.unreadable` notices still outstanding, for a host to replay to a client that
-    /// joins after they were told: the live event is told once, the state outlasts it.
-    pub fn unreadable_order_events(&self) -> Vec<LogEvent> {
-        self.io
-            .core
-            .unreadable_orders
-            .iter()
-            .map(|(id, symbol)| unreadable_order_event(id, symbol))
-            .collect()
+    /// The `orders.unreadable` and `positions.unreadable` notices still outstanding, for a host to replay
+    /// to a client that joins after they were told: the live event is told once, the state outlasts it.
+    pub fn unreadable_events(&self) -> Vec<LogEvent> {
+        let core = &self.io.core;
+        let orders =
+            (core.unreadable_orders.iter()).map(|(id, symbol)| unreadable_order_event(id, symbol));
+        let positions = (core.unreadable_positions.iter())
+            .map(|known| unreadable_position_event(&known.symbol, known.shown));
+        orders.chain(positions).collect()
     }
 
     /// `Venue::standing_notices`, for a host to replay until a client has heard them.
@@ -7964,6 +8026,36 @@ impl<V: Venue> Engine<V> {
             self.store.mark_positions_stale(self.io.core.dispatch_now);
             self.store
                 .mark_currency_balances_stale(self.io.core.dispatch_now);
+        }
+        self.settle_unreadable_positions();
+    }
+
+    /// Ends every `positions.unreadable` once a list committed since has read every row.
+    fn settle_unreadable_positions(&mut self) {
+        if self.io.core.unreadable_positions.is_empty() || !self.store.positions_all_read() {
+            return;
+        }
+        let listings = self.store.positions_listings();
+        let ended: Vec<_> = (self.io.core.unreadable_positions)
+            .extract_if(.., |known| known.listings != listings)
+            .collect();
+        for UnreadablePosition { symbol, .. } in ended {
+            let message = if symbol.is_empty() {
+                "All of your positions can be read again.".to_owned()
+            } else {
+                format!("Your {symbol} position is closed or can be read again.")
+            };
+            push_event(
+                &mut self.io.core.actions,
+                &mut self.io.core.health,
+                self.io.core.min_level,
+                LogEvent {
+                    level: Level::Info,
+                    code: log_code::POSITIONS_READABLE,
+                    message,
+                    fields: vec![("symbol", Value::from(symbol))],
+                },
+            );
         }
     }
 

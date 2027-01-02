@@ -3493,9 +3493,11 @@ impl BybitLinear {
         {
             return;
         }
+        let symbol = identity.and_then(|r| r.symbol.filter(|v| !v.is_empty()));
+        cx.position_unreadable(symbol.as_deref().unwrap_or_default());
         rejected.skip(
             cx,
-            identity.and_then(|r| r.symbol.filter(|v| !v.is_empty())),
+            symbol,
             Level::Warn,
             "Bybit malformed position row; cached symbol exposure retained until reconciliation",
         );

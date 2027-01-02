@@ -306,7 +306,7 @@ fn side(ps: &str, amount: f64) -> PositionSide {
     }
 }
 /// Rejects a malformed position row: its leg when the side is readable, else every leg.
-/// Every caller's row is owned or of unreadable size, so one with no stored copy is an error.
+/// Every caller's row is owned or of unreadable size, so the user is told.
 fn reject_position(
     cx: &mut Cx<'_, Pending>,
     logged: &mut RowReports<String>,
@@ -323,18 +323,21 @@ fn reject_position(
             .collect(),
     };
     let label = if ids.len() == 1 { &ids[0] } else { symbol };
-    let stored = ids.iter().any(|id| cx.store.position(id).is_some());
     log_skip(
         cx,
         logged,
         label,
-        if stored { Level::Warn } else { Level::Error },
+        Level::Warn,
         format!("Aster skipped malformed position row {label}"),
     );
     let missing = match cx.store.market(symbol) {
         Some(_) => "",
         None => symbol,
     };
+    // Of an unlisted one the list itself says that it is missing.
+    if missing.is_empty() {
+        cx.position_unreadable(symbol);
+    }
     for id in ids {
         rows.reject_in(Some(id), missing);
     }
@@ -852,18 +855,14 @@ impl AsterDex {
                             row.position_side.as_deref(),
                         ),
                         _ => {
-                            let level = if cx.store.positions().is_empty() {
-                                Level::Error
-                            } else {
-                                Level::Warn
-                            };
                             log_skip(
                                 cx,
                                 &mut self.account.skip_logged,
                                 "",
-                                level,
+                                Level::Warn,
                                 "Aster skipped malformed position row without a symbol",
                             );
+                            cx.position_unreadable("");
                             rows.reject(None);
                         }
                     }

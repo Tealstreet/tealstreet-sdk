@@ -1700,33 +1700,32 @@ fn drain_then_next_cycle(e: &mut Engine<WeexFutures>) -> (Vec<Action>, Vec<Actio
     (drained, e.prepared_actions(NOW + 2000.0).collect())
 }
 #[test]
-fn startup_position_row_without_identity_is_an_error_logged_once_until_a_clean_snapshot() {
+fn startup_position_row_without_identity_is_logged_and_told_once_until_a_clean_snapshot() {
     let message = "WEEX skipped malformed position row without an ID";
     let idless = r#"[{"side":"LONG","size":"7"}]"#;
     let read = |e: &mut Engine<WeexFutures>, actions: &[Action], rows: &str| {
         response(e, request(actions, "allPosition"), 200, rows);
         complete_except_positions(e, actions);
         let (drained, next) = drain_then_next_cycle(e);
-        let errors = logs(&drained, Level::Error);
+        assert!(logs(&drained, Level::Error).is_empty());
         let warnings = logs(&drained, Level::Warn);
-        (
-            errors,
-            warnings.iter().filter(|l| *l == message).count(),
-            next,
-        )
+        let count = |text: &str| warnings.iter().filter(|l| *l == text).count();
+        let told = count(
+            "One of your positions can't be read right now. Check your positions on the exchange.",
+        );
+        (told, count(message), next)
     };
     let (mut e, actions) = started(false);
-    let (errors, _, actions) = read(&mut e, &actions, idless);
+    let (told, warnings, actions) = read(&mut e, &actions, idless);
     assert!(e.store().loaded().positions);
-    assert_eq!(errors, [message]);
+    assert_eq!((told, warnings), (1, 1));
     // The same skip on the next cycle is not reported again.
-    let (errors, warnings, actions) = read(&mut e, &actions, idless);
-    assert!(errors.is_empty());
-    assert_eq!(warnings, 0);
+    let (told, warnings, actions) = read(&mut e, &actions, idless);
+    assert_eq!((told, warnings), (0, 0));
 
     let (_, _, actions) = read(&mut e, &actions, "[]");
-    let (errors, _, _) = read(&mut e, &actions, idless);
-    assert_eq!(errors, [message]);
+    let (told, warnings, _) = read(&mut e, &actions, idless);
+    assert_eq!((told, warnings), (1, 1));
 }
 #[test]
 fn startup_order_row_without_identity_is_an_error_with_no_stored_orders() {

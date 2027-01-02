@@ -1357,28 +1357,25 @@ impl Coinbase {
                     let p = match self.map_position(cx, text) {
                         Ok(p) => p,
                         Err(error) => {
-                            // The store keeps its copy of a position whose row cannot map;
-                            // with none to keep the row commits as flat, so it is an error.
+                            // The store keeps its copy of a position whose row cannot map.
                             let symbol = self.position_symbol(text);
-                            let (stored, message) = match &symbol {
-                                Some(symbol) => (
-                                    cx.store.positions().iter().any(|p| &p.symbol == symbol),
-                                    format!(
-                                        "Coinbase skipped unmappable position {symbol}: {error}"
-                                    ),
+                            let message = match &symbol {
+                                Some(symbol) => format!(
+                                    "Coinbase skipped unmappable position {symbol}: {error}"
                                 ),
-                                None => (
-                                    !cx.store.positions().is_empty(),
-                                    "Coinbase skipped unmappable position without a symbol"
-                                        .to_owned(),
-                                ),
+                                None => "Coinbase skipped unmappable position without a symbol"
+                                    .to_owned(),
                             };
-                            let level = if stored { Level::Warn } else { Level::Error };
                             let key = format!("position:{}", symbol.as_deref().unwrap_or(""));
-                            self.account.skip_logged.report(cx, key, level, message);
+                            self.account
+                                .skip_logged
+                                .report(cx, key, Level::Warn, message);
                             let missing = symbol
                                 .clone()
                                 .filter(|symbol| cx.store.market(symbol).is_none());
+                            if missing.is_none() {
+                                cx.position_unreadable(symbol.as_deref().unwrap_or_default());
+                            }
                             rows.reject_in(symbol, missing.as_deref().unwrap_or_default());
                             return Ok(());
                         }

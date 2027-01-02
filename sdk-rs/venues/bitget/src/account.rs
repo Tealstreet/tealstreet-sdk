@@ -989,6 +989,9 @@ impl BitgetFutures {
                             .map(|(symbol, _)| symbol.clone())
                             .filter(|symbol| cx.store.market(symbol).is_none())
                             .unwrap_or_default();
+                        if missing.is_empty() {
+                            cx.position_unreadable(key.as_ref().map_or("", |(s, _)| s.as_str()));
+                        }
                         skipped.skip_in(cx, key, &missing, Level::Warn, message);
                     }
                 }

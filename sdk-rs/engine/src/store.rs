@@ -294,6 +294,8 @@ pub struct Store {
     positions_asked: PositionsAsked,
     /// `positions_complete_except`: the venue's names, sorted, none of them a listed market.
     positions_except: Vec<Box<str>>,
+    /// How often a position list was committed.
+    positions_listings: u64,
     positions_gap: Option<PositionsGap>,
     /// Since a market was listed: a name an older list gives may be that market's.
     markets_listed: Option<PositionsGap>,
@@ -2116,6 +2118,16 @@ impl Store {
         }
     }
 
+    /// Changes with every position list committed.
+    pub(crate) fn positions_listings(&self) -> u64 {
+        self.positions_listings
+    }
+
+    /// Whether every row of the last list was read, if only to say its market is not listed.
+    pub(crate) fn positions_all_read(&self) -> bool {
+        self.positions_complete() || !self.positions_complete_except().is_empty()
+    }
+
     /// Whether `symbol` with no row holds no position. `loaded.positions_stale` still says
     /// whether the list is current; a symbol the SDK does not list needs the whole list.
     pub fn positions_complete_for(&self, symbol: &str) -> bool {
@@ -2221,6 +2233,7 @@ impl Store {
         part: &str,
         account: &[&str],
     ) {
+        self.positions_listings = self.positions_listings.wrapping_add(1);
         let asked = self.positions_asked.listed(part);
         let outlisted = self
             .markets_listed

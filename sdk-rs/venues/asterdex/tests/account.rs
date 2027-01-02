@@ -1717,36 +1717,45 @@ fn one_malformed_row_keeps_its_stored_copy_while_valid_peers_commit() {
     assert_eq!(store.orders().len(), 1);
 }
 #[test]
-fn rejected_position_row_with_no_stored_copy_is_reported_as_an_error() {
+fn rejected_position_row_is_told_to_the_user_in_plain_words() {
     let read = |h: &mut H, positions: &str| {
         h.fire_after(75_000.0);
         h.reply("/positionRisk", positions);
         h.reply("/openOrders", "[]");
     };
     let mut h = H::new();
-    // With a stored copy to keep, a skipped row is only a warning.
     read(
         &mut h,
         r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"bad"}]"#,
     );
     assert_eq!(h.engine.store().positions().len(), 1);
-    assert!(h.errors.is_empty());
+    let told = |h: &H| {
+        let events = h.engine.unreadable_events();
+        events.into_iter().map(|e| e.message).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        told(&h),
+        [
+            "Your BTCUSDT position can't be read right now, so what you see here may be out of date. Check it on the exchange."
+        ]
+    );
     read(&mut h, "[]");
     assert!(h.engine.store().positions().is_empty());
+    assert!(told(&h).is_empty());
 
-    // With nothing stored, the snapshot commits as flat, so each skip is an error.
     read(
         &mut h,
         r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"bad"},{"positionAmt":"1"}]"#,
     );
     assert!(h.engine.store().positions().is_empty());
     assert_eq!(
-        h.errors,
+        told(&h),
         [
-            "Aster skipped malformed position row BTCUSDT",
-            "Aster skipped malformed position row without a symbol",
+            "Your BTCUSDT position can't be read right now, so it isn't shown here. Check it on the exchange.",
+            "One of your positions can't be read right now. Check your positions on the exchange.",
         ]
     );
+    assert!(h.errors.is_empty(), "{:?}", h.errors);
 }
 #[test]
 fn a_repeated_position_skip_logs_once_until_the_row_maps_again() {
@@ -1764,17 +1773,21 @@ fn a_repeated_position_skip_logs_once_until_the_row_maps_again() {
     let mut h = H::new();
     read(&mut h, "[]");
     read(&mut h, bad);
-    assert_eq!(h.errors, ["Aster skipped malformed position row BTCUSDT"]);
+    let count = |h: &H| {
+        let message = "Aster skipped malformed position row BTCUSDT";
+        h.logs.iter().filter(|m| *m == message).count()
+    };
+    assert_eq!(count(&h), 1);
     // The same skip on the next poll is not reported again.
     read(&mut h, bad);
-    assert_eq!(h.errors.len(), 1);
+    assert_eq!(count(&h), 1);
 
     // Once the row maps, a recurrence is reported again.
     read(&mut h, POSITION);
     assert_eq!(h.engine.store().positions().len(), 1);
     read(&mut h, "[]");
     read(&mut h, bad);
-    assert_eq!(h.errors.len(), 2);
+    assert_eq!(count(&h), 2);
 }
 
 #[test]
@@ -1908,15 +1921,17 @@ fn reporter_once_does_not_upgrade_a_remembered_warning_after_its_stored_copy_dis
     // Independent store mutation is not a clean native read and must not rearm.
     h.engine.store_mut().set_positions(vec![]);
     reporter_positions(&mut h, bad);
-    assert!(h.errors.is_empty());
+    let count = |h: &H, text: &str| h.logs.iter().filter(|m| *m == text).count();
+    assert_eq!(count(&h, "Aster skipped malformed position row BTCUSDT"), 1);
     reporter_positions(
         &mut h,
         r#"[{"symbol":"BTCUSDT","positionSide":"SHORT","positionAmt":"bad"}]"#,
     );
     assert_eq!(
-        h.errors,
-        ["Aster skipped malformed position row BTCUSDT:short"]
+        count(&h, "Aster skipped malformed position row BTCUSDT:short"),
+        1
     );
+    assert!(h.errors.is_empty());
 }
 
 #[test]

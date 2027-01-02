@@ -1728,28 +1728,22 @@ impl Kraken {
             .reject_in((!id.is_empty()).then(|| id.to_owned()), symbol);
     }
     /// Both legs of `symbol` keep their stored copies; an empty symbol protects all.
-    /// A row with no stored copy is reported as an error: it commits as flat.
     fn account_reject_position(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: &mut Request,
         symbol: &str,
     ) {
-        let stored = cx
-            .store
-            .positions()
-            .iter()
-            .any(|p| symbol.is_empty() || p.symbol == symbol);
-        let level = if stored { Level::Warn } else { Level::Error };
+        cx.position_unreadable(symbol);
         if symbol.is_empty() {
             let message = "Kraken skipped position row without a symbol".to_owned();
             self.account
-                .log_skip(cx, "position:".into(), level, message);
+                .log_skip(cx, "position:".into(), Level::Warn, message);
             request.positions.reject(None);
         } else {
             let message = format!("Kraken skipped unmappable {symbol} position row");
             self.account
-                .log_skip(cx, format!("position:{symbol}"), level, message);
+                .log_skip(cx, format!("position:{symbol}"), Level::Warn, message);
             for side in ["long", "short"] {
                 request.positions.reject(Some(format!("{symbol}:{side}")));
             }

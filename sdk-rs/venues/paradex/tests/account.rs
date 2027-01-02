@@ -1403,6 +1403,8 @@ fn bad_snapshot_rows_keep_their_stored_copies_until_a_valid_snapshot_omits_them(
     for expected in [
         "Paradex skipped unmappable position ETH-USD-PERP",
         "Paradex skipped position NEW-USD-PERP on an unknown market",
+        "Your ETH-USD-PERP position can't be read right now, so what you see here may be out of date. Check it on the exchange.",
+        "Your NEW-USD-PERP position can't be read right now, so it isn't shown here. Check it on the exchange.",
         "Paradex skipped unmappable order 124",
         "Paradex skipped order 125 on an unknown market",
     ] {

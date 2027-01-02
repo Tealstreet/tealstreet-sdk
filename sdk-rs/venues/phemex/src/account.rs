@@ -83,14 +83,12 @@ impl Request {
         missing: &str,
         message: String,
     ) {
-        let stored = cx.store.positions().iter().any(|p| p.symbol == symbol);
-        let level = if size != 0. && !stored {
-            Level::Error
-        } else {
-            Level::Warn
-        };
         let key = format!("{}:{symbol}", CURRENCIES[self.currency]);
-        log_skip(cx, logged, key, level, message);
+        log_skip(cx, logged, key, Level::Warn, message);
+        // With `missing`, the list itself says that it is not shown.
+        if size != 0. && missing.is_empty() {
+            cx.position_unreadable(symbol);
+        }
         for id in [
             symbol.to_owned(),
             format!("{symbol}:long"),
@@ -1061,18 +1059,14 @@ impl PhemexPerpetuals {
         self.account.slices[request.currency].positions_clean = false;
         let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
             let currency = CURRENCIES[request.currency];
-            let stored = cx.store.positions().iter().any(|p| {
-                cx.store
-                    .market(&p.symbol)
-                    .is_some_and(|m| m.quote == currency)
-            });
             log_skip(
                 cx,
                 &mut self.account.skip_logged,
                 format!("{currency}:"),
-                if stored { Level::Warn } else { Level::Error },
+                Level::Warn,
                 "Phemex skipped an unreadable position row",
             );
+            cx.position_unreadable("");
             request.positions.reject(None);
             return;
         };

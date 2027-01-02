@@ -1547,7 +1547,7 @@ fn position_row_without_a_symbol_no_longer_discards_the_position_snapshot() {
 }
 
 #[test]
-fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
+fn rejected_position_row_is_logged_once_and_told_to_the_user_in_plain_words() {
     use safe_cex_engine::Level;
     let mut h = Harness::new();
     h.ready();
@@ -1589,9 +1589,88 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
     );
     assert_eq!(poll(&mut h, ""), []);
     assert!(h.engine.store().positions().is_empty());
-    assert_eq!(poll(&mut h, unnamed), [Level::Error]);
-    assert_eq!(poll(&mut h, &bad), [Level::Error]);
+    assert_eq!(poll(&mut h, unnamed), [Level::Warn]);
+    assert_eq!(poll(&mut h, &bad), [Level::Warn]);
     assert_eq!(poll(&mut h, &bad), []);
+    let told: Vec<_> = (h.actions.iter())
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code.starts_with("positions.") =>
+            {
+                Some((event.code, event.level, event.message.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let unknown =
+        "One of your positions can't be read right now. Check your positions on the exchange.";
+    assert_eq!(
+        told,
+        [
+            ("positions.unreadable", Level::Warn, unknown),
+            (
+                "positions.readable",
+                Level::Info,
+                "All of your positions can be read again."
+            ),
+            ("positions.unreadable", Level::Warn, unknown),
+            (
+                "positions.unreadable",
+                Level::Warn,
+                "Your BTCUSDT position can't be read right now, so it isn't shown here. Check it on the exchange."
+            ),
+        ]
+    );
+}
+
+/// TEAL-1557: told once while it lasts, with the copy on screen named as out of date, and ended by a whole list.
+#[test]
+fn an_unreadable_position_is_told_once_until_a_list_reads_it_again() {
+    let mut h = Harness::new();
+    h.ready();
+    let symbol = h.engine.store().positions()[0].symbol.clone();
+    let bad = POSITION.replace("\"currentQty\":10", "\"currentQty\":\"lots\"");
+    let mut read = |rows: &str| {
+        h.poll();
+        let request = h.http("/positions");
+        let start = h.actions.len();
+        let rows = format!(r#"{{"code":"200000","data":[{rows}]}}"#);
+        h.respond(&request, 200, &rows);
+        let told: Vec<_> = (h.actions[start..].iter())
+            .filter_map(|a| match a {
+                Action::Notice(safe_cex_engine::Notice::Event(event))
+                    if event.code.starts_with("positions.") =>
+                {
+                    Some(event.code)
+                }
+                _ => None,
+            })
+            .collect();
+        h.reply("/orders?", &Harness::page(ORDER, 1));
+        h.reply("/stopOrders?", EMPTY);
+        (told, h.engine.unreadable_events())
+    };
+    let (told, standing) = read(&bad);
+    assert_eq!(told, ["positions.unreadable"]);
+    assert_eq!(
+        standing[0].message,
+        format!(
+            "Your {symbol} position can't be read right now, so what you see here may be out of date. Check it on the exchange."
+        )
+    );
+    let (told, standing) = read(&bad);
+    assert!(
+        told.is_empty() && standing.len() == 1,
+        "told once: {told:?}"
+    );
+    let (told, standing) = read(POSITION);
+    assert_eq!(told, ["positions.readable"]);
+    assert!(standing.is_empty());
+    assert_eq!(
+        read(&bad).0,
+        ["positions.unreadable"],
+        "a new case is told anew"
+    );
 }
 
 #[test]

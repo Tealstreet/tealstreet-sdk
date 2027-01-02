@@ -724,16 +724,21 @@ fn malformed_known_position_row_without_a_stored_copy_commits_flat() {
     }
     assert!(e.store().loaded().positions && e.store().loaded().balance);
     assert!(e.store().positions().is_empty());
-    let errors: Vec<_> = prepared(&mut e, 5.0)
-        .into_iter()
-        .filter_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.level == Level::Error => {
-                Some(event.message)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(errors, ["OKX skipped unmappable BTCUSDT position row"]);
+    let actions = prepared(&mut e, 5.0);
+    assert!(
+        !(actions.iter()).any(
+            |a| matches!(a, Action::Notice(Notice::Event(event)) if event.level == Level::Error)
+        )
+    );
+    let told = e.unreadable_events();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        (told[0].code, told[0].message.as_str()),
+        (
+            "positions.unreadable",
+            "Your BTCUSDT position can't be read right now, so it isn't shown here. Check it on the exchange."
+        )
+    );
 }
 
 /// Starts a second account sweep after `complete` and answers it with these bodies.

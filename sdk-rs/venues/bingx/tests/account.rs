@@ -2305,9 +2305,17 @@ fn a_rejected_position_row_logs_once_until_it_maps_or_a_snapshot_is_clean() {
     assert_eq!(count(&h.logs, "BTCUSDT"), 1, "{:?}", h.logs);
     assert_eq!(count(&h.logs, "ETHUSDT"), 1, "{:?}", h.logs);
     assert_eq!(h.engine.store().positions()[0].contracts, 0.1);
-    // The stored BTC copy is kept, so only the ETH row is an error.
-    assert_eq!(count(&h.errors, "BTCUSDT"), 0, "{:?}", h.errors);
-    assert_eq!(count(&h.errors, "ETHUSDT"), 1, "{:?}", h.errors);
+    // The user hears of both in plain words: the stored BTC copy is kept, ETH is not shown.
+    let told: Vec<_> = (h.engine.unreadable_events().into_iter())
+        .map(|event| event.message)
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "Your BTCUSDT position can't be read right now, so what you see here may be out of date. Check it on the exchange.",
+            "Your ETHUSDT position can't be read right now, so it isn't shown here. Check it on the exchange.",
+        ]
+    );
 
     // BTC maps again, re-arming only its own log.
     poll(&mut h, &[good_btc, bad_eth]);
@@ -2319,19 +2327,18 @@ fn a_rejected_position_row_logs_once_until_it_maps_or_a_snapshot_is_clean() {
     poll(&mut h, &[good_btc]);
     poll(&mut h, &[good_btc, bad_eth]);
     assert_eq!(count(&h.logs, "ETHUSDT"), 2, "{:?}", h.logs);
-    assert_eq!(count(&h.errors, "ETHUSDT"), 2, "{:?}", h.errors);
-    assert_eq!(count(&h.errors, "BTCUSDT"), 0, "{:?}", h.errors);
 
     // BTC drops out while ETH stays rejected; its malformed return has no copy left.
     poll(&mut h, &[bad_btc, bad_eth]);
     poll(&mut h, &[bad_eth]);
     assert!(h.engine.store().positions().is_empty());
     poll(&mut h, &[bad_btc, bad_eth]);
-    assert_eq!(count(&h.errors, "BTCUSDT"), 1, "{:?}", h.errors);
+    assert_eq!(count(&h.logs, "BTCUSDT"), 4, "{:?}", h.logs);
+    assert!(h.errors.iter().all(|l| !l.contains("position row")));
 }
 
 #[test]
-fn a_skip_warned_on_a_stale_snapshot_still_errors_once_its_copy_is_gone() {
+fn a_position_skipped_on_a_stale_snapshot_is_told_once_a_read_commits_without_it() {
     let mut h = Harness::ready();
     let bad_btc = r#"{"code":0,"data":[{"symbol":"BTC-USDT"}]}"#;
     h.fire_at(3000.0);
@@ -2344,12 +2351,17 @@ fn a_skip_warned_on_a_stale_snapshot_still_errors_once_its_copy_is_gone() {
             .count()
     };
     assert_eq!(skipped(&h.logs), 1, "{:?}", h.logs);
-    assert_eq!(skipped(&h.errors), 0, "{:?}", h.errors);
+    assert!(h.engine.unreadable_events().is_empty());
     // The repair read commits with no BTC copy left.
     h.fire_recovery();
     h.respond(POSITIONS, 200, bad_btc);
     assert!(h.engine.store().positions().is_empty());
-    assert_eq!(skipped(&h.errors), 1, "{:?}", h.errors);
+    let told = h.engine.unreadable_events();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0].message,
+        "Your BTCUSDT position can't be read right now, so it isn't shown here. Check it on the exchange."
+    );
 }
 
 #[test]

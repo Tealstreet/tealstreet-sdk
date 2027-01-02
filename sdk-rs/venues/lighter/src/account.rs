@@ -1692,6 +1692,7 @@ impl Lighter {
                             None => "Lighter skipped malformed position without a market".into(),
                         },
                     );
+                    cx.position_unreadable(identity.as_deref().unwrap_or_default());
                     snapshot.skipped.push((identity.clone(), pnl));
                     snapshot.coverage.reject(identity);
                     return;
