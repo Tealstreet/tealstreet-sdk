@@ -343,6 +343,13 @@ export const closingOrdersOnlyClose = (capabilities: Partial<EngineCapabilities>
   capabilities?.closingOrdersOnlyClose === true || enforcesReduceOnly(capabilities);
 
 /**
+ * Whether Tealstreet's server can run Auto SL by itself here, with no page open (TEAL-1617). Unknown and older engines
+ * read false: promise no cover there.
+ */
+export const serverRunsAutoStop = (capabilities: Partial<EngineCapabilities> | undefined): boolean =>
+  capabilities?.fencesCommandWrites === true;
+
+/**
  * Whether a limit order that may rest is refused, unsent, when it carries a stop-loss or take-profit
  * (TEAL-1181). Without `enforcesReduceOnly` an IOC or FOK limit is refused too, so read both (TEAL-1285).
  * Send it without one and place the stop after the fill. Unknown and older engines read false.

@@ -1257,6 +1257,7 @@ test('capabilities decode the words engine/src/capabilities.rs pins', () => {
     linkedSellExits: false,
     linksRestingExits: false,
     closingOrdersOnlyClose: false,
+    fencesCommandWrites: false,
     referrer: false,
     account: 'afterLoad',
     cancelAll: 'eachPlacedSymbol',
@@ -1774,7 +1775,7 @@ test('position greeks read trailing rho and convention, and an older section rea
 
 test('the fourth-word capabilities default false on older frames', () => {
   for (const length of [8, 12, 16]) {
-    for (const extra of [0, 1, 2, 3, 4, 8, 12, 16, 28, 32, 60]) {
+    for (const extra of [0, 1, 2, 3, 4, 8, 12, 16, 28, 32, 60, 64, 96]) {
       const frame = numericFrame([
         {
           kind: SECTION.CAPABILITIES,
@@ -1790,6 +1791,7 @@ test('the fourth-word capabilities default false on older frames', () => {
       assert.equal(frame.capabilities().linkedSellExits, length >= 16 && (extra & 8) !== 0);
       assert.equal(frame.capabilities().linksRestingExits, length >= 16 && (extra & 16) !== 0);
       assert.equal(frame.capabilities().closingOrdersOnlyClose, length >= 16 && (extra & 32) !== 0);
+      assert.equal(frame.capabilities().fencesCommandWrites, length >= 16 && (extra & 64) !== 0);
     }
   }
 });

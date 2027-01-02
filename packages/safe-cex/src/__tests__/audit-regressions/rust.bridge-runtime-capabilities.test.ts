@@ -13,6 +13,7 @@ import {
   linkedSellExits,
   linksRestingExits,
   refusesRestingEntryLegs,
+  serverRunsAutoStop,
 } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -232,6 +233,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     linkedSellExits: enabled,
     linksRestingExits: enabled,
     closingOrdersOnlyClose: enabled,
+    fencesCommandWrites: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -305,6 +307,15 @@ it('reads a stop that starts late as false until a record says otherwise (TEAL-1
   for (const late of [false, true]) {
     const { exchange } = make('hyperliquid', { attachedStopStartsWhenWhole: late });
     expect(attachedStopStartsWhenWhole(exchange.capabilities)).toBe(late);
+  }
+});
+
+it('says the server runs Auto SL only where a record says so (TEAL-1617)', () => {
+  expect(serverRunsAutoStop(undefined)).toBe(false);
+  expect(serverRunsAutoStop({ orderReadCovers: true })).toBe(false);
+  for (const fences of [false, true]) {
+    const { exchange } = make('kucoin', { fencesCommandWrites: fences });
+    expect(serverRunsAutoStop(exchange.capabilities)).toBe(fences);
   }
 });
 

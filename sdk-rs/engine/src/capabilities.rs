@@ -103,6 +103,9 @@ pub struct Capabilities {
     /// every position mode this account can use (TEAL-1409). Narrower than `enforces_reduce_only`:
     /// trailing stops and attached legs stay out. Cite the code and the venue's docs beside a `true`.
     pub closing_orders_only_close: bool,
+    /// `Venue::fences_command_writes`, which the engine fills in: venues leave it out. Only there can
+    /// a server run Auto SL by itself (TEAL-1617).
+    pub fences_command_writes: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -371,6 +374,7 @@ impl Capabilities {
         linked_sell_exits: false,
         links_resting_exits: false,
         closing_orders_only_close: false,
+        fences_command_writes: false,
         referrer: false,
     };
 
@@ -474,7 +478,8 @@ impl Capabilities {
             | u32::from(self.attached_stop_starts_when_whole) << 2
             | u32::from(self.linked_sell_exits) << 3
             | u32::from(self.links_resting_exits) << 4
-            | u32::from(self.closing_orders_only_close) << 5;
+            | u32::from(self.closing_orders_only_close) << 5
+            | u32::from(self.fences_command_writes) << 6;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -794,6 +799,22 @@ mod tests {
         let json = serde_json::to_value(record).unwrap();
         assert_eq!(json["closingOrdersOnlyClose"], true);
         assert_eq!(json["enforcesReduceOnly"], false);
+    }
+
+    #[test]
+    fn fences_command_writes_defaults_false_and_takes_extension_bit_six() {
+        assert!(!Capabilities::default().fences_command_writes);
+        let record = Capabilities {
+            fences_command_writes: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 64);
+        let json = serde_json::to_value(record).unwrap();
+        assert_eq!(json["fencesCommandWrites"], true);
     }
 
     #[test]

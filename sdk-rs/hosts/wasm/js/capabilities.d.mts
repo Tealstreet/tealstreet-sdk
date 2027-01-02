@@ -108,6 +108,11 @@ export interface EngineCapabilities {
    */
   closingOrdersOnlyClose: boolean;
   /**
+   * A server can stop its own writes at the last moment here, so it can run Auto SL by itself (TEAL-1617). Elsewhere
+   * Auto SL only works while a page or the CLI is open.
+   */
+  fencesCommandWrites: boolean;
+  /**
    * The `ensureReferrer` op (Hyperliquid perps): sets Tealstreet's referral code on an account
    * with none. Only the engine that reads and signs for the account asks, again while it answers `pending`.
    */
