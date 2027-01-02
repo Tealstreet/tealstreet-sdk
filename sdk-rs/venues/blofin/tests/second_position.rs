@@ -37,9 +37,13 @@ fn answer_positions(h: &mut Harness, rows: &[Value]) {
         r#"{"code":"0","data":[{"currency":"USDT","balance":"1000"}]}"#,
     );
 }
+/// A page with rows is followed by a request for the next one.
 fn answer_orders(h: &mut Harness, stops: &[Value]) {
     h.reply("orders-pending", &list(&[]));
     h.reply("orders-tpsl-pending", &list(stops));
+    if !stops.is_empty() {
+        h.reply("orders-tpsl-pending", &list(&[]));
+    }
     h.reply("orders-algo-pending", &list(&[]));
 }
 /// The account's default margin mode is cross.
@@ -55,9 +59,12 @@ fn modes(h: &mut Harness) {
 }
 fn started(positions: &[Value], stops: &[Value]) -> Harness {
     let mut h = Harness::new();
+    h.open_private();
     modes(&mut h);
     answer_positions(&mut h, positions);
+    assert!(!h.e.store().loaded().orders, "the orders come second");
     answer_orders(&mut h, stops);
+    assert!(h.e.store().loaded().orders);
     h.pending.clear();
     h
 }

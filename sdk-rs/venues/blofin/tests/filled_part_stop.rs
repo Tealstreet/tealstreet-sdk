@@ -679,7 +679,13 @@ fn a_whole_position_stop_needs_no_separate_one() {
 /// TEAL-1603: BloFin holds a cross position of the same coin apart, with a stop of its own.
 #[test]
 fn the_other_margin_modes_stop_and_size_say_nothing_about_this_position() {
+    let held = |mode: &str, size: &str| {
+        json!({"instId":"BTC-USDT","positionSide":"net","marginMode":mode,
+            "positions":size,"averagePrice":"60000","markPrice":"60000","leverage":"20"})
+    };
     let mut run = resting();
+    let frame = json!({"arg":{"channel":"positions"},"data":[held("isolated", "3")]});
+    run.h.ws(&frame.to_string());
     keep(&mut run);
     let row = entry("13", "4", "partially_filled");
     run.read("orders-pending?", &list(&[row]));
@@ -687,10 +693,6 @@ fn the_other_margin_modes_stop_and_size_say_nothing_about_this_position() {
     cross["marginMode"] = "cross".into();
     run.read("orders-tpsl-pending?", &list(&[cross]));
     run.read("orders-tpsl-history?", &list(&[]));
-    let held = |mode: &str, size: &str| {
-        json!({"instId":"BTC-USDT","positionSide":"net","marginMode":mode,
-            "positions":size,"averagePrice":"60000","markPrice":"60000","leverage":"20"})
-    };
     run.read(
         "account/positions?",
         &list(&[held("cross", "9"), held("isolated", "3")]),
