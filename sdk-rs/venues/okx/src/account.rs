@@ -390,6 +390,13 @@ impl AccountState {
         rows
     }
 
+    /// The position list is whole and current, so a second position missing from it is not open.
+    pub(crate) fn lists_every_position(&self, store: &safe_cex_engine::Store) -> bool {
+        store.positions_complete()
+            && !store.loaded().positions_stale
+            && self.positions_pages.is_none()
+    }
+
     /// A stream row about a second position outdates a list read asked for before it.
     fn second_changed(&mut self, id: &str) {
         self.revision += 1;

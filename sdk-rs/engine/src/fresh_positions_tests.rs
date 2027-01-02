@@ -176,9 +176,13 @@ fn row(symbol: &str, contracts: f64) -> crate::model::Position {
 
 #[test]
 fn the_answer_lists_what_the_read_just_committed_nonzero_only() {
+    let isolated = crate::model::Position {
+        margin_type: Some(crate::model::MarginType::Isolated),
+        ..row("ISOLATED", 2.5)
+    };
     let mut engine = crate::test_support::seeded_engine(Probe {
         capable: true,
-        commits: vec![row("OPEN", 13.8), row("FLAT", 0.)],
+        commits: vec![row("OPEN", 13.8), row("FLAT", 0.), isolated],
         ..Probe::default()
     });
     let (mut done, mut requests) = (Vec::new(), Vec::new());
@@ -192,7 +196,7 @@ fn the_answer_lists_what_the_read_just_committed_nonzero_only() {
         vec![(
             1,
             Ok(
-                r#"{"skipped":[],"open":[{"symbol":"OPEN","side":"short","contracts":13.8}]}"#
+                r#"{"skipped":[],"open":[{"symbol":"OPEN","side":"short","contracts":13.8},{"symbol":"ISOLATED","side":"short","contracts":2.5,"marginType":"isolated"}]}"#
                     .to_owned()
             )
         )]

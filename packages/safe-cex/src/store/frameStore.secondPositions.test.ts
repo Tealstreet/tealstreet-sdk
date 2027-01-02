@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { Frame, SECTION } from '@tealstreet/safe-cex-wasm/wire';
 import { RustEngineExchange } from '../exchanges/rust/rust.exchange';
@@ -45,6 +45,25 @@ describe('FrameStore.secondPositions', () => {
     expect(store.secondPositions).toEqual([]);
   });
 
+  it.each([
+    ['an engine with none', bytes([]), {}, true],
+    ['one with some', bytes([ROW]), {}, true],
+    ['an older one, which writes nothing', bytes(), {}, false],
+    ['a list still being read', bytes([]), { positionsComplete: undefined }, false],
+    ['a list from before the connection dropped', bytes([ROW]), { positionsStale: true }, false],
+    ['no list yet', bytes([]), { positions: false }, false],
+  ])('knows whether the rows are all there is: %s', (_what, state, loaded, known) => {
+    const store = new FrameStore();
+    store.ingest(frame(state), { snapshot: true });
+    vi.spyOn(store, 'loaded', 'get').mockReturnValue({
+      ...store.loaded,
+      positions: true,
+      positionsComplete: true,
+      ...loaded,
+    });
+    expect(store.secondPositionsKnown).toBe(known);
+  });
+
   it('is empty on another version', () => {
     const store = new FrameStore();
     store.ingest(frame([2, ...bytes([ROW]).slice(1)]), { snapshot: true });
@@ -60,6 +79,16 @@ it.each([
 ])('RustEngineExchange.secondPositions on %s', (name, rows) => {
   const store = { secondPositions: [ROW] };
   expect(Reflect.get(RustEngineExchange.prototype, 'secondPositions', { name, store })).toEqual(rows);
+});
+
+it.each([
+  ['okx', false, false],
+  ['okx', true, true],
+  // Only OKX has them, so elsewhere "none" is always known.
+  ['bybit', false, true],
+])('RustEngineExchange.secondPositionsKnown on %s with %s', (name, written, known) => {
+  const store = { secondPositionsKnown: written };
+  expect(Reflect.get(RustEngineExchange.prototype, 'secondPositionsKnown', { name, store })).toBe(known);
 });
 
 it('finds the one behind a listed position by the ID they share', () => {
