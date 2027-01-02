@@ -276,6 +276,13 @@ pub struct PositionRecord {
     )]
     pub avg_exit_price: Option<f64>,
     pub realized_pnl: f64,
+    /// Only ever `true`: settled profit may be missing from `realized_pnl`.
+    #[serde(
+        default,
+        deserialize_with = "crate::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub realized_pnl_incomplete: Option<bool>,
     pub fees: f64,
     pub funding: f64,
     pub funding_attributed: bool,
@@ -356,6 +363,12 @@ mod strict_codecs {
         )]
         avg_exit_price: Option<f64>,
         realized_pnl: f64,
+        #[serde(
+            default,
+            deserialize_with = "crate::deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        realized_pnl_incomplete: Option<bool>,
         fees: f64,
         funding: f64,
         funding_attributed: bool,
