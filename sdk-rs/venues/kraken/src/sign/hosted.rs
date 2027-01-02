@@ -94,7 +94,7 @@ impl Descriptor {
             (Kind::Futures, "PUT") => self.path == "/derivatives/api/v3/leveragepreferences",
             (Kind::Spot, "POST") => matches!(
                 self.path.as_str(),
-                "/0/private/Balance"
+                "/0/private/BalanceEx"
                     | "/0/private/OpenOrders"
                     | "/0/private/GetWebSocketsToken"
                     | "/0/private/AddOrder"
@@ -114,7 +114,7 @@ impl Descriptor {
             || self.kind == Kind::Spot
                 && matches!(
                     self.path.as_str(),
-                    "/0/private/Balance" | "/0/private/OpenOrders"
+                    "/0/private/BalanceEx" | "/0/private/OpenOrders"
                 );
         let history = self.path.starts_with("/api/history/");
         let token = self.kind == Kind::Spot && self.path == "/0/private/GetWebSocketsToken";

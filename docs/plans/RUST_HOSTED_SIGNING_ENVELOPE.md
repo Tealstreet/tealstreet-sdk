@@ -216,7 +216,7 @@ spelling preserved and no prefix/wildcard grant:
 | Futures | GET | /derivatives/api/v3/accounts; /derivatives/api/v3/openorders; /derivatives/api/v3/openpositions; /derivatives/api/v3/leveragepreferences; /derivatives/api/v3/fills; /api/history/v3/account-log; /api/history/v3/orders |
 | Futures | POST | /derivatives/api/v3/sendorder; /derivatives/api/v3/cancelorder; /derivatives/api/v3/batchorder; /derivatives/api/v3/editorder |
 | Futures | PUT | /derivatives/api/v3/leveragepreferences |
-| Spot | POST | /0/private/Balance; /0/private/OpenOrders; /0/private/GetWebSocketsToken; /0/private/AddOrder; /0/private/AmendOrder; /0/private/CancelOrder |
+| Spot | POST | /0/private/BalanceEx; /0/private/OpenOrders; /0/private/GetWebSocketsToken; /0/private/AddOrder; /0/private/AmendOrder; /0/private/CancelOrder |
 
 Every other method/path refuses before callback. In particular Spot
 /0/private/Withdraw, /0/private/WithdrawCancel and /0/private/WalletTransfer,

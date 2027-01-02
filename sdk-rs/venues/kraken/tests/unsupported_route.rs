@@ -195,7 +195,7 @@ fn private_read_refusal_stops_transport_retries_and_periodic_polls() {
     assert!(
         resumed
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("Balance")))
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("BalanceEx")))
     );
     assert!(
         resumed
@@ -211,7 +211,7 @@ fn private_read_refusal_stops_transport_retries_and_periodic_polls() {
         .expect("private polling resumes");
     for action in &resumed {
         if let Action::Http(request) = action {
-            let body = if request.url.ends_with("Balance") {
+            let body = if request.url.ends_with("BalanceEx") {
                 spot_support::BALANCE
             } else {
                 spot_support::OPEN
@@ -224,7 +224,7 @@ fn private_read_refusal_stops_transport_retries_and_periodic_polls() {
     assert!(
         safe_cex_engine::test_support::prepared_actions(&mut engine, 130_001.)
             .iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("Balance")))
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("BalanceEx")))
     );
 }
 
@@ -406,7 +406,7 @@ fn stale_private_deliveries_cannot_rehold_or_overwrite_reconnected_reads() {
                 }
             })
             .collect();
-        let balance = reads.iter().find(|r| r.url.ends_with("Balance")).unwrap();
+        let balance = reads.iter().find(|r| r.url.ends_with("BalanceEx")).unwrap();
         let stale_orders = reads
             .iter()
             .find(|r| r.url.ends_with("OpenOrders"))
@@ -449,7 +449,7 @@ fn stale_private_deliveries_cannot_rehold_or_overwrite_reconnected_reads() {
                 &mut e,
                 4.,
                 read,
-                if read.url.ends_with("Balance") {
+                if read.url.ends_with("BalanceEx") {
                     spot_support::BALANCE
                 } else {
                     spot_support::OPEN

@@ -166,12 +166,20 @@ describe('documented spot public payloads and native placement acknowledgements'
     );
     const exchange = new KrakenSpotExchange('krakenspot', { key: '', secret: '', publicDataOnly: true }, store);
     exchanges.push(exchange);
-    vi.spyOn(exchange.xhr, 'post').mockResolvedValue({ data: { error: [], result: { XXBT: '2', ZUSD: '5' } } });
-    await expect(exchange.fetchBalance()).resolves.toMatchObject({
+    const result = {
+      XXBT: { balance: '2', hold_trade: '0.5' },
+      ZUSD: { balance: '5', hold_trade: '0' },
+      XETH: { balance: 'unreadable', hold_trade: '0' },
+    };
+    vi.spyOn(exchange.xhr, 'post').mockResolvedValue({ data: { error: [], result } });
+    const balance = await exchange.fetchBalance();
+    expect(balance).toMatchObject({
       total: 205,
-      free: 205,
-      currencies: { BTC: { total: 2 } },
+      free: 155,
+      used: 50,
+      currencies: { BTC: { total: 2, free: 1.5, used: 0.5 } },
     });
+    expect(Object.keys(balance.currencies ?? {}).sort()).toEqual(['BTC', 'USD']);
   });
 
   it('never joins mixed or differently sized Hyperliquid spot contexts positionally', async () => {

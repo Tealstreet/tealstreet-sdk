@@ -99,7 +99,7 @@ export const krakenspot = {
   validateSocketFrame: validateKrakenSpotSocketFrame,
   requestBody: krakenSpotRequestBody,
   commandResult: krakenSpotCommandResult,
-  isWrite: (method, url) => method !== 'GET' && !/\/(Balance|OpenOrders|GetWebSocketsToken)$/.test(new URL(url).pathname),
+  isWrite: (method, url) => method !== 'GET' && !/\/(BalanceEx|OpenOrders|GetWebSocketsToken)$/.test(new URL(url).pathname),
   // start() creates its final public socket only after the ticker seed. Wait
   // for that socket's open event too: registering before open queues a 100 ms
   // retry as well as onOpen's resubscribe, making workload depend on auditing

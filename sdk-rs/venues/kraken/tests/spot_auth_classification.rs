@@ -41,7 +41,7 @@ fn refused_read_codes(path: &str, status: u16, codes: &[&str], sends: usize) -> 
                         META
                     } else if request.url.ends_with("Ticker") {
                         TICKERS
-                    } else if request.url.ends_with("Balance") {
+                    } else if request.url.ends_with("BalanceEx") {
                         BALANCE
                     } else if request.url.ends_with("OpenOrders") {
                         OPEN
@@ -90,7 +90,7 @@ fn error_events(actions: &[Action], kind: &str, native: &str) {
 #[test]
 fn permission_refusals_preserve_the_kind_and_closed_read_guidance() {
     for (path, permission) in [
-        ("/0/private/Balance", "Funds permissions - Query"),
+        ("/0/private/BalanceEx", "Funds permissions - Query"),
         (
             "/0/private/OpenOrders",
             "Orders and trades - Query open orders & trades",
@@ -112,7 +112,7 @@ fn permission_refusals_preserve_the_kind_and_closed_read_guidance() {
                     }
                 }
             }
-            if path.ends_with("Balance") {
+            if path.ends_with("BalanceEx") {
                 assert!(actions.iter().any(|action| matches!(
                     action,
                     Action::Notice(Notice::StartupFailed { error, .. })
@@ -128,7 +128,7 @@ fn permission_refusals_preserve_the_kind_and_closed_read_guidance() {
 #[test]
 fn invalid_keys_remain_distinct_from_missing_read_permissions() {
     for status in [200, 400, 401, 403] {
-        let actions = refused_read("/0/private/Balance", status, "EAPI:Invalid key");
+        let actions = refused_read("/0/private/BalanceEx", status, "EAPI:Invalid key");
         error_events(&actions, "authInvalid", "EAPI:Invalid key");
         assert!(actions.iter().any(|action| matches!(
             action,
@@ -146,7 +146,7 @@ fn invalid_keys_remain_distinct_from_missing_read_permissions() {
 #[test]
 fn nonce_refusals_do_not_become_permission_guidance_or_terminal_credential_refusals() {
     for path in [
-        "/0/private/Balance",
+        "/0/private/BalanceEx",
         "/0/private/OpenOrders",
         "/0/private/GetWebSocketsToken",
     ] {
@@ -194,7 +194,7 @@ fn exhausted_signatures_take_precedence_over_permission_in_either_code_order() {
         vec!["EGeneral:Permission denied", "EAPI:Invalid signature"],
     ] {
         for status in [200, 400, 401, 403] {
-            let actions = refused_read_codes("/0/private/Balance", status, &codes, 2);
+            let actions = refused_read_codes("/0/private/BalanceEx", status, &codes, 2);
             error_events(&actions, "authInvalid", "EAPI:Invalid signature");
             assert!(actions.iter().any(|action| matches!(
                 action,

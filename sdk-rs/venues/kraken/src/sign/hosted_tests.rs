@@ -22,7 +22,7 @@ fn descriptor(spot: bool, nonce: &str) -> Descriptor {
     Descriptor::from_json(&format!(r#"{{"kind":"{}","method":"{}","path":"{}","form":"","nonce":"{nonce}","stampMs":1700000000000,"testnet":false}}"#,
         if spot {"kraken.spot.http"} else {"kraken.futures.http"},
         if spot {"POST"} else {"GET"},
-        if spot {"/0/private/Balance"} else {"/derivatives/api/v3/accounts"})).unwrap()
+        if spot {"/0/private/BalanceEx"} else {"/derivatives/api/v3/accounts"})).unwrap()
 }
 fn receipt(nonce: &str) -> SignReceipt {
     SignReceipt {
@@ -37,15 +37,15 @@ fn exact_nonce_spot_mac_and_roundtrip_use_original_receipt_without_reserving() {
     for (nonce, expected) in [
         (
             "9007199254740993",
-            "g7jJ2FCBpk2xKM0mtOdachbGLzDZi6gv95byQMZTBu4+0p5aGI3JgkCizqSBQkRIC3F4TCy5ByZM9tVGRzuOPA==",
+            "TYidOS5TJAx0qwiq17uvkJoBtlLfdiOE+DnQbccfRQGoE6goa3UeVQJaiGtrGTYaUGHaMLr00KjFDr8DTi6POg==",
         ),
         (
             "9007199254740995",
-            "mzYX1YNrpDMLia26DjzoQCw19y8wYw1rI4dbLLqnmGme1AGZAJV0yzO4PmBY96MsBQpFYZDXEOv1Ya8ha92oIg==",
+            "Vh3Oodv47kyQGScsvMfYgTt57GVSptgaewqy/zU5QiaAi0QsWE1UGipfykfr4qqvcTdRGbsZCPFEdlZP11EDew==",
         ),
         (
             "18446744073709551615",
-            "SB7b+jwuJpe99ry770cXOR/HnyCUprD5wLBjV1idFp8OdXqt3GUq4ZLjJF9ys4AbfvDavV9hzKe8WnN4ZXPUFg==",
+            "/l3J4aEf4FopN/v1rQc2FrYtxVNLRz9OBDbpGD9AHYthNksT81lBG9s/2wWvYWzOaMB7ybmAyA6tNauqXEudTA==",
         ),
     ] {
         let d = descriptor(true, nonce);
