@@ -2768,6 +2768,11 @@ fn a_cancel_that_kucoin_does_not_confirm_is_told_once_and_sent_again() {
             assert!(after >= 2_000.0, "{status}: again after {after} ms");
         }
         let cancel = h.http("own-stop");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            !h.engine.http_write_unnamed(cancel.id),
+            "a host that guards a command lets the engine's own cancel pass"
+        );
         h.respond(&cancel, 200, CANCELLED);
         let notices = side_stop_notices(&h);
         assert_eq!(notices.len(), 2, "{notices:?}");

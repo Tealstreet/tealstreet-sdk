@@ -28,7 +28,7 @@ jobs:
       matrix:
         run:
           - '-p safe-cex-native --lib managed_http'
-          - '-p safe-cex-venue-kucoin --test trading'
+          - '--no-fail-fast -p safe-cex-venue-kucoin --test trading --test private'
           - '-p safe-cex-exchange-server --lib -- resident_auto_stop the_engine_decides --test-threads=2'
     steps:
       - uses: actions/checkout@v7
