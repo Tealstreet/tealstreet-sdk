@@ -3417,7 +3417,7 @@ impl Resident {
         wait.seen = now;
         if now - wait.since >= PRICE_WAIT_TOLD_MS && !std::mem::replace(&mut wait.told, true) {
             let notice = format!(
-                "{side}: auto stop loss can't move your stop, because the exchange has sent no current price for 30 seconds. Your stop stays where it is and moves by itself once there is a price."
+                "{side}: auto stop loss can't move your stop, because the exchange has sent no current price for 30 seconds. Your stop stays at its price, its size follows your position, and it moves by itself once there is a price."
             );
             self.port.emit("warning", json!(notice).to_string());
         }
@@ -4024,7 +4024,8 @@ impl Resident {
 
     /// Whether a side without a stop first asks for its price (TEAL-1577). It gets its stop on the best older one
     /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first. A stop that rests
-    /// waits in the planner (`StoreView::price_is_old`).
+    /// waits in the planner (`StoreView::price_is_old`). A part for a position that grew asks too, and like every write
+    /// the host turns away before sending, is planned again with nothing on its way.
     async fn asks_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
         let Action::PlaceStop {
             symbol,

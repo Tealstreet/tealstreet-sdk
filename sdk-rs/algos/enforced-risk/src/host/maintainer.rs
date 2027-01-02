@@ -4301,6 +4301,8 @@ pub struct SidePass {
     held_error: Option<WriteFailure>,
     /// A stop of the side itself waits to be moved: nothing beside it is cancelled or made smaller.
     own_move_held: bool,
+    /// A stop of the side should move, and its price is old (`StoreView::price_is_old`).
+    waits_for_price: bool,
     stage: Stage,
     /// The write `next` asked for, as telemetry records it, until `resolve` hears its answer;
     /// with the moved stop's trigger before the write.
@@ -4342,6 +4344,7 @@ impl SidePass {
             refused_moves: Vec::new(),
             held_error: None,
             own_move_held: false,
+            waits_for_price: false,
             stage: Stage::Done,
             writing: None,
         }
@@ -6340,10 +6343,10 @@ impl SidePass {
         true
     }
 
-    /// Openings count on the side's stops where they rest until they can move.
+    /// No failed move: the host says why the stop waits, once it has for a while.
     fn wait_for_price(&mut self, ctx: &mut PassContext<'_, '_>) {
         self.landed = false;
-        ctx.maintainer.failed_moves.insert(self.k.clone());
+        self.waits_for_price = true;
         ctx.maintainer.recheck_after(&self.k, OLD_PRICE_LOOK_MS);
         ctx.maintainer.events.push(Event::MoveWaitsForPrice {
             symbol: self.symbol.clone(),
@@ -6523,7 +6526,6 @@ impl SidePass {
         }
         if ctx.view.price_is_old {
             self.wait_for_price(ctx);
-            self.own_move_held |= !of_entry;
             return Ok(None);
         }
         if cannot_amend_stops(ctx.view.exchange_name) {
@@ -7857,6 +7859,18 @@ impl SidePass {
         let kept = plan.whole.clone().filter(|whole| {
             is_full_stop(whole) || !replaces_sized_stop(view.exchange_name) || keeps_sized
         });
+        // While the price is old no stop moves. Its size still follows the position, so whatever is resized, joins
+        // or goes is judged by where the side's stop rests.
+        let price = if view.price_is_old {
+            let own = self.own_parts(ctx, &plan).parts;
+            let rests = kept
+                .as_ref()
+                .or(own.last())
+                .and_then(|o| stop_trigger_of(o));
+            rests.unwrap_or(price)
+        } else {
+            price
+        };
         // a whole stop has no minimum: it is placed first, and only then are the small parts cancelled
         let is_part_too_small = kept.as_ref().is_some_and(|kept| !is_full_stop(kept))
             && self.small_parts_leave_some(ctx, &plan);
@@ -7936,10 +7950,6 @@ impl SidePass {
                 if cannot_amend_stops(view.exchange_name) {
                     parts_plan =
                         shrink_by_replacing(&view, &plan.market, group, side, price, sized);
-                    if parts_plan.shrink.is_some() && view.price_is_old {
-                        self.wait_for_price(ctx);
-                        return self.done(ctx);
-                    }
                     if parts_plan.shrink.is_some() && ctx.maintainer.replacement_held(&k, &m, now) {
                         return self.done(ctx);
                     }
@@ -7978,9 +7988,6 @@ impl SidePass {
                     return self.done(ctx);
                 }
                 if places_before_cancel(view.exchange_name) {
-                    // only the size follows while the price is old
-                    let rests = stop_trigger_of(&kept).filter(|_| view.price_is_old);
-                    let price = rests.unwrap_or(price);
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
                 }
                 // a size change: a refusal of it says nothing about the stop's price
@@ -8079,6 +8086,8 @@ impl SidePass {
         {
             if cannot_amend_stops(view.exchange_name) {
                 self.shrinking = true;
+                let rests = stop_trigger_of(&order).filter(|_| view.price_is_old);
+                let price = rests.unwrap_or(price);
                 return self.replace(ctx, order, price, &plan, Some(amount), After::Done);
             }
             ctx.maintainer.last_sent_price.remove(&k); // a size change, as above
@@ -8352,6 +8361,8 @@ impl SidePass {
             Err(PassError::Move(_) | PassError::StopsTooLarge(_)) if self.moving => {
                 ctx.maintainer.failed_moves.insert(self.k.clone());
             }
+            // where the stop rests is not judged by an old price either
+            Ok(()) if self.waits_for_price => return,
             // a replacement still unanswered, or a pass that could not act: the side keeps its warning
             Ok(()) if ctx.maintainer.failed_moves.contains(&self.k) => {
                 if !ctx.maintainer.warned.contains_key(&m) {

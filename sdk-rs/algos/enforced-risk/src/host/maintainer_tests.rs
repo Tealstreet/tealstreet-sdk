@@ -1067,6 +1067,11 @@ fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
         assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
         let waits = |event: &Event| matches!(event, Event::MoveWaitsForPrice { .. });
         assert!(world.events.iter().any(waits), "{venue}");
+        assert!(
+            world.warnings().is_empty(),
+            "no failed move: {:?}",
+            world.warnings()
+        );
         world.price_is_old = false;
         world.pass();
         assert!(!world.sent.is_empty(), "{venue}");
@@ -6068,6 +6073,51 @@ fn a_shrunk_coinbase_position_replaces_its_stop_at_the_new_size() {
     world.pass();
     assert_eq!(world.cancelled(), ["a"]);
     assert!(world.amends().is_empty());
+}
+
+// TEAL-1577: a stop never stays larger than the position for want of a price, where none can be amended either
+#[test]
+fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
+    let mut world = coinbase(resident(), 0.4, &[("a", 1.0, 57_000.0)]);
+    world.price_is_old = true;
+    world.pass();
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.placed(), [(57_000.0, 0.4)], "the size alone");
+    world.set_orders(vec![
+        sized("a", 1.0, 57_000.0),
+        sized("stop", 0.4, 57_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    world.set_orders(vec![sized("stop", 0.4, 57_000.0)]);
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert!(world.warnings().is_empty(), "{:?}", world.warnings());
+    assert_eq!(world.placed().len(), 1, "nothing moves yet");
+    world.price_is_old = false;
+    world.pass();
+    assert_eq!(world.placed()[1], (58_000.0, 0.4), "the move follows");
+
+    // of several stops, those the smaller position does not need go
+    let parts = [("a", 0.6, 57_000.0), ("b", 0.4, 57_000.0)];
+    let mut world = coinbase(resident(), 0.4, &parts);
+    world.price_is_old = true;
+    world.pass();
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    assert!(world.placed().is_empty());
+}
+
+// TEAL-1577: a stop for the part that grew joins the others where they rest
+#[test]
+fn a_part_added_on_an_old_price_goes_where_the_stop_rests() {
+    let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 57_000.0)]);
+    world.price_is_old = true;
+    world.pass();
+    assert_eq!(world.placed(), [(57_000.0, 0.5)]);
+    assert!(world.cancelled().is_empty());
 }
 
 /// Coinbase refusing every cancel of `old`, with a proven orders read where `proven`.
