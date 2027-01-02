@@ -4,7 +4,7 @@
 use super::*;
 use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::log::code as log_code;
-use safe_cex_engine::model::OrderType;
+use safe_cex_engine::model::{OrderSide, OrderType};
 use safe_cex_engine::{CommandAuthority, VenueAction};
 
 /// How long one read may take.
@@ -121,10 +121,31 @@ impl<V: Venue, T: Transport> Account<V, T> {
             self.closes.waiting = stops;
             return self.read_for_closes();
         }
+        // A position gets one first stop. Another one held beside it, as after a second press, goes its
+        // usual way and is refused with the reason: nobody knows yet whether the first one rests.
+        let mut taken = HashSet::new();
+        let (firsts, others) = (stops.into_iter()).partition::<Vec<_>, _>(|id| {
+            let sides = self.sides_of(*id);
+            let is_free = sides.iter().all(|side| !taken.contains(side));
+            taken.extend(sides);
+            is_free
+        });
         let now = (self.host.clock)();
         self.host.engine.positions_listed(now);
-        self.send_closes(stops);
+        self.send_closes(firsts);
         self.host.engine.forget_positions_read();
+        self.send_closes(others);
+    }
+
+    /// The coins and sides a held command closes.
+    fn sides_of(&self, command: u32) -> HashSet<(String, bool)> {
+        let close = (self.pending.get(&command)).and_then(|pending| pending.close.as_ref());
+        let Some(Command::PlaceOrders { orders, .. }) = close.map(|close| &close.command) else {
+            return HashSet::new();
+        };
+        (orders.iter())
+            .map(|order| (order.symbol.clone(), order.side == OrderSide::Buy))
+            .collect()
     }
 
     fn is_stop(&self, command: u32) -> bool {
@@ -169,8 +190,14 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             let symbols = symbols_of(&command);
             let next = self.next_command.checked_add(1);
-            let ended = (authority.as_ref()).is_some_and(|authority| authority().is_none());
-            if !ended && self.host.terminal.is_none() {
+            let refused = if (authority.as_ref()).is_some_and(|authority| authority().is_none()) {
+                Some("The account changed before it could be sent.".to_owned())
+            } else if let Some(error) = &self.host.terminal {
+                Some(error.message.clone())
+            } else {
+                (fence.as_ref()).and_then(|check| check().err().map(|message| message.to_string()))
+            };
+            if refused.is_none() {
                 self.enter_command(client, command, authority, fence, false);
             }
             let sent = next.and_then(|id| self.pending.get_mut(&id));
@@ -179,13 +206,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     sent.client = None;
                     sent.left = Some(symbols);
                 }
-                None => self.tell_left(&symbols, "It was not sent: the account changed."),
+                None => {
+                    let reason = refused.as_deref();
+                    self.tell_left(
+                        &symbols,
+                        reason.unwrap_or("It was not sent. Place it again."),
+                    );
+                }
             }
         }
     }
 
     /// What became of an order whose client left while it was held, if it did not go out: for the
-    /// account's clients, or for the next one that joins.
+    /// account's clients, or for the next one that joins. Lost if the account ends before that.
     pub(super) fn tell_left(&mut self, symbols: &str, reason: &str) {
         let message = format!("Your {symbols} order from before you disconnected: {reason}");
         let message = safe_cex_engine::diagnostic::scrub(&message);
@@ -196,7 +229,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
             fields: NoticeFields(&[]),
         });
         if self.peers.is_empty() {
-            self.closes.untold.truncate(MAX_UNTOLD - 1);
+            // The latest ones count.
+            if self.closes.untold.len() == MAX_UNTOLD {
+                self.closes.untold.remove(0);
+            }
             self.closes.untold.push(text);
         } else {
             self.broadcast(Outgoing::Text(text));
@@ -214,6 +250,7 @@ fn symbols_of(command: &Command) -> String {
         return String::new();
     };
     let mut symbols: Vec<_> = orders.iter().map(|order| order.symbol.as_str()).collect();
+    symbols.sort_unstable();
     symbols.dedup();
     symbols.join(", ")
 }

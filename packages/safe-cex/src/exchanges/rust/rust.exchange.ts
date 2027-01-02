@@ -501,6 +501,8 @@ export type CloseSize = { symbol: string; side: OrderSide; size: number; unit: s
 export type CloseAnyway = { orderIds: string[] } | { changed: readonly CloseSize[] };
 /** A close the trader sent anyway. */
 type SentAnyway = {
+  /** What went out, to tell a second press of the same close from another close. */
+  orders: string;
   answer: Promise<CloseAnyway>;
   began: number;
   /** Infinity until it was answered. */
@@ -4654,7 +4656,8 @@ export class RustEngineExchange extends BaseExchange {
   /**
    * Nobody knows what is open, or whether the unconfirmed order is a close itself, so only the trader can decide.
    * `close-held` carries `closeAnyway`, which sends the sizes the trader saw, or says what they are now. Of all the
-   * offers for one coin and side that are open when one is sent, only that one goes out: the others give its answer.
+   * offers for one coin and side that are open when one is sent, only that one goes out: a second press of the same
+   * close gives its answer, and any other close is refused, as part of it may never have been sent.
    * A later one waits until the list shows that the earlier close took effect, or a read was asked for after it.
    */
   private offerCloseAnyway = (orders: PlaceOrderOpts[], refusal: unknown, sendAnyway: () => Promise<string[]>) => {
@@ -4666,10 +4669,12 @@ export class RustEngineExchange extends BaseExchange {
       const key = [symbol, side, ...(closesNow ? [] : [type, price, triggerPrice])].join(':');
       return { key, symbol, side, closesNow };
     });
+    const same = JSON.stringify(orders.map((order) => ({ ...order, clientOrderId: undefined })));
     let sent: SentAnyway | undefined;
     const send = (): Promise<CloseAnyway> => {
       const listed = new Map(sides.map(({ key, symbol, side }) => [key, this.listedOpen(symbol, side)]));
       const sending: SentAnyway = {
+        orders: same,
         began: ++this.closeSteps,
         ended: Infinity,
         listed,
@@ -4700,9 +4705,10 @@ export class RustEngineExchange extends BaseExchange {
       for (const { key, symbol, side, closesNow } of sides) {
         const last = this.closesSentAnyway.get(key);
         if (!last) continue;
-        if (offered < last.began || last.ended === Infinity) return last.answer;
+        const wasOpen = offered < last.began || last.ended === Infinity;
+        if (wasOpen && last.orders === same) return last.answer;
         const isSeen = last.listed.get(key) !== this.listedOpen(symbol, side) || this.lastCloseRead > last.ended;
-        if (closesNow && !isSeen) {
+        if (wasOpen || (closesNow && !isSeen)) {
           const message = EARLIER_CLOSE_UNCONFIRMED;
           return Promise.reject(new ExchangeError(message, { message, outcome: 'notSent', causeCode: 'ORDER_FENCED' }));
         }
