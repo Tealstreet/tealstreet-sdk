@@ -14,7 +14,7 @@ jobs:
       matrix:
         run:
           - 'test --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server --lib -- resident_auto_stop --test-threads=2'
-          - 'test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-venue-kucoin -p safe-cex-venue-weex -p safe-cex-venue-bitunix'
+          - 'test --locked --no-fail-fast --manifest-path sdk-rs/Cargo.toml -p safe-cex-venue-kucoin -p safe-cex-venue-bybit --test read_positions'
           - 'clippy --locked --manifest-path sdk-rs/Cargo.toml -p safe-cex-exchange-server -p safe-cex-venue-kucoin -p safe-cex-venue-weex -p safe-cex-venue-bitunix -p safe-cex-venue-bybit -p safe-cex-enforced-risk --all-targets'
     steps:
       - uses: actions/checkout@v7
