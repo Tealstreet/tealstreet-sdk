@@ -30,6 +30,7 @@ pub mod order_actions;
 pub mod order_contract;
 pub mod out;
 pub mod pacing;
+pub mod postgres_lease;
 pub mod public_topics;
 mod publication;
 pub mod resident_auto_stop;
@@ -37,6 +38,7 @@ pub mod router_lease;
 pub mod session;
 mod signing_diagnostics;
 pub mod state;
+pub mod steady_clock;
 /// The shared symbol module, plus resolution against a session's own markets.
 pub mod symbols;
 pub mod telemetry;

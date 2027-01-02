@@ -29,6 +29,7 @@ pub fn config(resume_grace: Duration) -> Config {
         access: None,
         router_lease: Default::default(),
         box_lease: Default::default(),
+        postgres_lease: None,
         idle_release_ttl: Duration::from_millis(
             safe_cex_exchange_server::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
         ),
