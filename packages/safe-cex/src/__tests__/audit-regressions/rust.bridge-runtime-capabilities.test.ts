@@ -9,6 +9,7 @@ import { CandleCache } from '../../candleCache/CandleCache';
 import {
   attachedStopStartsWhenWhole,
   closingOrdersOnlyClose,
+  closingSizedStopsOnlyClose,
   closingStopsOnlyClose,
   enforcesReduceOnly,
   linkedSellExits,
@@ -234,6 +235,7 @@ it.each([true, false])('preserves the complete authoritative capability record w
     linksRestingExits: enabled,
     closingOrdersOnlyClose: enabled,
     closingStopsOnlyClose: enabled,
+    closingSizedStopsOnlyClose: enabled,
     finiteHistoryBounds: enabled,
   });
   for (const [key, value] of Object.entries(exchange.engineCapabilities!)) {
@@ -279,11 +281,17 @@ it('reads closing orders as able to open until a record says otherwise (TEAL-140
     // The narrower answer never stands in for the whole one.
     expect(enforcesReduceOnly(capabilities)).toBe(enforces);
     expect(closingStopsOnlyClose(capabilities)).toBe(enforces || closes);
+    expect(closingSizedStopsOnlyClose(capabilities)).toBe(enforces || closes);
   }
   expect(closingStopsOnlyClose(undefined)).toBe(false);
   const { capabilities: stops } = make('phemex', { closingStopsOnlyClose: true }).exchange;
   expect(closingStopsOnlyClose(stops)).toBe(true);
   expect(closingOrdersOnlyClose(stops)).toBe(false);
+  expect(closingSizedStopsOnlyClose(stops)).toBe(true);
+  expect(closingSizedStopsOnlyClose(undefined)).toBe(false);
+  const { capabilities: sized } = make('bitunix', { closingSizedStopsOnlyClose: true }).exchange;
+  expect(closingSizedStopsOnlyClose(sized)).toBe(true);
+  expect(closingStopsOnlyClose(sized)).toBe(false);
 });
 
 it('reads linked exits as false until a record says otherwise (TEAL-1285)', () => {

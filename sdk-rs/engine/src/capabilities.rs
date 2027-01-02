@@ -106,6 +106,9 @@ pub struct Capabilities {
     /// The same of a plain stop-loss or take-profit alone (TEAL-1409): market and limit closes stay
     /// out as well. Cite the code and the venue's docs beside a `true`.
     pub closing_stops_only_close: bool,
+    /// The same of a plain stop-loss or take-profit that names its size (TEAL-1409): one of amount 0,
+    /// which covers the whole position, stays out as well. Cite the code and a live check beside a `true`.
+    pub closing_sized_stops_only_close: bool,
     /// The `EnsureReferrer` venue action (Hyperliquid). Not in frames: only the
     /// engine that reads and signs for the account sends it, never a mirror.
     pub referrer: bool,
@@ -375,6 +378,7 @@ impl Capabilities {
         links_resting_exits: false,
         closing_orders_only_close: false,
         closing_stops_only_close: false,
+        closing_sized_stops_only_close: false,
         referrer: false,
     };
 
@@ -406,7 +410,10 @@ impl Capabilities {
     pub fn reduce_only_enforced(&self, store: &crate::Store, order: &PlaceOrderOpts) -> bool {
         let plain = !order.reduce_only_with_attached_legs();
         let covered = match order.kind {
-            OrderType::StopLoss | OrderType::TakeProfit => plain && self.plain_stops_only_close(),
+            OrderType::StopLoss | OrderType::TakeProfit => {
+                let sized = self.closing_sized_stops_only_close && order.amount > 0.0;
+                plain && (self.plain_stops_only_close() || sized)
+            }
             OrderType::Market | OrderType::Limit => plain && self.closing_orders_only_close,
             _ => false,
         };
@@ -415,7 +422,7 @@ impl Capabilities {
             && known_derivative(store, &order.symbol)
     }
 
-    /// A plain stop-loss or take-profit marked reduce-only can only close on `symbol`.
+    /// A plain stop-loss or take-profit of any size, marked reduce-only, can only close on `symbol`.
     pub fn plain_stops_enforced(&self, store: &crate::Store, symbol: &str) -> bool {
         self.plain_stops_only_close() && known_derivative(store, symbol)
     }
@@ -482,7 +489,8 @@ impl Capabilities {
             | u32::from(self.linked_sell_exits) << 3
             | u32::from(self.links_resting_exits) << 4
             | u32::from(self.closing_orders_only_close) << 5
-            | u32::from(self.closing_stops_only_close) << 8;
+            | u32::from(self.closing_stops_only_close) << 8
+            | u32::from(self.closing_sized_stops_only_close) << 9;
         w.u32s([flags, enums, options, extra]);
         w.end();
     }
@@ -825,6 +833,25 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 256);
         let json = serde_json::to_value(record).unwrap();
         assert_eq!(json["closingStopsOnlyClose"], true);
+        assert_eq!(json["closingOrdersOnlyClose"], false);
+        assert_eq!(json["enforcesReduceOnly"], false);
+    }
+
+    #[test]
+    fn closing_sized_stops_only_close_defaults_false_and_takes_extension_bit_nine() {
+        assert!(!Capabilities::default().closing_sized_stops_only_close);
+        let record = Capabilities {
+            closing_sized_stops_only_close: true,
+            ..Capabilities::BASE
+        };
+        let mut writer = FrameWriter::new(vec![], 0.0);
+        record.write(&mut writer);
+        let frame = writer.finish();
+        let (_, bytes) = sections(&frame).next().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 512);
+        let json = serde_json::to_value(record).unwrap();
+        assert_eq!(json["closingSizedStopsOnlyClose"], true);
+        assert_eq!(json["closingStopsOnlyClose"], false);
         assert_eq!(json["closingOrdersOnlyClose"], false);
         assert_eq!(json["enforcesReduceOnly"], false);
     }

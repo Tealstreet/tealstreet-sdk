@@ -99,6 +99,10 @@ position mode beside it. Binance USD-M and COIN-M and AsterDEX V1 were not check
 `closingStopsOnlyClose` says it of a plain stop-loss or take-profit only: Phemex, whose stops all carry
 `closeOnTrigger`, and ApeX. Their market and limit closes follow the next section.
 
+`closingSizedStopsOnlyClose` says it only of one that names its size: Bitunix, which ties it to the position's ID
+and refuses it without that position or above its size. One of amount 0, for the whole position, stays held there,
+so a refused move does not offer a second stop.
+
 A stop or take profit that stays held says so by name, "Your stop wasn’t placed, because an earlier BTCUSDT
 order is still being confirmed. Check your open orders, then try again." On Spot it adds that the earlier order
 may use the same coins. The outcome stays `notSent` with `ORDER_FENCED`; read those, never the words.

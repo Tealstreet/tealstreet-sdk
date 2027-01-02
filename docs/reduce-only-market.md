@@ -4,7 +4,7 @@
 order for this market. Native metadata always sets it; the TypeScript field is
 optional so existing callers' Market and capability literals stay valid. It is
 independent of `enforcesReduceOnly`, which covers enforcement across order
-shapes, and of `closingOrdersOnlyClose` and `closingStopsOnlyClose`, which cover plain orders only. Hosts must
+shapes, and of `closingOrdersOnlyClose`, `closingStopsOnlyClose` and `closingSizedStopsOnlyClose`, which cover plain orders only. Hosts must
 read the market field; a venue capability alone cannot distinguish a mixed
 catalogue's spot and derivative markets. Missing or older metadata is false,
 including `reduceOnlyMarket(undefined)` and absent SCXF market flags.

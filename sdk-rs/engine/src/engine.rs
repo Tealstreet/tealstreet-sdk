@@ -12418,6 +12418,7 @@ mod streaming_tests {
         enforces_reduce_only: bool,
         closing_orders_only_close: bool,
         closing_stops_only_close: bool,
+        closing_sized_stops_only_close: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
         needs_stored: bool,
@@ -12587,6 +12588,7 @@ mod streaming_tests {
                 enforces_reduce_only: self.enforces_reduce_only,
                 closing_orders_only_close: self.closing_orders_only_close,
                 closing_stops_only_close: self.closing_stops_only_close,
+                closing_sized_stops_only_close: self.closing_sized_stops_only_close,
                 ..Capabilities::BASE
             }
         }
@@ -15475,6 +15477,55 @@ mod streaming_tests {
         );
     }
 
+    /// Where only a stop that names its size is proven, one for the whole position (amount 0), a
+    /// close and a stop that may open all stay held (TEAL-1409).
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn sized_stops_alone_pass_the_fence_where_only_they_are_proven() {
+        for (wire, amount, reduce_only, passes) in [
+            ("stop_market", 1., Some(true), true),
+            ("take_profit_market", 1., Some(true), true),
+            ("stop_market", 0., Some(true), false),
+            ("take_profit_market", 0., Some(true), false),
+            ("stop_market", 1., Some(false), false),
+            ("stop_market", 1., None, false),
+            ("trailing_stop_market", 1., Some(true), false),
+            ("limit", 1., Some(true), false),
+            ("market", 1., Some(true), false),
+        ] {
+            let mut engine = engine_with_stop(|_| {});
+            engine.venue.closing_sized_stops_only_close = true;
+            lose(&mut engine, held_place(1, "A"));
+            let order: crate::model::PlaceOrderOpts = serde_json::from_value(serde_json::json!({
+                "symbol": "A", "type": wire, "side": "sell", "amount": amount,
+                "price": 90, "reduceOnly": reduce_only
+            }))
+            .unwrap();
+            let case = format!("{wire} {amount} {reduce_only:?}");
+            let published = engine.capabilities();
+            assert_eq!(
+                published.reduce_only_enforced(&engine.store, &order),
+                passes,
+                "{case}"
+            );
+            // "You can add a new stop" would be untrue of one for the whole position.
+            assert!(!published.plain_stops_enforced(&engine.store, "A"));
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 2,
+                    orders: vec![order],
+                }),
+            );
+            let fenced = engine.drain_actions().any(|action| {
+                matches!(action, Action::Notice(Notice::CommandFailed { command: 2, error })
+                    if error.outcome == Some(crate::Outcome::NotSent)
+                        && error.legacy_text().contains("still being confirmed"))
+            });
+            assert_eq!(fenced, !passes, "{case}");
+        }
+    }
+
     /// The refusal says the old stop stands, and offers a second one only where the fence
     /// would let it through.
     #[cfg(feature = "order-locks")]
@@ -15839,6 +15890,7 @@ mod streaming_tests {
             enforces_reduce_only: false,
             closing_orders_only_close: false,
             closing_stops_only_close: false,
+            closing_sized_stops_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,
@@ -15884,6 +15936,7 @@ mod streaming_tests {
             enforces_reduce_only: false,
             closing_orders_only_close: false,
             closing_stops_only_close: false,
+            closing_sized_stops_only_close: false,
             scoped: true,
             needs_stored: false,
             passes_cancelled: true,

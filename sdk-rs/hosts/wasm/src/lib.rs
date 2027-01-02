@@ -3210,6 +3210,7 @@ mod tests {
                 // account's level, AsterDEX on a V3 connection.
                 closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
                 closing_stops_only_close: any(&["apexomni", "phemex"], venue),
+                closing_sized_stops_only_close: any(&["bitunix"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3347,6 +3348,8 @@ mod tests {
         const CLOSING: [&str; 3] = ["backpack", "binancepm", "kucoin"];
         /// Plain reduce-only stops and take profits only (TEAL-1409).
         const STOPS: [&str; 2] = ["apexomni", "phemex"];
+        /// The same, but only with a size: amount 0 covers the whole position (TEAL-1409).
+        const SIZED_STOPS: [&str; 1] = ["bitunix"];
         let venues = [
             "coinbase",
             "coinbasespot",
@@ -3443,11 +3446,19 @@ mod tests {
                 STOPS.contains(&venue),
                 "{venue}"
             );
+            assert_eq!(
+                capabilities.closing_sized_stops_only_close,
+                SIZED_STOPS.contains(&venue),
+                "{venue}"
+            );
             for (kind, wire) in kinds {
                 for symbol in ["PERP", "SPOT", "UNLISTED"] {
-                    for reduce_only in [None, Some(false), Some(true)] {
+                    for (reduce_only, amount) in [None, Some(false), Some(true)]
+                        .into_iter()
+                        .flat_map(|reduce_only| [(reduce_only, 0), (reduce_only, 1)])
+                    {
                         let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
-                            "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                            "symbol": symbol, "type": wire, "side": "sell", "amount": amount,
                             "price": 90, "triggerPrice": 90, "reduceOnly": reduce_only
                         }))
                         .unwrap();
@@ -3460,11 +3471,12 @@ mod tests {
                                         kind,
                                         OrderType::Conditional | OrderType::TrailingStopLoss
                                     )
-                                || capabilities.closing_stops_only_close
+                                || (capabilities.closing_stops_only_close
+                                    || capabilities.closing_sized_stops_only_close && amount > 0)
                                     && matches!(kind, OrderType::StopLoss | OrderType::TakeProfit))
                                 && symbol == "PERP"
                                 && reduce_only == Some(true),
-                            "{venue} {kind:?} {symbol} {reduce_only:?}"
+                            "{venue} {kind:?} {symbol} {reduce_only:?} {amount}"
                         );
                     }
                 }

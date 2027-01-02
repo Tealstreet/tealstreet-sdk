@@ -672,6 +672,9 @@ impl Venue for BitunixFutures {
             fresh_positions: true,
             // Live 2026-12-24: no stop is listed for the filled part until the entry has ended.
             attached_stop_starts_when_whole: true,
+            // `payloads` sends a sized one with its position's ID. Live 2027-01-02, one-way and hedge: a
+            // closed position removes it, and it is refused (30004, 30038) without one or above its size.
+            closing_sized_stops_only_close: true,
             leverage_query: safe_cex_engine::LeverageQuery::OnMetadata,
             ..safe_cex_engine::Capabilities::BASE
         }
