@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2027-01-02 — #5177 raises ApeX for closes beside an unconfirmed order
+
+A close or a stop held back by an order without an answer now goes out after a fresh position read, says what it did, and can be
+sent anyway (TEAL-1605). Every family gains this from the engine; ApeX stood closest to its cap. #5175 alone left it
+[2406 B](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53247267881) under. CI measured #5177 (`a2b1c504`) at the size below,
+234 B over. The cap is rule 17 on that: plus the 131072 B reserve, rounded up to a KiB. Every other family fits its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | [3212522](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/53247285859/job/164896772407) | 3212288 | 3344384 |
+
 ## 2027-01-01 — combined is raised once for the fixes of one evening
 
 Several engine fixes merge today, and each adds a little to this module. Master `c18bef1b` left about 10 KB under the cap, so #5079,
