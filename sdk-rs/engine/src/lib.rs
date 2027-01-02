@@ -9,6 +9,8 @@ pub mod candle_output;
 pub mod capabilities;
 pub mod classify;
 pub mod client_order_id;
+#[cfg(feature = "order-locks")]
+mod close_read;
 pub mod command;
 mod control_frame;
 pub mod cover;
@@ -51,8 +53,6 @@ pub mod option_chains;
 #[cfg(any(test, feature = "command-options"))]
 pub mod option_interest;
 pub mod option_listing;
-#[cfg(feature = "order-locks")]
-mod close_read;
 #[cfg(feature = "order-locks")]
 mod order_locks;
 pub mod order_minimum;
