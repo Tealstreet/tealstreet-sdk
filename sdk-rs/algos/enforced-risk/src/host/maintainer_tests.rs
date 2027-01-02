@@ -5935,6 +5935,186 @@ fn a_filled_entrys_stop_is_consolidated_into_the_sides_own() {
     }
 }
 
+/// A whole stop as KuCoin's engine lists it: by its id alone, without our client order id (TEAL-1543).
+fn kucoin_whole_stop(id: &str, price: f64) -> Order {
+    Order {
+        close: Some(true),
+        ..untagged(stop(id, price))
+    }
+}
+
+/// A KuCoin long with three whole stops of ours at `prices`, oldest first, and the trader's own one.
+fn three_whole_stops_and_the_traders(prices: [f64; 3]) -> World {
+    let mut world = World::new();
+    world.exchange = "kucoin".into();
+    world.state.set_stored_owned(
+        &json!({ "ids": { ACCOUNT: { "101": 1, "102": 1, "103": 1 } }, "fresh": true }),
+    );
+    let ours = ["101", "102", "103"].into_iter().zip(prices);
+    world.set_orders(
+        ours.chain([("100", 57_000.0)])
+            .map(|(id, price)| kucoin_whole_stop(id, price))
+            .collect(),
+    );
+    let mut lists = listing_venue();
+    world.venue = Box::new(move |action, orders| {
+        if let Action::Cancel { orders: gone } = action {
+            orders.retain(|row| !gone.iter().any(|order| order.id == row.id));
+        }
+        lists(action, orders)
+    });
+    world
+}
+
+// TEAL-1543: three whole stops of ours the list hid until now: one stays, and the trader's is never touched
+#[test]
+fn surplus_whole_stops_on_kucoin_are_reduced_to_one() {
+    for prices in [
+        [58_000.0, 58_000.0, 58_000.0],
+        // each placed at the price of its time: farther than the one wanted now, nearer, and both
+        [57_900.0, 57_950.0, 57_920.0],
+        [58_100.0, 58_050.0, 58_080.0],
+        [57_950.0, 58_100.0, 57_900.0],
+    ] {
+        let mut world = three_whole_stops_and_the_traders(prices);
+        for _ in 0..4 {
+            settled_pass(&mut world);
+        }
+        let mut left: Vec<_> = world
+            .orders
+            .iter()
+            .map(|order| (order.id.as_str(), order.price))
+            .collect();
+        left.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            left,
+            [("100", 57_000.0), ("101", 58_000.0)],
+            "{prices:?}: {:?}",
+            world.sent
+        );
+        assert!(world.placed().is_empty(), "{prices:?}");
+        assert!(!placed_ids(&world).contains(&"100".to_owned()));
+    }
+}
+
+/// A KuCoin long maintained by a server, whose whole stop `stop` was just placed and is listed.
+fn just_placed_on_a_server() -> World {
+    let mut world = World::new();
+    world.exchange = "kucoin".into();
+    world.maintainer = MaintainerState::arriving_by_id();
+    world.state.mark_auto_stop_ownership_fresh();
+    world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+    world.set_orders(Vec::new());
+    round_and_pass(&mut world);
+    assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+    world.set_orders(vec![kucoin_whole_stop("stop", 58_000.0)]);
+    world.advance(1_000.0);
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 1);
+    world
+}
+
+// TEAL-1543: no second stop because the list loses the one just placed, and a side still bare afterwards gets one
+#[test]
+fn a_whole_stop_the_list_loses_right_after_placing_is_not_placed_twice() {
+    let mut world = just_placed_on_a_server();
+    world.set_orders(Vec::new());
+    for _ in 0..8 {
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 1, "{}", world.now - T0);
+    }
+    assert!(world.recheck().is_some_and(|left| left <= 1_000.0));
+    world.advance(1_000.0);
+    round_and_pass(&mut world);
+    assert_eq!(world.placed().len(), 2);
+}
+
+#[test]
+fn a_whole_stop_the_list_shows_again_is_the_sides_own() {
+    let mut world = just_placed_on_a_server();
+    world.set_orders(Vec::new());
+    world.advance(1_000.0);
+    round_and_pass(&mut world);
+    world.set_orders(vec![kucoin_whole_stop("stop", 58_000.0)]);
+    for _ in 0..15 {
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+    }
+    assert_eq!(world.sent.len(), 1, "{:?}", world.sent);
+}
+
+// what is known to be gone is replaced at once: one listed as ended, one a read can prove, one of a closed position
+#[test]
+fn a_whole_stop_known_to_be_gone_is_replaced_at_once() {
+    type Gone = fn(&mut World);
+    let cases: [(&str, Gone); 3] = [
+        ("ended", |world| {
+            world.set_orders(vec![Order {
+                status: OrderStatus::Canceled,
+                ..kucoin_whole_stop("stop", 58_000.0)
+            }]);
+        }),
+        ("provable", |world| {
+            world.set_orders(Vec::new());
+            world.orders_read = Box::new(|_| OrdersRead::Covers);
+        }),
+        ("closed", |world| {
+            world.set_orders(Vec::new());
+            world.positions = Vec::new();
+            round_and_pass(world);
+            world.positions = vec![long(1.0)];
+        }),
+    ];
+    for (case, gone) in cases {
+        let mut world = just_placed_on_a_server();
+        gone(&mut world);
+        world.advance(1_000.0);
+        round_and_pass(&mut world);
+        assert_eq!(world.placed().len(), 2, "{case}");
+    }
+}
+
+// only a stop KuCoin accepted with its ID starts that wait: after a refusal or no answer the usual rules decide
+#[test]
+fn a_refused_or_unanswered_whole_stop_starts_no_wait_for_a_lost_one() {
+    let answered = |answer: fn() -> SendResult| {
+        let mut world = World::new();
+        world.exchange = "kucoin".into();
+        world.maintainer = MaintainerState::arriving_by_id();
+        world.state.mark_auto_stop_ownership_fresh();
+        world.orders_read = Box::new(|_| OrdersRead::Unprovable);
+        world.set_orders(Vec::new());
+        world.venue = Box::new(move |action, orders| match action {
+            Action::PlaceStop { .. } => answer(),
+            other => ok_venue(other, orders),
+        });
+        round_and_pass(&mut world);
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        world
+    };
+    let accepted = || SendResult::Done {
+        ids: vec!["stop".into()],
+    };
+    assert_eq!(answered(accepted).maintainer.sent_whole.len(), 1);
+
+    let unanswered = || SendResult::Failed {
+        message: "timed out".into(),
+        may_have_taken_effect: true,
+        fields: Default::default(),
+    };
+    assert!(answered(unanswered).maintainer.sent_whole.is_empty());
+
+    let mut refused = answered(|| fail("refused"));
+    assert!(refused.maintainer.sent_whole.is_empty());
+    refused.venue = Box::new(ok_venue);
+    for _ in 0..11 {
+        refused.advance(1_000.0);
+        round_and_pass(&mut refused);
+    }
+    assert_eq!(refused.placed().len(), 2);
+}
+
 /// BloFin's own part-filled entry `e1` and its stop, whose move the venue answers with entry `e2`.
 fn replaced_blofin_entry(own: bool) -> World {
     let mut world = World::new();
