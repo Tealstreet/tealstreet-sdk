@@ -5,6 +5,7 @@
 //! `sendableOrderSize` does, so a stop or close is never cut short. A size too small to send is
 //! judged by the rule plain amounts have, `order_minimum`.
 use crate::error::VenueError;
+use crate::held_openings::Held;
 use crate::model::{Market, OrderSide, OrderType, PlaceOrderOpts, PositionSide};
 use crate::order_minimum::{
     OrderMinimum, SizeRules, closing, protective, refusal, resting_closing, worth,
@@ -121,6 +122,13 @@ pub(crate) struct Settled {
     pub(crate) told: Vec<SentSize>,
 }
 
+impl Settled {
+    pub(crate) fn leave_out(&mut self, held: &Held) {
+        self.told.retain(|size| !held.holds(size.index));
+        self.sized = held.places_left(&self.sized);
+    }
+}
+
 impl UntoldSizes {
     #[cfg(all(test, feature = "order-locks"))]
     pub(crate) fn is_empty(&self) -> bool {
@@ -137,6 +145,14 @@ impl UntoldSizes {
         // A repeated ID leaves the live command's alone.
         if !(self.0.iter()).any(|known| known.command == settled.command) {
             self.0.push(settled);
+        }
+    }
+
+    /// Forgets the orders of `command` that `held` keeps back: they have no sent size.
+    pub(crate) fn leave_out(&mut self, command: Option<CommandId>, held: &Held) {
+        let waiting = (self.0.iter_mut()).find(|settled| Some(settled.command) == command);
+        if let Some(settled) = waiting {
+            settled.leave_out(held);
         }
     }
 

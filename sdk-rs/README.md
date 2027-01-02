@@ -1014,8 +1014,9 @@ rules give different sizes.
   `sentSizesOf(error)` reads them. There they are the sizes prepared for sending, not proof that each order went out: the
   error's `elements`, when it has them, say what became of the writes. When none of them was sent, `sentSizesOf` gives no
   sizes. An error without `elements`, such as a timeout, leaves the outcome unknown.
-- **An older engine or server refuses a sized order**, because `amount` is missing. `hosts/native` refuses both
-  commands until its audits, fences and own-placement records read them.
+- **An older engine or server refuses a sized order**, because `amount` is missing. A server that takes them names
+  `sizedOrdersV1` in its capabilities; a page sends the plain `amount` to one that does not. `hosts/native` turns the
+  size into the exchange's amount (`Engine::settle_sized`) before its audits, fences and own-placement records read it.
 - **Refused:** options, which are counted in contracts, and venues whose step is not known to be in the order's unit
   (`Venue::rounds_openings_down`, Bitrue only).
 

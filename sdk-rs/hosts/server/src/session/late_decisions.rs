@@ -15,6 +15,15 @@ pub(super) fn legs(venue: &str, command: &Value) -> Legs {
         .map_or_else(|_| Legs::default(), |orders| Legs::new(&orders))
 }
 
+/// [`legs`] of a typed command.
+pub(super) fn legs_of(venue: &str, command: &safe_cex_engine::Command) -> Legs {
+    if decides_after_answer(venue) {
+        Legs::of(command)
+    } else {
+        Legs::default()
+    }
+}
+
 /// An answer that waits for its orders' decisions.
 struct Held {
     command: u32,

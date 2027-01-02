@@ -1099,6 +1099,9 @@ pub fn capabilities_json_for(venue: Option<&str>) -> serde_json::Value {
             "delegatedFullWriteActionsV1": crate::order_contract::runtime_enabled(),
             // The typed `grid:*` ops, not whether one may start: that is asked when it does.
             "delegatedGridV1": crate::order_contract::runtime_enabled(),
+            // Orders and size changes in coins or dollars (TEAL-1400). A page sends one only to a
+            // server that names this, and the exchange's own amount otherwise.
+            "sizedOrdersV1": true,
             "delegatedActivationScopeV1": crate::order_contract::action_capabilities(venue),
             "delegatedVenueV1": venue,
         }},

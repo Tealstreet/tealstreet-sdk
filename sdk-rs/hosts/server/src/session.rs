@@ -3585,8 +3585,18 @@ impl Session {
             sent: None,
         });
         completion.audit = audit;
-        completion.whole_orders = joined.account.watch_whole_orders(&command);
-        completion.legs = late_decisions::legs(&joined.account.venue, &command);
+        let on_plain = methods::names_size(&command).then(|| {
+            sized_record(
+                id,
+                joined.client.pending.clone(),
+                joined.account.venue.clone(),
+                joined.account.whole_orders_watcher(),
+            )
+        });
+        if on_plain.is_none() {
+            completion.whole_orders = joined.account.watch_whole_orders(&command);
+            completion.legs = late_decisions::legs(&joined.account.venue, &command);
+        }
         joined.client.pending.lock().unwrap().insert(id, completion);
         let (client, handle) = (joined.client.id, joined.account.handle.clone());
         let server_run =
@@ -3652,7 +3662,7 @@ impl Session {
                 audit.stages.queued = Some(std::time::Instant::now());
                 audit.sent = server_run.as_ref().map(crate::algos::OrderSent::new);
             }
-            let failure = match handle.input(client, &command.to_string()) {
+            let failure = match handle.input_settled(client, &command.to_string(), on_plain) {
                 Ok(true) => None,
                 // Not queued, so not submitted: a definite failure, never retried.
                 Ok(false) => Some("account is busy; command not sent".to_owned()),
@@ -3908,6 +3918,31 @@ fn proven_no_effect(error: &Value) -> bool {
             && error["partialOrderCount"]
                 .as_u64()
                 .is_none_or(|kept| kept == 0))
+}
+
+/// The records of a command sized in coins or dollars, made once the account knows the size that
+/// is really sent and before it is sent (TEAL-1400). Runs on the account's thread.
+fn sized_record(
+    id: u32,
+    pending: Arc<Mutex<HashMap<u32, Pending>>>,
+    venue: String,
+    whole_orders: Option<crate::accounts::WholeOrdersWatcher>,
+) -> safe_cex_native::OnPlain {
+    Box::new(move |command| {
+        let watch = match command {
+            safe_cex_engine::Command::PlaceOrders { orders, .. } => {
+                whole_orders.and_then(|watch| watch(orders))
+            }
+            _ => None,
+        };
+        if let Some(waiting) = pending.lock().unwrap().get_mut(&id) {
+            waiting.whole_orders = watch;
+            waiting.legs = late_decisions::legs_of(&venue, command);
+            if let Some(audit) = waiting.audit.as_mut() {
+                crate::audit::settled_sizes(&mut audit.fields, command);
+            }
+        }
+    })
 }
 
 fn settle(out: &Out, name: &str, mut pending: Pending, outcome: Result<Value, Value>) {
@@ -8884,6 +8919,76 @@ mod tests {
                 panic!("told of the answer");
             };
             assert_eq!(answer, expected);
+        }
+    }
+
+    /// TEAL-1400: the resident and the audit line learn a sized order's real size before it is sent,
+    /// and the resident hears that nothing is known when the caller has already gone.
+    #[test]
+    fn a_sized_orders_records_are_made_from_the_size_that_is_sent() {
+        use crate::resident_auto_stop::{Input, WholeOrdersAnswer, watch_whole_orders};
+        let orders = json!([{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell",
+            "price":70_000.0,"size":{"unit":"position"}}]);
+        let plain = safe_cex_engine::Command::PlaceOrders {
+            command: 3,
+            orders: serde_json::from_value(json!([{"symbol":"BTCUSDT",
+                "type":"take_profit_market","side":"sell","price":70_000.0,"amount":0.0}]))
+            .unwrap(),
+        };
+        for waits in [true, false] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let pending = Arc::new(Mutex::new(HashMap::new()));
+            if waits {
+                pending.lock().unwrap().insert(
+                    3,
+                    Pending {
+                        request_id: json!(9),
+                        method: "placeOrders".into(),
+                        reply: methods::Reply::Result,
+                        group: None,
+                        incomplete: None,
+                        rounded_sizes: Vec::new(),
+                        sent_sizes: Vec::new(),
+                        audit: Some(Audit {
+                            who: crate::audit::Who {
+                                user: "u".into(),
+                                account: "acct".into(),
+                                venue: "woo".into(),
+                            },
+                            origin: "socket:1/client:1".into(),
+                            fields: crate::audit::command(
+                                &json!({"op":"placeOrders","orders":orders}),
+                            )
+                            .unwrap(),
+                            stages: Default::default(),
+                            sent: None,
+                        }),
+                        whole_orders: None,
+                        legs: Default::default(),
+                    },
+                );
+            }
+            let watcher: crate::accounts::WholeOrdersWatcher = Box::new(move |orders| {
+                watch_whole_orders("woo", orders, move |input| tell.send(input).unwrap())
+            });
+            sized_record(3, pending.clone(), "woo".into(), Some(watcher))(&plain);
+            assert!(matches!(
+                told.try_recv().unwrap(),
+                Input::WholeOrdersSent(..)
+            ));
+            if waits {
+                assert!(told.try_recv().is_err(), "the answer is still to come");
+                let waiting = pending.lock().unwrap();
+                assert!(waiting[&3].whole_orders.is_some());
+                let fields = &waiting[&3].audit.as_ref().unwrap().fields;
+                assert_eq!(fields["orders"][0]["amount"], 0.0);
+                assert_eq!(fields["orders"][0]["size"], "position");
+            } else {
+                assert!(matches!(
+                    told.try_recv().unwrap(),
+                    Input::WholeOrdersAnswered(_, WholeOrdersAnswer::Unknown)
+                ));
+            }
         }
     }
 

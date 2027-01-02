@@ -8334,6 +8334,23 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    /// Turns a command sized in coins or dollars into the plain one it means, for a host whose
+    /// records read plain orders only (TEAL-1400). The host then hands that command in under the
+    /// same ID, in the same turn: what its sizes go out as is kept for it. Any other command is
+    /// left alone.
+    pub fn settle_sized(&mut self, command: &mut Command) -> Result<(), VenueError> {
+        if !matches!(
+            command,
+            Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
+        ) {
+            return Ok(());
+        }
+        if let Some(settled) = self.settle_size(command) {
+            self.io.core.untold_sizes.keep(settled?);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
     fn settle_size(&mut self, command: &mut Command) -> Option<SettledSizes> {
         let venue = &self.venue;
@@ -9255,7 +9272,7 @@ impl<V: Venue> Engine<V> {
                 }
                 let minimum =
                     |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
-                // One that had to wait comes back as a plain command.
+                // One that had to wait, or that its host settled, comes as a plain command.
                 let mut settled = sized.and_then(Result::ok);
                 let sized = match &settled {
                     Some(settled) => settled.sized.clone(),
@@ -9273,9 +9290,14 @@ impl<V: Venue> Engine<V> {
                 );
                 let mut held = match checked {
                     Ok((held, rounded)) => {
-                        if let (Some(held), Some(settled)) = (&held, &mut settled) {
-                            settled.told.retain(|size| !held.holds(size.index));
-                            settled.sized = held.places_left(&settled.sized);
+                        if let Some(held) = &held {
+                            match &mut settled {
+                                Some(settled) => settled.leave_out(held),
+                                // Places count from the batch as entered, so only once.
+                                None if cx.io.core.held_openings.has(command.completion_id()) => {}
+                                None => (cx.io.core.untold_sizes)
+                                    .leave_out(command.completion_id(), held),
+                            }
                         }
                         let core = &mut cx.io.core;
                         tell_rounded_sizes(

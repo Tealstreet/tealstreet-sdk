@@ -137,6 +137,7 @@ async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
             let body: serde_json::Value = serde_json::from_str(&body).unwrap();
             let transport = &body["transports"]["accountWorkerWebSocket"];
             assert_eq!(transport["delegatedVenueV1"], venue);
+            assert_eq!(transport["sizedOrdersV1"], true);
             assert_eq!(
                 transport["delegatedActivationScopeV1"]["place"],
                 supported && cfg!(feature = "delegated-order-frames")

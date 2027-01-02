@@ -333,7 +333,28 @@ fn order(value: &Value) -> Result<Value, Refused> {
             finite(number, field)?;
         }
     }
+    if let Some(size) = fields.get("size") {
+        if fields.contains_key("amount") {
+            return Err(refused(
+                "TypeError",
+                "an order takes a size or an amount, not both",
+            ));
+        }
+        order_size(size)?;
+    }
     Ok(Value::Object(fields.clone()))
+}
+
+/// A size in coins or dollars, or the whole position, as the engine reads it (TEAL-1400).
+fn order_size(value: &Value) -> Result<Value, Refused> {
+    if crate::full_writes::size(value) {
+        Ok(value.clone())
+    } else {
+        Err(refused(
+            "TypeError",
+            "size must be a positive base or quote value, or the position",
+        ))
+    }
 }
 
 fn symbols(value: &Value) -> Result<Option<Vec<String>>, Refused> {
@@ -352,6 +373,14 @@ fn now_ms() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
+}
+
+/// Whether an engine command names a size in coins or dollars, which the account has yet to turn
+/// into the exchange's unit.
+pub fn names_size(command: &Value) -> bool {
+    command.get("size").is_some()
+        || (command["orders"].as_array())
+            .is_some_and(|orders| orders.iter().any(|order| order.get("size").is_some()))
 }
 
 fn command(op: &str, fields: Map<String, Value>, returns_unit: bool) -> Plan {
@@ -538,13 +567,28 @@ pub fn translate(
                     out.insert(field.into(), finite(value, field)?.into());
                 }
             }
-            if !out.contains_key("price") && !out.contains_key("amount") {
+            // A command of its own: an older engine would change the price and leave the size.
+            let size = update.get("size").map(order_size).transpose()?;
+            if size.is_some() && out.contains_key("amount") {
+                return Err(refused(
+                    "TypeError",
+                    "an order takes a size or an amount, not both",
+                ));
+            }
+            if size.is_none() && !out.contains_key("price") && !out.contains_key("amount") {
                 return Err(refused(
                     "Error",
                     "Order amendment requires a price or amount",
                 ));
             }
-            let op = if capabilities.amend_with_symbol {
+            let op = if let Some(size) = size {
+                out.insert("size".into(), size);
+                out.insert(
+                    "symbol".into(),
+                    text(&existing["symbol"], "order.symbol")?.into(),
+                );
+                "amendOrderSize"
+            } else if capabilities.amend_with_symbol {
                 out.insert(
                     "symbol".into(),
                     text(&existing["symbol"], "order.symbol")?.into(),
@@ -1157,6 +1201,64 @@ mod tests {
             single("cancelOrders", orders, &with_symbol)["op"],
             "cancelOrdersWithSymbols"
         );
+    }
+
+    /// TEAL-1400
+    #[test]
+    fn a_sized_order_or_change_reaches_the_account_as_entered() {
+        let order = json!({"symbol":"BTCUSDT","side":"buy","type":"limit","price":50000,
+            "size":{"unit":"base","value":0.05}});
+        let placed = single("placeOrder", json!([order.clone()]), &caps());
+        assert_eq!(placed, json!({"op":"placeOrders","orders":[order]}));
+        assert!(names_size(&placed));
+        for with_symbol in [false, true] {
+            let capabilities = Capabilities {
+                amend_with_symbol: with_symbol,
+                ..caps()
+            };
+            let request = json!([{"order":{"id":"1","symbol":"BTCUSDT"},
+                "update":{"price":10,"size":{"unit":"quote","value":500}}}]);
+            let change = single("updateOrder", request, &capabilities);
+            assert_eq!(
+                change,
+                json!({"op":"amendOrderSize","id":"1","symbol":"BTCUSDT","price":10.0,
+                    "size":{"unit":"quote","value":500}})
+            );
+            assert!(names_size(&change));
+        }
+        let plain = json!([{"order":{"id":"1","symbol":"BTCUSDT"},"update":{"amount":2}}]);
+        assert!(!names_size(&single("updateOrder", plain, &caps())));
+    }
+
+    /// TEAL-1400
+    #[test]
+    fn a_size_that_is_not_one_or_comes_with_an_amount_is_refused() {
+        for size in [
+            json!(null),
+            json!(5),
+            json!({"unit":"base","value":0}),
+            json!({"unit":"base","value":-1}),
+            json!({"unit":"base"}),
+            json!({"unit":"contracts","value":1}),
+            json!({"unit":"position","value":1}),
+        ] {
+            let order = json!({"symbol":"BTCUSDT","size":size});
+            assert!(
+                translate("placeOrder", &[order], &caps(), &[], false).is_err(),
+                "{size}"
+            );
+            let change = json!({"order":{"id":"1","symbol":"BTCUSDT"},"update":{"size":size}});
+            assert!(
+                translate("updateOrder", &[change], &caps(), &[], false).is_err(),
+                "{size}"
+            );
+        }
+        let size = json!({"unit":"base","value":1});
+        let order = json!({"symbol":"BTCUSDT","amount":1,"size":size});
+        assert!(translate("placeOrder", &[order], &caps(), &[], false).is_err());
+        let change =
+            json!({"order":{"id":"1","symbol":"BTCUSDT"},"update":{"amount":1,"size":size}});
+        assert!(translate("updateOrder", &[change], &caps(), &[], false).is_err());
     }
 
     #[test]

@@ -767,6 +767,17 @@ impl AccountHandle {
     /// `Err` carries the notice to return; `Ok(false)` means the account's
     /// queue is full or it stopped, which the frame server treats as a disconnect.
     pub fn input(&self, client: u64, text: &str) -> Result<bool, InputRefused> {
+        self.input_settled(client, text, None)
+    }
+
+    /// [`Self::input`], also shown the plain command an order sized in coins or dollars became,
+    /// before it is sent (TEAL-1400). Any other command goes on without it.
+    pub fn input_settled(
+        &self,
+        client: u64,
+        text: &str,
+        on_plain: Option<OnPlain>,
+    ) -> Result<bool, InputRefused> {
         let control = match safe_cex_engine::command::decode_host_input(text) {
             Ok(HostInput::PublicFeedUpdate(_)) => {
                 return Err(InputRefused {
@@ -781,6 +792,7 @@ impl AccountHandle {
                 command,
                 authority: None,
                 fence: None,
+                on_plain,
             },
             Ok(HostInput::PollScaleChanged { scale, ceiling_ms }) => Control::PollScaleChanged {
                 client,
@@ -875,6 +887,7 @@ impl AccountHandle {
                 command,
                 authority,
                 fence,
+                on_plain: None,
             })
             .is_ok()
     }
@@ -975,6 +988,9 @@ impl Outgoing {
 
 pub type CommandFence = Arc<dyn Fn() -> Result<(), &'static str> + Send + Sync>;
 
+/// Shown the plain command a sized one became. Runs on the account's thread: it must not wait.
+pub type OnPlain = Box<dyn FnOnce(&Command) + Send>;
+
 /// The order rows a projection read, and the freshness generation they were current under. A list
 /// stale for some symbols only is a view too: the generation moves whenever another goes stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1032,6 +1048,8 @@ enum Control {
         /// TEAL-872: the host's send authority for this command, if any.
         authority: Option<safe_cex_engine::CommandAuthority>,
         fence: Option<CommandFence>,
+        /// Shown the plain command, when `command` is sized in coins or dollars.
+        on_plain: Option<OnPlain>,
     },
     ResidentCommand {
         client: u64,
@@ -1281,8 +1299,8 @@ impl<V: Venue, T: Transport> Account<V, T> {
             if unstarted && self.host.address_setup_settled() {
                 unstarted = false;
                 self.host.turn(|host| host.engine.start((host.clock)()));
-                for (client, command, authority, fence) in held_commands.drain(..) {
-                    self.command_guarded(client, command, authority, fence);
+                for (client, command, authority, fence, on_plain) in held_commands.drain(..) {
+                    self.command_settled(client, command, authority, fence, on_plain);
                 }
                 self.execute();
             }
@@ -1297,11 +1315,11 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                         let _ = ready.send(self.join(client, outgoing, cancel, account_auth));
                     }
-                    Some(Control::Command { client, command, authority, fence }) if unstarted => {
-                        held_commands.push((client, command, authority, fence));
+                    Some(Control::Command { client, command, authority, fence, on_plain }) if unstarted => {
+                        held_commands.push((client, command, authority, fence, on_plain));
                     }
-                    Some(Control::Command { client, command, authority, fence }) => {
-                        self.command_guarded(client, command, authority, fence);
+                    Some(Control::Command { client, command, authority, fence, on_plain }) => {
+                        self.command_settled(client, command, authority, fence, on_plain);
                     }
                     Some(Control::ResidentCommand { client, command, view, authority, fence }) => {
                         self.command_from_order_view(client, command, view, authority, fence);
@@ -2301,9 +2319,20 @@ impl<V: Venue, T: Transport> Account<V, T> {
     fn command_guarded(
         &mut self,
         client: u64,
+        command: Command,
+        authority: Option<safe_cex_engine::CommandAuthority>,
+        fence: Option<CommandFence>,
+    ) {
+        self.command_settled(client, command, authority, fence, None);
+    }
+
+    fn command_settled(
+        &mut self,
+        client: u64,
         mut command: Command,
         authority: Option<safe_cex_engine::CommandAuthority>,
         fence: Option<CommandFence>,
+        on_plain: Option<OnPlain>,
     ) {
         // TEAL-872: taken off the queue after its authority ended: nothing was sent
         if authority
@@ -2428,24 +2457,6 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
             _ => {}
         }
-        // Audits, fences and own-placement records read plain orders only, so a server takes no
-        // sized one until they do (TEAL-1400).
-        if let Command::PlaceSizedOrders { command, .. } | Command::AmendOrderSize { command, .. } =
-            command
-        {
-            let error =
-                VenueError::new("Orders sized in coins or dollars aren't supported here yet.")
-                    .kind(safe_cex_engine::ErrorKind::Unsupported)
-                    .outcome(safe_cex_engine::Outcome::NotSent);
-            let text = encode_notice(ServerNotice::Done {
-                command,
-                result: None,
-                error: Some(error.legacy_text().into()),
-                detail: Some(&error),
-            });
-            self.send(client, Outgoing::Text(self.bounded_done(command, text)));
-            return;
-        }
         let id = command_id(&mut command).expect("all non-subscription commands have an ID");
         let original = *id;
         let owned = self
@@ -2495,6 +2506,26 @@ impl<V: Venue, T: Transport> Account<V, T> {
         }
         self.next_command = internal;
         *id = internal;
+        // Everything below reads plain orders only, with the size that is really sent (TEAL-1400).
+        if matches!(
+            command,
+            Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }
+        ) {
+            let settled = (self.host).turn(|host| host.engine.settle_sized(&mut command));
+            if let Some(Err(error)) = settled {
+                let text = encode_notice(ServerNotice::Done {
+                    command: original,
+                    result: None,
+                    error: Some(error.legacy_text().into()),
+                    detail: Some(&error),
+                });
+                self.send(client, Outgoing::Text(self.bounded_done(original, text)));
+                return;
+            }
+            if let Some(on_plain) = on_plain {
+                on_plain(&command);
+            }
+        }
         if let Some(authority) = authority {
             let now = (self.host.clock)();
             if !self
@@ -3090,7 +3121,7 @@ async fn connection(
                         Ok(input) => {
                             let control = match input {
                                 HostInput::PublicFeedUpdate(_) => unreachable!("provider controls are rejected before command dispatch"),
-                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None, fence: None },
+                                HostInput::Command { command, .. } => Control::Command { client, command, authority: None, fence: None, on_plain: None },
                                 HostInput::PollScaleChanged { scale, ceiling_ms } => {
                                     Control::PollScaleChanged { client, scale, ceiling_ms }
                                 }
@@ -4752,26 +4783,134 @@ mod tests {
         assert_eq!(actor.host.engine.venue().0.borrow().len(), 1);
     }
 
-    /// TEAL-1400: its records read plain orders only, so a sized one must not slip past them.
-    #[test]
-    fn a_sized_order_or_amend_is_refused_unsent() {
-        let mut actor = stub_account(8192);
-        let (mut outgoing, _) = peer(&mut actor, 1);
-        for json in [
-            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{"unit":"base","value":1}}]}"#,
-            r#"{"op":"amendOrderSize","command":40,"id":"1","symbol":"BTC-USD","size":{"unit":"base","value":1}}"#,
-        ] {
-            let command = safe_cex_engine::command::decode_command(json).unwrap();
-            actor.command_guarded(1, command, None, None);
-            let Outgoing::Text(text) = outgoing.try_recv().unwrap() else {
-                panic!("expected a refusal");
-            };
-            let notice: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(notice["command"], 40);
-            assert_eq!(notice["detail"]["outcome"], "notSent");
+    /// Sends `json` and returns the plain command its records were shown, with the answers.
+    fn send_sized(
+        actor: &mut Account<Stub, NoTransport>,
+        outgoing: &mut mpsc::Receiver<Outgoing>,
+        json: &str,
+    ) -> (Option<Command>, Vec<serde_json::Value>) {
+        let shown = Arc::new(std::sync::Mutex::new(None));
+        let record = shown.clone();
+        actor.command_settled(
+            1,
+            safe_cex_engine::command::decode_command(json).unwrap(),
+            None,
+            None,
+            Some(Box::new(move |command| {
+                *record.lock().unwrap() = Some(command.clone());
+            })),
+        );
+        actor.execute();
+        let mut notices = Vec::new();
+        while let Ok(sent) = outgoing.try_recv() {
+            if let Outgoing::Text(text) = sent {
+                notices.push(serde_json::from_str(&text).unwrap());
+            }
         }
-        assert!(actor.host.engine.venue().0.borrow().is_empty());
-        assert!(actor.pending.is_empty());
+        let shown = shown.lock().unwrap().take();
+        (shown, notices)
+    }
+
+    /// An account on a market where one contract is 100 coins.
+    fn contract_account() -> Account<Stub, NoTransport> {
+        let mut actor = stub_account(8192);
+        let market = serde_json::from_value(serde_json::json!({
+            "id": "BTC-USD", "symbol": "BTC-USD", "base": "BTC", "quote": "USD", "active": true,
+            "contractSize": 100, "precision": {"amount": 1, "price": 1},
+            "limits": {"amount": {"min": 1, "max": 1000}, "leverage": {"min": 1, "max": 10}}
+        }))
+        .unwrap();
+        actor.host.engine.store_mut().set_markets(vec![market]);
+        actor
+    }
+
+    /// TEAL-1400: the records, the caller and the venue all see the contracts that are really sent.
+    #[test]
+    fn a_sized_order_is_recorded_and_sent_as_the_contracts_it_rounds_down_to() {
+        let mut actor = contract_account();
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        let (shown, notices) = send_sized(
+            &mut actor,
+            &mut outgoing,
+            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"clientOrderId":"mine","size":{"unit":"base","value":250}}]}"#,
+        );
+        let Some(Command::PlaceOrders { orders, .. }) = &shown else {
+            panic!("the records are shown a plain order: {shown:?}");
+        };
+        assert_eq!(orders[0].amount, 2.0, "never larger than entered");
+        {
+            let venue = actor.host.engine.venue().0.borrow();
+            let [Command::PlaceOrders { orders: sent, .. }] = venue.as_slice() else {
+                panic!("{venue:?}");
+            };
+            assert_eq!(sent, orders);
+        }
+        let waiting = actor.pending.values().next().unwrap();
+        assert_eq!(waiting.original, 40);
+        assert_eq!(waiting.own, Some(vec!["BTC-USD".to_owned()]));
+        assert_eq!(waiting.legs.len(), 1);
+        let told = notices
+            .iter()
+            .find(|notice| notice["code"] == "order.size_sent")
+            .unwrap_or_else(|| panic!("{notices:?}"));
+        assert_eq!(told["fields"]["command"].as_f64(), Some(40.0));
+        assert_eq!(told["fields"]["entered"].as_f64(), Some(250.0));
+        assert_eq!(told["fields"]["sent"].as_f64(), Some(200.0));
+    }
+
+    /// TEAL-1400
+    #[test]
+    fn a_sized_change_is_recorded_and_sent_as_contracts() {
+        let mut actor = contract_account();
+        let (mut outgoing, _) = peer(&mut actor, 1);
+        let (shown, _) = send_sized(
+            &mut actor,
+            &mut outgoing,
+            r#"{"op":"amendOrderSize","command":40,"id":"1","symbol":"BTC-USD","size":{"unit":"base","value":300}}"#,
+        );
+        let amount = |command: &Command| match command {
+            Command::AmendOrder { amount, .. } | Command::AmendOrderWithSymbol { amount, .. } => {
+                *amount
+            }
+            other => panic!("expected a plain change: {other:?}"),
+        };
+        assert_eq!(amount(&shown.expect("shown to the records")), Some(3.0));
+        let venue = actor.host.engine.venue().0.borrow();
+        assert_eq!(venue.len(), 1);
+        assert_eq!(amount(&venue[0]), Some(3.0));
+    }
+
+    /// TEAL-1400: refused in coins, with the smallest size that works, and nothing is left waiting.
+    #[test]
+    fn a_size_below_one_contract_is_refused_unsent_in_coins() {
+        for json in [
+            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{"unit":"base","value":50}}]}"#,
+            r#"{"op":"placeOrders","command":40,"orders":[{"symbol":"BTC-USD","type":"limit","side":"buy","price":2,"size":{"unit":"quote","value":50}}]}"#,
+            r#"{"op":"amendOrderSize","command":40,"id":"1","symbol":"BTC-USD","size":{"unit":"base","value":50}}"#,
+        ] {
+            let mut actor = contract_account();
+            let (mut outgoing, _) = peer(&mut actor, 1);
+            let (_, notices) = send_sized(&mut actor, &mut outgoing, json);
+            let answer = notices
+                .iter()
+                .find(|notice| notice["type"] == "done")
+                .unwrap_or_else(|| panic!("{json}: {notices:?}"));
+            assert_eq!(answer["command"], 40, "{json}");
+            assert_eq!(answer["detail"]["outcome"], "notSent", "{json}");
+            let text = answer["error"].as_str().unwrap();
+            assert!(!text.contains("contract"), "{text}");
+            if json.contains(r#""base""#) {
+                assert!(text.contains("100 BTC"), "{text}");
+            }
+            assert!(
+                !notices
+                    .iter()
+                    .any(|notice| notice["code"] == "order.size_sent"),
+                "{json}: {notices:?}"
+            );
+            assert!(actor.host.engine.venue().0.borrow().is_empty(), "{json}");
+            assert!(actor.pending.is_empty(), "{json}");
+        }
     }
 
     /// TEAL-992: a list stale for one symbol is a view for the others; a list stale for the account is not.

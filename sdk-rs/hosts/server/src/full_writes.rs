@@ -10,12 +10,22 @@ pub(crate) mod unique_json;
 pub(crate) fn text(v: &str) -> bool {
     !v.is_empty() && v.len() <= 256
 }
+/// A size in coins or dollars, or the whole position (TEAL-1400).
+pub(crate) fn size(v: &Value) -> bool {
+    use safe_cex_engine::order_size::OrderSize;
+    match serde_json::from_value(v.clone()) {
+        Ok(OrderSize::Base(value) | OrderSize::Quote(value)) => value.is_finite() && value > 0.0,
+        Ok(OrderSize::Position) => true,
+        Err(_) => false,
+    }
+}
 pub(crate) fn order(v: &Value, close: bool) -> bool {
     const FIELDS: &[&str] = &[
         "symbol",
         "type",
         "side",
         "amount",
+        "size",
         "price",
         "triggerPrice",
         "stopLoss",
@@ -52,9 +62,12 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
             )
         )
         || !matches!(v["side"].as_str(), Some("buy" | "sell"))
-        || !v["amount"]
-            .as_f64()
-            .is_some_and(|n| n.is_finite() && n >= 0.0)
+        || !match (fields.get("amount"), fields.get("size")) {
+            (Some(amount), None) => amount.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+            // A close names the exchange's exact count.
+            (None, Some(named)) => !close && size(named),
+            _ => false,
+        }
         || (close
             && (v["reduceOnly"] != true || !matches!(v["type"].as_str(), Some("market" | "limit"))))
     {
@@ -493,6 +506,26 @@ pub(crate) fn placement_capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEAL-1400: a close names the exchange's exact count, so only an opening order takes a size.
+    #[test]
+    fn a_placement_takes_a_size_or_an_amount_and_a_close_only_an_amount() {
+        let sized = json!({"symbol":"BTCUSDT","type":"limit","side":"buy","price":50000,
+            "size":{"unit":"base","value":0.05}});
+        assert!(order(&sized, false));
+        let mut both = sized.clone();
+        both["amount"] = json!(1);
+        assert!(!order(&both, false));
+        let mut wrong = sized.clone();
+        wrong["size"] = json!({"unit":"base","value":0.05,"extra":1});
+        assert!(!order(&wrong, false));
+        let mut neither = sized.clone();
+        neither.as_object_mut().unwrap().remove("size");
+        assert!(!order(&neither, false));
+        let mut close = sized;
+        close["reduceOnly"] = json!(true);
+        assert!(!order(&close, true));
+    }
 
     #[test]
     fn placement_accepts_only_the_closed_attached_stop_scopes() {
