@@ -16989,7 +16989,7 @@
     },
     {
       "venue": "kodiakfi",
-      "tapeSha256": "2ff6010e8caee46ce5722e55fbfb53e78b43d777cec8cb3de1c5de29fe40e779",
+      "tapeSha256": "0583561b7a065337194fabe6e4774844ba7f1bf90913935a89c9723875cad129",
       "tape": "sdk-rs/harness/tapes/kodiakfi-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -17948,7 +17948,7 @@
     },
     {
       "venue": "kodiakfi",
-      "tapeSha256": "c6fa3125d8efa0912a90a5fc6b52521165ed079d241c70c5e2de84dcfe53ebcf",
+      "tapeSha256": "24a1d8e7c35a21ee9566e3339b81d9657d8b33f9c75ccb587f1286c5b996de59",
       "tape": "sdk-rs/harness/tapes/kodiakfi-private.jsonl",
       "diagnostics": [
         {
@@ -37141,7 +37141,7 @@
     },
     {
       "venue": "mode",
-      "tapeSha256": "3e0cb5e5f82d475c545b8a611861f24ff24588e73ab0391c3d38c74e7454a3d4",
+      "tapeSha256": "0549b77f0bdee399bacf6602572c3dd3a0de0f6f3db33a047bfc6e69eb097090",
       "tape": "sdk-rs/harness/tapes/mode-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -38100,7 +38100,7 @@
     },
     {
       "venue": "mode",
-      "tapeSha256": "d43bed62d92c2605057c14e92c76482410c732ac1357021278aa2806e29181c2",
+      "tapeSha256": "f283fb5997d6f4f15c5b724b745563176c9e3ebad5fe498de8af48c843e02fde",
       "tape": "sdk-rs/harness/tapes/mode-private.jsonl",
       "diagnostics": [
         {
@@ -40452,7 +40452,7 @@
     },
     {
       "venue": "orderly",
-      "tapeSha256": "4d5af854e92bc0291cafcf6547e30b3d5c29408ba04a57a04dc0189a697eec77",
+      "tapeSha256": "0f4138c57e58a4220da1cf4a4f7a0848e8042a7cc372664c19466bcfa7c5f106",
       "tape": "sdk-rs/harness/tapes/orderly-private.jsonl",
       "diagnostics": [
         {
@@ -41411,7 +41411,7 @@
     },
     {
       "venue": "orderly",
-      "tapeSha256": "fc208e5ee2729279850f5abcb2f0003fc25955c205752c06a3d56239b9290f80",
+      "tapeSha256": "2c0f9a15edbe4b33c288942fd9836ccb2a7223d5125474850d121577d6d5ce9a",
       "tape": "sdk-rs/harness/tapes/orderly-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -42786,7 +42786,7 @@
     },
     {
       "venue": "what",
-      "tapeSha256": "e8dee34cb5c9513a52ef3d66c5415e357bdb9d89fda7dd121a0339204a11a18e",
+      "tapeSha256": "24e2afe7b6c081b5a85633a0d98aacff91688ea0e2d89c8c15662358583c9074",
       "tape": "sdk-rs/harness/tapes/what-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -43745,7 +43745,7 @@
     },
     {
       "venue": "what",
-      "tapeSha256": "f0898421de8483d8e1b6443e55522856ae7137bcd0006e7f3c8aaf1cffbc35c4",
+      "tapeSha256": "e171f604ca58afe02883678216de5d5813f1df712228a68d78c0a2b07ff6e74f",
       "tape": "sdk-rs/harness/tapes/what-private.jsonl",
       "diagnostics": [
         {
@@ -45338,7 +45338,7 @@
     },
     {
       "venue": "woofi",
-      "tapeSha256": "3c040be408616da94053df1d22202a9077a186a621df62117318f990abbe5d2e",
+      "tapeSha256": "50dc8d880d020346f2fa564df1dbcaef3fc0c8b33b26ae183a6d9eab062337e5",
       "tape": "sdk-rs/harness/tapes/woofi-testnet-private.jsonl",
       "diagnostics": [
         {
@@ -46297,7 +46297,7 @@
     },
     {
       "venue": "woofi",
-      "tapeSha256": "891ac443e73e7ac14d12f9f3bc388351145765bdb48c96619c7b66a4a3ffdb9b",
+      "tapeSha256": "f9601b178980ea54e60190fb40c1624cdd9921e42053d6f11303f6f0b4c512a5",
       "tape": "sdk-rs/harness/tapes/woofi-private.jsonl",
       "diagnostics": [
         {

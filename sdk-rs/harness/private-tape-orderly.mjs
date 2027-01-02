@@ -158,6 +158,11 @@ push('algoexecutionreportv2', replacement);
 // in place, as Orderly's web SDK does, and 202 stays. Every command checkpoint keeps its record.
 const ts = { impl: 'ts' };
 const rust = { impl: 'rust' };
+// At the time of the TS frame before it, so the TS view of this tape stays byte for byte what it was.
+const pushRust = (topic, data) => {
+  clock -= 100;
+  push(topic, data, rust);
+};
 const childCancel = command({ op: 'cancelOrders', ids: ['201'] });
 http('DELETE', `/v1/algo/order?order_id=200&symbol=${BTC}`, { status: 'CANCELLED' }, undefined, ts);
 http('POST', '/v1/algo/order', { order_id: 300, rows: [{ orderId: 302 }] }, positionalBody(BTC, undefined, 55000), ts);
@@ -172,7 +177,7 @@ openOrders([surviving.ts], childCancel, true, ts);
 openOrders([surviving.rust], childCancel, true, rust);
 push('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }), ts);
 push('algoexecutionreportv2', surviving.ts, ts);
-push('algoexecutionreportv2', surviving.rust, rust);
+pushRust('algoexecutionreportv2', surviving.rust);
 
 const bracketCommand = command({ op: 'placeOrders', orders: [{ symbol: 'ETHUSDC', type: 'market',
   side: 'buy', amount: 2, stopLoss: 1900, takeProfit: 2300 }] });
@@ -196,7 +201,7 @@ openOrders([bracket], bulkCommand, true);
 push('executionreport', execution(11, BTC, 'BUY', 1, 50100, { status: 'CANCELLED', seq: 3 }));
 push('executionreport', execution(30, BTC, 'BUY', 0.25, 49900, { type: 'POST_ONLY', status: 'CANCELLED', clientOrderId: 'OrderlyCaller-30', seq: 2 }));
 push('algoexecutionreportv2', pair(300, [], BTC, { algo_status: 'CANCELLED' }), ts);
-push('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }), rust);
+pushRust('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }));
 command({ op: 'setLeverage', symbol: 'BTCUSDC', leverage: 12 });
 http('POST', '/v1/client/leverages', { max_leverage: 12 }, { leverage: 12, symbol: BTC, margin_mode: 'CROSS' });
 command({ op: 'setMarginType', symbol: 'ETHUSDC', isolated: false });
