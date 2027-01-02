@@ -301,6 +301,22 @@ const matchOrders = (context: OemsContext, scope: OemsOrderScope): OemsOrderRef[
   );
 
 /**
+ * The orders a cancel takes. Chosen by side or by reduce-only, it leaves the stop and take profit attached to an entry
+ * that stays: a waiting short's stop is a buy order of its own (TEAL-1576).
+ */
+export const ordersToCancel = (context: OemsContext, scope: OemsOrderScope): OemsOrderRef[] => {
+  const matched = matchOrders(context, scope);
+  if (scope.side === undefined && scope.reduceOnly === undefined) return matched;
+  return matched.filter(
+    ({ account, attachedTo }) =>
+      attachedTo === undefined || matched.some((entry) => entry.account === account && entry.id === attachedTo),
+  );
+};
+
+const ATTACHED_ORDERS_STAY =
+  'only the stop or take profit of an order that is still waiting matches, and it stays with that order';
+
+/**
  * The positions a reduce or close acts on, after options are taken out. A bulk
  * scope (no symbols named) skips them in one row; naming one is a refusal.
  */
@@ -568,9 +584,11 @@ const resolveCancel = (
   step: Extract<OemsIntent, { kind: 'cancel_orders' }>,
 ): StepOutput => {
   const out = empty();
-  const matched = matchOrders(context, step.scope);
+  const matched = ordersToCancel(context, step.scope);
   if (matched.length === 0) {
-    out.reasons.push('no open orders match that description');
+    out.reasons.push(
+      matchOrders(context, step.scope).length > 0 ? ATTACHED_ORDERS_STAY : 'no open orders match that description',
+    );
     return out;
   }
   // Option orders are left out of the cancel and reported, bulk or named alike.

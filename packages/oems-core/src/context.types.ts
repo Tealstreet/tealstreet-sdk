@@ -157,6 +157,8 @@ export interface OemsOrderRef extends OemsOrderAddress {
    * position, so raising its size is held to the fat-finger limit (TEAL-1167).
    */
   readonly closesPosition?: boolean;
+  /** The id of the entry, still waiting, that this stop or take profit is attached to. Absent on every other order. */
+  readonly attachedTo?: string;
   /**
    * True only on an option market (a call or a put). Optional so producers
    * that predate options stay valid; absent reads as not an option. The

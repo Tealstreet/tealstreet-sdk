@@ -42,6 +42,7 @@ export type {
   Candle,
   CandleOpts,
   CancelFilter,
+  CancelOrdersResult,
   ClosePositionOpts,
   ClosePositionResult,
   PositionCloseSkipped,
