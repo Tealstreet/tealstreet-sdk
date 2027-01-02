@@ -1079,6 +1079,12 @@ async fn user_admin_action(app: Arc<App>, request: UserDrainRequest, action: &st
     }
 }
 
+/// Bitrue's step is not known to be in the order's own unit, so its engine refuses every sized order
+/// (`Venue::rounds_openings_down`).
+fn takes_sized_orders(venue: &str) -> bool {
+    crate::delegated::hosted(venue) && venue != "bitrue"
+}
+
 pub fn capabilities_json() -> serde_json::Value {
     capabilities_json_for(None)
 }
@@ -1099,6 +1105,9 @@ pub fn capabilities_json_for(venue: Option<&str>) -> serde_json::Value {
             "delegatedFullWriteActionsV1": crate::order_contract::runtime_enabled(),
             // The typed `grid:*` ops, not whether one may start: that is asked when it does.
             "delegatedGridV1": crate::order_contract::runtime_enabled(),
+            // Orders and size changes in coins or dollars (TEAL-1400). A page sends one only where
+            // this is true for its venue, and the exchange's own amount otherwise.
+            "sizedOrdersV1": venue.is_some_and(takes_sized_orders),
             "delegatedActivationScopeV1": crate::order_contract::action_capabilities(venue),
             "delegatedVenueV1": venue,
         }},

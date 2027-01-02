@@ -256,6 +256,14 @@ impl PlacedSymbols {
     }
 }
 
+/// Tells the resident Auto SL of whole orders, once their sizes are known.
+pub(crate) type WholeOrdersWatcher = Box<
+    dyn FnOnce(
+            &[safe_cex_engine::model::PlaceOrderOpts],
+        ) -> Option<crate::resident_auto_stop::WholeOrdersWatch>
+        + Send,
+>;
+
 /// Why an account was disposed, as `disposal=<kind>` on its audit line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposal {
@@ -1171,7 +1179,7 @@ impl Account {
         &self,
         command: &serde_json::Value,
     ) -> Option<crate::resident_auto_stop::WholeOrdersWatch> {
-        let algos = self.algos.as_ref().filter(|_| self.resident_auto_stop)?;
+        let watch = self.whole_orders_watcher()?;
         if command["op"] != "placeOrders" {
             return None;
         }
@@ -1180,10 +1188,18 @@ impl Account {
             .iter()
             .filter_map(|order| serde_json::from_value(order.clone()).ok())
             .collect();
-        let algos = algos.clone();
-        crate::resident_auto_stop::watch_whole_orders(&self.venue, &orders, move |input| {
-            let _ = algos.send(crate::algos::AlgoInput::WholeOrders(input));
-        })
+        watch(&orders)
+    }
+
+    /// [`Self::watch_whole_orders`] for orders the account's own thread has yet to size.
+    pub(crate) fn whole_orders_watcher(&self) -> Option<WholeOrdersWatcher> {
+        let algos = (self.algos.clone()).filter(|_| self.resident_auto_stop)?;
+        let venue = self.venue.clone();
+        Some(Box::new(move |orders| {
+            crate::resident_auto_stop::watch_whole_orders(&venue, orders, move |input| {
+                let _ = algos.send(crate::algos::AlgoInput::WholeOrders(input));
+            })
+        }))
     }
 
     /// Sends a frame, if given, to every live socket holding this account.

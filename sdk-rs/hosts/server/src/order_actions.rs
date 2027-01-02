@@ -28,6 +28,19 @@ pub struct Update {
         serialize_with = "serialize_update"
     )]
     pub amount: Option<f64>,
+    /// The new total in coins or dollars, instead of `amount` (TEAL-1400).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "update_size"
+    )]
+    pub size: Option<Value>,
+}
+// Keeps an explicit null, which is then refused as not a size.
+fn update_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 // Missing fields are optional; an explicitly present null is not a number.
 fn update_number<'de, D: serde::Deserializer<'de>>(
@@ -149,7 +162,7 @@ impl Action {
     }
     pub fn full_write(&self) -> bool {
         match self {
-            Self::Amend { update, .. } => update.amount == Some(0.0),
+            Self::Amend { update, .. } => update.amount == Some(0.0) || update.size.is_some(),
             Self::Cancel { order } => order.kind.is_some(),
             Self::CancelAll { symbols } => symbols.is_some(),
             Self::Nuke {} => false,
@@ -182,7 +195,9 @@ impl Action {
             Self::Amend { order, update } => {
                 if !valid_target(order)
                     || order.kind.is_some()
-                    || (update.price.is_none() && update.amount.is_none())
+                    || (update.price.is_none() && update.amount.is_none() && update.size.is_none())
+                    || (update.amount.is_some() && update.size.is_some())
+                    || (update.size.as_ref()).is_some_and(|v| !crate::full_writes::size(v))
                     || update.price.is_some_and(|v| !v.is_finite() || v <= 0.0)
                     || update.amount.is_some_and(|v| !v.is_finite() || v < 0.0)
                 {
@@ -672,6 +687,31 @@ mod tests {
         }))
         .unwrap();
         assert!(action.call().is_err());
+    }
+    /// TEAL-1400
+    #[test]
+    fn a_change_takes_a_size_or_an_amount() {
+        let change = |update: Value| -> Action {
+            serde_json::from_value(json!({
+                "kind":"amend","order":{"id":"1","symbol":"BTCUSDT"},"update":update
+            }))
+            .unwrap()
+        };
+        let update = json!({"price":49000.5,"size":{"unit":"base","value":0.05}});
+        let sized = change(update.clone());
+        assert!(sized.full_write());
+        assert_eq!(serde_json::to_value(&sized).unwrap()["update"], update);
+        let (method, args) = sized.call().unwrap();
+        assert_eq!(method, "updateOrder");
+        assert_eq!(args[0]["update"]["size"], update["size"]);
+        for refused in [
+            json!({"amount":1,"size":{"unit":"base","value":1}}),
+            json!({"size":{"unit":"base","value":0}}),
+            json!({"price":5,"size":null}),
+            json!({"size":{"unit":"contracts","value":1}}),
+        ] {
+            assert!(change(refused.clone()).call().is_err(), "{refused}");
+        }
     }
     #[test]
     fn full_write_contract_accepts_each_local_write_and_preserves_exact_payload() {

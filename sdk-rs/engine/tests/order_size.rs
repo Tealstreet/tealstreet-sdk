@@ -430,6 +430,19 @@ fn an_unlisted_market_or_unknown_units_refuse() {
     assert_eq!(refused, "NOPE is not listed on OKX.");
 }
 
+/// Rounding to an unknown step leaves a size as it is, so 250 coins went out as 2.5 contracts.
+#[test]
+fn a_market_whose_step_is_not_known_takes_no_size() {
+    for step in [0.0, -1.0] {
+        let store = store(market(Some(100.0), false, step, 1.0));
+        let size = limit(r#"{"unit":"base","value":250}"#);
+        assert_eq!(
+            reason(resolve(&store, &size)),
+            "The order step of BTCUSDT is not known."
+        );
+    }
+}
+
 /// An older engine ignores a field it does not know, so a size may not ride on `amendOrder`.
 #[test]
 fn an_amend_with_a_size_is_a_command_of_its_own() {

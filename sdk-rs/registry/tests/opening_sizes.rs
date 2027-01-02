@@ -102,6 +102,7 @@ impl Visit for Sizes<'_> {
     type Output = usize;
     fn visit<V: Venue + 'static>(self, engine: Engine<V>) -> usize {
         let (name, venue) = (self.0, engine.venue());
+        // a venue that turns this off must also leave `takes_sized_orders` in hosts/server/src/http.rs
         assert!(venue.rounds_openings_down(), "{name}");
         let mut checked = 0;
         for contract in [

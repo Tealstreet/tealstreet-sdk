@@ -138,6 +138,11 @@ async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
             let transport = &body["transports"]["accountWorkerWebSocket"];
             assert_eq!(transport["delegatedVenueV1"], venue);
             assert_eq!(
+                transport["sizedOrdersV1"],
+                supported && venue != "bitrue",
+                "{venue}"
+            );
+            assert_eq!(
                 transport["delegatedActivationScopeV1"]["place"],
                 supported && cfg!(feature = "delegated-order-frames")
             );

@@ -541,6 +541,20 @@ disconnect releases that stopped holder through the normal release path instead
 of parking it or restarting retention; the final live holder leaving evicts the
 stopped account. Owner and account-incarnation checks still isolate late cleanup.
 
+## Orders sized in coins or dollars (TEAL-1400)
+
+A page may send an order or a size change with a `size` instead of an `amount` (`sdk-rs/README.md`, "Orders sized in
+coins or dollars"). `sizedOrdersV1` in the capabilities says so for the venue asked about, never for Bitrue and never
+without a venue. A page sends the exchange's own `amount` where it is false or missing. A reduce-only `close` action
+takes an `amount` only.
+
+**The size becomes the exchange's amount once, on the account's thread** (`Engine::settle_sized`, called by
+`command_settled` in `hosts/native`), before anything there reads the order. What this crate notes about an order from
+its amount (the audit line, the resident's whole orders, which orders are stops) is made in `sized_record`, which is
+handed that plain order just before it is sent. Add a new reader of a client's order there as well as in
+`send_command`; reading `amount` from the page's own JSON finds none. The audit line keeps `size` as entered beside
+the `amount` that was sent.
+
 ## DELEGATED order frames
 
 Sam's 2026-11-11 policy allows activation with place and reduce-only close before

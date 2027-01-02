@@ -26,6 +26,11 @@ impl HeldOpenings {
         self.0.extend(held);
     }
 
+    /// Whether orders of `command` were already left out.
+    pub(crate) fn has(&self, command: Option<CommandId>) -> bool {
+        self.0.iter().any(|held| Some(held.command) == command)
+    }
+
     #[cfg(all(test, feature = "order-locks"))]
     pub(crate) fn len(&self) -> usize {
         self.0.len()

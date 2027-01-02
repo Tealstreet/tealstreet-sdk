@@ -16,13 +16,14 @@ pub struct Who {
     pub venue: String,
 }
 
-const ENGINE_OPS: [&str; 13] = [
+const ENGINE_OPS: [&str; 14] = [
     "placeOrders",
     "cancelOrders",
     "cancelOrdersWithSymbols",
     "cancelSymbolOrders",
     "amendOrder",
     "amendOrderWithSymbol",
+    "amendOrderSize",
     "setLeverage",
     "setMarginType",
     "setPositionMode",
@@ -181,7 +182,35 @@ fn order_fields(order: &Value) -> Map<String, Value> {
     if is_auto_stop_client_order_id(order["clientOrderId"].as_str()) {
         fields.insert("autoStop".into(), true.into());
     }
+    if let Some(unit) = order["size"]["unit"].as_str().and_then(known_unit) {
+        let entered = order["size"]["value"].as_f64();
+        let size = entered.map_or_else(|| unit.into(), |value| format!("{value} {unit}"));
+        fields.insert("size".into(), size.into());
+    }
     fields
+}
+
+fn known_unit(unit: &str) -> Option<&'static str> {
+    ["base", "quote", "position"]
+        .into_iter()
+        .find(|known| *known == unit)
+}
+
+/// Adds the `amount` each sized order really goes out with, once the account worked it out. What
+/// was entered stays beside it as `size` (TEAL-1400).
+pub fn settled_sizes(fields: &mut Map<String, Value>, command: &Command) {
+    match command {
+        Command::PlaceOrders { orders, .. } => {
+            let lines = fields.get_mut("orders").and_then(Value::as_array_mut);
+            for (line, order) in lines.into_iter().flatten().zip(orders) {
+                line["amount"] = order.amount.into();
+            }
+        }
+        Command::AmendOrder { amount, .. } | Command::AmendOrderWithSymbol { amount, .. } => {
+            fields.insert("amount".into(), (*amount).into());
+        }
+        _ => {}
+    }
 }
 
 /// Refusals before handoff are journal-only and contain no client values.
@@ -775,6 +804,48 @@ mod tests {
         let bare = line(&who(), "socket:1/client:2", &fields, "ok".into()).to_string();
         assert!(stamped.len() - bare.len() < 190, "stage fields stay small");
         assert!(!stamped.contains("secret"));
+    }
+
+    /// TEAL-1400: the line says what was entered and, once settled, what was really sent.
+    #[test]
+    fn a_sized_orders_line_carries_the_size_entered_and_the_amount_sent() {
+        let placed = json!({"op":"placeOrders","command":5,"orders":[
+            {"symbol":"A","type":"limit","side":"buy","price":1,"size":{"unit":"base","value":250.5}},
+            {"symbol":"B","type":"stop_market","side":"sell","price":1,"size":{"unit":"position"}}]});
+        let mut fields = command(&placed).unwrap();
+        assert_eq!(fields["orders"][0]["size"], "250.5 base");
+        assert_eq!(fields["orders"][1]["size"], "position");
+        assert!(fields["orders"][0].get("amount").is_none());
+        let plain = serde_json::from_value(json!([
+            {"symbol":"A","type":"limit","side":"buy","price":1,"amount":2},
+            {"symbol":"B","type":"stop_market","side":"sell","price":1,"amount":0}]))
+        .unwrap();
+        settled_sizes(
+            &mut fields,
+            &Command::PlaceOrders {
+                command: 5,
+                orders: plain,
+            },
+        );
+        assert_eq!(fields["orders"][0]["amount"], 2.0);
+        assert_eq!(fields["orders"][0]["size"], "250.5 base");
+        assert_eq!(fields["orders"][1]["amount"], 0.0);
+
+        let change = json!({"op":"amendOrderSize","command":6,"id":"1","symbol":"A",
+            "size":{"unit":"quote","value":500}});
+        let mut fields = command(&change).unwrap();
+        settled_sizes(
+            &mut fields,
+            &Command::AmendOrder {
+                command: 6,
+                id: "1".into(),
+                price: None,
+                amount: Some(5.0),
+            },
+        );
+        assert_eq!(fields["op"], "amendOrderSize");
+        assert_eq!(fields["size"], "500 quote");
+        assert_eq!(fields["amount"], 5.0);
     }
 
     #[test]
