@@ -1062,7 +1062,7 @@ fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
         world.exchange = venue.into();
         world.positions = vec![long(1.0)];
         world.venue = listing_venue();
-        world.price_is_old = true;
+        world.stops_stay = true;
         world.pass();
         assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
         let waits = |event: &Event| matches!(event, Event::MoveWaitsForPrice { .. });
@@ -1072,7 +1072,7 @@ fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
             "no failed move: {:?}",
             world.warnings()
         );
-        world.price_is_old = false;
+        world.stops_stay = false;
         world.pass();
         assert!(!world.sent.is_empty(), "{venue}");
     }
@@ -1086,7 +1086,7 @@ fn a_stop_grows_on_an_old_price_without_moving() {
         world.exchange = venue.into();
         world.positions = vec![long(2.0)];
         world.venue = listing_venue();
-        world.price_is_old = true;
+        world.stops_stay = true;
         world.pass();
         match &world.sent[..] {
             [
@@ -2851,7 +2851,7 @@ fn view_of<'a>(
         live_book: None,
         remaining_native,
         count_may_be_low: false,
-        price_is_old: false,
+        stops_stay: false,
     }
 }
 
@@ -3090,7 +3090,7 @@ fn a_tighten_moves_only_looser_own_stops() {
         live_book: Some(&book),
         remaining_native: &remaining_native,
         count_may_be_low: false,
-        price_is_old: false,
+        stops_stay: false,
     };
     let legs = [Leg {
         price: 60_000.0,
@@ -4417,7 +4417,7 @@ fn tighten_before_an_entry(world: &mut World) -> SidePass {
             live_book: Some(&book),
             remaining_native: &remaining_native,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
         };
         plan_side(
             &world.pricing,
@@ -6446,7 +6446,7 @@ fn a_shrunk_coinbase_position_replaces_its_stop_at_the_new_size() {
 #[test]
 fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
     let mut world = coinbase(resident(), 0.4, &[("a", 1.0, 57_000.0)]);
-    world.price_is_old = true;
+    world.stops_stay = true;
     world.pass();
     world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
     world.pass();
@@ -6462,14 +6462,14 @@ fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
     world.pass();
     assert!(world.warnings().is_empty(), "{:?}", world.warnings());
     assert_eq!(world.placed().len(), 1, "nothing moves yet");
-    world.price_is_old = false;
+    world.stops_stay = false;
     world.pass();
     assert_eq!(world.placed()[1], (58_000.0, 0.4), "the move follows");
 
     // of several stops, those the smaller position does not need go
     let parts = [("a", 0.6, 57_000.0), ("b", 0.4, 57_000.0)];
     let mut world = coinbase(resident(), 0.4, &parts);
-    world.price_is_old = true;
+    world.stops_stay = true;
     world.pass();
     world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
     world.pass();
@@ -6479,7 +6479,7 @@ fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
 
 /// Passes at an old price until nothing is left to settle.
 fn look_on_an_old_price(world: &mut World) {
-    world.price_is_old = true;
+    world.stops_stay = true;
     for _ in 0..4 {
         world.pass();
         world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
@@ -6549,7 +6549,7 @@ fn a_replacement_listed_after_the_price_grew_old_keeps_the_nearer_old_stop() {
     world.set_orders(vec![sized("old", 1.0, 59_000.0), sized("stop", size, at)]);
     look_on_an_old_price(&mut world);
     assert!(world.cancelled().is_empty(), "{:?}", world.sent);
-    world.price_is_old = false;
+    world.stops_stay = false;
     world.pass();
     assert_eq!(world.cancelled(), ["old"]);
 }
@@ -6558,7 +6558,7 @@ fn a_replacement_listed_after_the_price_grew_old_keeps_the_nearer_old_stop() {
 #[test]
 fn a_part_added_on_an_old_price_goes_where_the_stop_rests() {
     let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 57_000.0)]);
-    world.price_is_old = true;
+    world.stops_stay = true;
     world.pass();
     assert_eq!(world.placed(), [(57_000.0, 0.5)]);
     assert!(world.cancelled().is_empty());

@@ -95,6 +95,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
+| `TEALSTREET_RISK_POLICY_URL`                                                    | unset          | The web app's risk policy route, https. It needs `TEALSTREET_RISK_POLICY_TOKEN`, a key for this alone, since it can read any user's settings. Unset, the server learns a policy from clients alone; set without the key or no https URL the same, with one error line in the log and `riskPolicyRead: "misconfigured"` in `/health` ("The server reads the policy itself")                                                      |
 | `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those                              |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
@@ -204,7 +205,7 @@ blocks or fails a trading path.
 
 ## HTTP routes
 
-- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, typedOutcomes}`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings". `delegatedSleep: {on, slept, unattended, idle, jobs}` counts the DELEGATED accounts nobody is connected to: those without a job, those with each job (one can have several), and how many were put to sleep since the process began (`DELEGATED_RETENTION.md`).
+- **`GET /health`:** `{ok, uptime, release, region, connections, accounts, engineThreads, remoteSigner, riskPolicyRead, typedOutcomes}`. `riskPolicyRead` is `on`, `off` or `misconfigured` and never changes `ok`. `remoteSigner` and `typedOutcomes` carry aggregates only: no account, symbol or key ever appears here. `typedOutcomes` is described under "Order audit stage timings". `delegatedSleep: {on, slept, unattended, idle, jobs}` counts the DELEGATED accounts nobody is connected to: those without a job, those with each job (one can have several), and how many were put to sleep since the process began (`DELEGATED_RETENTION.md`).
 - **`GET /capabilities` and `GET /account/capabilities`:** the same JSON as `getExchangeServerRuntimeCapabilities()`, with `"runtime":"rust"` added.
 - **`OPTIONS`** on the three routes above returns 204 with the existing public CORS headers.
 - **WebSocket upgrade:** accepted on `/` and on `/account`.
@@ -1937,6 +1938,44 @@ supplies no order authority; a COSIGNED one is ignored.
 - **A max loss the resident froze** survives a delivery that never carried that trade's record, since
   only a page can save one. A page's own record wins, and Auto SL off ends it.
 
+### The server reads the policy itself
+
+With `TEALSTREET_RISK_POLICY_URL` (https) and its own key `TEALSTREET_RISK_POLICY_TOKEN` the server asks the web app
+for a user's policy and hands each DELEGATED account its own, so a change reaches an account no client is connected to
+(`src/risk_policy_read.rs`). Unset, clients alone report it, as above.
+
+- **The web route:** `POST {userId, accounts: [label]}` answers `{revision, accounts: {label: {mode, records?,
+  unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
+  the rules exist once. `named: false` marks an account the stored settings do not know by that name, perhaps because it
+  was renamed: the server takes the mode and keeps the records it has.
+- **Why it reads.** Not on a clock, but for the minute-by-minute tries during an outage. A read follows
+  `POST /proof/risk-policy` from the router, an account that starts, a client that joins one, and a client whose report
+  differs from the last read. One read at a time per user; a reason that comes up during one starts another after it.
+- **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. The router sends it
+  after each save, with the revision where the save raised one; an exclusion, a planned stop and the ownership record
+  raise none. Should the stored revision still be older, the server reads again after 0.25, 0.5, 1, 2 … 10 s, and never
+  takes the older one for it. The answer `{applied, revision, accounts}` comes after at most 3 s. `applied` is true once
+  every DELEGATED account of the user here has taken a policy whose read began after this message, or there is none; the
+  router asks again until it is. 404: this server does not read. The messages are in
+  `tests/data/risk-policy-messages.json`; the router's code and that file change together.
+- **`X-Tealstreet-Risk-Revision: <n>`** on an upgrade, believed only beside a valid Access JWT, names the newest revision
+  saved. A user who moves here while a save is on its way is then read until it shows, though the word went to the
+  server they left.
+- **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
+  follows at once.
+- **Nothing usable for a minute:** the account keeps its last policy and its resident is told (`Input::PolicyUnread`),
+  that account's alone. Its stops stay at their prices and their sizes follow the position, as at an old price
+  (`StoreView::stops_stay`); a side without one gets its stop by the last policy. The trader is told once. Auto SL on
+  with records that are missing, no objects or unparsable counts as nothing usable, since it could place a stop on a side
+  the trader excluded; the account is never given the mode without them, which would hand Auto SL to a client that is not
+  there. Off needs no records. An outage is then tried again every minute; bad records only for the next reason to read.
+- **Whose records:** an account is read by the name its last client used. Where another account's client used the same name
+  later, it is that one's, and the first takes the mode alone, asked for under a name no settings hold.
+- **A read overtaken by a new reason is dropped** before any account sees it, and another follows.
+- **Reads that work and never show the revision for a minute:** the save never landed. The stored policy stays, nobody is
+  alarmed, `applied` is true, and one more read follows after five minutes.
+- Nothing of a user is logged.
+
 ### Resident Auto SL (TEAL-835)
 
 `src/resident_auto_stop.rs` runs `safe-cex-enforced-risk`'s Auto SL maintainer (`host::maintainer`,
@@ -2382,8 +2421,15 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   A failed move is tried again without a frame, 2 s after the first failure and doubling to 60 s
   (`Event::RetryAfter`, TEAL-1049), whatever other recheck the side has due. A trade that closes ends
   the wait. That other recheck is one a side, kept at the earliest time asked for (TEAL-1086).
-  A request already claimed may still reach the wire. On a venue whose command writes the engine
-  cannot fence (`Venue::fences_command_writes` false: coinbase, grvt, kraken, kucoin, mexc,
+  A request already claimed may still reach the wire.
+  Where the engine cannot keep that authority but names the command of every order write
+  (`Venue::names_command_writes`: KuCoin Futures, TEAL-1617), the native host asks it itself, last before the
+  write leaves, and keeps nothing while it is signed (`WriteGuard`). An edit is asked before its first write only:
+  stopping between its two orders could leave two stops, or none where the cancel goes first, so a page that takes
+  over meanwhile finds it finished. An order write that names no command is refused while a guarded command waits. No other
+  command is ever asked. Limit, on every venue: a write that goes directly is asked just before the HTTP client takes
+  it. With no open connection the client opens one after that and does not ask again; the request's own limit (20 s)
+  bounds the wait. A tunnelled write is asked as the open tunnel takes it. On a venue with neither (coinbase, grvt, kraken, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
   resident never claims the account there (`cannot_write_here`): a page that offered to stand down
   hears `client` and keeps placing the stops. With no page open nobody places them. The algo

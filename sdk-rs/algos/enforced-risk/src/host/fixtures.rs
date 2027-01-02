@@ -314,7 +314,7 @@ pub struct World {
     pub orders_stale: bool,
     pub orders_read_at: Option<f64>,
     pub count_may_be_low: bool,
-    pub price_is_old: bool,
+    pub stops_stay: bool,
     pub now: f64,
     pub sent: Vec<Action>,
     pub events: Vec<Event>,
@@ -363,7 +363,7 @@ impl World {
             orders_stale: false,
             orders_read_at: None,
             count_may_be_low: false,
-            price_is_old: false,
+            stops_stay: false,
             now: T0,
             sent: Vec::new(),
             events: Vec::new(),
@@ -430,7 +430,7 @@ impl World {
             live_book: Some(&book),
             remaining_native: &remaining_native,
             count_may_be_low: self.count_may_be_low,
-            price_is_old: self.price_is_old,
+            stops_stay: self.stops_stay,
         };
         let mut ctx = PassContext {
             pricing: &self.pricing,

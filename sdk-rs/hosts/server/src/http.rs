@@ -166,6 +166,12 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             ),
         )
         .route(
+            "/proof/risk-policy",
+            post(risk_policy_notice)
+                .with_state(proof.clone())
+                .layer(axum::extract::DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -236,6 +242,7 @@ async fn health(State(app): State<Arc<App>>) -> Response {
         "bootId": app.registry.router_leases.boot_id(),
         "uptime": app.started.elapsed().as_secs(),
         "release": app.config.release,
+        "riskPolicyRead": app.registry.policy_reads.state(),
         "region": app.config.region,
         "connections": connections,
         "accounts": app.registry.account_count(),
@@ -531,6 +538,32 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The router's word that a user's risk policy changes. 404 where this server does not read it
+/// (`risk_policy_read::URL_ENV` unset), as on one that does not know the route.
+async fn risk_policy_notice(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let reads = &proof.registry.policy_reads;
+    if !reads.on() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let notice = serde_json::from_slice::<crate::risk_policy_read::Notice>(&body).ok();
+    let Some(notice) = notice.filter(|notice| (1..=512).contains(&notice.user_id.len())) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut response = axum::Json(reads.notice(&proof.registry, &notice).await).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1348,6 +1381,15 @@ async fn upgrade(
             });
         }
     };
+    if let Some(user) = &identity.user
+        && app.registry.policy_reads.on()
+    {
+        let name = crate::risk_policy_read::REVISION_HEADER;
+        let revision = trusted_header(&access, &headers, name).await;
+        if let Some(revision) = revision.and_then(crate::risk_policy_read::named_revision) {
+            app.registry.policy_reads.named(user, revision);
+        }
+    }
     if let Some(user) = &identity.user
         && let Some(marker) = trusted_interruption(&access, &headers).await
         && app.registry.interruptions.record(user, marker).is_err()
@@ -3319,7 +3361,10 @@ mod tests {
     async fn health_counts_running_chases_and_twaps_and_reports_draining() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let registry = crate::accounts::tests::registry();
+                // Its settings read is set up wrong, which health shows and never turns red for.
+                let reads = crate::risk_policy_read::PolicyReads::parse(Some("https://app.invalid/"), None);
+                let registry = Arc::try_unwrap(crate::accounts::tests::registry()).ok().unwrap();
+                let registry = Arc::new(registry.with_policy_reads(reads));
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
                     crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
@@ -3387,6 +3432,7 @@ mod tests {
                 assert_eq!(body["ok"], true);
                 assert_eq!(body["bootId"], registry.router_leases.boot_id());
                 assert_eq!(body["draining"], false);
+                assert_eq!(body["riskPolicyRead"], "misconfigured");
                 assert_eq!(body["algos"], json!({"chases": 1, "twaps": 1}));
                 // Process-lifetime typed receipt counts; the unknown rate is unknown/settled.
                 assert!(body["typedOutcomes"]["settled"].is_u64(), "{body}");

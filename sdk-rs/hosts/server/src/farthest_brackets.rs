@@ -329,7 +329,7 @@ pub fn folder() -> Option<&'static Folder> {
             let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
             let url = var(URL_ENV);
             let folder = parse_config(url.as_deref(), var(TOKEN_ENV).as_deref())
-                .and_then(|(url, token)| http_transport(url, &token))
+                .and_then(|(url, token)| http_transport(url, &token, RESPONSE_MAX))
                 .map(Folder::new);
             if url.is_some() && folder.is_none() {
                 eprintln!(
@@ -356,7 +356,11 @@ pub fn parse_config(url: Option<&str>, token: Option<&str>) -> Option<(reqwest::
 }
 
 /// Its own client: venue egress, proxies and their pacing are never involved.
-fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
+pub(crate) fn http_transport(
+    url: reqwest::Url,
+    token: &str,
+    response_max: usize,
+) -> Option<Transport> {
     use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
@@ -386,7 +390,7 @@ fn http_transport(url: reqwest::Url, token: &str) -> Option<Transport> {
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
                 // An oversized answer is no answer: it reads as malformed, not a transport failure.
-                if body.len() + chunk.len() > RESPONSE_MAX {
+                if body.len() + chunk.len() > response_max {
                     return Ok((status, Vec::new()));
                 }
                 body.extend_from_slice(&chunk);
