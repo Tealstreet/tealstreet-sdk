@@ -152,7 +152,12 @@ pub(crate) fn order(v: &Value, close: bool) -> bool {
             return false;
         }
     }
-    serde_json::from_value::<safe_cex_engine::model::PlaceOrderOpts>(v.clone()).is_ok()
+    let mut shape = v.clone();
+    // The engine's order has no amount until the account has worked it out from the size.
+    if fields.contains_key("size") {
+        shape["amount"] = json!(0);
+    }
+    serde_json::from_value::<safe_cex_engine::model::PlaceOrderOpts>(shape).is_ok()
 }
 
 fn command(op: &str, mut fields: Value) -> Plan {
