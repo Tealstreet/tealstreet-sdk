@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 #[path = "trading/cascade.rs"]
 mod cascade;
+#[path = "trading/stop_move.rs"]
+mod stop_move;
 
 pub(crate) const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
@@ -307,6 +309,8 @@ struct Job {
     resize: Option<Resize>,
     refused: Option<Box<NativeOrder>>,
     restoring: bool,
+    /// A stop moved by placing the new one first (TEAL-1158).
+    stop_move: Option<stop_move::StopMove>,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-180).
     cascade: Option<cascade::Cascade>,
     /// A user's cancel: replies may reveal a link the store never knew.
@@ -336,6 +340,9 @@ fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
 
 impl Job {
     fn attachment_target(&self) -> Option<&str> {
+        if let Some(moving) = &self.stop_move {
+            return Some(&moving.old.id);
+        }
         if !self.amendment {
             return None;
         }
@@ -1037,6 +1044,7 @@ impl Backpack {
         let mut protect = None;
         let mut linked = None;
         let mut resize = None;
+        let mut moving = None;
         let watch_links = matches!(&command, Command::CancelOrders { .. });
         let cancel_ids = match &command {
             Command::CancelOrders { ids, .. } => ids.clone(),
@@ -1135,6 +1143,24 @@ impl Backpack {
                     if let Some(limit) = execution_price {
                         o.trigger_price = o.price.replace(limit);
                     }
+                    if stop_move::moves_stop_first(&old, execution_price.is_some()) {
+                        let mut new = self.native(cx, &o)?;
+                        let client = self.generated_client(cx, &HashSet::new())?;
+                        new.client_id = Some(client);
+                        moving = Some(stop_move::StopMove {
+                            to: o.price.unwrap_or(old.price),
+                            old,
+                            client,
+                            stage: safe_cex_engine::stop_move::Stage::Placing,
+                            pending: None,
+                        });
+                        let place = Step::Place {
+                            order: Box::new(new),
+                            optional: false,
+                            role: None,
+                        };
+                        return Ok((vec![place], true));
+                    }
                     if matches!(old.kind, OrderType::StopLoss | OrderType::TakeProfit)
                         || execution_price.is_some()
                     {
@@ -1221,7 +1247,8 @@ impl Backpack {
         }
         match plan {
             Ok((steps, collect_ids)) => {
-                let amendment = collect_ids && matches!(steps.first(), Some(Step::Cancel { .. }));
+                let amendment = moving.is_some()
+                    || collect_ids && matches!(steps.first(), Some(Step::Cancel { .. }));
                 let amended = steps.first().and_then(|step| match step {
                     Step::Cancel { id, .. } if collect_ids => {
                         cx.store.order(id).map(|o| (o.side, o.kind))
@@ -1235,7 +1262,7 @@ impl Backpack {
                     return;
                 }
                 // A cascade's reads and leg cancels follow each entry, so it runs serially.
-                let admitted = if protect.is_some() || linked.is_some() {
+                let admitted = if protect.is_some() || linked.is_some() || moving.is_some() {
                     self.admit_serial(cx, preflight)
                 } else {
                     self.admit_trade(cx, preflight, &steps, continue_rows)
@@ -1270,6 +1297,7 @@ impl Backpack {
                         resize,
                         refused: None,
                         restoring: false,
+                        stop_move: moving,
                         cascade: linked,
                         unidentified: if watch_links {
                             cascade::unidentified(cx.store, &self.trading.links, &cancel_ids)
@@ -1513,6 +1541,10 @@ impl Backpack {
                 words.message
             };
             let _ = cx.present_plan_failure(plan, words);
+        }
+        // An engine-sealed failure of a stop move says which stops may rest.
+        if let Some(moving) = &job.stop_move {
+            let _ = cx.present_plan_failure(plan, moving.unconfirmed());
         }
         let managed = ManagedWrite {
             plan: plan.clone(),
@@ -1854,6 +1886,7 @@ impl Backpack {
                     self.trading.links.remember(row.id, order.client_id);
                     if let Some(job) = self.trading.jobs.get_mut(&request.command) {
                         job.ids.push(row.id.into());
+                        Self::clear_old_stop(job);
                     }
                 }
                 Step::Pair(orders) => {
@@ -2086,6 +2119,14 @@ impl Backpack {
                     .trading
                     .jobs
                     .get(&request.command)
+                    .is_some_and(|job| job.stop_move.is_some())
+                {
+                    return self.continue_stop_move(cx, &request);
+                }
+                if self
+                    .trading
+                    .jobs
+                    .get(&request.command)
                     .is_some_and(|job| job.protect.is_some())
                 {
                     return self.continue_guarded(cx, &request);
@@ -2150,6 +2191,9 @@ impl Backpack {
                     }
                     let unproven =
                         (200..300).contains(&response.status) && !refused_in_body(response.body);
+                    if unproven && self.stop_move_pending(cx, &request) {
+                        return;
+                    }
                     let amend_refusal = !unproven
                         && request.step.places()
                         && definite_refusal(response.status, response.body)
@@ -2158,6 +2202,14 @@ impl Backpack {
                             .jobs
                             .get(&request.command)
                             .is_some_and(|job| job.protect.is_some() && job.ids.is_empty());
+                    // Either write of a stop move refused with a code is definite.
+                    let move_refusal = !unproven
+                        && definite_refusal(response.status, response.body)
+                        && self
+                            .trading
+                            .jobs
+                            .get(&request.command)
+                            .is_some_and(|job| job.stop_move.is_some());
                     let fact = if unproven {
                         let error =
                             with_unknown_guidance(VenueError::new(e).outcome(Outcome::Unknown));
@@ -2167,7 +2219,7 @@ impl Backpack {
                         native_failure(
                             cx,
                             &managed.context,
-                            if amend_refusal {
+                            if amend_refusal || move_refusal {
                                 &AMEND_REFUSAL
                             } else {
                                 &BACKPACK
@@ -2395,6 +2447,8 @@ impl Backpack {
         #[serde(rename_all = "camelCase")]
         struct Open {
             #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
             client_id: Option<u32>,
             #[serde(default)]
             side: String,
@@ -2407,10 +2461,21 @@ impl Backpack {
             .contains(&response.status)
             .then(|| serde_json::from_str::<Vec<Open>>(response.body).ok())
             .flatten();
+        let moving = (self.trading.jobs.get(&request.command))
+            .and_then(|job| job.stop_move.as_ref())
+            .map(|moving| moving.client);
         let Some(rows) = rows else {
             let error = VenueError::new("Backpack open-orders proof read failed");
+            if moving.is_some() {
+                return self.stop_move_failed(cx, request, error.outcome(Outcome::Unknown), true);
+            }
             return self.guarded_failed(cx, request, error, true);
         };
+        if let Some(client) = moving {
+            let found = rows.iter().find(|row| row.client_id == Some(client));
+            let id = found.and_then(|row| row.id.clone());
+            return self.stop_move_lookup(cx, request, id);
+        }
         let job = self
             .trading
             .jobs
@@ -2603,6 +2668,14 @@ impl Backpack {
             .is_some_and(|job| job.cascade.is_some())
         {
             return self.cascade_failed(cx, request, error, data);
+        }
+        if self
+            .trading
+            .jobs
+            .get(&request.command)
+            .is_some_and(|job| job.stop_move.is_some())
+        {
+            return self.stop_move_failed(cx, request, error, data);
         }
         if self
             .trading

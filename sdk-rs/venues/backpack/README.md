@@ -104,11 +104,30 @@ price and trigger source are kept. Both rules are deliberate parity exceptions: 
 places the whole total again, and a trigger-limit as a plain limit at the trigger price.
 Neither has been run live.
 
-A stop, take profit or trigger order whose replacement is refused is put back for what the
+A take profit or trigger order whose replacement is refused is put back for what the
 cancel's `executedQuantity` leaves unfilled, once an open-orders read shows no replacement
-resting. The new stop is not placed first: that Backpack accepts a second reduce-only stop
-beside the old one is unproven. With no cancel proof, a lost read or a refused put-back, the
-error says the stop was removed and must be placed again.
+resting. With no cancel proof, a lost read or a refused put-back, the error says it was
+removed and must be placed again. A market stop-loss is never cancelled first; see below.
+
+## Moving a stop places the new one first (TEAL-1158)
+
+A market stop-loss that has not triggered moves by placing the new stop first, with our client
+ID, and cancelling the old one only once Backpack's answer names the new order's ID. Checked
+live on 2027-01-02: two reduce-only market stops for the whole position rest side by side, and
+a stop left behind is removed by Backpack once the position closes. Take profits and
+trigger-limits were not checked, so they still cancel first and are put back if refused.
+
+- New stop refused: nothing is cancelled, and the trader is told the old stop is still in place.
+- No clear answer: one open-orders read looks the new stop up by our client ID. Found, the old
+  one is cancelled; not found or unreadable, nothing is cancelled and the trader is told both
+  stops may rest, at their two prices. A 408 or 5xx is sealed by the engine before this venue
+  sees it, so it gets no read and says the same.
+- Old stop not cancelled: the trader is told both rest. Neither write is ever sent again.
+- Position closed meanwhile: the trader is told it closed and its stops were removed, not that
+  the move failed. Backpack removes the stop left behind itself.
+
+The messages are the engine's `stop_move` texts, shared with Hyperliquid. PARITY-EXCEPTION: legacy TS
+cancelled first and placed after.
 
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
