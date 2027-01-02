@@ -1693,9 +1693,9 @@ impl BybitLinear {
         self.cache_terminal_order(id);
     }
 
-    pub(crate) fn note_partial_stop_canceled(&mut self, id: &str) {
+    /// The order an edit replaced: a late row from a lagging replica must not bring it back.
+    pub(crate) fn note_replaced_order_canceled(&mut self, id: &str) {
         self.account.revision = self.account.revision.wrapping_add(1);
-        // The replacement refresh can read a replica still serving the canceled leg.
         self.cache_terminal_order(id);
     }
 
