@@ -1643,7 +1643,7 @@ fn a_tighten_amends_only_stops_still_auto_stop_losss_and_still_looser() {
 fn a_stop_moves_nearer_but_never_farther_while_a_fill_is_unproven() {
     let planned = auto_price();
     let round = |at: f64, unproven: &[&str]| {
-        let mut scene = view("okx", vec![own_stop("o1", at, 1.0)], vec![position(1.0)]);
+        let mut scene = view("okx", vec![own_stop("o1", at, 0.0)], vec![position(1.0)]);
         scene["unprovenFills"] = json!(unproven);
         begin(&mut maintainer(), scene, T0)
     };

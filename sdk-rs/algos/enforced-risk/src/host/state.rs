@@ -488,9 +488,12 @@ pub fn shares_size_with_target(stop: &Order, orders: &[Rc<Order>]) -> bool {
 }
 
 /// TS: replacesSizedStop. A whole stop takes the place of a sized one of ours there: it is placed
-/// first, then consolidation cancels the sized one (TEAL-939).
+/// first, then consolidation cancels the sized one (TEAL-939). On OKX that is the stop each entry leaves,
+/// which covers that entry alone.
 pub fn replaces_sized_stop(exchange_name: &str) -> bool {
-    keeps_full_stop_on(exchange_name) || pairs_by_replacement(exchange_name)
+    keeps_full_stop_on(exchange_name)
+        || pairs_by_replacement(exchange_name)
+        || TRADER_WHOLE_STOP_VENUES.contains(&exchange_name)
 }
 
 /// TS: wholeStopReplacesTakeProfit. A whole stop sent now would cancel the trader's whole take

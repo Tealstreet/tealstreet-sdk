@@ -7484,3 +7484,38 @@ fn the_traders_stop_at_that_price_stays() {
     settle_for_a_minute(&mut world);
     assert!(world.cancelled().is_empty());
 }
+
+/// Such a stop covers its own entry alone. Kept as the side's one stop it would leave a part added without a
+/// stop uncovered, and no extra one would ever go.
+#[test]
+fn okx_places_the_whole_stop_beside_the_entries_own_and_then_clears_them() {
+    let first = || untagged(sized("900_sl", 0.005, 58_000.0));
+    let nearer = untagged(sized("902_sl", 0.002, 58_000.2));
+    for (legs, gone) in [
+        (vec![first()], vec!["900_sl"]),
+        (vec![first(), nearer], vec!["900_sl", "902_sl"]),
+    ] {
+        let mut world = okx_leg_at(58_000.0, OrdersRead::Covers);
+        let answered = ["801".to_owned(), "902".to_owned()];
+        (world.state).remember_own_auto_stop_entries(&answered, ACCOUNT, world.now);
+        world.set_orders(legs);
+        world.venue = listing_venue();
+        settle_for_a_minute(&mut world);
+        let Some(Action::PlaceStop { price, amount, .. }) = world.sent.first() else {
+            panic!("the whole stop is sent first: {:?}", world.sent);
+        };
+        assert_eq!((*price, *amount), (58_000.0, 0.0));
+        assert_eq!(world.sent.len(), 2, "{:?}", world.sent);
+        assert_eq!(world.cancelled(), gone);
+    }
+}
+
+#[test]
+fn okx_keeps_the_entries_own_stop_while_the_whole_one_is_refused() {
+    let mut world = okx_leg_at(58_000.0, OrdersRead::Covers);
+    world.set_orders(vec![untagged(sized("900_sl", 0.005, 58_000.0))]);
+    world.venue = Box::new(|_, _| fail("refused"));
+    settle_for_a_minute(&mut world);
+    assert!(!world.sent.is_empty());
+    assert!(world.cancelled().is_empty());
+}

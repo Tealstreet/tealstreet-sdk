@@ -321,6 +321,7 @@ the price, whichever is larger, beside a stop that covers the position within th
 else would clear it. It needs an orders read that can be proven: `surplus_read` also answers `Proven` where none can, so this rule asks
 for `reads_first` and an answer other than `Unprovable` itself. OKX lists an entry's stop as an order of its own, `<algo id>_sl`, with no
 link to the entry; the entry's send answers with that ID, and the record of it makes the stop ours (`is_answered_leg`), never its price.
+It covers that entry alone, so it never stands as the side's stop: the whole stop is placed beside it, then clears it (`replaces_sized_stop`).
 
 **A surplus stop is cancelled, or a part sized down, only after an orders read asked for right then** (`surplus_read`, TEAL-1525):
 a connection that died unseen leaves the list as it was for 20 to 45 s, and the stop kept may be gone. The pass judges again on

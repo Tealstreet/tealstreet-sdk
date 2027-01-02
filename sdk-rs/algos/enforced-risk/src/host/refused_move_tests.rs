@@ -124,6 +124,8 @@ fn a_sides_own_refused_move_waits_on_every_exchange() {
         world.exchange = exchange.into();
         let own = match exchange {
             "bybit" => full("own", 57_000.0),
+            // A sized one there is an entry's, and a whole stop would be placed beside it.
+            "okx" => stop("own", 57_000.0),
             _ => Order {
                 price: 57_000.0,
                 ..own_stop()
