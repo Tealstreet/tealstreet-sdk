@@ -16,7 +16,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let flowstack_limits = FlowstackLimits::from_env()?;
     let hyperliquid_streams = safe_cex_exchange_server::config::hyperliquid_streams_from_env()?;
     let flowstack_jwks = std::env::var("FLOWSTACK_JWKS").ok();
-    let verifier = Verifier::new(PROXY_PUBLIC_KEY)?.with_flowstack(flowstack_jwks.as_deref())?;
+    let token_jwks = match std::env::var("TEALSTREET_TOKEN_JWKS") {
+        Err(std::env::VarError::NotPresent) => None,
+        set => Some(set?),
+    };
+    let verifier = Verifier::new(PROXY_PUBLIC_KEY)?
+        .with_tealstreet(token_jwks.as_deref())?
+        .with_flowstack(flowstack_jwks.as_deref())?;
+    if token_jwks.is_some() {
+        Log::info(&format!(
+            "token keys from the setting: {}",
+            verifier.tealstreet_keys()
+        ));
+    }
     if flowstack_jwks.is_some_and(|jwks| !jwks.trim().is_empty()) {
         Log::info(&format!("Flowstack tokens accepted: {flowstack_limits:?}"));
     }
