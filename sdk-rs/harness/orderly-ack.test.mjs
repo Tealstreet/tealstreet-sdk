@@ -61,7 +61,8 @@ const headers = (method, url, body = '') => {
     'Content-Type': ['GET', 'DELETE'].includes(method) ? 'application/x-www-form-urlencoded' : 'application/json' };
 };
 const send = (tape, method, url, body) => tape.respond(method, url, body, headers(method, url, body));
-const write = (tape, record) => send(tape, record.method, record.url, record.tsRequestBody ?? record.requestBody);
+const write = (tape, record) => send(tape, record.method, record.url,
+  (tape.impl === 'rust' ? undefined : record.tsRequestBody) ?? record.requestBody);
 const state = (response) => JSON.parse(response.body).data.rows.map((row) => ({
   id: row.order_id ?? row.algo_order_id, price: row.price ?? null,
   children: row.child_orders?.map((child) => child.algo_order_id) ?? [],
@@ -72,32 +73,37 @@ const snapshots = [
   [[plain(11, 50000), plain(21, 2000)], [algo(100, 102)]],
   [[plain(11, 50000), plain(30, 49900)], [algo(100, 102)]],
   [[plain(11, 50100), plain(30, 49900)], [algo(100, 102)]],
-  [[plain(11, 50100), plain(30, 49900)], [algo(200, 201, 202)]],
-  [[plain(11, 50100), plain(30, 49900)], [algo(300, 302)]],
-  [[plain(11, 50100), plain(30, 49900), plain(40, 0)], [algo(300, 302), algo(400, 401, 402)]],
+  [[plain(11, 50100), plain(30, 49900)], [algo(200, 201, 302)]],
+  [[plain(11, 50100), plain(30, 49900)], [algo(300, 303)]],
+  [[plain(11, 50100), plain(30, 49900), plain(40, 0)], [algo(300, 303), algo(400, 401, 402)]],
   [[plain(40, 0)], [algo(400, 401, 402)]],
 ];
-const expected = (stage) => snapshots[Math.min(stage, 6)];
+// TEAL-1546: Rust switches one leg of pair 200 off in place, where TS places 300.
+const kept = (rows) => rows.map((row) => row.id === 300 ? algo(200, 201, 302) : row);
+const expected = (stage, impl) => {
+  const [orders, algos] = snapshots[Math.min(stage, 6)];
+  return [orders, impl === 'rust' ? kept(algos) : algos];
+};
 
 for (const name of Object.keys(originalHashes)) for (const testnet of [false, true]) {
   const label = `${name}/${testnet ? 'testnet' : 'mainnet'}`;
-  test(`${label} reads wait for every command ACK despite elapsed timer pumping`, (t) => {
+  for (const impl of ['ts', 'rust']) test(`${label} ${impl} reads wait for every command ACK despite elapsed timer pumping`, (t) => {
     t.mock.method(Date, 'now', () => EPOCH);
-    const { records } = fixture(name, testnet);
-    const tape = new Tape(records, venueOf(name), true, 30000, 'ts');
+    const records = fixture(name, testnet).records.filter((record) => record.impl === undefined || record.impl === impl);
+    const tape = new Tape(records, venueOf(name), true, 30000, impl);
     tape.time = 100000;
     const readUrls = [...new Set(records.filter((record) => record.type === 'http' && record.afterCommand !== undefined &&
       /\/v1\/(?:algo\/)?orders\?status=INCOMPLETE/.test(record.url)).map((record) => record.url))];
     assert.equal(readUrls.length, 4);
     const check = (stage) => {
-      for (const url of readUrls) assert.deepEqual(state(send(tape, 'GET', url)), expected(stage)[url.includes('/algo/') ? 1 : 0], url);
+      for (const url of readUrls) assert.deepEqual(state(send(tape, 'GET', url)), expected(stage, impl)[url.includes('/algo/') ? 1 : 0], url);
     };
     const mutations = records.filter((record) => record.type === 'http' && record.method !== 'GET');
     let cursor = 0;
     for (let command = 1; command <= 14; command++) {
       tape.commandIndex = command;
       tape.settledCommands = command - 1;
-      const count = command <= 8 ? (command >= 3 && command <= 6 ? 2 : 1) : 0;
+      const count = command <= 8 ? (command >= 3 && command <= 6 && !(impl === 'rust' && command === 4) ? 2 : 1) : 0;
       const writes = mutations.slice(cursor, cursor += count);
       assert.equal(writes.length, count);
       check(writes.length ? command - 1 : command);
@@ -112,8 +118,11 @@ for (const name of Object.keys(originalHashes)) for (const testnet of [false, tr
     assert.equal(tape.invalidSignatures, 0);
     assert.equal(tape.pendingStageWrites.size, 0);
   });
-  test(`${label} stripping only new mutation stages preserves original bytes and SHA`, () => {
-    const { records } = fixture(name, testnet);
+  // TEAL-1546 added Rust-only records for one cancelled leg and renamed two leg IDs, so both sides list
+  // the leg that stays in the same place. Undoing exactly that, the original SHA still pins every other byte.
+  test(`${label} stripping only new mutation stages and Rust's own records preserves original bytes and SHA`, () => {
+    const records = fixture(name, testnet).records.filter((record) => record.impl !== 'rust')
+      .map(({ impl: _, ...record }) => record);
     assert.equal(records.length, 82);
     assert.equal(records.filter((record) => record.type === 'command').length, 14);
     assert.equal(records.filter((record) => record.type === 'http' && record.method !== 'GET').length, 12);
@@ -122,7 +131,8 @@ for (const name of Object.keys(originalHashes)) for (const testnet of [false, tr
       assert(Number.isSafeInteger(record.afterCommand) && record.afterCommand > 0);
       const copy = { ...record }; delete copy.afterCommand; return copy;
     });
-    const bytes = stripped.map((record) => JSON.stringify(record)).join('\n') + '\n';
+    const bytes = (stripped.map((record) => JSON.stringify(record)).join('\n') + '\n')
+      .replace(/\b30[23]\b/g, (id) => id === '303' ? '302' : '202');
     assert.equal(createHash('sha256').update(bytes).digest('hex'), originalHashes[name][Number(testnet)]);
   });
 }

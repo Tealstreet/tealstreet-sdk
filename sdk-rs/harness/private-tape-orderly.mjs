@@ -40,15 +40,15 @@ const http = (method, path, data, requestBody, metadata = {}) => records.push({
   ...metadata,
 });
 const rows = (data) => ({ rows: data, meta: { total: data.length, records_per_page: 500, current_page: 1 } });
-const stage = (path, data, afterCommand = 0) => http('GET', path, rows(data), undefined, { afterCommand });
+const stage = (path, data, afterCommand = 0, metadata = {}) => http('GET', path, rows(data), undefined, { afterCommand, ...metadata });
 // TS requests no explicit page; Rust requests the documented maximum page size.
-const openOrders = (data, afterCommand = 0, algo = false) => {
+const openOrders = (data, afterCommand = 0, algo = false, metadata = {}) => {
   const path = `/v1/${algo ? 'algo/' : ''}orders`;
   for (const query of ['status=INCOMPLETE', 'status=INCOMPLETE&page=1&size=500'])
-    stage(`${path}?${query}`, data, afterCommand);
+    stage(`${path}?${query}`, data, afterCommand, metadata);
 };
-const ws = (url, data) => records.push({ t: clock += 100, type: 'ws', url, text: JSON.stringify(data) });
-const push = (topic, data) => ws(PRIVATE, { topic, ts: EPOCH + clock, data });
+const ws = (url, data, metadata = {}) => records.push({ t: clock += 100, type: 'ws', url, text: JSON.stringify(data), ...metadata });
+const push = (topic, data, metadata) => ws(PRIVATE, { topic, ts: EPOCH + clock, data }, metadata);
 const command = (data) => {
   records.push({ t: clock += 100, type: 'command', ...data });
   return ++commandCount;
@@ -147,20 +147,40 @@ const positionalBody = (symbol, stop, take, marginMode = 'CROSS') => ({
 const replacementCommand = command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDC', type: 'stop_market',
   side: 'sell', amount: 1, price: 48000, reduceOnly: true }] });
 http('DELETE', `/v1/algo/order?order_id=100&symbol=${BTC}`, { status: 'CANCELLED' });
-http('POST', '/v1/algo/order', { order_id: 200, rows: [{ orderId: 201 }, { orderId: 202 }] },
+http('POST', '/v1/algo/order', { order_id: 200, rows: [{ orderId: 201 }, { orderId: 302 }] },
   positionalBody(BTC, 48000, 55000));
-const replacement = pair(200, [child(201, 200, 'STOP_LOSS', 48000), child(202, 200, 'TAKE_PROFIT', 55000)]);
+const replacement = pair(200, [child(201, 200, 'STOP_LOSS', 48000), child(302, 200, 'TAKE_PROFIT', 55000)]);
 openOrders([replacement], replacementCommand, true);
 push('algoexecutionreportv2', pair(100, [], BTC, { algo_status: 'CANCELLED' }));
 push('algoexecutionreportv2', replacement);
 
+// TEAL-1546: TS cancels the pair and places the take profit again as 303; Rust switches the stop off
+// in place, as Orderly's web SDK does, and 302 stays. Both sides get the same number of records, so
+// every command checkpoint keeps its place: Rust's list is taped once more and its frame comes twice.
+const ts = { impl: 'ts' };
+const rust = { impl: 'rust' };
+// At the time of the TS frame before it, so the TS view of this tape stays byte for byte what it was.
+const pushRust = (topic, data) => {
+  clock -= 100;
+  push(topic, data, rust);
+};
 const childCancel = command({ op: 'cancelOrders', ids: ['201'] });
-http('DELETE', `/v1/algo/order?order_id=200&symbol=${BTC}`, { status: 'CANCELLED' });
-http('POST', '/v1/algo/order', { order_id: 300, rows: [{ orderId: 302 }] }, positionalBody(BTC, undefined, 55000));
-const surviving = pair(300, [child(302, 300, 'TAKE_PROFIT', 55000)]);
-openOrders([surviving], childCancel, true);
-push('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }));
-push('algoexecutionreportv2', surviving);
+http('DELETE', `/v1/algo/order?order_id=200&symbol=${BTC}`, { status: 'CANCELLED' }, undefined, ts);
+http('POST', '/v1/algo/order', { order_id: 300, rows: [{ orderId: 303 }] }, positionalBody(BTC, undefined, 55000), ts);
+http('PUT', '/v1/algo/order', { status: 'EDIT_SENT' },
+  { order_id: 200, child_orders: [{ order_id: '201', is_activated: false }] }, rust);
+const surviving = {
+  ts: pair(300, [child(303, 300, 'TAKE_PROFIT', 55000)]),
+  rust: pair(200, [child(201, 200, 'STOP_LOSS', 48000, BTC, { is_activated: false }),
+    child(302, 200, 'TAKE_PROFIT', 55000, BTC, { is_activated: true })]),
+};
+openOrders([surviving.ts], childCancel, true, ts);
+openOrders([surviving.rust], childCancel, true, rust);
+stage('/v1/algo/orders?status=INCOMPLETE&page=1&size=500', [surviving.rust], childCancel, rust);
+push('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }), ts);
+pushRust('algoexecutionreportv2', surviving.rust);
+push('algoexecutionreportv2', surviving.ts, ts);
+pushRust('algoexecutionreportv2', surviving.rust);
 
 const bracketCommand = command({ op: 'placeOrders', orders: [{ symbol: 'ETHUSDC', type: 'market',
   side: 'buy', amount: 2, stopLoss: 1900, takeProfit: 2300 }] });
@@ -171,7 +191,8 @@ const bracket = pair(400, [child(401, 400, 'STOP_LOSS', 1900, ETH, { margin_mode
   child(402, 400, 'TAKE_PROFIT', 2300, ETH, { margin_mode: 'ISOLATED' })], ETH, { margin_mode: 'ISOLATED' });
 const entry40 = order(40, ETH, 'BUY', 2, 0, { type: 'MARKET', margin_mode: 'ISOLATED' });
 openOrders([amended, resting30, entry40], bracketCommand);
-openOrders([surviving, bracket], bracketCommand, true);
+openOrders([surviving.ts, bracket], bracketCommand, true, ts);
+openOrders([surviving.rust, bracket], bracketCommand, true, rust);
 push('executionreport', execution(40, ETH, 'BUY', 2, 0, { type: 'MARKET', marginMode: 'ISOLATED' }));
 push('algoexecutionreportv2', bracket);
 
@@ -182,7 +203,8 @@ openOrders([entry40], bulkCommand);
 openOrders([bracket], bulkCommand, true);
 push('executionreport', execution(11, BTC, 'BUY', 1, 50100, { status: 'CANCELLED', seq: 3 }));
 push('executionreport', execution(30, BTC, 'BUY', 0.25, 49900, { type: 'POST_ONLY', status: 'CANCELLED', clientOrderId: 'OrderlyCaller-30', seq: 2 }));
-push('algoexecutionreportv2', pair(300, [], BTC, { algo_status: 'CANCELLED' }));
+push('algoexecutionreportv2', pair(300, [], BTC, { algo_status: 'CANCELLED' }), ts);
+pushRust('algoexecutionreportv2', pair(200, [], BTC, { algo_status: 'CANCELLED' }));
 command({ op: 'setLeverage', symbol: 'BTCUSDC', leverage: 12 });
 http('POST', '/v1/client/leverages', { max_leverage: 12 }, { leverage: 12, symbol: BTC, margin_mode: 'CROSS' });
 command({ op: 'setMarginType', symbol: 'ETHUSDC', isolated: false });
