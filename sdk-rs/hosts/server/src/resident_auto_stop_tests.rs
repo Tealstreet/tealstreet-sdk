@@ -5569,28 +5569,34 @@ async fn a_failed_move_gets_no_stop_without_two_clean_lists() {
 // the position may have none.
 #[tokio::test]
 async fn a_failed_move_nobody_can_read_is_told_before_the_asking_slows_down() {
-    let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
-    set_loaded(&world, |loaded| loaded.orders_stale = true);
-    let alerts = |world: &World| {
-        let told = world.risk.borrow();
-        let failed = |body: &&AccountBody| matches!(body, AccountBody::RiskAutoStopFailed { .. });
-        told.iter().filter(failed).count()
-    };
-    let mut told_at = None;
-    for second in 1..=60 {
-        let now = 1_200_000.0 + 1_000.0 * f64::from(second);
-        clock.set(now);
-        world.round(true).await;
-        if told_at.is_none() && alerts(&world) > 0 {
-            told_at = Some(now);
+    for orders in [true, false] {
+        let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+        set_loaded(&world, |loaded| match orders {
+            true => loaded.orders_stale = true,
+            false => loaded.positions_stale = true,
+        });
+        let alerts = |world: &World| {
+            let told = world.risk.borrow();
+            let failed =
+                |body: &&AccountBody| matches!(body, AccountBody::RiskAutoStopFailed { .. });
+            told.iter().filter(failed).count()
+        };
+        let mut told_at = None;
+        for second in 1..=60 {
+            let now = 1_200_000.0 + 1_000.0 * f64::from(second);
+            clock.set(now);
+            world.round(true).await;
+            if told_at.is_none() && alerts(&world) > 0 {
+                told_at = Some(now);
+            }
         }
+        assert!(
+            told_at.is_some_and(|at| (1_214_000.0..=1_220_000.0).contains(&at)),
+            "told at {told_at:?}"
+        );
+        assert_eq!(alerts(&world), 1);
+        assert_eq!(world.writes(), ["place", "amend"]);
     }
-    assert!(
-        told_at.is_some_and(|at| (1_214_000.0..=1_220_000.0).contains(&at)),
-        "told at {told_at:?}"
-    );
-    assert_eq!(alerts(&world), 1);
-    assert_eq!(world.writes(), ["place", "amend"]);
 }
 
 // The lists are asked for at most every 2 s, and less often once 30 s have not settled it.
