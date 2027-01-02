@@ -109,8 +109,11 @@ cancellation (`canceled-margin-not-allowed`, `-post-only`, `-reduce-only`,
 in `event_info`, or for a group in its `oe`) refuses it `Rejected` with the venue reason and code, and
 withdraws the optimistic row. A `status` 0 that gives no code or text proves nothing. Only exact
 statuses resolve: `in-progress`, an unlisted spelling and a non-trigger `pending`
-keep polling. A mix of refused and live lots, or no proof by the bound, is
-Unknown; nothing is resent.
+keep polling. When every order of a batch is decided but only some are live, that is a known
+partial result: it carries the live IDs and every different refusal reason, and the refused
+rows go. Its kind is `InsufficientBalance` only when margin explains every refusal, counting a
+nonce failure after a transaction that failed for margin; otherwise it is `Rejected`. No proof
+by the bound is Unknown; nothing is resent.
 An executed transaction (2-5) can still have done nothing. Its `event_info.ae` then carries an error
 and Lighter lists no order, so `ae` is the only answer. Two are recorded live (2026-12-28,
 TEALSTREET-NEXT-FGM) and refuse at once: `21738` "invalid reduce only direction", for a stop with

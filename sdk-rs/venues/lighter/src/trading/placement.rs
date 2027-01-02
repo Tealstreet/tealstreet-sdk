@@ -307,13 +307,17 @@ const NOTHING_TO_REDUCE: u64 = 21738;
 const ORDER_ENDED: u64 = 21700;
 /// Keeps its words below, which then end with the engine's post-only reason.
 const POST_ONLY_STATUS: &str = "canceled-post-only";
+const MARGIN_STATUS: &str = "canceled-margin-not-allowed";
+/// Lighter's codes for a failed transaction: no margin for the order, and a nonce out of order.
+const NO_MARGIN: u64 = 21739;
+const WRONG_NONCE: u64 = 21104;
 /// A group's child that ended because its entry did.
 const CHILD_STATUS: &str = "canceled-child";
 /// Native order statuses that refuse an order before it ever rests or fills.
 /// Plain `canceled`, expiry and OCO/child/liquidation cancels follow acceptance.
 fn refusal_text(status: &str) -> Option<&'static str> {
     Some(match status {
-        "canceled-margin-not-allowed" => "not enough margin",
+        MARGIN_STATUS => "not enough margin",
         POST_ONLY_STATUS => "the post-only order would have crossed the book",
         REDUCE_ONLY_STATUS => safe_cex_engine::error::REDUCE_ONLY_REFUSED,
         "canceled-position-not-allowed" => "the position is not allowed",
@@ -464,6 +468,65 @@ fn refused(refusal: &Refusal, group: bool) -> VenueError {
         .kind(ErrorKind::Rejected)
         .outcome(Outcome::Rejected);
     coded(error, refusal)
+}
+/// A known partial result of one batch, always a whole ladder: how many orders are placed,
+/// and why Lighter refused the rest. A refused order's nonce fails the ones signed after
+/// it, so every different reason is given.
+fn orders_partly_refused(
+    live: &[String],
+    refused: &[(String, Refusal)],
+    only_margin: bool,
+) -> VenueError {
+    let mut reasons: Vec<Cow<'_, str>> = Vec::new();
+    for (_, refusal) in refused {
+        let reason = if refusal.code == Some(NOTHING_TO_REDUCE) {
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+        } else {
+            refusal.shown()
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    let error = VenueError::new(format!(
+        "Lighter placed {} of {} orders and refused {}: {}",
+        live.len(),
+        live.len() + refused.len(),
+        refused.len(),
+        reasons.join("; ")
+    ))
+    .kind(if only_margin {
+        ErrorKind::InsufficientBalance
+    } else {
+        ErrorKind::Rejected
+    })
+    .partial_ids(live);
+    coded(error, &refused[0].1)
+}
+/// Whether missing margin explains every refusal, in transaction order. A failed transaction
+/// leaves its nonce unused, so one refused for margin fails the later ones on theirs. An order
+/// cancelled for margin took its nonce, as did a transaction that ran (`ran`).
+fn only_margin(refused: &[(String, Refusal)], ran: impl Fn(&str) -> bool) -> bool {
+    let mut nonce_left = false;
+    refused.iter().all(|(id, refusal)| {
+        let native = refusal.native.as_str();
+        if native == MARGIN_STATUS {
+            return true;
+        }
+        if refusal
+            .code
+            .map_or(native.starts_with("not enough margin"), |code| {
+                code == NO_MARGIN
+            })
+        {
+            nonce_left |= !ran(id);
+            return true;
+        }
+        nonce_left
+            && refusal
+                .code
+                .map_or(native == "invalid nonce", |code| code == WRONG_NONCE)
+    })
 }
 /// `event_info` has no schema: a reason is plain text, or JSON (in text or not) holding one.
 #[derive(Deserialize)]
@@ -1192,8 +1255,7 @@ impl Lighter {
     }
 
     /// Every placement proven: resolve or refuse the receipt and release the
-    /// Plan. A mix of live and refused orders stays pending, hence Unknown, except a
-    /// group's, whose legs are known by role.
+    /// Plan. A mix of live and refused orders is a known partial result, not Unknown.
     fn proof_conclude(&mut self, cx: &mut Cx<'_, Pending>, token: u64) -> bool {
         let Some(proof) = self.proof_mut(token) else {
             return true;
@@ -1232,6 +1294,7 @@ impl Lighter {
                 _ => None,
             })
             .collect();
+        let only_margin = only_margin(&refused, |id| proof.errored.contains_key(id));
         let ids = proof.ids.clone();
         let live = proof.live();
         let group = proof.group;
@@ -1282,20 +1345,12 @@ impl Lighter {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
-        } else if group {
+        } else {
             match receipt.map(|r| cx.resolve_placement_identity(r, live.clone())) {
-                Some(Ok(())) => Err(self.group_partly_refused(&live, &refused)),
+                Some(Ok(())) if group => Err(self.group_partly_refused(&live, &refused)),
+                Some(Ok(())) => Err(orders_partly_refused(&live, &refused, only_margin)),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),
             }
-        } else {
-            let listed: Vec<String> = refused
-                .iter()
-                .map(|(id, refusal)| format!("{id} ({})", refusal.words()))
-                .collect();
-            Err(uncertain(format!(
-                "Lighter refused some orders of this placement: {}",
-                listed.join(", ")
-            )))
         };
         if outcome.is_ok() {
             if let (true, Some(target)) = (modify, &target) {
@@ -1304,7 +1359,7 @@ impl Lighter {
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);
             job.effective = true;
-        } else if (group || refused.len() == ids.len()) && !modify {
+        } else if !modify && !refused.is_empty() {
             if !live.is_empty() {
                 let job = self.trading.active.as_mut().unwrap();
                 job.ids.extend(live);
