@@ -2425,12 +2425,19 @@ impl Resident {
         if asks.is_empty() && !counts {
             return;
         }
+        let read = self.read_positions();
+        self.side_reads
+            .push(Box::pin(async move { (asks, asked_at, read.await) }));
+    }
+
+    /// The exchange's own answer to where its positions stand now; `None` when it gives none in time.
+    fn read_positions(&self) -> impl Future<Output = Option<FreshRead>> + use<> {
         let answer = self.port.command(Command::Venue {
             command: self.port.next_command_id(),
             action: VenueAction::ReadPositions,
         });
         let account = self.account.clone();
-        self.side_reads.push(Box::pin(async move {
+        async move {
             let read = match tokio::time::timeout(READ_ANSWER, answer).await {
                 Ok(Ok(reply)) => serde_json::from_str(&reply)
                     .ok()
@@ -2444,8 +2451,8 @@ impl Resident {
                     "{account}: resident auto stop: positions read failed: {cause}"
                 ));
             }
-            (asks, asked_at, read.ok())
-        }));
+            read.ok()
+        }
     }
 
     fn note_side_answers(&mut self, asked: &[SideAsk], read: Option<&FreshRead>) -> bool {
@@ -3417,7 +3424,7 @@ impl Resident {
         wait.seen = now;
         if now - wait.since >= PRICE_WAIT_TOLD_MS && !std::mem::replace(&mut wait.told, true) {
             let notice = format!(
-                "{side}: auto stop loss can't move your stop, because the exchange has sent no current price for 30 seconds. Your stop stays where it is and moves by itself once there is a price."
+                "{side}: auto stop loss can't move your stop, because the exchange has sent no current price for 30 seconds. Your stop stays at its price, its size follows your position, and it moves by itself once there is a price."
             );
             self.port.emit("warning", json!(notice).to_string());
         }
@@ -4024,7 +4031,8 @@ impl Resident {
 
     /// Whether a side without a stop first asks for its price (TEAL-1577). It gets its stop on the best older one
     /// once a read of at most `PRICE_READ` was tried; what that read brings is planned on first. A stop that rests
-    /// waits in the planner (`StoreView::price_is_old`).
+    /// waits in the planner (`StoreView::price_is_old`). A part for a position that grew asks too, and like every write
+    /// the host turns away before sending, is planned again with nothing on its way.
     async fn asks_for_price(&mut self, state: &mut AutoStopState, action: &Action) -> bool {
         let Action::PlaceStop {
             symbol,
@@ -4079,6 +4087,26 @@ impl Resident {
                     fields: FailureFields::default(),
                 };
             }
+            Action::ReadPosition { symbol, side } => {
+                let read = match self.may_ask_exchange() {
+                    true => {
+                        let read = self.read_positions();
+                        self.while_taking_inputs(state, read).await.ok().flatten()
+                    }
+                    false => None,
+                };
+                let flat = read.is_some_and(|read| {
+                    matches!(side_position(&read, symbol, *side), SidePosition::Flat)
+                });
+                return match flat {
+                    true => SendResult::Done { ids: Vec::new() },
+                    false => SendResult::Failed {
+                        message: "nothing proves the side flat".into(),
+                        may_have_taken_effect: false,
+                        fields: FailureFields::default(),
+                    },
+                };
+            }
             Action::Amend { .. } | Action::PlaceStop { .. } | Action::Cancel { .. } => {}
         }
         if self.asks_for_price(state, &action).await {
@@ -4088,7 +4116,9 @@ impl Resident {
             Action::Amend { order, .. } => vec![order.symbol.as_str()],
             Action::Cancel { orders } => orders.iter().map(|o| o.symbol.as_str()).collect(),
             Action::PlaceStop { symbol, .. } => vec![symbol.as_str()],
-            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                Vec::new()
+            }
         };
         let beside_page = |own: &Self| own.cancels_orphans_alone(state, &action);
         let Some(maintaining) = self.may_send(&written, beside_page) else {
@@ -4101,7 +4131,9 @@ impl Resident {
                 .map(|order| side_key(&order.symbol, engine_side(order.side)))
                 .collect(),
             Action::PlaceStop { symbol, side, .. } => vec![side_key(symbol, engine_side(*side))],
-            Action::Pause { .. } | Action::ReadOrders { .. } => Vec::new(),
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                Vec::new()
+            }
         };
         let Some(settled) = self.settle_confirmed(state).await else {
             return SendResult::AccountChanged;
@@ -4157,7 +4189,10 @@ impl Resident {
                         .insert(order.id.clone());
                 }
             }
-            Action::PlaceStop { .. } | Action::Pause { .. } | Action::ReadOrders { .. } => {}
+            Action::PlaceStop { .. }
+            | Action::Pause { .. }
+            | Action::ReadOrders { .. }
+            | Action::ReadPosition { .. } => {}
         }
         // a write that may be in effect unseen holds its side: nothing there is moved or
         // cancelled, since a stop it cannot tell from its own may be the trader's (Codex r3 2)
@@ -4294,7 +4329,7 @@ impl Resident {
                         .collect(),
                 ),
             ),
-            Action::Pause { .. } | Action::ReadOrders { .. } => {
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
                 unreachable!("answered above, before any write")
             }
         };

@@ -3,7 +3,9 @@
 use super::*;
 mod cover;
 mod effects;
+mod leg_removal;
 use effects::{EffectRow, EffectWrite};
+use leg_removal::RemovedLeg;
 use safe_cex_engine::cancel_split::{CancelGroup, rows_by_order, stops_the_rest};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Row, SatisfiedIntent, Verdict,
@@ -91,6 +93,8 @@ const ROWS: &[Row] = &[
     refused(Key::Int(102014), ErrorKind::Rejected),
     refused(Key::Int(102015), ErrorKind::Rejected),
     refused(Key::Int(102022), ErrorKind::Rejected),
+    // A trigger type for a leg the order lacks; nothing changed (live, TEAL-1252).
+    refused(Key::Int(102034), ErrorKind::InvalidInput),
     refused(Key::Range(102037, 102055), ErrorKind::Rejected),
     refused(Key::Int(102064), ErrorKind::Rejected),
     refused(Key::Int(102065), ErrorKind::Rejected),
@@ -342,10 +346,10 @@ struct Owed {
     rows: Vec<Named>,
     /// Words for an unknown ending are staged with the engine, so each call restages them.
     staged: bool,
-    /// A cancelled TP/SL leg's sibling put back as a new order: (sibling store id, its client order id).
-    sibling_put_backs: Vec<(String, String)>,
-    /// A refused cancel row whose put-back was dropped: the order still rests (TEAL-892).
-    put_back_skipped: Option<String>,
+    /// What the trader reads once the half BloFin dropped with the cancelled one is back.
+    placed_again: Option<String>,
+    /// BloFin refused to take one half off, and the command's own words say what stays.
+    pair_stays: bool,
     /// TP/SL rows BloFin refused under envelope 0: the rest still go, then the command
     /// fails with them rather than ending as an empty success (TEAL-954).
     tpsl_refused: Option<String>,
@@ -520,15 +524,6 @@ enum Effect {
     Cover(cover::CoverRead),
     Setting,
 }
-/// A leg an amend-tpsl removes, as planned.
-struct RemovedLeg {
-    inst_id: String,
-    tpsl_id: String,
-    id: String,
-    symbol: String,
-    kind: OrderType,
-    price: f64,
-}
 /// An edit of one attached leg's trigger.
 struct LevelEdit {
     symbol: String,
@@ -702,6 +697,28 @@ impl Protection {
             self.tp_trigger_price = Some(num::format(order.price));
             self.tp_order_price = Some(num::format(execution));
             self.tp_trigger_price_type = Some(reference.into());
+        }
+    }
+    /// One leg as BloFin had it: its trigger, its execution price and its trigger type.
+    fn set_leg(&mut self, kind: OrderType, (trigger, execution, reference): (f64, f64, &str)) {
+        let (price, order_price, price_type) = if kind == OrderType::StopLoss {
+            (
+                &mut self.sl_trigger_price,
+                &mut self.sl_order_price,
+                &mut self.sl_trigger_price_type,
+            )
+        } else {
+            (
+                &mut self.tp_trigger_price,
+                &mut self.tp_order_price,
+                &mut self.tp_trigger_price_type,
+            )
+        };
+        *price = Some(num::format(trigger));
+        let execution = if execution == 0.0 { -1.0 } else { execution };
+        *order_price = Some(num::format(execution));
+        if matches!(reference, "last" | "mark" | "index") {
+            *price_type = Some(reference.into());
         }
     }
     fn retain_leg(&mut self, kind: OrderType) {
@@ -1539,10 +1556,10 @@ impl Job {
         });
         Some(safe_cex_engine::error::join_note(base, &parts.join("; ")))
     }
-    /// A definitely refused cancel leaves its order resting: its put-back is dropped, and the
-    /// command names it. Only a cancel of named orders keeps this account.
+    /// A definitely refused cancel leaves its order resting, and the command names it. Only a
+    /// cancel of named orders keeps this account.
     fn cancel_stays(&mut self, target: &Target, reason: &str) {
-        if !Blofin::skip_put_backs(self, target, reason) && self.names_cancels {
+        if self.names_cancels {
             let reason = own_reason(reason).trim_end_matches('.');
             self.stayed
                 .push(format!("Order {} wasn’t cancelled: {reason}.", target.id));
@@ -1555,7 +1572,6 @@ impl Job {
             && self.names_cancels
             && definite_refusal(error)
         {
-            // Before any put-back is settled: its own rows are the refused ones.
             self.settle_pending(error);
             for target in targets {
                 self.cancel_stays(target, &error.message);
@@ -3105,143 +3121,6 @@ impl Blofin {
     }
     /// A proven leg removal ends the leg's row, and the kept leg's source stops naming it, so
     /// the next edit does not expect it. A row moved since planning is a newer edit.
-    fn apply_removed_leg(&mut self, cx: &mut Cx<'_, Pending>, leg: &RemovedLeg) {
-        if cx
-            .store
-            .order(&leg.id)
-            .is_some_and(|row| !crate::account::near(row.price, leg.price))
-        {
-            return;
-        }
-        cx.store.set_order_status(&leg.id, OrderStatus::Canceled);
-        self.account.sources.remove(&leg.id);
-        self.account.source_written.remove(&leg.id);
-        for source in self.account.sources.values_mut() {
-            if source.tpsl_id == leg.tpsl_id {
-                source.clear_leg(leg.kind);
-            }
-        }
-        cx.store.invalidate_order_snapshots();
-    }
-    /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
-    fn single_leg_amend(
-        &self,
-        cx: &Cx<'_, Pending>,
-        ids: &[String],
-        targets: &[Target],
-        sibling_survives: bool,
-    ) -> Option<(Step, Step)> {
-        let ([id], [target], true) = (ids, targets, sibling_survives) else {
-            return None;
-        };
-        let order = cx.store.order(id)?;
-        let leg = order.kind;
-        if target.family != 1 || !matches!(leg, OrderType::StopLoss | OrderType::TakeProfit) {
-            return None;
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Amend<'a> {
-            inst_id: &'a str,
-            tpsl_id: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            new_tp_trigger_price: Option<&'static str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            new_tp_trigger_price_type: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            new_sl_trigger_price: Option<&'static str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            new_sl_trigger_price_type: Option<&'a str>,
-        }
-        let [tp_type, sl_type] = self
-            .account
-            .sources
-            .get(id)
-            .map_or([None; 2], kept_trigger_types);
-        // BloFin: a trigger price of 0 removes that leg.
-        let removing_tp = leg == OrderType::TakeProfit;
-        let body = Amend {
-            inst_id: &target.inst_id,
-            tpsl_id: &target.id,
-            new_tp_trigger_price: removing_tp.then_some("0"),
-            new_tp_trigger_price_type: tp_type.filter(|_| !removing_tp),
-            new_sl_trigger_price: (!removing_tp).then_some("0"),
-            new_sl_trigger_price_type: sl_type.filter(|_| removing_tp),
-        };
-        let amend = Step {
-            write_index: None,
-            placement: None,
-            receipts: Vec::new(),
-            orders: Vec::new(),
-            path: "/api/v1/trade/amend-tpsl",
-            body: serde_json::to_string(&body).ok()?,
-            effect: Effect::AmendTpsl,
-            delay: 0.0,
-        };
-        let verify = Step {
-            write_index: None,
-            placement: None,
-            receipts: Vec::new(),
-            orders: Vec::new(),
-            path: TPSL_PENDING,
-            body: String::new(),
-            effect: Effect::VerifyTpsl(Box::new(RemovedLeg {
-                inst_id: target.inst_id.clone(),
-                tpsl_id: target.id.clone(),
-                id: id.clone(),
-                symbol: order.symbol.clone(),
-                kind: leg,
-                price: order.price,
-            })),
-            delay: 0.0,
-        };
-        Some((amend, verify))
-    }
-    /// A refused cancel row leaves its TP/SL order resting: putting its kept leg
-    /// back would duplicate that protection, so the put-back is never sent.
-    fn skip_put_backs(job: &mut Job, target: &Target, message: &str) -> bool {
-        let skipped: Vec<&str> = job
-            .owed
-            .sibling_put_backs
-            .iter()
-            .filter(|(kept, _)| target.store_ids.contains(kept))
-            .map(|(_, client_order_id)| client_order_id.as_str())
-            .collect();
-        let is_skipped = |step: &Step| {
-            step.placement.as_ref().is_some_and(|write| {
-                write
-                    .payloads
-                    .iter()
-                    .all(|p| skipped.contains(&p.client_order_id.as_str()))
-            })
-        };
-        let (dropped, kept): (Vec<Step>, Vec<Step>) = std::mem::take(&mut job.steps)
-            .into_iter()
-            .partition(is_skipped);
-        job.steps = kept.into();
-        if dropped.is_empty() {
-            return false;
-        }
-        let words = format!(
-            "BloFin didn’t cancel TP/SL order {} ({message}). It is still open, so its other leg was not placed again",
-            target.id
-        );
-        for step in dropped {
-            let error = Box::new(not_sent(words.clone()));
-            let count = step.element_count();
-            // It never left, so an account must not call it refused by BloFin.
-            if let Some(index) = step.write_index {
-                job.owed.unreleased.extend(index..index + count);
-            }
-            let results = vec![ElementResult::NotSent { error: Some(error) }; count];
-            job.settle_write(step.write_index, results);
-        }
-        job.owed.put_back_skipped = Some(match job.owed.put_back_skipped.take() {
-            Some(earlier) => format!("{earlier}; {words}"),
-            None => words,
-        });
-        true
-    }
     fn add_cancels(job: &mut Job, targets: Vec<Target>) {
         for family in 0..3 {
             let rows: Vec<_> = targets
@@ -3681,9 +3560,6 @@ impl Blofin {
                                     for (_, p, _) in &mut rows {
                                         p.protection.retain_leg(sibling.kind);
                                         p.attach_algo_orders.clear();
-                                        job.owed
-                                            .sibling_put_backs
-                                            .push((sibling.id.clone(), p.client_order_id.clone()));
                                     }
                                     kept.extend(rows.iter().map(|_| vec![sibling.id.clone()]));
                                     preserved.extend(rows);
@@ -3692,7 +3568,16 @@ impl Blofin {
                         }
                     }
                     let targets = self.cancel_targets(cx, &ids)?;
-                    let amend = self.single_leg_amend(cx, &ids, &targets, !preserved.is_empty());
+                    // The cancel and the placement below it are sent only for what BloFin's list
+                    // then shows, never one after the other.
+                    let amend = match job.kept_protection.as_slice() {
+                        [] => None,
+                        [kept] => self.single_leg_amend(cx, &ids, &targets, &kept.order),
+                        _ => None,
+                    };
+                    if amend.is_none() && !job.kept_protection.is_empty() {
+                        return Err("BloFin takes one half off a stop and take profit pair at a time, so nothing was cancelled. Cancel them one by one".into());
+                    }
                     let mut plain = Vec::new();
                     let mut entries = Vec::new();
                     for target in targets {
@@ -3721,8 +3606,6 @@ impl Blofin {
                         kept,
                         &HashSet::new(),
                     )?;
-                    // Preserve the existing native fast path and its cancel/re-place
-                    // fallback for the surviving sibling.
                     if let Some((step, verify)) = amend {
                         job.amend_fallback = std::mem::take(&mut job.steps);
                         job.replacing_stop = None;
@@ -4110,6 +3993,11 @@ impl Blofin {
                 "Your replacement {what} was declined, and restoring the original wasn’t confirmed. Check your open orders before adding protection."
             );
             let _ = cx.present_plan_failure(&plan, words);
+        } else if let Some((_, symbol, side, kind)) = (active.job.replacing_stop.as_ref())
+            .filter(|_| step.is_place() && active.job.owed.placed_again.is_some())
+        {
+            let words = safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, true);
+            let _ = cx.present_plan_failure(&plan, words);
         } else if let Some(words) = active
             .job
             .cover
@@ -4179,13 +4067,7 @@ impl Blofin {
         } else if let Effect::Cover(read) = &step.effect {
             (Method::Get, read.path())
         } else if let Effect::VerifyTpsl(leg) = &step.effect {
-            (
-                Method::Get,
-                format!(
-                    "{}?instId={}&tpslId={}",
-                    step.path, leg.inst_id, leg.tpsl_id
-                ),
-            )
+            (Method::Get, leg.path())
         } else {
             (Method::Post, step.path.to_owned())
         };
@@ -4279,7 +4161,8 @@ impl Blofin {
         let words = if error.outcome == Some(Outcome::Unknown) {
             active.job.unknown_words(Some(&error.message), None)
         } else {
-            let own = active.job.cover.as_ref().map(|_| recorded.clone());
+            let own = active.job.cover.is_some() || active.job.owed.pair_stays;
+            let own = own.then(|| recorded.clone());
             active.job.definite_words(&recorded).or(own)
         };
         match &active.plan {
@@ -4394,20 +4277,14 @@ impl Blofin {
             let error = VenueError::new(format!("{refused} Check Open Orders."));
             return self.end(cx, active, current, error);
         }
-        let skipped = active.job.owed.put_back_skipped.take();
         let refused = active.job.owed.tpsl_refused.take();
-        if !active.job.stayed.is_empty()
-            && !active.job.cancel_refused
-            && skipped.is_none()
-            && refused.is_none()
-        {
+        if !active.job.stayed.is_empty() && !active.job.cancel_refused && refused.is_none() {
             let others = " Your other orders were cancelled.";
             active.job.stayed[0].push_str(others);
         }
         let stayed = (!active.job.stayed.is_empty()).then(|| active.job.stayed.join(" "));
-        if let Some(words) = skipped
+        if let Some(words) = refused
             .into_iter()
-            .chain(refused)
             .chain(stayed)
             .reduce(|a, b| format!("{a}; {b}"))
         {
@@ -4471,6 +4348,9 @@ impl Blofin {
             false => cx.done_plan(plan, ids),
         };
         if done.is_ok() {
+            if let Some(words) = active.job.owed.placed_again.take() {
+                cx.notice(Level::Warn, code::ORDER_PART_UNPROTECTED, words);
+            }
             self.commit(cx, &active.job.commit);
         } else {
             let error = active
@@ -4692,6 +4572,9 @@ impl Blofin {
             self.trading.active = Some(active);
             return;
         };
+        if let Effect::VerifyTpsl(_) = &request.step.effect {
+            return self.removal_answer(cx, active, request, None);
+        }
         if !request.step.read() {
             if !released {
                 error.outcome = Some(Outcome::NotSent);
@@ -4910,71 +4793,8 @@ impl Blofin {
                 Err(error) => self.end(cx, active, current, error),
             };
         }
-        if let Effect::VerifyTpsl(leg) = &request.step.effect {
-            let read = removal_read(&response, leg);
-            let (removed, kept) = match &read {
-                Ok(read) => *read,
-                Err(_) => (false, true),
-            };
-            // An accepted edit can apply after its answer, and a failed read proves nothing:
-            // read again. Only a read without the kept leg releases the fallback's cancel.
-            if kept && !removed {
-                if active.job.amend_reads + 1 < VERIFY_READS {
-                    active.job.amend_reads += 1;
-                    let step = request.step;
-                    let next = serial(&step);
-                    active.job.steps.push_front(step);
-                    let plan = active.plan.clone().expect("live Plan");
-                    return match cx.continue_serial_plan_after(
-                        &plan,
-                        &request.slot,
-                        &request.context,
-                        VERIFY_PAUSE_MS,
-                        next,
-                    ) {
-                        Ok(()) => self.trading.active = Some(active),
-                        Err(reason) => {
-                            let error = VenueError::new(reason.venue_error().message);
-                            self.end(cx, active, current, error)
-                        }
-                    };
-                }
-                self.reconcile_orders(cx);
-                let name = if leg.kind == OrderType::TakeProfit {
-                    "take profit"
-                } else {
-                    "stop"
-                };
-                let (why, kind) = match read {
-                    Ok(_) => ("BloFin still lists it".to_owned(), ErrorKind::Internal),
-                    Err(why) => (
-                        format!("it could not be read back ({why})"),
-                        ErrorKind::VenueUnavailable,
-                    ),
-                };
-                let error = VenueError::new(format!(
-                    "BloFin accepted removing the {} {name}, but {why}. Check Open Orders",
-                    leg.symbol
-                ))
-                .kind(kind);
-                return self.end(cx, active, current, error);
-            }
-            if removed {
-                self.apply_removed_leg(cx, leg);
-            }
-            if !kept {
-                // The kept leg does not read as resting, so a refused cancel must not drop its
-                // put-back: a duplicate beats no stop, as on master (TEAL-892).
-                active.job.owed.sibling_put_backs.clear();
-                // Nor is the order then said to have stayed.
-                active.job.names_cancels = false;
-                let fallback = std::mem::take(&mut active.job.amend_fallback);
-                for step in fallback.into_iter().rev() {
-                    active.job.steps.push_front(step);
-                }
-            }
-            active.job.amend_fallback.clear();
-            return self.drive(cx, active, At::Data(&request.slot, &request.context));
+        if let Effect::VerifyTpsl(_) = &request.step.effect {
+            return self.removal_answer(cx, active, request, Some(&response));
         }
         let mut reconcile = false;
         let covering = active.job.cover.as_ref().is_some_and(|c| c.writing());
@@ -5708,14 +5528,11 @@ impl Blofin {
                         &error.message,
                     )],
                 );
-                // Only a definite refusal falls back; one that may have landed must not stack a cancel.
+                // One that may have landed sends nothing more.
                 if !definite_refusal(&error) {
                     return Err(error);
                 }
-                let fallback = std::mem::take(&mut job.amend_fallback);
-                for step in fallback.into_iter().rev() {
-                    job.steps.push_front(step);
-                }
+                Self::removal_refused(job, error);
                 Ok(())
             }
             Effect::NativeAmend { symbol, .. } => {
@@ -5768,57 +5585,6 @@ impl Blofin {
             }
         }
     }
-}
-
-/// Whether a tpsl read shows the leg removed, and the other one kept; or why it proves neither.
-fn removal_read(response: &Response<'_>, leg: &RemovedLeg) -> Result<(bool, bool), String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Row<'a> {
-        #[serde(borrow, default)]
-        tpsl_id: crate::wire::Str<'a>,
-        // Null or blank is no leg; malformed text proves nothing, so it fails the read.
-        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
-        tp_trigger_price: f64,
-        #[serde(default, deserialize_with = "safe_cex_engine::de::number_or_zero")]
-        sl_trigger_price: f64,
-    }
-    let misread = || "the read was not understood".to_owned();
-    // BloFin answers most errors as HTTP 200 with its code in the body. Without a code the
-    // body can be a firewall's or gateway's whole page, which is never shown.
-    check(response).map_err(|why| {
-        let coded = serde_json::from_str::<crate::wire::Envelope<'_>>(response.body)
-            .is_ok_and(|envelope| !matches!(&*envelope.code, "" | "0"));
-        if coded {
-            why.trim_end_matches('.').to_owned()
-        } else if (200..300).contains(&response.status) {
-            misread()
-        } else {
-            format!("the read answered HTTP {}", response.status)
-        }
-    })?;
-    let reply =
-        serde_json::from_str::<Data<OneOrMany<Row<'_>>>>(response.body).map_err(|_| misread())?;
-    let rows = match &reply.data {
-        OneOrMany::One(row) => std::slice::from_ref(row),
-        OneOrMany::Many(rows) => rows.as_slice(),
-    };
-    let holds = |kind: OrderType| {
-        rows.iter().any(|row| {
-            &*row.tpsl_id == leg.tpsl_id.as_str()
-                && if kind == OrderType::TakeProfit {
-                    row.tp_trigger_price > 0.0
-                } else {
-                    row.sl_trigger_price > 0.0
-                }
-        })
-    };
-    let kept = if leg.kind == OrderType::TakeProfit {
-        OrderType::StopLoss
-    } else {
-        OrderType::TakeProfit
-    };
-    Ok((!holds(leg.kind), holds(kept)))
 }
 
 /// Why an accepted native edit could not be confirmed.

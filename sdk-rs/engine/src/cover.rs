@@ -1576,6 +1576,13 @@ impl Cover {
             });
         }
     }
+    /// Says otherwise what [`Self::end_unread`] told of an entry its cancel did not find, for a venue
+    /// where that does not prove it closed.
+    pub fn retell_last(&mut self, error: VenueError) {
+        if let Some(last) = self.ended_first.last_mut() {
+            last.error = error;
+        }
+    }
     /// What stands behind the part that had filled when the entry's cancel was sent.
     fn so_far(&self, part: &Part) -> String {
         if !part.bare {

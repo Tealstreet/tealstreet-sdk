@@ -443,6 +443,11 @@ pub(super) fn action_wire(action: &Action, venue: &str) -> Wire {
             ("kind", Wire::Str("readOrders".into())),
             ("symbol", Wire::Str(symbol.clone())),
         ]),
+        Action::ReadPosition { symbol, side } => obj([
+            ("kind", Wire::Str("readPosition".into())),
+            ("symbol", Wire::Str(symbol.clone())),
+            ("side", Wire::of(side)),
+        ]),
     }
 }
 

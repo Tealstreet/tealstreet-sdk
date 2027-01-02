@@ -57,6 +57,15 @@ const reply = (action, statuses) => {
   }, { status: 'ok', response: { type: action.type, data: { statuses } } });
   records.at(-1).afterCommand = commandIndex;
 };
+// Rust cancels by client ID, which an edit keeps; the TS reference cancels by order ID (TEAL-1596).
+const cancelled = (asset, oid, id) => {
+  const ts = { type: 'cancel', cancels: [{ a: asset, o: oid }] };
+  const rust = { type: 'cancelByCloid', cancels: [{ asset, cloid: id }] };
+  reply(ts, ['success']);
+  const taped = records.at(-1);
+  taped.impl = 'ts';
+  records.push({ ...taped, impl: 'rust', requestBody: JSON.stringify({ ...JSON.parse(taped.requestBody), action: rust }) });
+};
 
 const ctx = (price) => ({
   midPx: String(price), markPx: String(price), oraclePx: String(price),
@@ -155,7 +164,7 @@ const bracketEntry = order('BTC', 3001, 'B', 90, 0.25, { cloid: cloid(1) });
 frontendOrders([bracketEntry]);
 update(bracketEntry, 'open');
 command({ op: 'cancelOrders', ids: ['3001'] });
-reply({ type: 'cancel', cancels: [{ a: 0, o: 3001 }] }, ['success']);
+cancelled(0, 3001, cloid(1));
 frontendOrders([]);
 update(bracketEntry, 'canceled');
 
@@ -166,7 +175,7 @@ const stop = order('BTC', 3002, 'A', 95, 0, { cloid: cloid(2), reduceOnly: true,
 update(stop, 'open');
 frontendOrders([stop]);
 command({ op: 'cancelOrders', ids: ['3002'] });
-reply({ type: 'cancel', cancels: [{ a: 0, o: 3002 }] }, ['success']);
+cancelled(0, 3002, cloid(2));
 frontendOrders([]);
 update(stop, 'canceled');
 
@@ -178,7 +187,7 @@ const hipStop = order('xyz:FOO', 3003, 'A', 47.5, 1, { cloid: cloid(3), reduceOn
 update(hipStop, 'open');
 frontendOrders([hipStop], 'xyz');
 command({ op: 'cancelOrders', ids: ['3003'] });
-reply({ type: 'cancel', cancels: [{ a: 110000, o: 3003 }] }, ['success']);
+cancelled(110000, 3003, cloid(3));
 frontendOrders([], 'xyz');
 update(hipStop, 'canceled');
 command({ op: 'placeOrders', orders: [{ symbol: 'ETH-PERP', type: 'market', side: 'buy', amount: 0.1, clientOrderId: cloid(4) }] });
@@ -194,7 +203,7 @@ if (SPOT) {
   update(spotOrder, 'open');
   frontendOrders([spotOrder]);
   command({ op: 'cancelOrders', ids: ['3005'] });
-  reply({ type: 'cancel', cancels: [{ a: 10001, o: 3005 }] }, ['success']);
+  cancelled(10001, 3005, cloid(5));
   frontendOrders([]);
   update(spotOrder, 'canceled');
 }

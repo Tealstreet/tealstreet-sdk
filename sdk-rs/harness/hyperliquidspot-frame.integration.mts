@@ -28,8 +28,9 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
     if (body.type === 'frontendOpenOrders') return spotResponse([...open.values()]);
     if (body.type === 'orderStatus') return spotResponse({ status: 'order', order: { status: open.has(body.oid) ? 'open' : 'canceled', statusTimestamp: 1792454400000, order: { ...(open.get(body.oid) ?? ended.get(body.oid)), ...(mismatchedStatusCoin && { coin: 'HYPE/USDC' }) } } });
     assert(new URL(request.url).pathname === '/exchange');
-    if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) cancel(o);
-    if (body.action.type === 'cancel') return spotResponse({ status: 'ok', response: { type: 'cancel', data: { statuses: rejectCancel ? [{ error: 'Order was never placed' }] : ['success'] } } });
+    // Every order here has its own client ID, so a cancel names that (TEAL-1596).
+    if (body.action.type === 'cancelByCloid' && !rejectCancel) for (const { cloid } of body.action.cancels) cancel([...open.values()].find((row) => row.cloid === cloid).oid);
+    if (body.action.type === 'cancelByCloid') return spotResponse({ status: 'ok', response: { type: 'cancel', data: { statuses: rejectCancel ? [{ error: 'Order was never placed' }] : ['success'] } } });
     // An accepted modify cancels the original and rests the new order under a new oid (TEAL-29).
     if (body.action.type === 'batchModify') {
       const statuses = body.action.modifies.map(({ oid: original, order }) => {
@@ -67,7 +68,7 @@ test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validat
     assert.deepEqual(ids, ['901']);
     await r.command({ op: 'cancelOrders', ids });
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
-    assert.deepEqual(writes[1], { type: 'cancel', cancels: [{ a: 10001, o: 901 }] });
+    assert.deepEqual(writes[1], { type: 'cancelByCloid', cancels: [{ asset: 10001, cloid: writes[0].orders[0].c }] });
     assert.equal(writes[0].orders[0].r, false);
     // A spot order never needs the approval, and this account confirms none (TEAL-950).
     assert.equal(writes[0].builder, undefined);
@@ -92,7 +93,7 @@ test('compiled Hyperliquid Spot amends an unapproved buy without the builder', a
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
     await r.command({ op: 'amendOrder', id: '901', price: 101 });
     const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
-    assert.deepEqual(writes.map((action) => action.type), ['order', 'cancel', 'order']);
+    assert.deepEqual(writes.map((action) => action.type), ['order', 'cancelByCloid', 'order']);
     assert.equal(writes[2].builder, undefined);
     assert.equal(r.requests.some((request) => request.body?.includes('maxBuilderFee')), false);
   } finally { r.dispose(); }
@@ -109,7 +110,7 @@ test('compiled Hyperliquid Spot failed cancel cannot authorize amend replacement
       outcome: 'unknown',
     });
     const actions = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action.type);
-    assert.deepEqual(actions, ['order', 'cancel']);
+    assert.deepEqual(actions, ['order', 'cancelByCloid']);
   } finally { r.dispose(); }
 });
 test('compiled Hyperliquid Spot amends a passive limit with one batchModify and adopts the new oid', async () => {
@@ -154,8 +155,8 @@ test('compiled Hyperliquid Spot accepts the documented native PURR pair in amend
       outcome: 'unknown',
     });
     const actions = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
-    assert.deepEqual(actions.map(action => action.type), ['order', 'cancel']);
-    assert.deepEqual(actions[1].cancels, [{ a: 10000, o: 901 }]);
+    assert.deepEqual(actions.map(action => action.type), ['order', 'cancelByCloid']);
+    assert.deepEqual(actions[1].cancels, [{ asset: 10000, cloid: actions[0].orders[0].c }]);
   } finally { r.dispose(); }
 });
 

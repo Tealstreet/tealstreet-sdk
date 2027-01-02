@@ -1067,6 +1067,11 @@ fn an_old_price_moves_no_stop_however_the_venue_moves_one() {
         assert!(world.sent.is_empty(), "{venue}: {:?}", world.sent);
         let waits = |event: &Event| matches!(event, Event::MoveWaitsForPrice { .. });
         assert!(world.events.iter().any(waits), "{venue}");
+        assert!(
+            world.warnings().is_empty(),
+            "no failed move: {:?}",
+            world.warnings()
+        );
         world.price_is_old = false;
         world.pass();
         assert!(!world.sent.is_empty(), "{venue}");
@@ -3258,7 +3263,9 @@ fn writes(world: &World) -> Vec<&'static str> {
             Action::PlaceStop { .. } => "place",
             Action::Cancel { .. } => "cancel",
             Action::Amend { .. } => "amend",
-            Action::Pause { .. } | Action::ReadOrders { .. } => "wait",
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => {
+                "wait"
+            }
         })
         .collect()
 }
@@ -4842,6 +4849,191 @@ fn blofin_resizes_its_sized_stop_beside_the_traders_whole_stop() {
     assert!(world.placed().is_empty() && world.cancelled().is_empty());
 }
 
+// TS: "beside a take profit in the same order on BloFin" (TEAL-1571): the two share one size, and the
+// trader's own whole stop keeps ours a sized one
+fn blofin_pair_world(held: f64, mut orders: Vec<Order>) -> World {
+    orders.push(slot_stop("theirs", 57_000.0));
+    world_on("blofin", held, orders)
+}
+
+#[test]
+fn blofin_never_resizes_a_stop_that_shares_its_order_with_a_take_profit() {
+    // an add: the missing part gets a stop of its own
+    let mut world = blofin_pair_world(0.003, pair(0.001, 58_000.0));
+    world.pass();
+    // once the other stop is known to be the trader's
+    world.advance(OWNERSHIP_GIVE_UP_MS + 500.0);
+    world.pass();
+    assert_eq!(world.placed(), vec![(58_000.0, 0.002)]);
+    assert!(world.amends().is_empty() && world.cancelled().is_empty());
+    // a partial close: reduce-only, so it stays as it is
+    let mut world = blofin_pair_world(0.001, pair(0.002, 58_000.0));
+    settle_often(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
+/// XRP-USDT as BloFin lists it: a contract is 100 coins, the step 0.01 contract, the minimum 1 coin.
+#[test]
+fn blofin_counts_the_missing_part_in_contracts() {
+    let orders = pair(9.0, 58_000.0);
+    let mut world = blofin_pair_world(18.0, orders);
+    world.market.contract_size = Some(100.0);
+    world.market.precision.amount = 0.01;
+    world.amount_limits = AmountLimits {
+        min: 1.0,
+        max: 100_000.0,
+    };
+    world.native.insert("7__stop_loss".into(), 0.09);
+    world.pass();
+    world.advance(OWNERSHIP_GIVE_UP_MS + 500.0);
+    world.pass();
+    assert_amounts(
+        world.placed().iter().map(|(_, amount)| *amount).collect(),
+        &[0.09],
+    );
+    assert!(world.amends().is_empty() && world.cancelled().is_empty());
+}
+
+#[test]
+fn blofin_resizes_only_the_stop_of_its_own_beside_a_shared_one() {
+    for (held, to) in [(0.004, 0.003), (0.002, 0.001)] {
+        let mut orders = vec![sized("5", 0.002, 58_000.0)];
+        orders.extend(pair(0.001, 58_000.0));
+        let mut world = blofin_pair_world(held, orders);
+        world.pass();
+        if world.amends().is_empty() {
+            // made smaller only once the position stays smaller
+            world.advance(CONSOLIDATE_SETTLE_MS + 500.0);
+            world.pass();
+        }
+        assert_eq!(world.amends(), vec![("5".into(), None, Some(to))], "{held}");
+        assert!(world.placed().is_empty() && world.cancelled().is_empty());
+    }
+}
+
+#[test]
+fn blofin_gives_the_missing_part_its_own_stop_after_two_clear_refusals() {
+    let mut orders = vec![sized("5", 0.002, 58_000.0)];
+    orders.extend(pair(0.001, 58_000.0));
+    let mut world = blofin_pair_world(0.004, orders);
+    world.venue = Box::new(|action, orders| match action {
+        Action::Amend { .. } => fail("amend refused"),
+        _ => ok_venue(action, orders),
+    });
+    world.pass();
+    assert!(world.placed().is_empty());
+    for _ in 0..4 {
+        world.advance(2_500.0);
+        world.pass();
+    }
+    // once the other stop is known to be the trader's
+    world.advance(OWNERSHIP_GIVE_UP_MS + 500.0);
+    world.pass();
+    assert_eq!(world.amends().len(), 2);
+    assert_amounts(
+        world.placed().iter().map(|(_, amount)| *amount).collect(),
+        &[0.001],
+    );
+    assert!(world.cancelled().is_empty());
+}
+
+#[test]
+fn blofin_keeps_a_shared_stop_beside_its_own_whole_one() {
+    let mut orders = pair(0.002, 58_000.0);
+    orders.push(Order {
+        client_order_id: sized("5", 0.0, 58_000.0).client_order_id,
+        ..slot_stop("5__stop_loss", 58_000.0)
+    });
+    let mut world = world_on("blofin", 0.003, orders);
+    settle_often(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
+/// A pair, a stop of our own and the trader's resting on a flat side: nothing says this host ever saw the
+/// position, as after a restart. `flat` is the exchange's own answer.
+fn blofin_closed_world(flat: bool) -> World {
+    let mut orders = pair(0.001, 58_000.0);
+    orders.push(sized("9", 0.002, 58_000.0));
+    let mut world = blofin_pair_world(0.0, orders);
+    world.positions = Vec::new();
+    world.venue = Box::new(move |action, orders| match action {
+        Action::ReadPosition { .. } if !flat => fail("open"),
+        _ => ok_venue(action, orders),
+    });
+    world.pass();
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    world
+}
+
+fn position_reads(world: &World) -> usize {
+    let read = |action: &&Action| matches!(action, Action::ReadPosition { .. });
+    world.sent.iter().filter(read).count()
+}
+
+#[test]
+fn blofin_cancels_its_own_stops_left_after_a_close() {
+    let mut world = blofin_closed_world(true);
+    settle(&mut world);
+    assert_eq!(position_reads(&world), 1);
+    let mut cancelled = world.cancelled();
+    cancelled.sort();
+    // the trader's take profit and whole stop stay: the venue takes off only the stop's half
+    assert_eq!(cancelled, ["7__stop_loss", "9"]);
+    settle(&mut world);
+    assert_eq!((position_reads(&world), world.cancelled().len()), (1, 2));
+    assert!(world.placed().is_empty() && world.amends().is_empty());
+}
+
+#[test]
+fn blofin_cancels_nothing_on_a_side_the_exchange_does_not_prove_flat() {
+    let mut world = blofin_closed_world(false);
+    settle(&mut world);
+    assert_eq!(position_reads(&world), 1);
+    // asked again later, and still nothing is cancelled
+    for _ in 0..3 {
+        world.advance(60_000.0);
+        world.pass();
+    }
+    assert!(position_reads(&world) > 1);
+    assert!(world.cancelled().is_empty() && world.placed().is_empty());
+}
+
+#[test]
+fn blofin_cancels_nothing_after_a_close_it_need_not() {
+    // BloFin removed them itself
+    let mut world = blofin_closed_world(true);
+    world.set_orders(Vec::new());
+    settle(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+    // open again at once
+    let mut world = blofin_closed_world(true);
+    world.positions = vec![long(0.003)];
+    settle(&mut world);
+    assert!(world.cancelled().is_empty());
+    // the stop of an entry that still waits is that entry's
+    let entry = Order {
+        id: "7".into(),
+        side: OrderSide::Buy,
+        order_type: OrderType::Limit,
+        reduce_only: false,
+        ..untagged(sized("7", 0.002, 59_000.0))
+    };
+    let mut world = world_on("blofin", 0.0, vec![entry, pair(0.002, 58_000.0).remove(0)]);
+    world.positions = Vec::new();
+    settle_often(&mut world);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
+}
+
+#[test]
+fn blofin_moves_a_shared_stop_by_its_price_alone() {
+    let mut world = blofin_pair_world(0.002, pair(0.002, 57_500.0));
+    world.pass();
+    assert_eq!(
+        world.amends(),
+        vec![("7__stop_loss".into(), Some(58_000.0), None)]
+    );
+}
+
 // TS: "a stop that rests with a fixed size on %s" (TEAL-1535): a unified Bitget account gets auto stop
 // loss's stop with the size held when it was sent
 const BITGET: [&str; 3] = ["bitget", "bitgetusdc", "bitgetinverse"];
@@ -5622,7 +5814,7 @@ fn the_sides_own_stop_moves_and_the_entrys_is_left_alone() {
             Action::Amend { order, .. } => order.id == "own",
             Action::Cancel { orders } => orders.iter().all(|o| o.id == "own"),
             Action::PlaceStop { amount, .. } => *amount == 0.0,
-            Action::Pause { .. } | Action::ReadOrders { .. } => false,
+            Action::Pause { .. } | Action::ReadOrders { .. } | Action::ReadPosition { .. } => false,
         }));
         assert_eq!(world.warnings(), vec![entry_stop_warning()]);
     }
@@ -6068,6 +6260,128 @@ fn a_shrunk_coinbase_position_replaces_its_stop_at_the_new_size() {
     world.pass();
     assert_eq!(world.cancelled(), ["a"]);
     assert!(world.amends().is_empty());
+}
+
+// TEAL-1577: a stop never stays larger than the position for want of a price, where none can be amended either
+#[test]
+fn an_old_price_still_shrinks_a_coinbase_stop_where_it_rests() {
+    let mut world = coinbase(resident(), 0.4, &[("a", 1.0, 57_000.0)]);
+    world.price_is_old = true;
+    world.pass();
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.placed(), [(57_000.0, 0.4)], "the size alone");
+    world.set_orders(vec![
+        sized("a", 1.0, 57_000.0),
+        sized("stop", 0.4, 57_000.0),
+    ]);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    world.set_orders(vec![sized("stop", 0.4, 57_000.0)]);
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert!(world.warnings().is_empty(), "{:?}", world.warnings());
+    assert_eq!(world.placed().len(), 1, "nothing moves yet");
+    world.price_is_old = false;
+    world.pass();
+    assert_eq!(world.placed()[1], (58_000.0, 0.4), "the move follows");
+
+    // of several stops, those the smaller position does not need go
+    let parts = [("a", 0.6, 57_000.0), ("b", 0.4, 57_000.0)];
+    let mut world = coinbase(resident(), 0.4, &parts);
+    world.price_is_old = true;
+    world.pass();
+    world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    world.pass();
+    assert_eq!(world.cancelled(), ["a"]);
+    assert!(world.placed().is_empty());
+}
+
+/// Passes at an old price until nothing is left to settle.
+fn look_on_an_old_price(world: &mut World) {
+    world.price_is_old = true;
+    for _ in 0..4 {
+        world.pass();
+        world.advance(CONSOLIDATE_SETTLE_MS + 100.0);
+    }
+}
+
+// TEAL-1577: of stops at different prices the nearest is kept, whichever has the lowest id
+#[test]
+fn an_old_price_never_costs_a_shrunk_coinbase_position_its_nearer_stop() {
+    for (far, near) in [("a", "b"), ("b", "a")] {
+        let parts = [(far, 0.5, 57_000.0), (near, 0.6, 57_500.0)];
+        let mut world = coinbase(resident(), 0.5, &parts);
+        look_on_an_old_price(&mut world);
+        assert_eq!(world.cancelled(), [far], "{near} is nearer");
+        let placed = world.placed();
+        assert_eq!(placed, [(57_500.0, 0.5)], "then its size follows");
+    }
+    // the farther one gets smaller where neither can go
+    let parts = [("a", 0.6, 57_500.0), ("b", 0.6, 57_000.0)];
+    let mut world = coinbase(resident(), 1.0, &parts);
+    look_on_an_old_price(&mut world);
+    assert_eq!(world.placed()[0], (57_000.0, 0.4));
+    // between equal ones the lowest id stays
+    let parts = [("b", 0.5, 57_000.0), ("a", 0.5, 57_000.0)];
+    let mut world = coinbase(resident(), 0.5, &parts);
+    look_on_an_old_price(&mut world);
+    assert_eq!(world.cancelled().len(), 1);
+}
+
+// TEAL-1577: the whole stop is not at the max loss just because it is compared with itself
+#[test]
+fn an_old_price_cancels_no_stop_nearer_than_the_whole_one() {
+    for venue in ["bybit", "woo", "okx", "hyperliquid", "bitget", "blofin"] {
+        let near = || sized("near", 0.4, 57_500.0);
+        let mut world = world_on(venue, 1.0, vec![on(venue, "whole", 57_000.0), near()]);
+        look_on_an_old_price(&mut world);
+        let gone = world.cancelled();
+        assert!(!gone.contains(&"near".to_owned()), "{venue}: {gone:?}");
+        assert!(!gone.contains(&"whole".to_owned()), "{venue}: {gone:?}");
+        // one that rests farther than a stop for the whole position is no loss
+        let far = sized("far", 0.4, 56_000.0);
+        let mut world = world_on(venue, 1.0, vec![on(venue, "whole", 57_000.0), far]);
+        look_on_an_old_price(&mut world);
+        let gone = world.cancelled();
+        assert!(!gone.contains(&"whole".to_owned()), "{venue}: {gone:?}");
+    }
+}
+
+// TEAL-1577: what cannot be told apart stays
+#[test]
+fn an_old_price_cancels_nothing_beside_a_stop_without_a_readable_trigger() {
+    let parts = [("a", 1.0, 57_000.0), ("b", 1.0, 0.0)];
+    let mut world = coinbase(resident(), 1.0, &parts);
+    look_on_an_old_price(&mut world);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
+}
+
+// TEAL-1577: a move that began at a current price ends only at one, where it lets go of a nearer stop
+#[test]
+fn a_replacement_listed_after_the_price_grew_old_keeps_the_nearer_old_stop() {
+    let mut world = coinbase(resident(), 1.0, &[("old", 1.0, 59_000.0)]);
+    world.pass();
+    let Some((at, size)) = world.placed().first().copied() else {
+        panic!("it moves farther: {:?}", world.sent);
+    };
+    assert!(at < 59_000.0);
+    world.set_orders(vec![sized("old", 1.0, 59_000.0), sized("stop", size, at)]);
+    look_on_an_old_price(&mut world);
+    assert!(world.cancelled().is_empty(), "{:?}", world.sent);
+    world.price_is_old = false;
+    world.pass();
+    assert_eq!(world.cancelled(), ["old"]);
+}
+
+// TEAL-1577: a stop for the part that grew joins the others where they rest
+#[test]
+fn a_part_added_on_an_old_price_goes_where_the_stop_rests() {
+    let mut world = coinbase(resident(), 1.5, &[("a", 1.0, 57_000.0)]);
+    world.price_is_old = true;
+    world.pass();
+    assert_eq!(world.placed(), [(57_000.0, 0.5)]);
+    assert!(world.cancelled().is_empty());
 }
 
 /// Coinbase refusing every cancel of `old`, with a proven orders read where `proven`.
