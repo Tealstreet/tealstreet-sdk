@@ -193,28 +193,16 @@ fn serial_call() -> SerialCall {
 /// Phemex's documented refusals of an order for what it asks, for the account's state or for an
 /// order that already stands there (11084, a second whole-position stop): nothing was placed.
 /// Left out, since the order may exist: duplicate ids (10001, 11033, 11085, 19999), a wrong route
-/// (11016, 11025, 11069) and internal errors (11107).
+/// (11016, 11025, 11069, 11070) and internal errors (11107).
 /// https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
 fn nothing_placed(code: i64) -> bool {
-    matches!(
-        code,
-        11001
-            | 11011
-            | 11013..=11014
-            | 11022..=11024
-            | 11027
-            | 11031..=11032
-            | 11034..=11060
-            | 11070
-            | 11074..=11084
-            | 11086..=11096
-            | 11105..=11106
-            | 11112
-            | 11114..=11115
-            | 11150
-            | 20004
-            | 39999
-    )
+    // 11085 is the one row of the table that proves nothing about our order.
+    code != 11085
+        && REFUSALS.rows.iter().any(|row| match row.key {
+            Key::Int(refused) => refused == code,
+            Key::Range(low, high) => (low..=high).contains(&code),
+            _ => false,
+        })
 }
 const REFUSALS: CodeTable = CodeTable {
     rows: &[
@@ -223,7 +211,6 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
-        // As `nothing_placed`.
         Row {
             key: Key::Range(11013, 11014),
             verdict: Verdict::Refused(ErrorKind::Rejected),
@@ -236,11 +223,6 @@ const REFUSALS: CodeTable = CodeTable {
         },
         Row {
             key: Key::Range(11034, 11060),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
-        Row {
-            key: Key::Int(11070),
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
