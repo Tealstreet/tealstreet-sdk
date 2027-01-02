@@ -5,7 +5,6 @@
 //! execution of its retained intent (`placements`).
 use super::acknowledgement::{self as ack, Answer, Row};
 use super::codes::{BYBIT, MARGIN_MODE_ALREADY_SET, PROTECTIVE};
-use super::partial;
 use super::{
     Call, Job, LocalWrite, Planned, check_client_order_ids, describe, is_virtual, mark_canceled,
     not_sent, trade_command_id, validate_stop_triggers,
@@ -17,8 +16,7 @@ use safe_cex_engine::classify::{
 };
 use safe_cex_engine::model::{MarginType, OrderStatus, OrderType};
 use safe_cex_engine::request_context::plan::{
-    CallBound, CallTerms, MutationTerminalBound, RetryWindow, SerialCall, SerialPolicy, Slot,
-    StepBound,
+    CallBound, CallTerms, MutationTerminalBound, RetryWindow, Slot, StepBound,
 };
 use safe_cex_engine::request_context::{
     Context, Credential, Error as ContextError, HttpOwnerRetirement, Operation, Plan, PlanPolicy,
@@ -37,7 +35,6 @@ mod cancellations;
 mod close_lots;
 mod placements;
 pub(crate) mod price;
-mod protective;
 mod write_plan;
 use cancellations::Cancellations;
 use close_lots::Close;
@@ -61,7 +58,6 @@ pub(crate) struct Ordinary {
     write_credential: Option<Credential>,
     command: Command,
     stage: Stage,
-    protection: Option<Box<partial::Readiness>>,
     /// Symbols whose current price this command has read (`price.rs`).
     priced: Vec<String>,
     hyro: Option<HyroCall>,
@@ -81,9 +77,6 @@ struct HyroCall {
 
 enum Stage {
     Idle,
-    ProtectiveRead {
-        context: Context,
-    },
     Price {
         symbol: String,
         context: Context,
@@ -108,7 +101,6 @@ struct Run {
     plan: Plan,
     writes: Option<WritePlan>,
     cancellations: Option<Cancellations>,
-    partial: Option<Box<partial::Flow>>,
     /// Logical calls in native dispatch order.
     queue: VecDeque<Leg>,
     active: Option<Active>,
@@ -394,7 +386,6 @@ impl Run {
 /// What one delivered plan call means for the rest of the plan.
 enum Decision {
     Next(Vec<String>),
-    ProofPoll(partial::Axis),
     /// Accepted, but these captured rows wait for the plan's order read.
     Unlisted(Vec<String>),
     /// Answered "order not modified": a read of the parent decides.
@@ -412,8 +403,6 @@ enum Decision {
         Vec<(String, Vec<safe_cex_engine::model::OrderIdentityReceipt>)>,
         VenueError,
     ),
-    Restore(Call, VenueError),
-    NativeFallback(VenueError),
     /// The engine refused the fact; the plan cannot continue.
     Lost,
 }
@@ -421,6 +410,42 @@ enum Decision {
 enum Gate {
     Done,
     Fail(VenueError),
+}
+
+/// An edit that drags an order across the price sets the new one, then cancels the old one.
+/// Says which of them stands when `call`, a step of it, failed or got no answer.
+fn crossed_edit_text(
+    store: &safe_cex_engine::Store,
+    command: &Command,
+    call: &Call,
+    unknown: bool,
+) -> Option<String> {
+    let Command::AmendOrder { id, .. } = command else {
+        return None;
+    };
+    match call {
+        Call::AddBeforeCancel { symbol, was } => {
+            Some(super::pair::not_added(symbol, *was, unknown))
+        }
+        Call::Cancel { .. } => store
+            .order(id)
+            .or_else(|| store.lost_order(id))
+            .map(|order| super::pair::old_one_stays(order, unknown)),
+        _ => None,
+    }
+}
+
+fn name_crossed_edit(
+    store: &safe_cex_engine::Store,
+    command: &Command,
+    call: &Call,
+    error: &mut VenueError,
+) {
+    let unknown = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
+    if let Some(text) = crossed_edit_text(store, command, call, unknown) {
+        error.message = safe_cex_engine::error::with_detail(&text, &error.message);
+        error.presents = true;
+    }
 }
 
 fn internal(message: &str) -> VenueError {
@@ -433,16 +458,6 @@ fn call_bound<'a>(after_refusal: &'a [StepBound<'a>]) -> CallBound<'a> {
         attempts: CALL_ATTEMPTS,
         retry_window: RetryWindow::FreshAttempt,
         after_refusal,
-    }
-}
-
-fn partial_call(operation: Operation, attempts: u8) -> SerialCall {
-    SerialCall {
-        auth: Default::default(),
-        operation,
-        timeout_ms: CALL_TIMEOUT_MS,
-        attempts,
-        pacing: None,
     }
 }
 
@@ -491,6 +506,7 @@ fn trigger_amend_matches_store(store: &safe_cex_engine::Store, body: &str) -> bo
         symbol: &'a str,
         order_id: &'a str,
         trigger_price: &'a str,
+        price: Option<&'a str>,
         qty: Option<&'a str>,
     }
     let Ok(request) = serde_json::from_str::<TriggerAmend>(body) else {
@@ -507,6 +523,13 @@ fn trigger_amend_matches_store(store: &safe_cex_engine::Store, body: &str) -> bo
             && order.price > 0.0
             && request.symbol == order.symbol
             && request.trigger_price == super::number(order.price)
+            && request.price.is_none_or(|price| {
+                order
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.conditional_order_price)
+                    .is_some_and(|limit| price == super::number(limit))
+            })
             && request
                 .qty
                 .is_none_or(|qty| qty == super::number(order.amount))
@@ -554,7 +577,6 @@ impl BybitLinear {
                 write_credential,
                 command,
                 stage: Stage::Idle,
-                protection: None,
                 priced: Vec::new(),
                 hyro: None,
             },
@@ -742,19 +764,6 @@ impl BybitLinear {
                 return;
             }
         };
-        match self.prepare_protection(cx, id, &mut entry, &job) {
-            Ok(Some(context)) => {
-                entry.stage = Stage::ProtectiveRead { context };
-                self.trading.ordinary.insert(id, entry);
-                return;
-            }
-            Err(error) => {
-                cx.command_error(id, error.message.clone());
-                let _ = cx.fail_preflight(&entry.preflight, error);
-                return;
-            }
-            Ok(None) => {}
-        }
         if job.steps.is_empty() {
             let _ = cx.done_empty_plan(&entry.preflight, "[]".into());
             return;
@@ -786,8 +795,10 @@ impl BybitLinear {
                 Call::TradingStop => LegIntent::Setting,
                 Call::KeepPaired { .. } => LegIntent::KeepPaired,
                 Call::Amend if amend_virtual => LegIntent::Setting,
-                Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
-                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
+                Call::AddBeforeCancel { .. } => LegIntent::Setting,
+                Call::ClearAttachedLeg { .. } => LegIntent::ProtectionCancel,
+                // The old order of one dragged across the price, once the new one is set.
+                Call::Cancel { .. } if matches!(&entry.command, Command::AmendOrder { .. }) => {
                     LegIntent::ProtectionCancel
                 }
                 _ => LegIntent::Command,
@@ -812,7 +823,6 @@ impl BybitLinear {
             let orders = match &leg.planned.call {
                 Call::PlaceBatch { fallback } => Some(fallback.len()),
                 Call::Cancel { ids } => Some(ids.len()),
-                Call::CancelPartialStop { .. } => Some(1),
                 _ => None,
             };
             batch = Some(match (batch, orders) {
@@ -857,13 +867,6 @@ impl BybitLinear {
                 calls,
             })
             .collect();
-        // The fallback keeps its raw trigger; the native leg validates its rounded trigger.
-        let partial = legs.iter().find_map(|leg| match &leg.planned.call {
-            Call::CancelPartialStop { guard, .. } => {
-                Some(Box::new(partial::Flow::new((**guard).clone())))
-            }
-            _ => None,
-        });
         let close = Close::of(&entry.command, |symbol| self.symbol_mode(symbol))
             .filter(|_| entry.hyro.is_none() && !self.variant.is_spot());
         // A close that Bybit says is done sends no further lots.
@@ -872,24 +875,8 @@ impl BybitLinear {
             .flat_map(|_| (0..steps.len().saturating_sub(1)).take(TERMINALS))
             .map(|after_step| MutationTerminalBound { after_step })
             .collect();
-        let plan = if partial.is_some() {
-            cx.admit_serial_plan(
-                &entry.preflight,
-                partial_call(Operation::Mutation, 2),
-                SerialPolicy {
-                    credential: entry.write_credential.clone(),
-                    pacing: None,
-                    // The native refusal may be followed by a successful legacy edit.
-                    // Every failed fallback still uses fail_plan; Unknown never continues.
-                    refusals_complete: matches!(
-                        legs.front()?.planned.call,
-                        Call::NativePartialStop { .. }
-                    ),
-                },
-            )
-            .map(|(plan, _)| plan)
-        } else {
-            cx.admit_plan_with_terminals(
+        let plan = cx
+            .admit_plan_with_terminals(
                 &entry.preflight,
                 &steps,
                 PlanPolicy {
@@ -902,8 +889,7 @@ impl BybitLinear {
                 },
                 &terminals,
             )
-        }
-        .ok()?;
+            .ok()?;
         // Mixed cancel/amend commands need every effect in the shared write journal.
         let cancellations = if legs
             .iter()
@@ -934,7 +920,6 @@ impl BybitLinear {
                 None
             },
             cancellations,
-            partial,
             queue: legs,
             active: None,
             continue_on_error: job.continue_on_error,
@@ -1135,19 +1120,12 @@ impl BybitLinear {
                 cx.command_error(id, format!("Bybit pending outcome unavailable: {error}"));
             }
         }
-        let method = if matches!(leg.planned.call, Call::PartialProof(_)) {
-            Method::Get
-        } else {
-            Method::Post
-        };
-        if method == Method::Post {
-            self.note_hyro_write();
-            self.route_body(&leg.planned.body);
-        }
+        self.note_hyro_write();
+        self.route_body(&leg.planned.body);
         // An amend's ack publishes nothing locally; the census it asks for does (TEAL-226).
         let publishes = !matches!(
             leg.planned.call,
-            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. }
+            Call::Amend | Call::ClearAttachedLeg { .. }
         );
         let local = (publishes && self.local_order_lifecycle()).then(|| LocalWrite {
             path: leg.planned.path,
@@ -1161,19 +1139,8 @@ impl BybitLinear {
         }
         let (path, body, lot) = (leg.planned.path, leg.planned.body.clone(), leg.lot);
         let plan = run.plan.clone();
-        if run.partial.is_some()
-            && matches!(
-                leg.planned.call,
-                Call::CancelPartialStop { .. }
-                    | Call::PartialProof(_)
-                    | Call::PartialStop { .. }
-                    | Call::RestorePartialStop { .. }
-            )
-        {
-            let _ = cx.present_plan_failure(
-                &plan,
-                "The protection edit wasn’t confirmed. Check your open orders before trying again.",
-            );
+        if let Some(text) = crossed_edit_text(cx.store, &entry.command, &leg.planned.call, true) {
+            let _ = cx.present_plan_failure(&plan, text);
         }
         let key = entry.hyro.as_ref().map(|call| call.key.clone());
         if let (Some(report), Call::Cancel { ids }) = (&mut run.cancellations, &leg.planned.call) {
@@ -1189,7 +1156,7 @@ impl BybitLinear {
             create_peers,
         });
         self.park(id, entry);
-        if !self.send_ordinary(cx, id, context, method, path, body) {
+        if !self.send_ordinary(cx, id, context, Method::Post, path, body) {
             // A typed pre-send refusal seals the plan in the engine; never hang.
             let failed = match &key {
                 Some(key) => {
@@ -1338,9 +1305,6 @@ impl BybitLinear {
         };
         let hyro = entry.hyro.as_ref().map(|call| call.key.clone());
         match &mut entry.stage {
-            Stage::ProtectiveRead { context } if *context == request.context => {
-                self.on_protective_read(cx, request.command, entry, &response)
-            }
             Stage::Price { context, .. } if *context == request.context => {
                 self.on_price_response(cx, request.command, entry, &response)
             }
@@ -1508,98 +1472,16 @@ impl BybitLinear {
             self.park(id, entry);
             return;
         }
-        let decision = if let Call::PartialProof(axis) = active.leg.planned.call {
-            match run
-                .partial
-                .as_mut()
-                .expect("proof belongs to Partial amend")
-                .observe(axis, response, cx.now)
-            {
-                Ok(partial::Observation::Retry(axis)) => Decision::ProofPoll(axis),
-                Ok(partial::Observation::Complete) => {
-                    if axis == partial::Axis::Final {
-                        run.queue
-                            .retain(|leg| !matches!(leg.planned.call, Call::PartialProof(_)));
-                    }
-                    if matches!(
-                        axis,
-                        partial::Axis::Target | partial::Axis::TargetHistory | partial::Axis::Final
-                    ) {
-                        let flow = run.partial.as_mut().unwrap();
-                        flow.retire(cx.store);
-                        let target = flow.target_id().to_owned();
-                        self.note_partial_stop_canceled(&target);
-                        mark_canceled(
-                            cx,
-                            std::slice::from_ref(&target),
-                            self.local_order_lifecycle(),
-                        );
-                    }
-                    if axis == partial::Axis::Live {
-                        let flow = run.partial.as_mut().unwrap();
-                        if let Some(history) = flow.history_proof() {
-                            run.queue.front_mut().unwrap().planned = history;
-                        } else {
-                            flow.skip_history();
-                            run.queue.pop_front();
-                        }
-                    }
-                    Decision::Next(Vec::new())
-                }
-                Err(failure) => {
-                    // A stable prefix lets logs count failed proofs per check.
-                    cx.notice(
-                        safe_cex_engine::Level::Warn,
-                        "partial.proof_failed",
-                        format!("[proof-diag] {}", failure.reason),
-                    );
-                    // AGT-34: after a landed cancel the end state is exactly one live stop.
-                    let flow = run.partial.as_mut().unwrap();
-                    match failure.evidence {
-                        // The old stop is still there (or already fired): a second would over-close.
-                        partial::Evidence::Live | partial::Evidence::Executed => {
-                            Decision::Failed(failure.not_replaced(flow.symbol(), flow.kind()))
-                        }
-                        // Unreadable evidence: one last orderId read settles it.
-                        partial::Evidence::Missing
-                            if axis != partial::Axis::Final && !flow.target_proven() =>
-                        {
-                            flow.note_failure(&failure);
-                            Decision::ProofPoll(partial::Axis::Final)
-                        }
-                        // Still missing: the cancel landed, so the edit goes out (put-back on refusal).
-                        partial::Evidence::Missing => {
-                            flow.abandon_proof();
-                            cx.command_error(
-                                id,
-                                failure.warning(flow.symbol(), flow.first_failure()),
-                            );
-                            // The command's result itself says a second stop may exist.
-                            run.error = Some(
-                                failure.second_stop_may_exist(flow.symbol(), flow.first_failure()),
-                            );
-                            run.queue
-                                .retain(|leg| !matches!(leg.planned.call, Call::PartialProof(_)));
-                            Decision::Next(Vec::new())
-                        }
-                    }
-                }
-            }
-        } else {
-            self.leg_decision(
-                cx,
-                id,
-                &mut active,
-                response,
-                run.cancellations.as_mut(),
-                run.close.as_mut(),
-            )
-        };
+        let decision = self.leg_decision(
+            cx,
+            id,
+            &mut active,
+            response,
+            run.cancellations.as_mut(),
+            run.close.as_mut(),
+        );
         let decision = match decision {
-            Decision::Failed(error)
-                if run.cancellations.is_none()
-                    && !matches!(active.leg.planned.call, Call::PartialProof(_)) =>
-            {
+            Decision::Failed(error) if run.cancellations.is_none() => {
                 let error = unknown_outcome(error);
                 if response.status == 200 && error.outcome == Some(Outcome::Unknown) {
                     cx.event(
@@ -1613,16 +1495,6 @@ impl BybitLinear {
             }
             other => other,
         };
-        // The logical replacement has settled (a resend is the same write, still
-        // open), so the already-gone mark has served.
-        if !matches!(decision, Decision::Resend(_))
-            && let Call::PartialStop {
-                restore: (replaced, _),
-                ..
-            } = &active.leg.planned.call
-        {
-            self.trading.gone_before_cancel.remove(replaced);
-        }
         if let (Some(call), Some(lot)) = (&entry.hyro, active.leg.lot) {
             self.hyro_leg_decided(&call.key, lot, &decision);
         }
@@ -1657,9 +1529,7 @@ impl BybitLinear {
                     ),
                     Decision::Failed(error)
                     | Decision::NothingLeft { error, .. }
-                    | Decision::Replace(_, error)
-                    | Decision::Restore(_, error)
-                    | Decision::NativeFallback(error) => {
+                    | Decision::Replace(_, error) => {
                         write_plan::record_failure(journal, &active.leg.elements, error.clone())
                     }
                     Decision::ClearCheck(_) => write_plan::record_failure(
@@ -1690,103 +1560,17 @@ impl BybitLinear {
             }
         }
         match decision {
-            Decision::ProofPoll(axis) => {
-                let flow = run.partial.as_ref().unwrap();
-                let planned = flow.proof(axis);
-                let delay_ms = flow.poll_delay_ms(axis);
-                run.queue.push_front(Leg {
-                    planned,
-                    intent: LegIntent::Command,
-                    lot: None,
-                    elements: Vec::new(),
-                    effects: Vec::new(),
-                });
-                if cx
-                    .continue_serial_plan_after(
-                        &plan,
-                        &active.slot,
-                        &active.context,
-                        delay_ms,
-                        partial_call(Operation::Read, 1),
-                    )
-                    .is_err()
-                {
-                    run.queue.pop_front();
-                    let (slot, context) = (active.slot.clone(), active.context.clone());
-                    self.put_back_after_lost_proof(cx, id, entry, &slot, &context, true);
-                    return;
-                }
-                self.park(id, entry);
-                return;
-            }
             Decision::Next(ids) => {
-                if matches!(active.leg.planned.call, Call::NativePartialStop { .. }) {
-                    // An accepted native edit never runs the queued cancel/replacement.
-                    run.queue.clear();
-                }
-                // The old stop is back: the edit failed, but nothing is unprotected.
-                if let Call::RestorePartialStop {
-                    stop: (symbol, _, kind),
-                    refusal,
-                } = &active.leg.planned.call
+                if let (Call::Cancel { .. }, Command::AmendOrder { id, .. }) =
+                    (&active.leg.planned.call, &entry.command)
                 {
-                    let what = if *kind == safe_cex_engine::model::OrderType::TakeProfit {
-                        "take profit"
-                    } else {
-                        "stop"
-                    };
-                    // Without native lineage the put-back may have lost a TP/SL pairing.
-                    let lineage = run.partial.as_ref().is_some_and(|flow| flow.restorable());
-                    let put_back = if lineage {
-                        "put back as a new order"
-                    } else if run.error.is_some() {
-                        "put back as a new standalone order"
-                    } else {
-                        "put back as a new standalone order; check your open orders"
-                    };
-                    // Unconfirmed cancel: the old order may still be live beside its put-back.
-                    // The bounded warning leads: the hosted action result keeps 512 chars,
-                    // and the venue's refusal text after it is unbounded.
-                    let second = if run.error.is_some() {
-                        "Bybit didn’t confirm the old stop’s cancellation. Check your open orders for a second stop. "
-                    } else {
-                        ""
-                    };
-                    let presented = VenueError {
-                        kind: Some(safe_cex_engine::error::ErrorKind::Rejected),
-                        outcome: Some(Outcome::Rejected),
-                        protection: Some(safe_cex_engine::error::Protection::Restored),
-                        ..VenueError::new(format!(
-                            "{second}Your {symbol} {what} is unchanged: its replacement was refused, so the old {what} was {put_back}: {refusal}"
-                        ))
-                    };
-                    let _ = cx.finish_plan_call(&plan, &active.slot, &active.context);
-                    let error = run.failure(presented);
-                    let _ = cx.fail_plan(&plan, error);
-                    return;
+                    self.note_replaced_order_canceled(id);
                 }
                 if let Some(close) = &mut run.close {
                     close.placed.extend_from_slice(&ids);
                 }
                 run.ids.extend(ids);
-                self.put_back_instead_of_a_refused_replacement(cx, id, run);
-                let continued = if run.partial.is_some() && !run.queue.is_empty() {
-                    let next = &run.queue.front().unwrap().planned.call;
-                    let operation = if matches!(next, Call::PartialProof(_)) {
-                        Operation::Read
-                    } else {
-                        Operation::Mutation
-                    };
-                    cx.continue_serial_plan(
-                        &plan,
-                        &active.slot,
-                        &active.context,
-                        partial_call(operation, 1),
-                    )
-                    .map(|_| ())
-                } else {
-                    cx.finish_plan_call(&plan, &active.slot, &active.context)
-                };
+                let continued = cx.finish_plan_call(&plan, &active.slot, &active.context);
                 if continued.is_err() {
                     run.finish_failure(cx, internal("Bybit trading plan lost its call"));
                     return;
@@ -1866,17 +1650,6 @@ impl BybitLinear {
                 if let Some(report) = &mut run.cancellations {
                     error = report.failure(cx, id, &active.leg.planned.call, error);
                 }
-                if matches!(active.leg.planned.call, Call::CancelPartialStop { .. })
-                    && error.outcome != Some(Outcome::Unknown)
-                {
-                    error.presents = true;
-                }
-                if matches!(active.leg.planned.call, Call::PartialStop { .. })
-                    && error.outcome != Some(Outcome::Unknown)
-                {
-                    error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
-                    error.message = format!("{}; re-place protection on Bybit", error.message);
-                }
                 if let Call::KeepPaired { order } = &active.leg.planned.call {
                     let unknown = error.outcome == Some(Outcome::Unknown);
                     error.message = safe_cex_engine::error::with_detail(
@@ -1885,62 +1658,12 @@ impl BybitLinear {
                     );
                     error.presents = true;
                 }
-                let stop_lost = match &active.leg.planned.call {
-                    Call::PartialStop {
-                        stop: (symbol, side, kind),
-                        ..
-                    } => Some(safe_cex_engine::error::stop_gone_text(
-                        symbol,
-                        *side,
-                        *kind,
-                        error.outcome == Some(Outcome::Unknown),
-                    )),
-                    // The old stop could not be put back either: say so as loudly as before.
-                    Call::RestorePartialStop {
-                        stop: (symbol, side, kind),
-                        refusal,
-                    } => {
-                        let gone = safe_cex_engine::error::stop_gone_text(
-                            symbol,
-                            *side,
-                            *kind,
-                            error.outcome == Some(Outcome::Unknown),
-                        );
-                        // A put-back of unknown outcome may have landed: claim neither.
-                        let unknown = error.outcome == Some(Outcome::Unknown);
-                        let presented = VenueError {
-                            protection: (!unknown)
-                                .then_some(safe_cex_engine::error::Protection::Unprotected),
-                            presents: true,
-                            // An unknown put-back still follows a declined replacement.
-                            ..VenueError::new(if unknown {
-                                let declined = safe_cex_engine::error::stop_gone_text(
-                                    symbol, *side, *kind, false,
-                                );
-                                safe_cex_engine::error::restore_unconfirmed_text(
-                                    &safe_cex_engine::error::with_detail(&declined, refusal),
-                                    &gone,
-                                    &error.message,
-                                )
-                            } else {
-                                safe_cex_engine::error::with_detail(
-                                    &gone,
-                                    &format!(
-                                        "{refusal}; putting it back failed too: {}",
-                                        error.message
-                                    ),
-                                )
-                            })
-                        };
-                        if entry.hyro.is_none() {
-                            cx.command_error(id, error.message.clone());
-                        }
-                        let error = run.failure(presented);
-                        let _ = cx.fail_plan(&plan, error);
-                        return;
-                    }
-                    _ => None,
-                };
+                name_crossed_edit(
+                    cx.store,
+                    &entry.command,
+                    &active.leg.planned.call,
+                    &mut error,
+                );
                 // An execution's journal reports each failure to every observer.
                 if entry.hyro.is_none() {
                     cx.command_error(id, error.message.clone());
@@ -1966,22 +1689,15 @@ impl BybitLinear {
                     }
                 } else {
                     let error = run.failure(error);
-                    let _ = match &stop_lost {
-                        Some(note) => cx.fail_plan_noted(&plan, error, note),
-                        None => cx.fail_plan(&plan, error),
-                    };
+                    let _ = cx.fail_plan(&plan, error);
                     return;
                 }
             }
 
             Decision::Resend(grant) => {
-                let mut active = active;
                 let resent = cx
                     .plan_resend_context(&plan, &active.slot, &active.context, grant)
                     .is_ok_and(|context| {
-                        if run.partial.is_some() {
-                            active.context = context.clone();
-                        }
                         self.send_ordinary(
                             cx,
                             id,
@@ -2037,203 +1753,12 @@ impl BybitLinear {
                     });
                 }
             }
-            Decision::NativeFallback(_) => {
-                if cx
-                    .continue_serial_plan(
-                        &plan,
-                        &active.slot,
-                        &active.context,
-                        partial_call(Operation::Mutation, 2),
-                    )
-                    .is_err()
-                {
-                    run.finish_failure(cx, internal("Bybit native amend fallback was refused"));
-                    return;
-                }
-            }
-            Decision::Restore(call, _) => {
-                let continued = cx.continue_serial_plan(
-                    &plan,
-                    &active.slot,
-                    &active.context,
-                    partial_call(Operation::Mutation, 1),
-                );
-                if continued.is_err() {
-                    let _ = cx.fail_plan(&plan, internal("Bybit stop restore was refused"));
-                    return;
-                }
-                let Call::RestorePartialStop { .. } = &call else {
-                    unreachable!("a restore names its stop")
-                };
-                let body = match &active.leg.planned.call {
-                    Call::PartialStop {
-                        restore: (_, body), ..
-                    } => body.clone(),
-                    _ => unreachable!("only a Partial stop restores"),
-                };
-                let elements = match run
-                    .writes
-                    .as_mut()
-                    .map(write_plan::append_restore)
-                    .transpose()
-                {
-                    Ok(index) => index.into_iter().collect(),
-                    Err(error) => {
-                        cx.command_error(
-                            id,
-                            format!("Bybit restore reporting unavailable: {error}"),
-                        );
-                        Vec::new()
-                    }
-                };
-                run.queue.push_front(Leg {
-                    planned: Planned {
-                        receipts: Vec::new(),
-                        path: "/v5/position/trading-stop",
-                        body,
-                        call,
-                    },
-                    intent: LegIntent::Setting,
-                    lot: None,
-                    elements,
-                    effects: active.leg.effects.clone(),
-                });
-            }
             Decision::Lost => {
                 run.finish_failure(cx, internal("Bybit write fact was refused"));
                 return;
             }
         }
         self.continue_ordinary(cx, id, entry);
-    }
-
-    /// AGT-34: a replacement the release guard would refuse leaves the position with
-    /// neither stop, and a vetoed call cannot continue the plan. Decide before sending:
-    /// the old stop goes back instead unless its order or position shows a change.
-    fn put_back_instead_of_a_refused_replacement(
-        &self,
-        cx: &mut Cx<'_, Pending>,
-        id: CommandId,
-        run: &mut Run,
-    ) {
-        let Some(refusal) = run
-            .partial
-            .as_ref()
-            .filter(|_| {
-                run.queue
-                    .front()
-                    .is_some_and(|leg| matches!(leg.planned.call, Call::PartialStop { .. }))
-            })
-            .and_then(|flow| {
-                flow.replacement_refusal(cx.store, !self.ticker_unstreamed(cx.store, flow.symbol()))
-            })
-        else {
-            return;
-        };
-        self.swap_replacement_for_put_back(cx, id, run, refusal);
-    }
-
-    /// Replaces the queued replacement with the old stop's put-back, recording the
-    /// replacement as not sent. False when the old stop may not go back.
-    fn swap_replacement_for_put_back(
-        &self,
-        cx: &mut Cx<'_, Pending>,
-        id: CommandId,
-        run: &mut Run,
-        refusal: String,
-    ) -> bool {
-        let (Some(flow), Some(leg)) = (run.partial.as_ref(), run.queue.front()) else {
-            return false;
-        };
-        let Call::PartialStop {
-            stop,
-            restore: (replaced, body),
-        } = &leg.planned.call
-        else {
-            return false;
-        };
-        if self.trading.gone_before_cancel.contains(replaced)
-            || flow.validate(cx.store, false).is_err()
-        {
-            return false;
-        }
-        let call = Call::RestorePartialStop {
-            stop: stop.clone(),
-            refusal: refusal.clone(),
-        };
-        let body = body.clone();
-        let replaced_leg = run.queue.pop_front().expect("checked front");
-        let mut elements = Vec::new();
-        if let Some(journal) = run.writes.as_mut() {
-            let refused = VenueError::new(refusal).outcome(Outcome::NotSent);
-            let recorded = write_plan::record_failure(journal, &replaced_leg.elements, refused)
-                .and_then(|()| write_plan::append_restore(journal));
-            match recorded {
-                Ok(index) => elements.push(index),
-                Err(error) => {
-                    cx.command_error(id, format!("Bybit restore reporting unavailable: {error}"))
-                }
-            }
-        }
-        run.queue.push_front(Leg {
-            planned: Planned {
-                receipts: Vec::new(),
-                path: "/v5/position/trading-stop",
-                body,
-                call,
-            },
-            intent: LegIntent::Setting,
-            lot: None,
-            elements,
-            effects: replaced_leg.effects,
-        });
-        true
-    }
-
-    /// The proof reads are lost or the plan cannot schedule the next one, after a
-    /// landed cancel: put the old stop back now, or say plainly there is none. Only a
-    /// delivered read may be followed by a write (`delivered`).
-    fn put_back_after_lost_proof(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        id: CommandId,
-        mut entry: Ordinary,
-        slot: &Slot,
-        context: &Context,
-        delivered: bool,
-    ) {
-        let Stage::Plan(run) = &mut entry.stage else {
-            return;
-        };
-        run.active = None;
-        run.queue
-            .retain(|leg| !matches!(leg.planned.call, Call::PartialProof(_)));
-        let flow = run
-            .partial
-            .as_mut()
-            .expect("proof belongs to Partial amend");
-        flow.abandon_proof();
-        let refusal = "Bybit's cancellation proof could not be read".to_owned();
-        if delivered
-            && self.swap_replacement_for_put_back(cx, id, run, refusal)
-            && cx
-                .continue_serial_plan(
-                    &run.plan,
-                    slot,
-                    context,
-                    partial_call(Operation::Mutation, 1),
-                )
-                .is_ok()
-        {
-            self.continue_ordinary(cx, id, entry);
-            return;
-        }
-        let flow = run
-            .partial
-            .as_ref()
-            .expect("proof belongs to Partial amend");
-        let error = flow.unprotected("Bybit could not be read to confirm it");
-        run.finish_failure(cx, error);
     }
 
     /// This category's order read has landed. A plan cannot seal inside another
@@ -2411,7 +1936,7 @@ impl BybitLinear {
             self.after_hyro(cx, &key, request.command);
             return;
         }
-        if let Stage::ProtectiveRead { context } | Stage::Price { context, .. } = &entry.stage
+        if let Stage::Price { context, .. } = &entry.stage
             && *context == request.context
         {
             let _ = cx.fail_preflight(&entry.preflight, error.outcome(Outcome::NotSent));
@@ -2429,113 +1954,6 @@ impl BybitLinear {
             self.park(request.command, entry);
             return;
         };
-        // AGT-34: a proof read lost after the cancel landed is read again, so the
-        // edit still reaches its replacement or put-back once one answers.
-        if let Call::PartialProof(axis) = active.leg.planned.call
-            && let Some(flow) = run.partial.as_mut()
-            && flow.read_lost_proof_again()
-        {
-            let planned = flow.proof(axis);
-            let delay_ms = flow.lost_read_delay_ms();
-            let (slot, context) = (active.slot.clone(), active.context.clone());
-            if cx
-                .continue_serial_plan_after(
-                    &run.plan,
-                    &slot,
-                    &context,
-                    delay_ms,
-                    partial_call(Operation::Read, 1),
-                )
-                .is_ok()
-            {
-                run.active = None;
-                run.queue.push_front(Leg {
-                    planned,
-                    intent: LegIntent::Command,
-                    lot: None,
-                    elements: Vec::new(),
-                    effects: Vec::new(),
-                });
-                self.park(request.command, entry);
-                return;
-            }
-        }
-        if matches!(active.leg.planned.call, Call::PartialProof(_)) && run.partial.is_some() {
-            let (slot, context) = (active.slot.clone(), active.context.clone());
-            cx.notice(
-                safe_cex_engine::Level::Warn,
-                "partial.proof_failed",
-                "[proof-diag] lost",
-            );
-            self.put_back_after_lost_proof(cx, request.command, entry, &slot, &context, false);
-            return;
-        }
-        // A replacement refused before release (release guard, signing, pacing) sent
-        // nothing: put the old stop back rather than end with neither.
-        if let Call::PartialStop {
-            restore: (replaced, _),
-            ..
-        } = &active.leg.planned.call
-            && error.outcome == Some(Outcome::NotSent)
-            && run.partial.is_some()
-        {
-            let replaced = replaced.clone();
-            let (slot, context) = (active.slot.clone(), active.context.clone());
-            let active = run.active.take().expect("matched active leg");
-            run.queue.push_front(active.leg);
-            let refusal = run
-                .partial
-                .as_ref()
-                .and_then(|flow| {
-                    flow.replacement_refusal(
-                        cx.store,
-                        !self.ticker_unstreamed(cx.store, flow.symbol()),
-                    )
-                })
-                .unwrap_or_else(|| error.message.clone());
-            let swapped = self.swap_replacement_for_put_back(cx, request.command, run, refusal);
-            self.trading.gone_before_cancel.remove(&replaced);
-            if swapped {
-                let continued = cx.continue_serial_plan(
-                    &run.plan,
-                    &slot,
-                    &context,
-                    partial_call(Operation::Mutation, 1),
-                );
-                if continued.is_ok() {
-                    self.continue_ordinary(cx, request.command, entry);
-                } else {
-                    let flow = run.partial.as_ref().expect("checked above");
-                    let error =
-                        flow.unprotected("neither its replacement nor the old one could be sent");
-                    run.finish_failure(cx, error);
-                }
-                return;
-            }
-            let leg = run.queue.pop_front().expect("pushed back above");
-            run.active = Some(Active {
-                slot,
-                context,
-                leg,
-                local: None,
-                results: None,
-                create_peers: Vec::new(),
-            });
-        }
-        let Stage::Plan(run) = &mut entry.stage else {
-            return;
-        };
-        let Some(active) = run.active.as_ref() else {
-            return;
-        };
-        // The replacement has settled, so its already-gone mark has served.
-        if let Call::PartialStop {
-            restore: (replaced, _),
-            ..
-        } = &active.leg.planned.call
-        {
-            self.trading.gone_before_cancel.remove(replaced);
-        }
         if let Some(report) = &mut run.cancellations {
             let mut error = error;
             // Signing refusals retain NotSent; released transport failures are Unknown.
@@ -2551,23 +1969,13 @@ impl BybitLinear {
         } else {
             error
         };
-        let error = if matches!(active.leg.planned.call, Call::PartialProof(_)) {
-            error
-        } else {
-            unknown_outcome(error)
-        };
-        if error.outcome == Some(Outcome::NotSent)
-            && matches!(active.leg.planned.call, Call::CancelPartialStop { .. })
-        {
-            // A transport refusal on the cancel-partial-stop leg surfaces as
-            // `NotSent`. The venue path has already composed the right
-            // user-facing message for the partial put-back; replace the raw
-            // transport text on this definite outcome.
-            let _ = cx.override_plan_failure_message(&run.plan, error.message.clone());
-        }
-        if matches!(active.leg.planned.call, Call::PartialProof(_)) {
-            let _ = cx.inherit_plan_uncertainty(&run.plan);
-        }
+        let mut error = unknown_outcome(error);
+        name_crossed_edit(
+            cx.store,
+            &entry.command,
+            &active.leg.planned.call,
+            &mut error,
+        );
         if let Some(writes) = &mut run.writes {
             let _ = write_plan::record_failure(writes, &active.leg.elements, error.clone());
         }
@@ -2601,46 +2009,6 @@ impl BybitLinear {
             return;
         }
         run.finish_failure(cx, error);
-    }
-
-    pub(crate) fn partial_stop_release_veto(
-        &self,
-        store: &safe_cex_engine::Store,
-        pending: &Pending,
-        release: &safe_cex_engine::request_context::HttpRelease,
-    ) -> Result<(), VenueError> {
-        let Then::Ordinary(request) = &pending.then else {
-            return Ok(());
-        };
-        let Some(entry) = self.trading.ordinary.get(&request.command) else {
-            return Ok(());
-        };
-        let Stage::Plan(run) = &entry.stage else {
-            return Ok(());
-        };
-        let Some(active) = &run.active else {
-            return Ok(());
-        };
-        if active.context != request.context {
-            return Ok(());
-        }
-        if let Call::CancelPartialStop { guard, .. } | Call::NativePartialStop { guard } =
-            &active.leg.planned.call
-        {
-            guard.validate_order(store, false)?;
-            guard.validate_original(store, release.time.raw_ms)?;
-            guard.validate(store, release.time.raw_ms)?;
-        }
-        if let Some(flow) = &run.partial {
-            match active.leg.planned.call {
-                Call::PartialStop { .. } => {
-                    flow.validate(store, !self.ticker_unstreamed(store, flow.symbol()))?
-                }
-                Call::RestorePartialStop { .. } => flow.validate(store, false)?,
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     /// Record the classified failure before anything else. `weaken` marks a
@@ -2731,11 +2099,7 @@ impl BybitLinear {
         let context = &active.context;
         if matches!(
             active.leg.planned.call,
-            Call::CancelPartialStop { .. }
-                | Call::KeepPaired { .. }
-                | Call::NativePartialStop { .. }
-                | Call::PartialStop { .. }
-                | Call::RestorePartialStop { .. }
+            Call::KeepPaired { .. } | Call::AddBeforeCancel { .. }
         ) && !(200..300).contains(&response.status)
         {
             return match Self::record_failure(cx, context, &PROTECTIVE, None,
@@ -2822,7 +2186,7 @@ impl BybitLinear {
         }
         // TS treats this as done: the order already holds what was asked.
         if code == 10001
-            && matches!(planned.call, Call::Amend | Call::NativePartialStop { .. })
+            && matches!(planned.call, Call::Amend)
             && message == "order not modified"
             && !planned.body.contains("\"triggerPrice\"")
         {
@@ -2864,7 +2228,7 @@ impl BybitLinear {
         // naming nothing but its own order, strictly decoded) and every value it carries
         // already equals the stored stop's: compared directly, never masking a refusal.
         if code == 10001
-            && matches!(planned.call, Call::Amend | Call::NativePartialStop { .. })
+            && matches!(planned.call, Call::Amend)
             && message == "order not modified"
             && planned.body.contains("\"triggerPrice\"")
             && http_ok
@@ -2893,12 +2257,7 @@ impl BybitLinear {
             code: NativeCode::Int(code),
             message: &message,
         };
-        let table = if matches!(
-            planned.call,
-            Call::CancelPartialStop { .. }
-                | Call::PartialStop { .. }
-                | Call::RestorePartialStop { .. }
-        ) {
+        let table = if matches!(planned.call, Call::AddBeforeCancel { .. }) {
             &PROTECTIVE
         } else if code == 110026 && matches!(planned.call, Call::MarginMode { .. }) {
             &MARGIN_MODE_ALREADY_SET
@@ -2917,28 +2276,14 @@ impl BybitLinear {
         // The order a single-target answer may echo: a partial stop, or the
         // amend's target (an attached TP/SL's parent).
         let own_target = match &planned.call {
-            Call::CancelPartialStop { id, .. } => Some(id.clone()),
-            Call::Amend | Call::NativePartialStop { .. } | Call::ClearAttachedLeg { .. } => {
-                fields(&planned.body).order_id
-            }
+            Call::Amend | Call::ClearAttachedLeg { .. } => fields(&planned.body).order_id,
             _ => None,
         };
         // A whole answer with item rows or native IDs contradicts itself; an
         // absent-order answer must only echo its own targets.
-        let protective_rate_limit = matches!(
-            planned.call,
-            Call::CancelPartialStop { .. }
-                | Call::PartialStop { .. }
-                | Call::RestorePartialStop { .. }
-        ) && probe.verdict().kind() == Some(ErrorKind::RateLimited);
-        // Lossy ID extraction cannot authorize a destructive fallback: validate
-        // both nested objects, including duplicates and unknown fields, first.
-        let malformed_native_refusal = matches!(planned.call, Call::NativePartialStop { .. })
-            && own_target
-                .as_deref()
-                .is_none_or(|target| ack::clean_amend_refusal(result, ext, target).is_err());
-        let weaken = malformed_native_refusal
-            || protective_rate_limit
+        let protective_rate_limit = matches!(planned.call, Call::AddBeforeCancel { .. })
+            && probe.verdict().kind() == Some(ErrorKind::RateLimited);
+        let weaken = protective_rate_limit
             || (probe.verdict() == Verdict::RateLimitRefused
                 && ack::clean_rate_limit_refusal(result, ext).is_err())
             || match probe.verdict() {
@@ -2951,14 +2296,13 @@ impl BybitLinear {
                             !targets.contains(echo) && own_target.as_ref() != Some(echo)
                         })
                 }
-                // A clean native refusal may echo its own target; any other ID is malformed above.
+                // A clean refusal of an amend may echo its own order.
                 verdict => {
-                    verdict.is_refusal()
-                        && (rows
-                            || evidence.iter().any(|echo| {
-                                !matches!(planned.call, Call::NativePartialStop { .. })
-                                    || own_target.as_ref() != Some(echo)
-                            }))
+                    let echoes_own = matches!(planned.call, Call::Amend)
+                        && own_target
+                            .as_deref()
+                            .is_some_and(|own| ack::clean_amend_refusal(result, ext, own).is_ok());
+                    verdict.is_refusal() && (rows || !evidence.is_empty() && !echoes_own)
                 }
             };
         if let (Call::PlaceOne, Some(close)) = (&planned.call, close)
@@ -2997,8 +2341,7 @@ impl BybitLinear {
             false,
             // An edit Bybit refuses as "order not exists": it already filled or was cancelled.
             // Not a leg clear: its parent's fill may have left the leg live on the position.
-            matches!(planned.call, Call::Amend | Call::NativePartialStop { .. })
-                && matches!(code, 110001 | 170213),
+            matches!(planned.call, Call::Amend) && matches!(code, 110001 | 170213),
         ) else {
             return Decision::Lost;
         };
@@ -3016,18 +2359,11 @@ impl BybitLinear {
         if let (Verdict::RefusedResend(_), Some(server)) = (verdict, server) {
             Self::observe_clock(cx, server);
         }
-        // 110060 explicitly refuses native TP/SL modification. Input/price, gone-order,
-        // auth/rate-limit and unproven replies retain the existing stop without cancelling.
-        if matches!(planned.call, Call::NativePartialStop { .. }) {
-            return if code == 110060 && http_ok && matches!(verdict, Verdict::Refused(_)) {
-                Decision::NativeFallback(error)
-            } else {
-                Decision::Failed(error)
-            };
-        }
         match (verdict, &planned.call) {
             // Nothing new rests, so the cancel after it would still end both.
-            (Verdict::Satisfied(_), Call::KeepPaired { .. }) => Decision::Failed(error),
+            (Verdict::Satisfied(_), Call::KeepPaired { .. } | Call::AddBeforeCancel { .. }) => {
+                Decision::Failed(error)
+            }
             (Verdict::Satisfied(_), call) => {
                 if let Call::Cancel { ids } = call {
                     let absent: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -3044,20 +2380,6 @@ impl BybitLinear {
             (Verdict::RefusedResend(_), _) if grant.is_some() => {
                 Decision::Resend(grant.expect("checked above"))
             }
-            // Definitively refused after its cancel landed: the old stop goes back.
-            (
-                Verdict::Refused(_) | Verdict::RefusedResend(_),
-                Call::PartialStop {
-                    stop,
-                    restore: (replaced, _),
-                },
-            ) if !self.trading.gone_before_cancel.contains(replaced) => Decision::Restore(
-                Call::RestorePartialStop {
-                    stop: stop.clone(),
-                    refusal: error.message.clone(),
-                },
-                error,
-            ),
             (Verdict::Refused(_), Call::PlaceBatch { fallback })
                 if code == 10001 && !fallback.is_empty() =>
             {
@@ -3082,11 +2404,6 @@ impl BybitLinear {
                 self.apply_position_mode(cx, *hedged, &kept);
             }
             Call::MarginMode { isolated } => self.apply_margin_mode(cx, *isolated),
-            Call::PartialStop { .. } => self.schedule_partial_stop_refresh(cx),
-            // Already gone when we canceled it: a refused replacement never puts it back.
-            Call::CancelPartialStop { id, .. } => {
-                self.trading.gone_before_cancel.insert(id.clone());
-            }
             _ => {}
         }
     }
@@ -3422,50 +2739,6 @@ impl BybitLinear {
                     | WriteResult::Failed(error) => Decision::Failed(error),
                 }
             }
-            Call::CancelPartialStop { id, batch, .. } => {
-                let row = if *batch {
-                    ack::cancelled_one(result, ext, id)
-                } else {
-                    ack::targeted(result, id).map(|()| Row::Accepted(id.clone()))
-                };
-                let Ok(row) = row else {
-                    return Self::unproven(
-                        cx,
-                        context,
-                        "Bybit didn’t confirm this stop’s cancellation. Check your open orders before trying again.",
-                        &[],
-                    );
-                };
-                let rows = [row];
-                match Self::native_row_results(cx, context, &PROTECTIVE, &rows, &active.leg.effects)
-                {
-                    Ok(results) => active.results = Some(results),
-                    Err(_) => return Decision::Lost,
-                }
-                let items = Self::batch_items(&rows);
-                let Ok(outcome) = cx.http_write_applied_batch(
-                    context,
-                    &PROTECTIVE,
-                    1,
-                    &items,
-                    "Partial stop cancellation was rejected",
-                    None,
-                ) else {
-                    return Decision::Lost;
-                };
-                match outcome {
-                    WriteResult::Accepted { .. } => {
-                        if !matches!(rows[0], Row::Accepted(_)) {
-                            self.trading.gone_before_cancel.insert(id.clone());
-                        }
-                        Decision::Next(Vec::new())
-                    }
-                    WriteResult::Rejected(error)
-                    | WriteResult::KnownPartial(error)
-                    | WriteResult::PartialUnknown(error)
-                    | WriteResult::Failed(error) => Decision::Failed(error),
-                }
-            }
             Call::CancelAll { ids } => {
                 let Ok(affected) = ack::cancelled_all(result) else {
                     return Self::unproven(
@@ -3534,7 +2807,7 @@ impl BybitLinear {
                 self.schedule_amend_census(cx);
                 Decision::Next(Vec::new())
             }
-            Call::Amend | Call::NativePartialStop { .. } => {
+            Call::Amend => {
                 let Some(target) = fields(&planned.body).order_id else {
                     return Self::unproven(cx, context, "Bybit amend has no target", &[]);
                 };
@@ -3553,10 +2826,7 @@ impl BybitLinear {
                 self.schedule_amend_census(cx);
                 Decision::Next(vec![target])
             }
-            Call::TradingStop
-            | Call::KeepPaired { .. }
-            | Call::PartialStop { .. }
-            | Call::RestorePartialStop { .. } => {
+            Call::TradingStop | Call::KeepPaired { .. } | Call::AddBeforeCancel { .. } => {
                 if !matches!(planned.call, Call::TradingStop)
                     && ack::position_setting(result, ext).is_err()
                 {
@@ -3576,15 +2846,12 @@ impl BybitLinear {
                 // No order id comes back; the stop's row arrives on the stream.
                 if matches!(
                     planned.call,
-                    Call::KeepPaired { .. }
-                        | Call::PartialStop { .. }
-                        | Call::RestorePartialStop { .. }
+                    Call::KeepPaired { .. } | Call::AddBeforeCancel { .. }
                 ) {
                     self.schedule_partial_stop_refresh(cx);
                 }
                 Decision::Next(Vec::new())
             }
-            Call::PartialProof(_) => unreachable!("proofs are read deliveries"),
             Call::Leverage { symbol, leverage } => {
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
