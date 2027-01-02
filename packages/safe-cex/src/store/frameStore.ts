@@ -399,10 +399,19 @@ export class FrameStore {
     if ((version !== 1 && version !== 2) || !(flags & 1)) return undefined;
     return flags & 2 ? 'uta' : 'classic';
   }
+  /**
+   * Whether `secondPositions` is all there is. False from an older server, which never writes them, and while the
+   * position list is incomplete or out of date: rows already known stay, but there may be more.
+   */
+  get secondPositionsKnown(): boolean {
+    const { positions, positionsComplete, positionsStale } = this.loaded;
+    const isCurrent = positions && positionsComplete === true && positionsStale !== true;
+    return isCurrent && this.venueState?.[0] === 1 && this.venueState.length > 2;
+  }
   private secondPositionsOf?: { state: Uint8Array; rows: readonly SecondPosition[] };
   /**
    * OKX's `SecondPosition` rows: JSON behind the two VENUE_STATE bytes (`export_venue_state` in `sdk-rs/venues/okx`).
-   * Meaningful on an OKX stream only. An engine that does not write them has none.
+   * Meaningful on an OKX stream only. Empty also for an engine that does not write them: `secondPositionsKnown`.
    */
   get secondPositions(): readonly SecondPosition[] {
     const state = this.venueState;

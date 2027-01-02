@@ -620,14 +620,11 @@ fn assert_cancels_oid_50(actions: &[Action], command: CommandId) {
     let sent = writes(actions);
     assert_eq!(sent.len(), 1, "{actions:?}");
     let body: serde_json::Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        body["action"],
-        json!({"type":"cancel","cancels":[{"a":0,"o":50}]})
-    );
+    assert_eq!(cancelled_oids(&body["action"]), [50]);
 }
 
 /// TEAL-1121: an accepted full-position stop answers with no oid, so its cloid is the ID
-/// the caller holds. It cancels the listed row by that row's oid.
+/// the caller holds. It cancels the listed row.
 #[test]
 fn a_full_position_stop_is_cancelled_by_the_client_id_its_placement_returned() {
     for named in [None, Some(false), Some(true)] {
@@ -770,8 +767,7 @@ fn a_full_position_trigger_is_amended_by_the_client_id_its_placement_returned() 
             let actions = e.drain_plain().collect();
             let until = safe_cex_engine::test_support::dispatch_now(&e) + 1_000.0;
             let (cancel, sent) = only_write(&advance_packet_timers(&mut e, actions, until));
-            let old = json!({"type":"cancel","cancels":[{"a":0,"o":50}]});
-            assert_eq!(sent, old, "{id}");
+            assert_eq!(cancelled_oids(&sent), [50], "{id}");
             reply(&mut e, &cancel, 200, CANCELLED);
             if !placed_first {
                 assert_replacement(&only_write(&fire_timers(&mut e)).1, tag, price);

@@ -268,7 +268,10 @@ also a long and a short) share one row: the store lists one, and the other is a
 one a resting order of ours (our `tag`) closes, else cross, decided when the second position appears and at the first
 order list, so a reload agrees. While both are open they never trade places. When the listed one closes, the other is
 listed at once under the same id, so a proof that the first is gone must compare `marginType`. Hosts read it from
-VENUE_STATE: JSON rows behind `[1, acctLv]`.
+VENUE_STATE: JSON rows behind `[1, acctLv]`. An empty list (`[]`) says there is none, so it is written only while the
+position list is complete and current. Nothing there means "can't tell": the list is being read, or an older engine.
+`readPositions` answers from the listed positions only, with their `marginType`. While both are open, the other one is
+missing from `open`: its absence there doesn't mean it is flat, and a sum by side counts only the listed one.
 
 ## Stop-limits (TEAL-1178)
 
