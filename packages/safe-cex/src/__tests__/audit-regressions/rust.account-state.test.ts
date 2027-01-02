@@ -1071,6 +1071,21 @@ describe('Rust native current-account reads', () => {
       expect(r.closesAnyway).toHaveBeenCalledOnce();
     });
 
+    it('never answers for a different batch that shares a side with the one sent', async () => {
+      const r = await held();
+      const first = await offered(r);
+      const limit = { ...close, type: OrderType.Limit, price: 110, amount: 3 };
+      const stop = { ...close, type: OrderType.StopLoss, price: 90 };
+      await expect(r.exchange.placeOrders([limit, stop])).rejects.toMatchObject({ causeCode: 'ORDER_FENCED' });
+      const batch = r.offers.at(-1)!;
+      const sending = first.closeAnyway(first.sizes);
+      const notSent = { outcome: 'notSent', causeCode: 'ORDER_FENCED' };
+      await expect(batch.closeAnyway(batch.sizes)).rejects.toMatchObject(notSent);
+      await expect(sending).resolves.toEqual({ orderIds: ['order-1'] });
+      await expect(batch.closeAnyway(batch.sizes)).rejects.toMatchObject(notSent);
+      expect(r.closesAnyway).toHaveBeenCalledOnce();
+    });
+
     it('sends a stop and a close of one coin each for itself', async () => {
       const r = await held();
       const first = await offered(r);

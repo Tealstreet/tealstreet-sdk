@@ -91,11 +91,12 @@ impl PositionsRead {
 
     /// What `store` lists, for when no read came: for a position's first stop.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn for_first_stop(store: &Store, now: f64) -> Self {
-        Self::listed(store, now, Trust::FirstStop)
+    pub(crate) fn for_first_stop(store: &Store, now: f64, writes: u64) -> Self {
+        Self::listed(store, now, writes, Trust::FirstStop)
     }
 
-    fn listed(store: &Store, now: f64, trust: Trust) -> Self {
+    /// `writes`: how many have ended by now, as the store knows of them.
+    fn listed(store: &Store, now: f64, writes: u64, trust: Trust) -> Self {
         let open = (store.positions().iter())
             .filter(|row| row.contracts != 0.)
             .map(|row| Open {
@@ -108,7 +109,7 @@ impl PositionsRead {
             .collect();
         Self {
             asked_at: now,
-            writes: None,
+            writes: Some(writes),
             answer: Answer {
                 skipped: Vec::new(),
                 open,
@@ -122,7 +123,7 @@ impl PositionsRead {
     fn open(&self, locks: &OrderLocks, market: &Market, order: &PlaceOrderOpts) -> Option<f64> {
         let symbol = &order.symbol;
         if self.answer.skipped.contains(symbol)
-            || (!self.is_listed() && locks.wrote_after(symbol, self.asked_at, self.writes))
+            || locks.wrote_after(symbol, self.asked_at, self.writes)
         {
             return None;
         }
@@ -209,7 +210,8 @@ struct Meant {
 
 /// No held close waits longer for its reads.
 const WAIT_MS: f64 = 5_000.;
-/// A close is sent again after one read, which takes `FRESH_MS` at most.
+/// How long every close or stop held while nothing was listed for it stays meant for that: it is sent
+/// again after one read, which takes `FRESH_MS` at most.
 const RESENT_MS: f64 = FRESH_MS + 500.;
 
 impl Meant {
@@ -456,7 +458,7 @@ fn sizes(
     now: f64,
     anyway: bool,
 ) -> Result<Vec<f64>, Beside> {
-    let listed = anyway.then(|| PositionsRead::listed(store, now, Trust::Anyway));
+    let listed = anyway.then(|| PositionsRead::listed(store, now, locks.writes, Trust::Anyway));
     let read = listed.as_ref().or_else(|| reads.fresh(now));
     let read = read.ok_or(Beside::Fenced)?;
     let mut sizes: Vec<f64> = Vec::with_capacity(orders.len());

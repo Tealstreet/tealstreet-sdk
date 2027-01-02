@@ -126,11 +126,13 @@ the engine asks one question before it lets one by: what is open now (`sdk-rs/en
   reports a failed or late read too (`positionsRead` with nothing in it), or the stop would stay refused.
 - The engine numbers reads and writes, so a page clock that stands still cannot make an old read look new.
 - **On a server** the account reads and sends again by itself. A held order goes out even if its client has left; its right to trade
-  is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does.
+  is checked again. If it does not go out, the account's clients hear why (`close.after_leave`), or the next one that joins does, as
+  long as the server still runs the account: an account that ends first takes the notice with it.
   After two failed reads a position's first stop goes out with the size the trader gave it, never cut to what was last listed.
+  One per coin and side: another stop held beside it is refused with its reason.
 - **"Close anyway" approves one command:** `command(..., { anyway: true })` names it to the engine (`closesAnyway`) right before it goes
   in, and the engine uses that up on it. Any other close beside it is judged as usual. Of several open offers for one coin and side,
-  one goes out and the others give its answer. A later offer waits until the position list shows a change or a read was asked for after it.
+  one goes out: a second press of the same close gives its answer, any other close is refused. A later offer waits until the position list shows a change or a read was asked for after it.
 - What a close says about its size (`close.reduced`, `close.position_may_grow`) is told when it goes out, never for one refused first.
 - **Held means refused, not queued.** The caller gets `ORDER_FENCED` and nothing is sent later by itself.
 - A close is compared with what was listed at its press, whether or not a read was there then. Pressed while no position
