@@ -283,7 +283,10 @@ impl Config {
             access: crate::access::Config::parse(
                 var("TEALSTREET_ACCESS_TEAM_DOMAIN").as_deref(),
                 var("TEALSTREET_ACCESS_AUD").as_deref(),
-            ),
+            )
+            .map(|access| {
+                access.with_routers(var("TEALSTREET_ACCESS_ROUTER_CLIENT_IDS").as_deref())
+            }),
         })
     }
 }

@@ -73,6 +73,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_ROUTER_LEASE_ENABLE_GRACE_UNTIL`                                    | unset          | Optional absolute Unix-millisecond deadline for the first enforcement flip only, typically now + 90000; unset or past grants no grace, and restart never extends the deadline                                                                                           |
 | `TEALSTREET_ACCESS_TEAM_DOMAIN`                                                 | unset          | Bare `<team>.cloudflareaccess.com` host for release-proof JWT verification; no scheme, port or path                                                                                                                                                                     |
 | `TEALSTREET_ACCESS_AUD`                                                         | unset          | Hexadecimal Access application AUD for `/proof/*`; either missing/invalid value disables Access-authenticated proof, heartbeat and interruption-header handling and logs once at startup                                                                                |
+| `TEALSTREET_ACCESS_ROUTER_CLIENT_IDS`                                           | unset          | Comma-separated client ids of the router's Access service logins, the only callers of `/proof/user-stop`; unset or malformed refuses everybody and logs once at startup                                                                                                 |
 | `TEALSTREET_AUTOMATION_DISPATCH_PUBLIC_KEY`                                     | unset          | Base64 of the router Worker's 32-byte Ed25519 automation dispatch key; unset or malformed refuses every `/proof/automation/dispatch` with 503 `unavailable`                                                                                                             |
 | `TEALSTREET_FARTHEST_BRACKET_URL`, `TEALSTREET_FARTHEST_BRACKET_TOKEN`          | unset          | The web app's box fold route and this box's bearer (TEAL-837). Unset or invalid refuses every governed automated order opening with `bracketUnacknowledged`; checked at the first one, not at startup. Contract: `docs/plans/callers/teal-837-farthest-bracket-fold.md` |
 | `TEALSTREET_IDLE_RELEASE_TTL_MS`                                                | `20000`        | Idle-release lease in milliseconds; operator drains never expire                                                                                                                                                                                                        |
@@ -370,8 +371,8 @@ started meanwhile takes the latch over and keeps it. Resting orders and position
 forced drain's rules. `stopped:false` means something still ran at the deadline: new starts stay refused while their
 sockets are open, and a repeat goes on with the same stop. 409 means that the stop is still running or that another
 latch is installed. Ask again in both cases; a repeat with nothing left answers true. A caller that disconnects does not abort it.
-It uses the same Access verifier, request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public
-router must return 404 for it.
+It uses the same request limits and no-store/no-CORS policy as `/proof/user-drain`, and the public router must return
+404 for it. Of the logins Access accepts, only the router's own pass (`TEALSTREET_ACCESS_ROUTER_CLIENT_IDS`).
 
 ### Lazy owner moves and idle-release lease
 

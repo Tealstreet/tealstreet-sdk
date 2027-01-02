@@ -359,6 +359,13 @@ struct Proof {
     idle_release_ttl: Duration,
 }
 
+fn access_token(headers: &HeaderMap) -> Result<&str, StatusCode> {
+    headers
+        .get("Cf-Access-Jwt-Assertion")
+        .and_then(|token| token.to_str().ok())
+        .ok_or(StatusCode::FORBIDDEN)
+}
+
 impl Proof {
     async fn authorize(&self, headers: &HeaderMap, peer: SocketAddr) -> Result<(), StatusCode> {
         self.authorize_within(&self.limiter, headers, peer).await
@@ -376,12 +383,23 @@ impl Proof {
         self.access(headers).await
     }
 
+    /// For what only the router may ask: any other login is refused, a valid one included.
+    async fn authorize_router(
+        &self,
+        headers: &HeaderMap,
+        peer: SocketAddr,
+    ) -> Result<(), StatusCode> {
+        if !self.limiter.allow(peer.ip()) {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if !self.verifier.verify_router(access_token(headers)?).await {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
     async fn access(&self, headers: &HeaderMap) -> Result<(), StatusCode> {
-        let token = headers
-            .get("Cf-Access-Jwt-Assertion")
-            .and_then(|token| token.to_str().ok())
-            .ok_or(StatusCode::FORBIDDEN)?;
-        if !self.verifier.verify(token).await {
+        if !self.verifier.verify(access_token(headers)?).await {
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(())
@@ -524,7 +542,7 @@ async fn user_stop(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(status) = proof.authorize(&headers, peer).await {
+    if let Err(status) = proof.authorize_router(&headers, peer).await {
         return status.into_response();
     }
     let request = match serde_json::from_slice::<UserStopRequest>(&body) {
@@ -2607,9 +2625,17 @@ mod tests {
                     }
                     call.send()
                 };
-                let token = || Some(crate::access::tests::token(json!({}), "test"));
+                let login = |name: &str| {
+                    Some(crate::access::tests::token(
+                        json!({ "common_name": name }),
+                        "test",
+                    ))
+                };
+                let token = || login("router-1.access");
                 let refused = post(None, json!({"userId":"u"})).await.unwrap();
                 assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                let stranger = post(login("someone-else.access"), json!({"userId":"u"}));
+                assert_eq!(stranger.await.unwrap().status(), StatusCode::FORBIDDEN);
                 for invalid in [
                     json!({}),
                     json!({"userId":""}),
