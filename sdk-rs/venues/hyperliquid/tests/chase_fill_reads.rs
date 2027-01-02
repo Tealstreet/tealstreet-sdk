@@ -456,14 +456,22 @@ fn a_moved_order_is_read_though_the_routine_reads_are_used_up() {
     for command in 100..160 {
         e.handle(2000., Event::Command(settle(command, "1")));
     }
-    for command in 200..210 {
+    prepared_now(&mut e);
+    // To the last unit: until not even a read of 2 leaves any more.
+    let mut full = false;
+    for command in 200..400 {
         let query = Query::OrderByClientId {
             symbol: "BTC-PERP".into(),
             client_order_id: format!("0x{command:032x}"),
         };
         e.handle(2000., Event::Command(Command::Query { command, query }));
+        let sent = prepared_now(&mut e);
+        if !sent.iter().any(|a| matches!(a, Action::Http(_))) {
+            full = true;
+            break;
+        }
     }
-    prepared_now(&mut e);
+    assert!(full, "the routine reads stop somewhere");
     e.handle(
         2000.,
         Event::Command(Command::AmendOrder {
