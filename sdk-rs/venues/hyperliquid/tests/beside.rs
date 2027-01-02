@@ -137,9 +137,10 @@ impl Run {
                         let price = price.unwrap_or(row["p"].as_str().unwrap());
                         format!("{kind} {} {price}", coin(row))
                     }
-                    "cancel" => {
+                    "cancel" | "cancelByCloid" => {
                         let row = &action["cancels"][0];
-                        format!("cancel {} {}", coin(row), row["o"])
+                        let asset = json!({"a": row.get("a").unwrap_or(&row["asset"])});
+                        format!("cancel {} {}", coin(&asset), cancelled_oids(&action)[0])
                     }
                     other => other.to_owned(),
                 }
@@ -729,8 +730,7 @@ fn a_cancel_all_beside_waiting_writes_cancels_each_order_once() {
         }
     }
     let mut named: Vec<u64> = (1..run.writes.len())
-        .flat_map(|write| run.action(write)["cancels"].as_array().unwrap().clone())
-        .map(|row| row["o"].as_u64().unwrap())
+        .flat_map(|write| cancelled_oids(&run.action(write)))
         .collect();
     named.sort_unstable();
     assert_eq!(named, [7, 9, 31]);
@@ -753,9 +753,9 @@ fn cancel_all(run: &mut Run, command: u32) -> (Vec<u64>, Result<String, VenueErr
         run.later(500.);
         while answered < run.writes.len() {
             let action = run.action(answered);
-            let rows = action["cancels"].as_array().unwrap();
-            named.extend(rows.iter().map(|row| row["o"].as_u64().unwrap()));
+            let rows = cancelled_oids(&action);
             let statuses = vec!["success"; rows.len()];
+            named.extend(rows);
             let body =
                 json!({"status":"ok","response":{"type":"cancel","data":{"statuses":statuses}}});
             run.answer(answered, &body.to_string());

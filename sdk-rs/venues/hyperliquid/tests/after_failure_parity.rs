@@ -115,7 +115,10 @@ fn amend_source_trace_failure(
                 Action::Http(request) if request.url.ends_with("/exchange") => {
                     let body: Value =
                         serde_json::from_str(request.body.as_deref().expect("body")).expect("wire");
-                    let kind = body["action"]["type"].as_str().expect("action type");
+                    let kind = match body["action"]["type"].as_str().expect("action type") {
+                        "cancelByCloid" => "cancel",
+                        kind => kind,
+                    };
                     writes.push(kind.to_owned());
                     assert!(
                         writes.len() <= expected.len(),

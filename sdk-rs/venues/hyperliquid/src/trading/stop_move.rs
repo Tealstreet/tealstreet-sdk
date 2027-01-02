@@ -41,6 +41,10 @@ impl StopMove {
     pub(super) fn waits_on(&self, timer: TimerId) -> bool {
         self.wait.as_ref().is_some_and(|wait| wait.timer == timer)
     }
+    /// What is told when the old stop was not found and may rest under another order ID.
+    pub(super) fn maybe_open(&self) -> VenueError {
+        told(self.unconfirmed())
+    }
     pub(super) fn end_wait(&mut self) -> Option<TimerId> {
         self.wait.take().map(|wait| wait.timer)
     }

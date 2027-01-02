@@ -130,6 +130,7 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     let read = cancel_after_fill::status_read(&actions).expect("its final status");
     support::answer_final(&mut e, &read, "canceled", 1., 1.);
     let actions = fire_timers(&mut e);
+    let actions = support::answer_open_orders(&mut e, &actions, &[]);
     assert!(done(&actions, 7), "{actions:?}");
     assert!(e.store().lost_order("9").is_none());
     assert!(e.store().order("9").is_none());

@@ -76,6 +76,11 @@ pub trait TwapMarketView {
     fn opens_without_updates(&self, _symbol: &str, _side: OrderSide) -> bool {
         false
     }
+    /// The stored price may be old, and this side could open (`AlgoStore::opens_on_old_price`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_on_old_price(&self, _symbol: &str, _side: OrderSide) -> bool {
+        false
+    }
     /// `None` once the chaser runtime has dropped the chaser.
     fn chaser(&self, chaser_id: &str) -> Option<ChaserProgress>;
     /// Start a slice's chaser. Asked, not an effect: the slice's count and the

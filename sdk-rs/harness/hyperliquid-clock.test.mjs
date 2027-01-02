@@ -10,10 +10,10 @@ import { Tape, expectedCheckpointPlan } from './tape.mjs';
 import { venueOf } from './venues.mjs';
 import { signHyperliquidFrame } from './hyperliquid-test-utils.mjs';
 
-// Re-pinned by PR #4501, which adds the Rust-only `referral` read to the generated tape.
+// Re-pinned by PR #5161: Rust cancels by client ID, so each cancel is taped once per side.
 const originalHashes = [
-  '013e111f658d23a6268219bb889449dfd07d9f0d1b46f5a021fa62a65c0eb110',
-  '190914a956e7c6a01327f62d5922d480c114a0bde2169c0c9a17a33fc7c085e4',
+  '52fd11e3a1c8c1f4680a05e674de09fdb143cc776b2ec52f0eef7f3736aa960d',
+  'a461df9959cbf66ee3c81ddf003f37246050cc502100ec3579ff75ae6ec897d3',
 ];
 const generate = (spot) => {
   const directory = mkdtempSync(join(tmpdir(), 'hyperliquid-clock-'));
@@ -49,7 +49,8 @@ for (const spot of [false, true]) {
     assert.deepEqual(ids(core), [], 'command1 before ACK must not read future order3002');
     // Even a clock beyond every snapshot cannot bypass command/ACK causality.
     tape.replayClock.time = 1e6;
-    const writes = records.filter((record) => record.type === 'http' && new URL(record.url).pathname === '/exchange');
+    const writes = records.filter((record) => record.type === 'http' && record.impl !== 'ts' &&
+      new URL(record.url).pathname === '/exchange');
     const stages = [
       [[], []], [[3001], []], [[], []], [[3002], []], [[], []],
       [[], [3003]], [[], []], [[], []], ...(spot ? [[[3005], []], [[], []]] : []),
@@ -76,5 +77,29 @@ for (const spot of [false, true]) {
     for (const impl of ['ts', 'rust']) {
       assert.deepEqual(expectedCheckpointPlan(records, {}, impl), expectedCheckpointPlan(stripped, {}, impl));
     }
+  });
+}
+
+for (const spot of [false, true]) {
+  test(`Hyperliquid ${spot ? 'embedded Spot' : 'perp'} tapes differ between the sides only in how a cancel names its order`, () => {
+    const records = generate(spot);
+    const bodyOf = (record) => JSON.parse(record.requestBody);
+    // The order ID behind each client ID, as the tape's own open orders list it.
+    const oids = new Map(records.filter((record) => record.type === 'http' && bodyOf(record).type === 'frontendOpenOrders')
+      .flatMap((record) => JSON.parse(record.body)).map((row) => [row.cloid, row.oid]));
+    const side = (impl) => records.filter((record) => !record.impl || record.impl === impl)
+      // Rust alone asks who referred the account (PR #4501).
+      .filter((record) => !(record.impl === 'rust' && bodyOf(record).type === 'referral'))
+      .map(({ impl: _, ...record }) => record);
+    let cancels = 0;
+    const byOrderId = side('rust').map((record) => {
+      if (record.type !== 'http' || bodyOf(record).action?.type !== 'cancelByCloid') return record;
+      const { action, ...rest } = bodyOf(record);
+      cancels++;
+      return { ...record, requestBody: JSON.stringify({ action: { type: 'cancel',
+        cancels: action.cancels.map(({ asset, cloid, ...more }) => ({ a: asset, o: oids.get(cloid), ...more })) }, ...rest }) };
+    });
+    assert.equal(cancels, spot ? 4 : 3);
+    assert.deepEqual(byOrderId, side('ts'));
   });
 }
