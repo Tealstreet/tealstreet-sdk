@@ -74,7 +74,7 @@ impl PositionsRead {
 
     /// What `store` lists, for when no read came.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn listed(store: &Store, now: f64) -> Self {
+    pub(crate) fn listed(store: &Store, now: f64, writes: u64) -> Self {
         let open = (store.positions().iter())
             .filter(|row| row.contracts != 0.)
             .map(|row| Open {
@@ -87,7 +87,7 @@ impl PositionsRead {
             .collect();
         Self {
             asked_at: now,
-            writes: None,
+            writes: Some(writes),
             answer: Answer {
                 skipped: Vec::new(),
                 open,
@@ -101,7 +101,7 @@ impl PositionsRead {
     fn open(&self, locks: &OrderLocks, market: &Market, order: &PlaceOrderOpts) -> Option<f64> {
         let symbol = &order.symbol;
         if self.answer.skipped.contains(symbol)
-            || (!self.is_listed() && locks.wrote_after(symbol, self.asked_at, self.writes))
+            || locks.wrote_after(symbol, self.asked_at, self.writes)
         {
             return None;
         }
@@ -112,10 +112,6 @@ impl PositionsRead {
         };
         let open: Option<f64> = self.rows(order).map(worth).sum();
         open.map(|open| order_minimum::per_contract(market, open))
-    }
-
-    fn is_listed(&self) -> bool {
-        self.listed
     }
 
     /// The margin modes it names, for the test that reads an engine's own answer.
@@ -181,7 +177,8 @@ struct Meant {
 
 /// No held close waits longer for its reads.
 const WAIT_MS: f64 = 5_000.;
-/// A close is sent again after one read, which takes `FRESH_MS` at most.
+/// How long every close or stop held while nothing was listed for it stays meant for that: it is sent
+/// again after one read, which takes `FRESH_MS` at most.
 const RESENT_MS: f64 = FRESH_MS + 500.;
 
 impl Meant {
