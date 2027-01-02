@@ -1510,6 +1510,126 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
     assert!(h.done(1).is_err());
 }
 
+/// KuCoin denies a just cancelled order for up to 0.9 s, on and off, before it shows it cancelled.
+#[test]
+fn an_edit_waits_while_kucoin_denies_the_order_it_just_cancelled() {
+    let denied = r#"{"code":"100001","msg":"error.getOrder.orderNotExist"}"#;
+    for (denials, replaced) in [(12, true), (31, false)] {
+        let mut h = Harness::new();
+        h.set_order("old", OrderType::Limit, 6.0);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(101.0),
+            amount: None,
+        });
+        h.metadata(false, "CROSS");
+        h.in_band();
+        h.reply(
+            "/orders/old",
+            r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+        );
+        h.pace();
+        for attempt in 1..=denials {
+            let read = h.take("/orders/old");
+            assert_eq!(read.method, Method::Get);
+            h.response(&read, 200, denied);
+            assert!(!h.has("/api/v1/orders"), "nothing is placed unproven");
+            if attempt <= 30 {
+                h.advance(100.0);
+            } else {
+                h.pace();
+            }
+        }
+        if replaced {
+            h.confirm_cancel("old", 10.0, 4.0);
+            assert!(h.has("/api/v1/orders"), "the replacement goes out");
+        } else {
+            let error = failure(&h);
+            assert_eq!(error.outcome, Some(Outcome::Unknown));
+            assert_eq!(
+                error.message,
+                "Your BTCUSDT order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled: KuCoin API Error 100001: error.getOrder.orderNotExist (HTTP 200). Check Open Orders and Positions before trying again."
+            );
+            assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+            assert!(!h.has("/orders/old"), "no further reads");
+        }
+    }
+}
+
+/// An order last seen resting, or not named as cancelled, may still rest: a denial doesn't prove it gone.
+#[test]
+fn an_edit_does_not_call_an_order_cancelled_that_still_rested_after_the_cancel() {
+    let denied = (
+        200,
+        r#"{"code":"100001","msg":"error.getOrder.orderNotExist"}"#,
+    );
+    let active = (
+        200,
+        r#"{"code":"200000","data":{"id":"old","isActive":true,"size":10,"filledSize":4}}"#,
+    );
+    let failed = (500, "{}");
+    let named = r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#;
+    let other = r#"{"code":"200000","data":{"cancelledOrderIds":["other"]}}"#;
+    let none = r#"{"code":"200000","data":{"cancelledOrderIds":[]}}"#;
+    let missing = r#"{"code":"200000"}"#;
+    for (cancelled, before, other_read, count, denials) in [
+        (named, 0, active, 30, 1),
+        (named, 0, active, 31, 1),
+        (named, 0, active, 29, 2),
+        (named, 0, active, 1, 30),
+        (named, 1, active, 1, 29),
+        (named, 0, failed, 1, 31),
+        (other, 0, denied, 0, 31),
+        (none, 0, denied, 0, 31),
+        (missing, 0, denied, 0, 31),
+    ] {
+        let mut h = Harness::new();
+        h.set_order("old", OrderType::Limit, 6.0);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(101.0),
+            amount: None,
+        });
+        h.metadata(false, "CROSS");
+        h.in_band();
+        h.reply("/orders/old", cancelled);
+        h.pace();
+        let reads = before + count + denials;
+        for attempt in 1..=reads {
+            let (status, body) = if attempt > before && attempt <= before + count {
+                other_read
+            } else {
+                denied
+            };
+            let read = h.take("/orders/old");
+            h.response(&read, status, body);
+            if attempt < reads {
+                h.advance(100.0);
+            } else {
+                h.pace();
+            }
+        }
+        let error = failure(&h);
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert!(
+            error
+                .message
+                .contains("whether the order still stands is unknown"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("was cancelled"),
+            "{}",
+            error.message
+        );
+        assert!(writes(&h).is_empty(), "{:?}", writes(&h));
+        assert!(!h.has("/orders/old"), "no further reads");
+    }
+}
+
 #[test]
 fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
     let mut h = Harness::new();

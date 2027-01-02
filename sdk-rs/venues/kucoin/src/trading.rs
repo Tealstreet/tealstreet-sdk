@@ -61,6 +61,8 @@ struct Replacement {
     filled: f64,
     polls: u8,
     read_retries: u8,
+    /// KuCoin didn't name the order as cancelled, or a read said something else than "unknown order".
+    not_only_denied: bool,
 }
 /// An amended stop's final pre-cancel check, and what puts it back.
 #[derive(Clone)]
@@ -927,6 +929,7 @@ impl Kucoin {
                         filled,
                         polls: 0,
                         read_retries: 0,
+                        not_only_denied: false,
                     },
                     &api_symbol(cx.store, &parent.symbol),
                 ));
@@ -1458,6 +1461,24 @@ impl Kucoin {
                         let job = self.trading.jobs.get_mut(&request.command).unwrap();
                         job.ids.push(created.order_id.into());
                     }
+                    Call::Cancel { id, .. } => {
+                        #[derive(Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct Cancelled {
+                            cancelled_order_ids: Vec<String>,
+                        }
+                        let named = row
+                            .data
+                            .and_then(|data| serde_json::from_str::<Cancelled>(data.get()).ok())
+                            .is_some_and(|data| data.cancelled_order_ids.contains(&id));
+                        let job = self.trading.jobs.get_mut(&request.command).unwrap();
+                        if !named
+                            && let Some(Call::ConfirmCancel(replacement)) =
+                                job.steps.front_mut().map(|step| &mut step.call)
+                        {
+                            replacement.not_only_denied = true;
+                        }
+                    }
                     Call::ConfirmCancel(mut replacement) => {
                         #[derive(Deserialize)]
                         #[serde(rename_all = "camelCase")]
@@ -1510,6 +1531,7 @@ impl Kucoin {
                             }
                             replacement.polls += 1;
                             replacement.read_retries = 0;
+                            replacement.not_only_denied = true;
                             let symbol = api_symbol(cx.store, &replacement.options.symbol);
                             self.trading
                                 .jobs
@@ -1617,21 +1639,33 @@ impl Kucoin {
                 _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
-            if let Call::ConfirmCancel(mut replacement) = request.step.call
-                && replacement.read_retries < 2
-            {
-                replacement.read_retries += 1;
-                let symbol = api_symbol(cx.store, &replacement.options.symbol);
-                self.trading
-                    .jobs
-                    .get_mut(&request.command)
-                    .unwrap()
-                    .steps
-                    .push_front(confirm_cancel(*replacement, &symbol));
-                self.trading.active = false;
-                self.trading.queue.push_front(request.command);
-                self.trading.timer = Some(cx.set_timer(100.0));
-                return;
+            // Right after a cancel KuCoin may deny the order for a moment, then show it cancelled.
+            let denied =
+                serde_json::from_str::<Envelope<'_>>(body).is_ok_and(|row| row.order_unknown());
+            let mut gone = None;
+            if let Call::ConfirmCancel(mut replacement) = request.step.call {
+                replacement.not_only_denied |= !denied;
+                let (tries, most) = if denied {
+                    (&mut replacement.polls, 30)
+                } else {
+                    (&mut replacement.read_retries, 2)
+                };
+                if *tries < most {
+                    *tries += 1;
+                    let symbol = api_symbol(cx.store, &replacement.options.symbol);
+                    self.trading
+                        .jobs
+                        .get_mut(&request.command)
+                        .unwrap()
+                        .steps
+                        .push_front(confirm_cancel(*replacement, &symbol));
+                    self.trading.active = false;
+                    self.trading.queue.push_front(request.command);
+                    self.trading.timer = Some(cx.set_timer(100.0));
+                    return;
+                }
+                // An order last seen resting may still rest, so one denial doesn't prove it gone.
+                gone = (!replacement.not_only_denied).then_some(replacement.options.symbol);
             }
             let mut error = if read {
                 write_failure(status, body, error)
@@ -1640,7 +1674,14 @@ impl Kucoin {
             } else {
                 dispatched_write_failure(status, body, error, FUTURES_RATE_CODES)
             };
-            if confirming {
+            if let Some(symbol) = gone {
+                // Cancelled and no longer known to KuCoin: only how much had filled is unknown.
+                error.outcome = Some(Outcome::Unknown);
+                let text = format!(
+                    "Your {symbol} order was cancelled, but its replacement was not placed, because KuCoin didn’t confirm how much had already filled. Check Open Orders and Positions before trying again."
+                );
+                error.message = safe_cex_engine::error::with_detail(&text, &error.message);
+            } else if confirming {
                 // The cancel was accepted; only its outcome is unproven. Whether
                 // the order still stands is unknown, so nothing replaces it.
                 error.outcome = Some(Outcome::Unknown);
