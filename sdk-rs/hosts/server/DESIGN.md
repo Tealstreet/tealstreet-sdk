@@ -2381,7 +2381,9 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
   write leaves, and keeps nothing while it is signed (`WriteGuard`). An edit is asked before its first write only:
   stopping between its cancel and its placement could leave the position without a stop, so a page that takes over
   meanwhile finds it finished. An order write that names no command is refused while a guarded command waits. No other
-  command is ever asked. On a venue with neither (coinbase, grvt, kraken, mexc,
+  command is ever asked. Limit, on every venue: a write that goes directly is asked just before the HTTP client takes
+  it. With no open connection the client opens one after that and does not ask again; the request's own limit (20 s)
+  bounds the wait. A tunnelled write is asked as the open tunnel takes it. On a venue with neither (coinbase, grvt, kraken, mexc,
   orderly, paradex, phemex, polymarket, woo) every resident write is refused `notSent`, so the
   resident never claims the account there (`cannot_write_here`): a page that offered to stand down
   hears `client` and keeps placing the stops. With no page open nobody places them. The algo
