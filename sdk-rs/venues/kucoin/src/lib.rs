@@ -1026,6 +1026,11 @@ impl Venue for Kucoin {
     }
 
     type Pending = Pending;
+    /// Every order write is a [`Pending::Trade`], or a protective edit its plan's context owns. The only
+    /// other request that is not a read asks for a stream token (TEAL-1617).
+    fn names_command_writes() -> bool {
+        true
+    }
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => Some(request.command),

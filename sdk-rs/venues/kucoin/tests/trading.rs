@@ -105,6 +105,14 @@ impl Harness {
                 receipts.extend(actual.clone());
             }
             if let Action::Http(request) = &action {
+                // a host refuses a write it cannot match to its command (TEAL-1617)
+                #[cfg(not(target_arch = "wasm32"))]
+                if request.method != Method::Get {
+                    let named = !self.engine.http_write_commands(request.id).is_empty();
+                    let token = request.url.contains("/bullet-");
+                    assert_ne!(named, token, "{}", request.url);
+                    assert!(!self.engine.http_write_unnamed(request.id));
+                }
                 let body = request
                     .body
                     .as_deref()
