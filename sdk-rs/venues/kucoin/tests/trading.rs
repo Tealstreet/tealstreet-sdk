@@ -506,9 +506,8 @@ fn late_batch_format_failure_sends_no_writes() {
     let mut h = Harness::new();
     let mut second = order();
     second.client_order_id = None;
-    second.amount = 0.1; // Rounds to zero; above-max sizes are sent for TS parity.
+    second.amount = 0.1; // Nothing is left of it; above-max sizes are sent for TS parity.
     place(&mut h, vec![order(), second]);
-    h.metadata(false, "CROSS");
     assert!(!h.has("/api/v1/orders"));
     assert!(h.done(1).is_err());
 }
@@ -4229,4 +4228,180 @@ fn protective_metadata_refusal_keeps_original_and_typed_error() {
         h.engine.store().order("old").unwrap().status,
         OrderStatus::Open
     );
+}
+
+/// A short of `lots`; the store keeps positions in coins.
+fn short_of(h: &mut Harness, lots: f64) {
+    h.engine.store_mut().set_positions(vec![Position {
+        contracts: lots * 0.001,
+        ..short_position()
+    }]);
+}
+fn closing_stop(kind: OrderType, lots: f64) -> PlaceOrderOpts {
+    let mut opts = order();
+    opts.client_order_id = None;
+    opts.kind = kind;
+    opts.amount = lots;
+    opts.price = Some(if kind == OrderType::StopLoss {
+        120.0
+    } else {
+        90.0
+    });
+    opts.reduce_only = Some(true);
+    opts
+}
+fn json_body(request: &HttpRequest) -> serde_json::Value {
+    serde_json::from_str(request.body.as_deref().unwrap()).unwrap()
+}
+fn assert_whole(body: &serde_json::Value) {
+    assert_eq!(body["closeOrder"], true, "{body}");
+    assert_eq!(body["reduceOnly"], true, "{body}");
+    assert!(body.get("size").is_none(), "{body}");
+}
+fn assert_sized(body: &serde_json::Value, lots: &str) {
+    assert_eq!(body["size"], lots, "{body}");
+    assert_ne!(body["closeOrder"], true, "{body}");
+}
+
+/// TEAL-1543: KuCoin cancels a fired stop larger than what is left of the position.
+#[test]
+fn a_stop_for_the_whole_position_is_sent_without_a_size() {
+    for hedged in [false, true] {
+        for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+            for lots in [10.0, 25.0] {
+                let mut h = Harness::new();
+                short_of(&mut h, 10.0);
+                place(&mut h, vec![closing_stop(kind, lots)]);
+                h.metadata(hedged, "CROSS");
+                let body = json_body(&h.take("/api/v1/orders"));
+                assert_whole(&body);
+                if hedged {
+                    assert_eq!(body["positionSide"], "SHORT");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_stop_without_the_reduce_only_field_closes_the_whole_position_too() {
+    let mut h = Harness::new();
+    short_of(&mut h, 10.0);
+    let mut opts = closing_stop(OrderType::StopLoss, 10.0);
+    opts.reduce_only = None;
+    place(&mut h, vec![opts]);
+    h.metadata(false, "CROSS");
+    assert_whole(&json_body(&h.take("/api/v1/orders")));
+}
+
+#[test]
+fn a_smaller_or_order_scoped_stop_keeps_its_size() {
+    for (held, lots, scope, size) in [
+        (10.0, 4.0, None, "4"),
+        (10.0, 10.0, Some(AttachedStopScope::Order), "10"),
+        (0.0, 10.0, None, "10"),
+    ] {
+        let mut h = Harness::new();
+        if held > 0.0 {
+            short_of(&mut h, held);
+        }
+        let mut opts = closing_stop(OrderType::StopLoss, lots);
+        opts.attached_stop_scope = scope;
+        place(&mut h, vec![opts]);
+        h.metadata(false, "CROSS");
+        assert_sized(&json_body(&h.take("/api/v1/orders")), size);
+    }
+}
+
+#[test]
+fn a_size_edit_decides_again_whether_a_stop_closes_the_whole_position() {
+    for (whole_before, edit, size) in [
+        (true, 4.0, Some("4")),
+        (true, 10.0, None),
+        (false, 4.0, Some("4")),
+        (false, 10.0, None),
+    ] {
+        let mut h = Harness::new();
+        resting_stop(&mut h);
+        short_of(&mut h, 10.0);
+        h.engine.store_mut().update_order("old", |o| {
+            o.reduce_only = true;
+            o.close = Some(whole_before);
+        });
+        // The stop's own price, 100, is not reached yet.
+        h.fresh_ticker(90.0);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: None,
+            amount: Some(edit),
+        });
+        let body = json_body(&to_replacement(&mut h, "old", 0.0));
+        match size {
+            Some(size) => assert_sized(&body, size),
+            None => assert_whole(&body),
+        }
+    }
+}
+
+#[test]
+fn a_whole_stop_limit_keeps_its_size_rule_on_a_size_edit() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    h.engine.store_mut().update_order("old", |o| {
+        o.reduce_only = true;
+        o.close = Some(true);
+        o.extra
+            .get_or_insert_with(Default::default)
+            .conditional_order_price = Some(121.0);
+    });
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "old".into(),
+        price: None,
+        amount: Some(4.0),
+    });
+    h.metadata(false, "CROSS");
+    assert!(failure(&h).message.contains("controlled by closeOrder"));
+    assert!(writes(&h).is_empty());
+}
+
+#[test]
+fn a_price_move_keeps_a_sized_stop_sized() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    short_of(&mut h, 6.0);
+    h.engine.store_mut().update_order("old", |o| {
+        o.reduce_only = true;
+    });
+    amend_stop(&mut h, "old", 120.0);
+    assert_sized(&json_body(&to_replacement(&mut h, "old", 0.0)), "6");
+}
+
+/// TEAL-1370: a close goes out reduce-only, and in hedge mode on the leg it closes.
+#[test]
+fn a_close_order_reduces_the_held_side_in_both_position_modes() {
+    for hedged in [false, true] {
+        for (side, held) in [(OrderSide::Sell, "LONG"), (OrderSide::Buy, "SHORT")] {
+            let mut h = Harness::new();
+            let mut opts = order();
+            opts.side = side;
+            opts.close = Some(true);
+            place(&mut h, vec![opts]);
+            h.metadata(hedged, "CROSS");
+            let request = h.take("/api/v1/orders");
+            let body: serde_json::Value =
+                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["reduceOnly"], true, "{body}");
+            assert_eq!(
+                body["positionSide"],
+                if hedged {
+                    held.into()
+                } else {
+                    serde_json::Value::Null
+                },
+                "{body}"
+            );
+        }
+    }
 }

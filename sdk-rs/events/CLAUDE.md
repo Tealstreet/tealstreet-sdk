@@ -49,6 +49,10 @@ implementations, so nothing restates these types by hand.
   `risk.` namespace of the catalog spelling, so a new `risk.*` kind is covered
   by every rule that reads it (`clientPresent`) without a second list. The shared fields are `EventMeta`,
   declared once.
+- **`stop.refused` (TEAL-1318) is a resting stop or take profit the venue refused as it
+  triggered**, never one it refused when placed and never one that opens a position. Its reason is
+  ours (`STOP_REFUSED_REASONS`), never the venue's text, which reaches phones. A kind or reason a
+  hub does not know is refused there and nobody is told: **the gateway ships first**, always.
 - **`event_id` is the one id construction** (§6.4): the box's
   `host_notify::notification_id` calls it, the hub mints `hostLost` with it,
   and the router reproduces its pinned test vector in TypeScript.
@@ -60,8 +64,8 @@ implementations, so nothing restates these types by hand.
 - **`sum_upnl` is the one summing rule** for rows and accounts: one currency,
   or the USD stablecoin class reported as `USD`; anything else is null.
 - **The event link's frames are here too** (§7, §8): `BoxFrame` (`hello`,
-  `events`, `state`, `gap`, `epoch`) and `HubFrame` (`ack`, `interest`, `slow`; any other
-  type parses as `Unknown`, which the box ignores). Box and hub only, so no
+  `events`, `state`, `gap`, `epoch`, `writers`) and `HubFrame` (`ack`, `interest`, `slow`, `replay`,
+  `pages`; any other type parses as `Unknown`, which the box ignores). Box and hub only, so no
   TypeScript; `tests/link.rs` pins every spelling. `interest` names its owner,
   an account digest or `*`, one state kind, `cadenceMs`, `t1` and `leaseMs` (0
   withdraws); naming both selectors, neither, or a selector as null does not
@@ -77,7 +81,12 @@ implementations, so nothing restates these types by hand.
   per-epoch `revision` (`LinkEpoch::frame_id`); `endedAt`, `end` and `clean` are
   present exactly when it is `ended`, and `clean` is false only for a `fence` or
   `signerFailure` end listing jobs. `jobs` is capped at `MAX_EPOCH_JOBS` with the
-  true `jobCount`. Frame `Debug` prints no owner and no amount.
+  true `jobCount`. `writers` (TEAL-1248) names the accounts whose stops the
+  box places, by owner and the opaque `lease` key their pages use, with the `covers` it
+  places: repeated every `WRITERS_REPEAT_MS`, never acked, at most `MAX_WRITERS` a frame, and
+  an empty `covers` ends it at once. An entry with `asks` is a box that cannot place its stops
+  now; the hub answers it in `pages` with what the page holding that lease places and
+  `expiresInMs`, at most `MAX_PAGE_HOLD_MS`. Frame `Debug` prints no owner and no amount.
 - **Restated enums, each pinned.** The gateway's copy needs nothing from this
   workspace, so four enums restate another crate's and a test pins each in both
   directions (a variant added or removed on either side fails to compile, a

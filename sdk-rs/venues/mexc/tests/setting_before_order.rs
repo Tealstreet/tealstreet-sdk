@@ -1,0 +1,213 @@
+//! Every MEXC order carries a margin mode and leverage. They are the account's own: a coin nobody
+//! has read yet is read first, and without an answer nothing is sent (TEAL-1489).
+mod support;
+use safe_cex_engine::model::PlaceOrderOpts;
+use safe_cex_engine::{
+    Action, Command, Event, HttpRequest, Method, Notice, Outcome, Response, TimerId, VenueError,
+};
+use serde_json::{Value, json};
+use support::*;
+
+const ISOLATED: &str = r#"{"success":true,"code":0,"data":[{"positionType":1,"leverage":5,"openType":1},{"positionType":2,"leverage":8,"openType":1}]}"#;
+const RESTING: &str = r#"{"channel":"push.personal.order","data":{"orderId":"resting","symbol":"BTC_USDT","side":1,"orderType":1,"vol":60,"dealVol":0,"price":59000,"state":2}}"#;
+const NOW: f64 = 1_000.;
+
+/// An account whose reads have landed, with `positions`; no coin's setting was read.
+fn unread(positions: &str) -> TestEngine {
+    let (mut e, socket, reads) = private_started_unread();
+    for r in reads {
+        let rows = if r.url.contains("open_positions") {
+            positions
+        } else {
+            "[]"
+        };
+        let body = format!(r#"{{"success":true,"code":0,"data":{rows}}}"#);
+        response(&mut e, &r, &body);
+    }
+    ws(&mut e, socket, RESTING);
+    e.drain_actions().for_each(drop);
+    e
+}
+fn order(side: &str) -> PlaceOrderOpts {
+    let order = json!({"symbol":"BTCUSDT","type":"limit","side":side,"amount":60,"price":59000});
+    serde_json::from_value(order).unwrap()
+}
+fn place(command: u32, orders: Vec<PlaceOrderOpts>) -> Command {
+    Command::PlaceOrders { command, orders }
+}
+fn act(e: &mut TestEngine, now: f64, command: Command) -> Vec<Action> {
+    e.handle(now, Event::Command(command));
+    prepared(e, now)
+}
+fn answer(e: &mut TestEngine, now: f64, r: &HttpRequest, status: u16, body: &str) -> Vec<Action> {
+    let response = Response {
+        status,
+        headers: "",
+        body,
+    };
+    let request = r.id;
+    e.handle(now, Event::HttpResponse { request, response });
+    prepared(e, now)
+}
+fn http(actions: &[Action]) -> Vec<HttpRequest> {
+    let http = actions.iter().filter_map(|a| match a {
+        Action::Http(r) => Some(r.clone()),
+        _ => None,
+    });
+    http.collect()
+}
+/// The one request that went out, which asks for BTC's setting.
+fn setting_read(actions: &[Action]) -> HttpRequest {
+    let mut sent = http(actions);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let read = sent.remove(0);
+    assert_eq!(read.method, Method::Get);
+    let path = "/api/v1/private/position/leverage?symbol=BTC_USDT";
+    assert!(read.url.ends_with(path), "{}", read.url);
+    read
+}
+fn write(actions: &[Action], path: &str) -> Value {
+    let sent = http(actions);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].url.ends_with(path), "{}", sent[0].url);
+    serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap()
+}
+fn refusal(actions: &[Action], id: u32) -> Option<VenueError> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command, error }) if *command == id => {
+            Some(error.clone())
+        }
+        _ => None,
+    })
+}
+fn setting_timer(actions: &[Action]) -> TimerId {
+    let timer = actions.iter().find_map(|a| match a {
+        Action::SetTimer { timer, at_ms } if *at_ms == NOW + 5_000. => Some(*timer),
+        _ => None,
+    });
+    timer.expect("the wait has an end")
+}
+
+#[test]
+fn the_first_order_on_a_coin_goes_out_with_the_accounts_own_mode_and_leverage() {
+    for (side, leverage) in [("buy", 5.), ("sell", 8.)] {
+        let mut e = unread("[]");
+        let read = setting_read(&act(&mut e, NOW, place(1, vec![order(side)])));
+        let sent = answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+        let body = write(&sent, "/api/v1/private/order/submit");
+        assert_eq!(body["openType"], 1, "{side}");
+        assert_eq!(body["leverage"], leverage, "{side}");
+        // The coin is known now.
+        let done = json!({"success":true,"code":0,"data":"placed"}).to_string();
+        answer(&mut e, NOW + 200., &http(&sent)[0], 200, &done);
+        let next = act(&mut e, NOW + 2_000., place(2, vec![order(side)]));
+        let body = write(&next, "/api/v1/private/order/submit");
+        assert_eq!(body["leverage"], leverage, "{side}");
+    }
+}
+
+#[test]
+fn a_batch_reads_its_coin_once_before_any_of_it_goes_out() {
+    let mut e = unread("[]");
+    let both = place(1, vec![order("buy"), order("sell")]);
+    let read = setting_read(&act(&mut e, NOW, both));
+    let sent = answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+    let rows = write(&sent, "/api/v1/private/order/submit_batch");
+    let carried = |i: usize| (rows[i]["openType"].clone(), rows[i]["leverage"].clone());
+    assert_eq!(carried(0), (json!(1), json!(5.)));
+    assert_eq!(carried(1), (json!(1), json!(8.)));
+}
+
+#[test]
+fn an_order_is_refused_when_its_setting_cannot_be_read() {
+    for (status, body) in [
+        (503, "down"),
+        (200, "not json"),
+        (200, r#"{"success":false,"code":510,"message":"busy"}"#),
+        (200, r#"{"success":true,"code":0,"data":[]}"#),
+        (
+            200,
+            r#"{"success":true,"code":0,"data":[{"positionType":1,"leverage":5,"openType":0}]}"#,
+        ),
+    ] {
+        let mut e = unread("[]");
+        let read = setting_read(&act(&mut e, NOW, place(1, vec![order("buy")])));
+        let ended = answer(&mut e, NOW + 100., &read, status, body);
+        let error = refusal(&ended, 1).expect("the trader is told");
+        assert_eq!(error.message, "The order wasn't sent. Please try again.");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{status} {body}");
+        assert!(http(&ended).is_empty());
+    }
+}
+
+#[test]
+fn a_slow_read_ends_the_order_and_its_late_answer_sends_nothing() {
+    let mut e = unread("[]");
+    let started = act(&mut e, NOW, place(1, vec![order("buy")]));
+    let (read, timer) = (setting_read(&started), setting_timer(&started));
+    let due = NOW + 5_000.;
+    e.handle(due, Event::TimerFired { timer });
+    let ended = prepared(&mut e, due);
+    let error = refusal(&ended, 1).expect("the trader is told");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(http(&ended).is_empty());
+    let late = answer(&mut e, due + 100., &read, 200, ISOLATED);
+    assert!(http(&late).is_empty() && refusal(&late, 1).is_none());
+}
+
+#[test]
+fn an_edit_cancels_nothing_before_the_setting_is_read() {
+    let amend = || Command::AmendOrder {
+        command: 1,
+        id: "resting".into(),
+        price: Some(58_000.),
+        amount: None,
+    };
+    let mut e = unread("[]");
+    let read = setting_read(&act(&mut e, NOW, amend()));
+    let sent = http(&answer(&mut e, NOW + 100., &read, 200, ISOLATED));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].url.ends_with("/api/v1/private/order/cancel"));
+
+    let mut e = unread("[]");
+    let read = setting_read(&act(&mut e, NOW, amend()));
+    let ended = answer(&mut e, NOW + 100., &read, 503, "down");
+    let error = refusal(&ended, 1).expect("the trader is told");
+    assert_eq!(error.message, "The change wasn't sent. Please try again.");
+    assert!(http(&ended).is_empty());
+    assert!(e.store().order("resting").is_some());
+}
+
+#[test]
+fn a_leverage_change_keeps_the_mode_the_account_has() {
+    let mut e = unread("[]");
+    let change = Command::SetLeverage {
+        command: 1,
+        symbol: "BTCUSDT".into(),
+        leverage: 7.,
+        side: Some(safe_cex_engine::model::PositionSide::Long),
+    };
+    let read = setting_read(&act(&mut e, NOW, change));
+    let sent = answer(&mut e, NOW + 100., &read, 200, ISOLATED);
+    let body = write(&sent, "/api/v1/private/position/change_leverage");
+    assert_eq!(body["openType"], 1);
+    assert_eq!(body["leverage"], 7.);
+}
+
+/// A position names the mode and leverage itself, so a close never waits for a read. One-way has
+/// one leverage for both directions.
+#[test]
+fn an_order_on_a_coin_with_a_position_needs_no_read() {
+    let long = r#"[{"positionId":"p","symbol":"BTC_USDT","positionType":1,"positionMode":2,"holdVol":60,"holdAvgPrice":60000,"leverage":10,"openType":1}]"#;
+    let close = PlaceOrderOpts {
+        reduce_only: Some(true),
+        ..order("sell")
+    };
+    for order in [close, order("buy"), order("sell")] {
+        let mut e = unread(long);
+        let sent = act(&mut e, NOW, place(1, vec![order]));
+        let body = write(&sent, "/api/v1/private/order/submit");
+        assert_eq!(body["openType"], 1);
+        assert_eq!(body["leverage"], 10.);
+    }
+}

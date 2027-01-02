@@ -169,6 +169,16 @@ fn a_tpsl_blofin_says_is_already_gone_is_a_done_cancel() {
     );
     h.collect();
     h.reply("cancel-tpsl", r#"{"code":"0","msg":"success","data":[{"tpslId":"1009","clientOrderId":null,"code":"500","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist."}]}"#);
+    assert!(
+        !h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. }))),
+        "held until the TP/SL history says how it ended"
+    );
+    h.reply(
+        "orders-tpsl-history",
+        r#"{"code":"0","data":[{"instId":"BTC-USDT","tpslId":"1009","state":"canceled"}]}"#,
+    );
     let e = failure(&h);
     assert!(e.is_none(), "{:?}", e.map(|e| e.message));
 }
@@ -241,64 +251,4 @@ fn cancelling_one_leg_of_a_sized_bracket_amends_it_away() {
         failure(&h).map(|e| e.message)
     );
     assert!(!h.pending.iter().any(|r| r.url.contains("cancel-tpsl")));
-}
-
-/// The existing sibling fallback remains active when native read-back fails.
-#[test]
-fn an_amend_whose_read_back_lacks_the_kept_leg_falls_back() {
-    let mut h = Harness::new();
-    sized_bracket(&mut h);
-    let r = h.take("amend-tpsl");
-    h.respond(
-        r,
-        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","ts":"1762100000000"}}"#,
-    );
-    let read = h.take("tpslId=500");
-    h.respond(read, r#"{"code":"0","msg":"success","data":[]}"#);
-    assert!(
-        h.pending.iter().any(|r| r.url.contains("cancel-tpsl")),
-        "falls back to cancel and re-place"
-    );
-}
-
-/// A refused amend falls back to cancel then re-place at the surviving leg's size.
-
-#[test]
-fn a_refused_amend_falls_back_to_cancel_and_re_place() {
-    let mut h = Harness::new();
-    sized_bracket(&mut h);
-    let r = h.take("amend-tpsl");
-    h.respond(r, r#"{"code":"102014","msg":"amend refused","data":null}"#);
-    let r = h.take("cancel-tpsl");
-    h.respond(
-        r,
-        r#"{"code":"0","data":[{"tpslId":"500","code":"0","msg":null}]}"#,
-    );
-    let at = h.now + 2_000.0;
-    h.collect_at(at);
-    for a in &h.actions {
-        if let Action::SetTimer { timer, at_ms } = a
-            && *at_ms > 1.0
-            && *at_ms < 3_000.0
-        {
-            let (t, m) = (*timer, *at_ms);
-            h.handle(m, Event::TimerFired { timer: t });
-            break;
-        }
-    }
-    h.collect();
-    let resent = h.pending.iter().any(|r| {
-        r.url.contains("order-tpsl")
-            && r.body
-                .as_deref()
-                .is_some_and(|b| b.contains("55000") && b.contains("\"4\""))
-    });
-    assert!(
-        resent,
-        "{:?}",
-        h.pending
-            .iter()
-            .map(|r| (&r.url, &r.body))
-            .collect::<Vec<_>>()
-    );
 }

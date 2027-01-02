@@ -80,8 +80,8 @@ REST defaults to 60,000 ms (configured windows clamp to that maximum); WS uses
 entropy/client IDs and receive windows; changed clocks produce fresh signatures.
 Physical transport loss remains Unknown and never replays a write.
 
-CI and maintainer review remain authoritative. Family budget changes, if needed,
-belong in a separate final commit using CI size plus 10 KiB.
+CI and maintainer review remain authoritative. Change a family budget only when CI
+says the module is over its cap (rule 17 in `sdk-rs/harness/CLAUDE.md`).
 
 ## Native hosted provider
 

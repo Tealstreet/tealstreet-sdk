@@ -10,7 +10,7 @@ import { nativePosition } from '../../__tests__/cutover/nativePosition';
 import { applyReferenceFixture } from '../../__tests__/cutover/referenceFixture';
 import { FrameStore } from '../../store/frameStore';
 import { OrderStopTriggerType, PositionMode, PositionSide } from '../../types';
-import { UiStateHandler } from './UiStateHandler';
+import { PageTickerInterest, UiStateHandler } from './UiStateHandler';
 
 describe('UiStateHandler', () => {
   let handler: UiStateHandler;
@@ -135,13 +135,42 @@ describe('UiStateHandler', () => {
         expect(mockSetActiveTickerSymbols).toHaveBeenCalledWith(['BTCUSDT', 'SOLUSDT', 'ETHUSDT']);
       });
 
-      it('forwards the ticker interest: a list, an empty list or all, and nothing else', () => {
-        const setTickerInterest = vi.fn();
-        (mockExchange as { setTickerInterest?: unknown }).setTickerInterest = setTickerInterest;
-        for (const tickerInterest of [['BTCUSDT', 7], [], 'all', 'every', undefined])
-          handler.handle({ op: 'ui:state', data: { tickerInterest } });
-        handler.handle({ op: 'ui:state', data: { tickerInterest: 'all', visibleTickers: ['ETHUSDT', 7] } });
-        expect(setTickerInterest.mock.calls).toEqual([[['BTCUSDT']], [[]], ['all'], ['all', ['ETHUSDT']]]);
+      it('reads a ticker interest: a list, an empty list or all, and nothing else', () => {
+        const pages = new PageTickerInterest();
+        const named = (data: object) => (pages.record(data) ? pages.union() : undefined);
+        expect(named({ tickerInterest: ['BTCUSDT', 7] })).toEqual([['BTCUSDT']]);
+        expect(named({ tickerInterest: [] })).toEqual([[]]);
+        expect(named({ tickerInterest: 'all' })).toEqual(['all']);
+        expect(named({ tickerInterest: 'all', visibleTickers: ['ETHUSDT', 7] })).toEqual(['all', ['ETHUSDT']]);
+        for (const tickerInterest of ['every', undefined, 3]) expect(named({ tickerInterest })).toBeUndefined();
+      });
+
+      it('streams what every page on the worker reads until that page closes', () => {
+        const pages = new PageTickerInterest();
+        pages.record({ page: 'a', tickerInterest: ['BTCUSDT', 'ETHUSDT'] });
+        pages.record({ page: 'b', tickerInterest: ['ETHUSDT', 'SOLUSDT'] });
+        expect(pages.union()).toEqual([['BTCUSDT', 'ETHUSDT', 'SOLUSDT']]);
+        pages.record({ page: 'b', tickerInterest: 'all', visibleTickers: ['SOLUSDT'] });
+        expect(pages.union()).toEqual(['all', ['BTCUSDT', 'ETHUSDT', 'SOLUSDT']]);
+        expect(pages.record({ page: 'b', tickerInterest: null })).toBe(true);
+        expect(pages.union()).toEqual([['BTCUSDT', 'ETHUSDT']]);
+        expect(pages.record({ page: 'b', tickerInterest: null })).toBe(false);
+      });
+
+      it('forwards a builder rate or null, and nothing malformed', () => {
+        const setBuilderFeeBps = vi.fn();
+        (mockExchange as { setBuilderFeeBps?: unknown }).setBuilderFeeBps = setBuilderFeeBps;
+        for (const builderFeeBps of [1, 0, null, '1', 11, Number.NaN, undefined])
+          handler.handle({ op: 'ui:state', data: { builderFeeBps } });
+        expect(setBuilderFeeBps.mock.calls).toEqual([[1], [0], [null]]);
+      });
+
+      it('forwards the tickers whose deliveries are counted, and an empty list to stop', () => {
+        const setTickerReceipts = vi.fn();
+        (mockExchange as { setTickerReceipts?: unknown }).setTickerReceipts = setTickerReceipts;
+        for (const tickerReceipts of [['BTCUSDT', 7], [], 'all', undefined])
+          handler.handle({ op: 'ui:state', data: { tickerReceipts } });
+        expect(setTickerReceipts.mock.calls).toEqual([[['BTCUSDT']], [[]]]);
       });
 
       it('should not fetch if fetchLeverageOnMarginSymbolChange is false', () => {

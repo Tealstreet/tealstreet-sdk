@@ -97,10 +97,10 @@ import { createWalletFromPrivateKey } from '../../../utils/ethereum/createWallet
 import { validateWalletAndPrivateKey } from '../../../utils/ethereum/validateWalletAndPrivateKey';
 import { v } from '../../../utils/get-key';
 import { loop } from '../../../utils/loop';
-import { adjust } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize as sizeOfOrder } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -122,9 +122,9 @@ import {
 import { collapseHyperliquidOrderHistory, mapHyperliquidHistoricalOrder } from './hyperliquid.order-history';
 import {
   hyperliquidOrderResponseHasDeferredOrderStatus,
+  hyperliquidPartialFillNotice,
   HyperliquidUnreadableOrderResponseError,
   isOnlyHyperliquidTerminalCancelError,
-  hyperliquidPartialFillNotice,
   parseHyperliquidOrderResponse,
 } from './hyperliquid.order-response';
 import {
@@ -1342,11 +1342,10 @@ export class HyperliquidExchange extends BaseExchange {
       this.log(`Failed to fetch initial orders: ${error}`, LogSeverity.Warning);
     });
 
-    // Fetch HIP-3 positions asynchronously (fire and forget)
-    // This ensures users see their existing HIP-3 positions on startup
-    // Prevent immediate duplicate periodic sweep on the first tick.
+    // Existing HIP-3 positions are part of the start, as in the Rust engine: they name their coin's margin
+    // mode and leverage. Prevent immediate duplicate periodic sweep on the first tick.
     this._lastPositionRefreshTime = Date.now();
-    this.fetchAllHip3Positions().catch((error) => {
+    await this.fetchAllHip3Positions().catch((error) => {
       this.log(`Failed to fetch initial HIP-3 positions: ${error}`, LogSeverity.Warning);
     });
 
@@ -2177,7 +2176,18 @@ export class HyperliquidExchange extends BaseExchange {
     leverage: 20,
   });
 
-  _getSymbolConfigurationFromAssetData(coin: string) {
+  // An account's own mode is unknown until its asset data arrives (TEAL-1489).
+  private static readonly UNREAD_SYMBOL_CONFIG = Object.freeze({
+    marginType: undefined,
+    positionMode: PositionMode.OneWay,
+    leverage: 20,
+  });
+
+  _getSymbolConfigurationFromAssetData(coin: string): {
+    marginType: MarginType | undefined;
+    positionMode: PositionMode;
+    leverage: number;
+  } {
     if (this.activeAssetData.has(coin)) {
       const activeAssetData = this.activeAssetData.get(coin);
       return {
@@ -2190,7 +2200,7 @@ export class HyperliquidExchange extends BaseExchange {
     // Sensible defaults when activeAssetData not yet received from WebSocket.
     // Prevents "Leverage not loaded!" errors during the race condition between
     // position creation and WebSocket subscription response.
-    return HyperliquidExchange.DEFAULT_SYMBOL_CONFIG;
+    return this.isPublicDataOnly ? HyperliquidExchange.DEFAULT_SYMBOL_CONFIG : HyperliquidExchange.UNREAD_SYMBOL_CONFIG;
   }
 
   /**
@@ -3715,7 +3725,7 @@ export class HyperliquidExchange extends BaseExchange {
 
     const coin = symbolToCoin(market.symbol);
     // Adjust size to market precision (matches CCXT approach)
-    const orderSize = adjust(opts.amount, market.precision.amount);
+    const orderSize = sizeOfOrder(opts, market.precision.amount, market.isSpot);
 
     const orderWire = orderRequestToOrderWire(
       {
@@ -3981,7 +3991,7 @@ export class HyperliquidExchange extends BaseExchange {
       // (closer to oracle, avoids "price too far from oracle" rejections).
       const basePrice = this.getOrderBasePrice(market, 'market order');
       const coin = symbolToCoin(market.symbol);
-      const size = adjust(opts.amount, nAmount);
+      const size = sizeOfOrder(opts, nAmount, market.isSpot);
       const limitPx = basePrice * (opts.side === OrderSide.Buy ? 1.05 : 0.95);
 
       const orderWire = orderRequestToOrderWire(
@@ -4146,7 +4156,7 @@ export class HyperliquidExchange extends BaseExchange {
       const basePrice = this.getOrderBasePrice(market, `${opts.type} order`);
 
       // Adjust size to market precision (matches CCXT approach)
-      const orderSize = opts.amount === 0 ? 0 : adjust(opts.amount, market.precision.amount);
+      const orderSize = opts.amount === 0 ? 0 : sizeOfOrder(opts, market.precision.amount, market.isSpot);
       const usePositionTpsl = this.shouldUsePositionTpsl(opts, market, orderSize);
       const wireSize = usePositionTpsl ? 0 : orderSize;
       const triggerPrice = Number(opts.price);

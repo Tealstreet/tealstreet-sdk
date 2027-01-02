@@ -92,7 +92,7 @@ export class MarginModeCommand extends TradingBaseCommand {
     try {
       await exchange.changeMarginType(mode === MarginType.Isolated, symbol);
     } catch (e) {
-      return this.error(`Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
+      return this.failure(e, `Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
     }
     const venue = metadata?.prettyName ?? exchange.name;
     const scope = ACCOUNT_WIDE_MARGIN_VENUES.has(exchange.name) ? ` (${venue} applies it account-wide)` : '';
@@ -118,6 +118,11 @@ export class MarginModeCommand extends TradingBaseCommand {
     if (!marginType && exchange.fetchLeverageForSymbol) {
       try {
         marginType = (await exchange.fetchLeverageForSymbol(symbol))?.marginType;
+        // Leverage can be known before the mode is; selecting the coin reads the account's own.
+        if (!marginType && exchange.updateSymbolMetadata) {
+          await exchange.updateSymbolMetadata(symbol);
+          marginType = this.knownMarginType(exchange, symbol);
+        }
       } catch (e) {
         return this.error(`Failed to read ${symbol} margin mode: ${(e as Error).message}`);
       }

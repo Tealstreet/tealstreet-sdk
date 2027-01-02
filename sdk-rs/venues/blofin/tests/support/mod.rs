@@ -46,7 +46,13 @@ pub struct Harness {
     /// The construction time `respond` answers at, so managed contexts never
     /// see the clock run backwards behind it.
     pub start: f64,
+    /// Leaves the account level and USDC account reads to the test. Otherwise the
+    /// account is a normal one whose USDC account is empty.
+    pub scripts_usdc: bool,
 }
+/// The `url` parts of the reads `scripts_usdc` is about.
+pub const LEVEL: &str = "account/config";
+pub const USDC: &str = "accountType=usdc_contract";
 impl Harness {
     pub fn new() -> Self {
         Self::new_at(0.0)
@@ -183,6 +189,7 @@ impl Harness {
             tick: TimerId(0),
             now,
             start: now,
+            scripts_usdc: false,
         };
         h.collect_at(now);
         let instrument_request = h.take("instruments");
@@ -227,6 +234,20 @@ impl Harness {
         self.now = now;
         let actions = safe_cex_engine::test_support::prepared_actions(&mut self.e, now);
         self.collect_actions(actions);
+        while !self.scripts_usdc
+            && let Some(i) = self
+                .pending
+                .iter()
+                .position(|r| r.url.contains(LEVEL) || r.url.contains(USDC))
+        {
+            let request = self.pending.remove(i);
+            let body = if request.url.contains(LEVEL) {
+                r#"{"code":"0","data":{"accountLevel":"0"}}"#
+            } else {
+                r#"{"code":"0","data":[]}"#
+            };
+            self.respond_at(request, body, now);
+        }
     }
     /// Records actions a caller already released (e.g. with routing intents).
     pub fn collect_actions(&mut self, actions: Vec<Action>) {
@@ -290,7 +311,32 @@ impl Harness {
             }
         }
     }
+    /// Answers the reads a cancel or an attached leg's edit starts with (`filled_part_stop.rs`):
+    /// these suites' entries have nothing filled there. Each answer goes through `reply`.
+    pub fn cover_reads_with(&mut self, mut reply: impl FnMut(&mut Self, HttpRequest, &str)) {
+        let listed = |r: &HttpRequest| r.url.contains("orders-pending?instId=");
+        let Some(index) = self.pending.iter().position(listed) else {
+            return;
+        };
+        let read = self.pending.remove(index);
+        reply(self, read, r#"{"code":"0","data":[]}"#);
+        let gone = |r: &HttpRequest| r.url.contains("order-detail?");
+        while let Some(index) = self.pending.iter().position(gone) {
+            let read = self.pending.remove(index);
+            let id = read.url.rsplit('=').next().unwrap();
+            let row = format!(
+                r#"{{"code":"0","data":{{"instId":"BTC-USDT","orderId":"{id}","orderCategory":"normal","orderType":"limit","side":"buy","size":"10","filledSize":"0","price":"60000","state":"live"}}}}"#
+            );
+            reply(self, read, &row);
+        }
+    }
+    pub fn cover_reads(&mut self) {
+        self.cover_reads_with(|h, read, body| h.respond(read, body));
+    }
     pub fn take(&mut self, path: &str) -> HttpRequest {
+        if path == "cancel-batch-orders" {
+            self.cover_reads();
+        }
         let i = self
             .pending
             .iter()

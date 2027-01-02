@@ -14,7 +14,39 @@ impl Drop for NukeGuard {
         self.0.set(false);
     }
 }
+/// Adds the stopped algos' IDs to a nuke's answer.
+fn name_stopped(answer: &mut Value, stopped: &Value) {
+    for (field, ids) in stopped.as_object().into_iter().flatten() {
+        answer[field] = ids.clone();
+    }
+}
+
 impl Adapter {
+    /// At once, so the grids' cancels do not wait for the chases'.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn stop_chasers_and_grids(
+        &self,
+        cleanup: &Rc<NukeCleanup>,
+    ) -> (Vec<String>, Vec<String>) {
+        use std::{future::Future, pin::Pin};
+        let (mut chasers, mut grids) = (Vec::new(), Vec::new());
+        let mut stopping: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
+        if let Some(book) = &self.chasers {
+            let stopped = &mut chasers;
+            stopping.push(Box::pin(async move {
+                *stopped = book.stop_for_hosted_nuke(NUKE_STOP_REASON, cleanup).await;
+            }));
+        }
+        if let Some(stop) = &self.grids {
+            let stopped = &mut grids;
+            stopping.push(Box::pin(
+                async move { *stopped = stop(cleanup.clone()).await },
+            ));
+        }
+        safe_cex_algos::cleanup::run_together(stopping.into_iter()).await;
+        (chasers, grids)
+    }
+
     pub(super) async fn run_nuke(&self, mode: &str) -> Result<Value, Value> {
         let mut failures = Vec::new();
         let mut ids = Vec::new();
@@ -41,28 +73,34 @@ impl Adapter {
                 twap.stop_for_nuke()
             })
             .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (stopped_chasers, stopped_grids) = self.stop_chasers_and_grids(&cleanup).await;
+        #[cfg(target_arch = "wasm32")]
         let stopped_chasers = match &self.chasers {
-            Some(book) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let stopping = book.stop_for_hosted_nuke(NUKE_STOP_REASON, &cleanup);
-                #[cfg(target_arch = "wasm32")]
-                let stopping = book.stop_for_nuke(NUKE_STOP_REASON);
-                stopping.await
-            }
+            Some(book) => book.stop_for_nuke(NUKE_STOP_REASON).await,
             None => Vec::new(),
         };
         if let Some(twap) = &self.twap {
             twap.placements_settled().await;
         }
-        let stopped = json!({"stoppedChasers": stopped_chasers, "stoppedTwaps": stopped_twaps});
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut stopped = json!({"stoppedChasers": stopped_chasers, "stoppedTwaps": stopped_twaps});
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut stopped_count = stopped_chasers.len() + stopped_twaps.len();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !stopped_grids.is_empty() {
+            stopped_count += stopped_grids.len();
+            stopped["stoppedGrids"] = json!(stopped_grids);
+        }
         // A browser writer runs the legs itself; the host only stops its algos.
         if mode == "algos" {
-            let placed = match self.cancel_all.as_ref().map(|scopes| scopes()) {
-                Some(CancelAllScope::Symbols(placed)) => placed,
-                _ => Vec::new(),
-            };
-            let mut stopped = stopped;
+            let unlisted = self.unlisted_symbols();
+            let placed =
+                (self.cancel_all.as_ref()).map_or_else(Vec::new, |scopes| scopes().placed());
             stopped["placedSymbols"] = json!(placed);
+            if unlisted {
+                stopped["warning"] = json!(UNCERTAIN_AFTER_CANCEL_ALL);
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(left) = self.algo_orders_left_open(&cleanup, &[]).await {
                 stopped["warning"] = json!(left);
@@ -126,7 +164,12 @@ impl Adapter {
             };
             let fresh_read = self.cx.port.capabilities().fresh_positions;
             let mut skipped = Vec::new();
+            let mut refused: Vec<Value> = Vec::new();
             let mut positions = self.open_closable();
+            // Closed from the answer of the read below, never from an out-of-date list.
+            let waiting: Vec<Value> = positions
+                .extract_if(.., |position| self.needs_list(position))
+                .collect();
             for attempt in 0..=NUKE_CLOSE_RETRIES {
                 let mut failed = Vec::new();
                 let close_attempted = !positions.is_empty();
@@ -140,7 +183,7 @@ impl Adapter {
                     let result = match protection::prepare_close(&position, None, &self.snapshot())
                     {
                         Err(message) => Err(json!({"message":message,"outcome":"notSent"})),
-                        Ok(order) => self.nuke_command("placeOrder", json!([order])).await,
+                        Ok(leg) => self.nuke_command("placeOrder", json!([leg.order])).await,
                     };
                     let failure = match result {
                         Ok(value) => {
@@ -180,7 +223,12 @@ impl Adapter {
                             json!({"message":"Nuke was interrupted when the account closed. Check your orders and positions before trying again.","outcome":"unknown","partialOrderIds":ids}),
                         );
                     }
-                    let read = self.read_fresh_positions().await;
+                    let unread = attempt == 0 && !waiting.is_empty();
+                    let read = if unread {
+                        self.fresh_read(super::close::READ_LIMIT_MS).await
+                    } else {
+                        self.read_fresh_positions().await
+                    };
                     let store_open = self.open_closable();
                     let open = match read {
                         Ok(answer) => {
@@ -195,6 +243,11 @@ impl Adapter {
                         Err(error) => {
                             close_failures = still_open_failures(failed, &store_open);
                             let cause = error["message"].as_str().unwrap_or("read failed");
+                            for position in waiting.iter().filter(|_| unread) {
+                                let symbol = position["symbol"].as_str().unwrap_or("unknown");
+                                let error = json!({"message":format!("not sent, {cause}"),"outcome":"notSent"});
+                                close_failures.push(named(error, "close", symbol));
+                            }
                             let named = describe_open(&store_open);
                             let left = if named.is_empty() {
                                 String::new()
@@ -235,6 +288,7 @@ impl Adapter {
                     continue;
                 }
                 if failed.is_empty() {
+                    refused.clear();
                     close_failures.clear();
                     break;
                 }
@@ -257,13 +311,35 @@ impl Adapter {
                         })
                     })
                     .collect();
-                close_failures = failed.into_iter().map(|(_, failure)| failure).collect();
+                (refused, close_failures) = failed.into_iter().unzip();
                 if positions.is_empty() {
                     break;
                 }
             }
-            if !fresh_read && self.snapshot()["loaded"]["positionsComplete"] != true {
-                failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
+            if !fresh_read {
+                // A refused close is reported by its own failure.
+                let left_open = || {
+                    let mut open = self.open_closable();
+                    open.retain(|row| {
+                        !refused.iter().any(|position| {
+                            row["symbol"] == position["symbol"] && row["side"] == position["side"]
+                        })
+                    });
+                    open
+                };
+                // The venue may still be reading the list that the close moved.
+                for _ in 0..NUKE_FLAT_SETTLE_MS / NUKE_CLOSE_RETRY_MS {
+                    if self.list_complete() && left_open().is_empty() {
+                        break;
+                    }
+                    safe_cex_algos::executor::sleep_ms(NUKE_CLOSE_RETRY_MS).await;
+                }
+                let left = describe_open(&left_open());
+                if !left.is_empty() {
+                    failures.push(json!({"message": format!("{NUKE_NOT_CONFIRMED}: These positions may still be open: {left}")}));
+                } else if !self.list_complete() {
+                    failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
+                }
             }
             failures.append(&mut close_failures);
             #[cfg(feature = "options")]
@@ -297,6 +373,9 @@ impl Adapter {
                 }
             }
         }
+        if !matches!(mode, "positions" | "pos") && self.unlisted_symbols() {
+            failures.push(json!({"message":UNCERTAIN_AFTER_CANCEL_ALL,"outcome":"unknown"}));
+        }
         // First, so a shortened message still names them.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(left) = self
@@ -305,7 +384,6 @@ impl Adapter {
         {
             failures.insert(0, json!({"message":left,"outcome":"unknown"}));
         }
-        let stopped_count = stopped_chasers.len() + stopped_twaps.len();
         let warning = (!matches!(mode, "positions" | "pos"))
             .then(|| unseen_orders_warning(&self.cx.port.capabilities()))
             .flatten();
@@ -318,8 +396,7 @@ impl Adapter {
             if let Some(warning) = warning {
                 result["warning"] = json!(warning);
             }
-            result["stoppedChasers"] = stopped["stoppedChasers"].clone();
-            result["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
+            name_stopped(&mut result, &stopped);
             Ok(result)
         } else {
             let unknown = failures.iter().any(|e| e["outcome"] == "unknown");
@@ -369,8 +446,7 @@ impl Adapter {
             error["acceptedCloseCount"] = json!(closed);
             error["cancelledSymbolCount"] = json!(cancelled);
             error["cancelledByIdCount"] = json!(cancelled_by_id);
-            error["stoppedChasers"] = stopped["stoppedChasers"].clone();
-            error["stoppedTwaps"] = stopped["stoppedTwaps"].clone();
+            name_stopped(&mut error, &stopped);
             if unknown {
                 error["outcome"] = json!("unknown");
             } else if (completed > 0 || cancelled_by_id > 0)
@@ -447,6 +523,12 @@ impl Adapter {
         let open = self.without_options(open);
         open
     }
+    /// Whether this nuke's cancels do not name every symbol placed on.
+    fn unlisted_symbols(&self) -> bool {
+        !self.cx.port.capabilities().nuke_account_cancel
+            && (self.cancel_all.as_ref())
+                .is_some_and(|scopes| matches!(scopes(), CancelAllScope::SomeSymbols(_)))
+    }
     /// The traded symbols, each with its cancel: open orders, open positions and
     /// the host's attempted placements; on a venue-wide cancel, that cancel alone.
     fn traded_symbol_cancels(&self) -> Vec<(String, safe_cex_engine::engine::Command)> {
@@ -474,7 +556,8 @@ impl Adapter {
             .map_or(CancelAllScope::Symbols(Vec::new()), |scopes| scopes());
         let symbols = match scope {
             CancelAllScope::Native => vec![String::new()],
-            CancelAllScope::Symbols(placed) => {
+            scope => {
+                let placed = scope.placed();
                 let store = self.snapshot();
                 let mut symbols: Vec<String> = rows(&store, "orders")
                     .iter()
@@ -532,14 +615,14 @@ impl Adapter {
             .await
             .map(|_| count)
     }
-    async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
+    pub(super) async fn nuke_command(&self, method: &str, args: Value) -> Result<Value, Value> {
         let capabilities = self.cx.port.capabilities();
         let command = translate(method, &args, self.cx.port.next_command_id(), &capabilities)
             .map_err(|message| json!({"message":message,"outcome":"notSent"}))?;
         self.run_command(command).await
     }
     /// A read issued now. Malformed or old answers are errors: never confirmed flat.
-    async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
+    pub(super) async fn read_fresh_positions(&self) -> Result<FreshRead, Value> {
         let command = json!({"op":"readPositions","command":self.cx.port.next_command_id()});
         let command = decode_command(&command.to_string())
             .map_err(|error| json!({"message":error.to_string()}))?;
@@ -556,6 +639,7 @@ impl Adapter {
     }
 }
 
+use safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL;
 /// The target a venue-wide symbol cancel is named by.
 const ALL_SYMBOLS: &str = "all symbols";
 /// The orders a nuke's own answer names; each algo's notice names its own as well.

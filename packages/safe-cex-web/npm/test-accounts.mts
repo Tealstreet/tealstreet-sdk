@@ -4,7 +4,17 @@
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 
-import { actions, approvals, approvedAccount, openClient, server, venue } from './test-page.mjs';
+import {
+  actions,
+  approvals,
+  approvedAccount,
+  limitBuy,
+  openClient,
+  restingOrder,
+  server,
+  ticker,
+  venue,
+} from './test-page.mjs';
 
 const timer = setTimeout(() => {
   console.error('Timed out');
@@ -108,6 +118,88 @@ await settle();
 assert.equal(account.current, true);
 assert.deepEqual(changes, [true, false, true, false, true]);
 
+// The phone sleeps for a minute while the price falls: the connection still looks open. A market order
+// must not be made from the old price, while a cancel and a limit with its own price go out.
+assert.deepEqual(actions, []);
+const { exchange } = account;
+const sent = (): any => actions.pop();
+const hasSent = () => actions.length > 0;
+const marketBuy = { ...limitBuy, type: 'market', price: undefined };
+const { socket: silent } = server.inits.at(-1)!;
+server.answers = false;
+// Both `Date.now()` and `new Date()` move, as they do when a device wakes.
+const RealDate = Date;
+let sleptFor = 0;
+globalThis.Date = class extends RealDate {
+  constructor(...at: any[]) {
+    super(...((at.length ? at : [RealDate.now() + sleptFor]) as [number]));
+  }
+  static now = () => RealDate.now() + sleptFor;
+} as DateConstructor;
+// One was on its way through the engine when the phone fell asleep.
+const caught = exchange.placeOrder(marketBuy);
+sleptFor = 60_000;
+await assert.rejects(caught, { outcome: 'notSent' });
+await assert.rejects(exchange.placeOrder(marketBuy), { message: /may be old/, outcome: 'notSent' });
+assert.deepEqual(actions, []);
+await exchange.cancelOrders([restingOrder]);
+assert.match(sent().type, /cancel/);
+await exchange.placeOrder(limitBuy);
+assert.equal(sent().orders[0].p, '50000');
+assert.equal(account.current, false);
+while (server.inits.at(-1)!.socket === silent) await settle();
+await assert.rejects(exchange.placeOrder(marketBuy), { outcome: 'notSent' });
+Object.assign(ticker, { bid: 40_000, ask: 40_001, last: 40_000, mark: 40_000, index: 40_000 });
+server.frame(COMPLETE, { snapshot: true });
+await settle();
+assert.equal(account.current, true);
+await exchange.placeOrder(marketBuy);
+assert.equal(actions.length, 1);
+assert(Number(sent().orders[0].p) <= 42_001, 'a market order used the price from before the sleep');
+assert.deepEqual(changes.splice(-2), [false, true]);
+
+// An answer that comes back after a sleep counts: only an order nobody answered is unknown.
+server.answers = true;
+server.loaded = COMPLETE;
+for (const [what, send] of [
+  ['a market order', () => exchange.placeOrder(marketBuy)],
+  ['an edit', () => exchange.updateOrder({ order: restingOrder, update: { price: 39_000 } })],
+  ['a cancel', () => exchange.cancelOrders([restingOrder])],
+] as const) {
+  while (!account.current) await settle();
+  let answer = () => {};
+  venue.answers = new Promise((resolve) => (answer = resolve));
+  const registered: number = server.inits.length;
+  const result = send();
+  while (!hasSent()) await settle();
+  sleptFor += 60_000;
+  // The page has noticed the sleep, and has a new connection, by the time the answer is read.
+  server.inits.at(-1)!.socket.receive({ t: 'echo', d: { id: 1 } });
+  while (server.inits.length === registered) await settle();
+  answer();
+  await assert.doesNotReject(result, `${what} that was answered`);
+  sent();
+  assert.equal(hasSent(), false, `${what} was sent twice`);
+}
+while (!account.current) await settle();
+venue.answers = undefined;
+changes.splice(5);
+
+// A lookup the server never answers fails with its connection, and does not read as a missing order.
+const asked = () => server.frames.filter(({ t, d }) => t === 'msg' && d.data?.method === 'findOrderByClientOrderId');
+const lookup = exchange.findOrderByClientOrderId('BTC-PERP', '0x00000000000000000000000000000001');
+while (!asked().length) await settle();
+const cut = server.inits.at(-1)!.socket;
+cut.close(1006);
+await assert.rejects(
+  lookup,
+  (error: any) =>
+    error.code === 'CONNECTION_LOST' && error.message.includes('does not mean that the order was not found'),
+);
+while (server.inits.at(-1)!.socket === cut || !account.current) await settle();
+assert.equal(asked().length, 1, 'the lookup was sent again');
+changes.splice(-2);
+
 // Removing it says so once.
 account.dispose();
 assert.equal(account.current, false);
@@ -117,5 +209,7 @@ assert.deepEqual(changes, [true, false, true, false, true, false]);
 assert.deepEqual(actions, [], 'something was sent to the exchange');
 clearTimeout(timer);
 client.close();
-console.log('An account says when its data is current, and a key that is not approved is refused');
+console.log(
+  'An account says when its data is current, trades on nothing old after a sleep, and a key that is not approved is refused',
+);
 process.exit(0);

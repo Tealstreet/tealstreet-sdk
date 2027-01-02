@@ -271,13 +271,18 @@ impl Okx {
             }
         };
         if channel == PUBLIC {
-            for name in [
-                "tickers",
-                "mark-price",
-                "index-tickers",
-                "open-interest",
-                "funding-rate",
-            ] {
+            let channels: &[&str] = if self.is_spot() {
+                &["tickers"]
+            } else {
+                &[
+                    "tickers",
+                    "mark-price",
+                    "index-tickers",
+                    "open-interest",
+                    "funding-rate",
+                ]
+            };
+            for &name in channels {
                 let mut seen = HashSet::new();
                 for market in store.markets() {
                     // OKX publishes an index under the underlying, never an instrument id.
@@ -309,7 +314,7 @@ impl Okx {
                     });
                 }
                 for kind in self.instrument_types() {
-                    let account_topics = (channel == 1).then_some("positions");
+                    let account_topics = (channel == 1 && !self.is_spot()).then_some("positions");
                     for name in account_topics
                         .into_iter()
                         .chain(order_topics(channel).iter().copied())
@@ -387,7 +392,7 @@ impl Okx {
                 close_floors: &[],
                 // Tickers and books stream all session; a socket with only those gone quiet is dead.
                 data_silence: (channel == PUBLIC).then_some(DataSilence {
-                    after_ms: 60_000.,
+                    after_ms: DataSilence::AFTER_MS,
                     streams: &[r#"{"channel":"tickers""#, r#"{"channel":"books""#],
                 }),
             };
@@ -497,6 +502,9 @@ impl Okx {
                 let channel = self.feed_channel(epoch.feed()).ok_or(SocketError::Stale)?;
                 if let Some(pending) = self.connections[channel].pending_order_topics.take() {
                     cx.clear_timer(pending.timer);
+                }
+                if channel == crate::account::PRIVATE {
+                    self.positions_stream_lost(cx);
                 }
                 if channel == PUBLIC {
                     for (symbol, state) in &mut self.books {

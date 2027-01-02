@@ -6,6 +6,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cleanup;
+#[cfg(feature = "late-decisions")]
+pub mod decisions;
 pub mod executor;
 #[cfg(feature = "host-executor")]
 pub mod host_executor;
@@ -15,13 +17,19 @@ mod registry;
 mod scope;
 mod store;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use port::Sent;
 pub use port::{
     AccountPort, Change, CommandFuture, amend_command, base_quantity_units, cancel_command,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use port::{AuthorityGuard, CommandAuthority};
 pub use registry::{AlgoFactory, Registry};
+#[cfg(not(target_arch = "wasm32"))]
+pub use safe_cex_engine::price_state::PriceState;
 pub use scope::{AlgoCx, Scope};
+#[cfg(not(target_arch = "wasm32"))]
+pub use store::PriceLink;
 #[cfg(feature = "product-semantics")]
 pub use store::option_refusal;
 pub use store::{AlgoStore, PrivateSocketHealth};

@@ -5,6 +5,75 @@ fn action_key() -> String {
     format!("{}-{}-7101-8101-010101010101", &hex[..8], &hex[8..])
 }
 
+/// Every typed grid op, as the shared cases have it.
+fn grid_actions() -> Vec<Value> {
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../tests/data/delegated-full-writes-v1.json")).unwrap();
+    let actions: Vec<Value> = cases
+        .into_iter()
+        .map(|case| case["action"].clone())
+        .filter(|action| {
+            action["op"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("grid:"))
+        })
+        .collect();
+    assert_eq!(actions.len(), safe_cex_algo_grid::factory::GRID_OPS.len());
+    actions
+}
+
+#[tokio::test]
+async fn a_cosigned_session_refuses_every_typed_grid_action() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let account = testing::trading_account(&registry, "A", &init("bybitspot"));
+            let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+            assert_eq!(
+                session.order_admission_refusal("synthetic-main", None),
+                Some("wrong_signing_mode")
+            );
+            for grid in grid_actions() {
+                action(&mut session, grid.clone(), 1, false).await;
+                let refused = action_frame(&mut sent, "order.actionOutcome").await;
+                assert_eq!(refused["d"]["outcome"], "refused", "{grid}: {refused}");
+                assert_eq!(refused["d"]["error"]["outcome"], "notSent", "{refused}");
+            }
+            assert!(account.running.jobs().0.is_empty());
+            session.close();
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_delegated_session_hands_every_typed_grid_action_to_the_algos() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = crate::accounts::tests::registry();
+            let (account, mut inbox) =
+                delegated_account_with_algo_inbox(&registry, "A", "bybit", Tape::default());
+            let (mut session, _sent) = joined(registry.clone(), "A", account.clone()).await;
+            while inbox.try_recv().is_ok() {}
+            for grid in grid_actions() {
+                action(&mut session, grid.clone(), 1, false).await;
+                let Ok(crate::algos::AlgoInput::Op {
+                    op, data, action, ..
+                }) = inbox.try_recv()
+                else {
+                    panic!("{grid} was not handed on");
+                };
+                assert_eq!(op, grid["op"].as_str().unwrap());
+                assert_eq!(serde_json::from_str::<Value>(&data).unwrap(), grid["data"]);
+                assert!(action.is_some(), "{op} went without its receipt");
+            }
+            session.close();
+            drop(inbox);
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn typed_algo_amend_updates_the_existing_job_without_a_new_order() {
     tokio::task::LocalSet::new().run_until(async {
@@ -156,6 +225,65 @@ async fn dedicated_actions_coexist_with_partial_activation_on_the_same_session()
             assert_eq!(tape.writes.lock().unwrap().as_slice(), &["cancel"]);
             session.close();
             registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+/// A hand-placed order, edit or cancel already sent when the server stops.
+#[tokio::test]
+async fn a_shutdown_reports_the_real_result_of_a_write_already_sent() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let resting = json!({"id":"resting-order","symbol":"BTCUSDT"});
+            for (kind, payload) in [
+                ("place", Value::Null),
+                (
+                    "amend",
+                    json!({"kind":"amend","order":resting,"update":{"price":51000}}),
+                ),
+                ("cancel", json!({"kind":"cancel","order":resting})),
+            ] {
+                let registry = crate::accounts::tests::registry();
+                let tape = Tape {
+                    hold: true,
+                    ..Tape::default()
+                };
+                let account =
+                    delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
+                account.running.attach(registry.user_drains.get("A"));
+                let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
+                if kind == "place" {
+                    call(&mut session, "place", "placeOrder", json!([placement()])).await;
+                } else {
+                    action(&mut session, payload, 1, false).await;
+                }
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while tape.writes.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the write reaches the venue");
+                registry.start_drain();
+                assert!(
+                    session.drain_close().is_none(),
+                    "{kind}: the socket stays for its answer"
+                );
+                shut_down(&registry, &account).await;
+                if kind == "place" {
+                    tape.finish_placed();
+                    let placed = reply(&mut sent, "place").await;
+                    assert_eq!(placed["success"], true, "{placed}");
+                    assert_eq!(placed["result"], json!(["native-one"]));
+                } else {
+                    tape.finish_resting();
+                    let result = action_frame(&mut sent, "order.actionOutcome").await;
+                    assert_eq!(result["d"]["outcome"], "applied", "{kind}: {result}");
+                }
+                assert!(session.drain_close().is_some(), "{kind}: then it moves");
+                assert_eq!(tape.writes.lock().unwrap().len(), 1, "{kind}");
+                session.close();
+            }
         })
         .await;
 }
@@ -1481,8 +1609,11 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
                 },
                 group: Some(group.clone()),
                 incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
                 audit: None,
                 whole_orders: None,
+                legs: Default::default(),
             };
             settle(&out, "main", pending, outcome);
             if index + 1 < count {
@@ -1494,6 +1625,48 @@ async fn grouped_cancel_all_receipt_keeps_only_an_unambiguous_unknown_cause() {
         assert_eq!(frame["d"]["outcome"], "unknown");
         assert_eq!(frame["d"]["error"]["causeCode"].as_str(), expected);
         assert!(frame["d"]["result"].is_null());
+        assert!(sent.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
+    let unconfirmed = safe_cex_engine::error::UNCERTAIN_AFTER_CANCEL_ALL;
+    let held = || Err(json!({"message":unconfirmed,"outcome":"unknown"}));
+    let refused = || Err(json!({"message":"refused","outcome":"rejected"}));
+    let both = format!("main cancel-all failed: {unconfirmed}; refused");
+    for (group, legs, message) in [
+        (Group::unconfirmed(1), vec![Ok(Value::Null)], unconfirmed),
+        (
+            Group::unconfirmed(2),
+            vec![Ok(Value::Null), held()],
+            unconfirmed,
+        ),
+        (Group::new(2), vec![held(), held()], unconfirmed),
+        (Group::new(2), vec![held(), refused()], both.as_str()),
+    ] {
+        let (out, mut sent, _) = Out::channel(4);
+        let group = Arc::new(Mutex::new(group));
+        for outcome in legs {
+            let pending = Pending {
+                request_id: json!("cancel"),
+                method: "cancelAllOrders".into(),
+                reply: methods::Reply::Unit,
+                group: Some(group.clone()),
+                incomplete: None,
+                rounded_sizes: Vec::new(),
+                sent_sizes: Vec::new(),
+                audit: None,
+                whole_orders: None,
+                legs: Default::default(),
+            };
+            settle(&out, "main", pending, outcome);
+        }
+        let frame: Value = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let text = frame.to_string();
+        assert!(text.contains(message), "{text}");
+        assert!(text.contains(r#""outcome":"unknown""#), "{text}");
+        assert!(text.contains(r#""success":false"#), "{text}");
         assert!(sent.try_recv().is_err());
     }
 }
@@ -1513,6 +1686,8 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
         },
         group: Some(group.clone()),
         incomplete: None,
+        rounded_sizes: Vec::new(),
+        sent_sizes: Vec::new(),
         audit: Some(Audit {
             who: crate::audit::Who {
                 user: "synthetic-user".into(),
@@ -1525,8 +1700,10 @@ async fn full_write_leverage_fanout_cannot_refuse_after_another_leg_completed() 
             )
             .unwrap(),
             stages: crate::audit::Stages::default(),
+            sent: None,
         }),
         whole_orders: None,
+        legs: Default::default(),
     };
     let capture = crate::state::log_capture::capture();
     settle(&out, "main", pending(), Ok(Value::Null));
@@ -1687,8 +1864,11 @@ async fn full_write_keeps_local_unit_reply_semantics_after_native_completion() {
         },
         group: None,
         incomplete: None,
+        rounded_sizes: Vec::new(),
+        sent_sizes: Vec::new(),
         audit: None,
         whole_orders: None,
+        legs: Default::default(),
     };
     // Bybit's complete trading plan returns an empty ID array for a setting.
     // The existing method translator maps that native completion to unit.
@@ -2127,6 +2307,7 @@ async fn exec_review_f2_keeps_factory_identity_across_legacy_and_overlapping_typ
                     origin: "native-legacy-identity-control".into(),
                     twap_owner: account.twap_owner.snapshot(),
                     action: None,
+                    signing: None,
                 }).unwrap();
                 let seed = exec_review_result(&mut sent, "legacy-before-typed").await;
                 assert_eq!(seed["success"], true, "native legacy factory seed never ran: {seed}");

@@ -1022,3 +1022,20 @@ describe('CancelCommand', () => {
     });
   });
 });
+
+describe('cancel … anyway (TEAL-1267)', () => {
+  const orders = [createMockOrder('1234abcd', 'BTCUSDT', OrderSide.Buy, OrderType.Limit)];
+
+  it('cancels the named order without asking for a stop first', async () => {
+    const exchange = createMockExchange(orders);
+    await new CancelCommand().execute(createMockContext(['cancel', '1234abcd', 'anyway'], exchange));
+    expect(exchange.cancelOrders).toHaveBeenCalledExactlyOnceWith(orders, null, { withoutStop: true });
+  });
+
+  it('never reads "anyway" alone as every order', async () => {
+    const exchange = createMockExchange(orders);
+    await new CancelCommand().execute(createMockContext(['cancel', 'anyway'], exchange));
+    expect(exchange.cancelOrders).not.toHaveBeenCalled();
+    expect(exchange.cancelSymbolOrders).not.toHaveBeenCalled();
+  });
+});

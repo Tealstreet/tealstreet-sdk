@@ -211,6 +211,12 @@
     }
   },
   "blofin": {
+    "config": {
+      "code": "0",
+      "data": {
+        "accountLevel": "0"
+      }
+    },
     "instruments": {
       "code": "0",
       "data": [

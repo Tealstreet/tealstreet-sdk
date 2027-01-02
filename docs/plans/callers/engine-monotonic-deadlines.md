@@ -17,6 +17,33 @@ clock. Concurrent resyncs in a realm share the clock's in-flight request.
 The resync starts in a microtask so even synchronous Node clock notifications
 cannot reenter Rust during a clock read or physical HTTP handoff.
 
+## A sleep before a sent write is answered (TEAL-1280)
+
+Some devices' monotonic clock keeps running in suspend. There every limit on a write used to pass
+before its answer was read, and an accepted order was reported unknown. While a write is unanswered
+(`Transport.awaitAnswer`, called by the host for managed and older-style requests alike) the default
+transport reads its clock every 0.5 s (`awakeClock.ts`). A read more than 1 s overdue means the page did
+not run, and the overdue time is left out of `now()`. To the engine that looks like a sleep on a device
+whose clock stops: UTC is corrected as described below, and a host timer that wakes early is set again.
+
+- **An answer that arrived always wins.** A limit that ran more than 1 s late gives a sent write 5 s
+  more, once per sleep and at most three times (`startAnswerWait`, `http-over-websocket`). Time that
+  was left is kept. The trade tunnel's old socket closes after 2 s, as new orders wait for the next one.
+- **No answer stays unknown** and is never resent.
+- **A write that was not sent gets no extra time**: the host takes what the clock left out off its limit,
+  and refuses it `notSent` when nothing remains, unless an earlier request of its command is already out.
+  Older-style requests rely on the wall-clock checks of `prepareFetch` and the tunnel's `dispatch`.
+- **A busy page or a slowed background tab counts as late too.** That only gives a sent write more time.
+  A browser runs the timers of a tab hidden for minutes once a minute. Such a tab is awake, but one slow
+  tick looks like a short sleep, so everything up to 65 s late shares 65 s in total (`createExtraTime`), for
+  the clock as for the limit. Without an answer, an order there is unknown after two or three ticks. `LATE_MS` must not decide anything else:
+  dropping a connection or distrusting data takes the 10 s of `cosigned/pulse.ts`. The tunnel's silence
+  timer needs no threshold: it reconnects either way, up to 2 s later while a request waits.
+- Reads get nothing extra, so old account data is not taken for new. Older-style requests carry no class:
+  the host knows the reads that a venue takes as a POST (`POSTED_READ`).
+- **Only HTTP writes are covered.** No venue sends orders over a WebSocket today; one that does needs its
+  own handling, because nothing there tells the clock that an order is unanswered.
+
 Host time pushes call `Engine::sync_host_time(raw_now, utc_now)` through the
 WASM host. This updates only the per-engine protocol-clock fallback and signing
 revision. Small host updates preserve a venue's own `observe_protocol_time`

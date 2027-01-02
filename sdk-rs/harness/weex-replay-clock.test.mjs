@@ -26,7 +26,7 @@ const weexTape = () => {
 };
 const ids = (response) => JSON.parse(response.body).map((row) => row.orderId ?? row.algoId);
 
-test('all 50 covered venue configurations use deterministic private replay clocks', () => {
+test('all 52 covered venue configurations use deterministic private replay clocks', () => {
   const covered = [
     'apexomni', 'asterdex', 'backpack', 'binance', 'binanceinverse',
     'binanceoptions', 'binancepm', 'binancespot', 'bingx', 'bingxspot', 'bitget', 'bitgetinverse',
@@ -35,7 +35,7 @@ test('all 50 covered venue configurations use deterministic private replay clock
     'coinbasespot', 'cryptocom', 'derive', 'grvt', 'hyperliquid', 'hyperliquidspot',
     'hyrotrader', 'kodiakfi', 'kraken', 'krakenspot', 'kucoin',
     'kucoinspot', 'lighter', 'lighter-robinhood', 'mexc', 'mode',
-    'okx', 'okxdemo', 'okxeu', 'okxeudemo', 'orderly',
+    'okx', 'okxdemo', 'okxdemospot', 'okxeu', 'okxeudemo', 'okxspot', 'orderly',
     'paradex', 'phemex', 'polymarket',
     'txflow', 'weex', 'what', 'woo', 'woofi',
   ];

@@ -101,7 +101,6 @@ describe('audit regression: OKX opening conditional orders', () => {
         side: OrderSide.Buy,
         amount: 0.1254,
         triggerPrice: 60_123.16,
-        reduceOnly: true,
       }),
     ).resolves.toEqual(['algo-1']);
 
@@ -150,26 +149,58 @@ describe('audit regression: OKX opening conditional orders', () => {
     });
   });
 
-  it('keeps opening conditional posSide even when a reduceOnly flag is present in hedge mode', async () => {
+  it.each([
+    [OrderType.StopLoss, OrderSide.Sell, 59_000, 58_900, 'sl'],
+    [OrderType.StopLoss, OrderSide.Buy, 61_000, 61_100, 'sl'],
+    [OrderType.TakeProfit, OrderSide.Sell, 61_000, 60_900, 'tp'],
+    [OrderType.TakeProfit, OrderSide.Buy, 59_000, 59_100, 'tp'],
+  ])('sends a %s %s stop-limit with both its prices', async (type, side, triggerPrice, price, leg) => {
     const { exchange, post } = createExchange();
-    exchange._accountPositionMode = PositionMode.Hedged;
+    const order = { symbol: 'BTCUSDT', type, side, amount: 0.1, triggerPrice, reduceOnly: true };
+    await exchange.placeOrder({ ...order, price });
+    await exchange.placeOrder({ ...order, price: triggerPrice });
+    expect(post.mock.calls.map(([, body]) => [body[`${leg}TriggerPx`], body[`${leg}OrdPx`]])).toEqual([
+      [`${triggerPrice}`, `${price}`],
+      [`${triggerPrice}`, '-1'],
+    ]);
+  });
 
-    await exchange.placeOrder({
+  it('holds a reduce-only trigger on the leg it closes in hedge mode, and refuses it in one-way mode', async () => {
+    const { exchange, post } = createExchange();
+    vi.spyOn(exchange, 'emitAndLogError').mockImplementation(() => undefined as any);
+    const order = {
       symbol: 'BTCUSDT',
       type: OrderType.Conditional,
       side: OrderSide.Buy,
       amount: 0.25,
       triggerPrice: 60_000,
-      reduceOnly: true,
-    });
+    };
 
-    expect(post).toHaveBeenCalledWith(
-      ENDPOINTS.PLACE_ALGO_ORDER,
-      expect.objectContaining({
-        ordType: 'trigger',
-        posSide: 'long',
-      }),
-    );
+    for (const closing of [{ reduceOnly: true }, { close: true }])
+      await expect(exchange.placeOrder({ ...order, ...closing })).rejects.toThrow(/reduce-only/);
+    expect(post).not.toHaveBeenCalled();
+
+    exchange._accountPositionMode = PositionMode.Hedged;
+    await exchange.placeOrder(order);
+    await exchange.placeOrder({ ...order, reduceOnly: true });
+    await exchange.placeOrder({ ...order, close: true });
+    expect(post.mock.calls.map(([, body]) => [body.ordType, body.posSide, body.reduceOnly])).toEqual([
+      ['trigger', 'long', undefined],
+      ['trigger', 'short', true],
+      ['trigger', 'short', true],
+    ]);
+  });
+
+  it('sends a trailing stop as reduce-only', async () => {
+    const { exchange, post } = createExchange();
+    await exchange.placeOrder({
+      symbol: 'BTCUSDT',
+      type: OrderType.TrailingStopLoss,
+      side: OrderSide.Sell,
+      amount: 0.25,
+      price: 100,
+    });
+    expect(post.mock.calls[0][1]).toMatchObject({ ordType: 'move_order_stop', reduceOnly: true });
   });
 
   it.each([undefined, 0, -1, Number.NaN])(

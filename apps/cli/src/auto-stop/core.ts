@@ -78,7 +78,9 @@ export type AutoStopAction =
   /** No write: answer `done` after the wait. */
   | { readonly kind: 'pause'; readonly delayMs: number }
   /** No write: `done` only once the store holds a read of the symbol's orders sent after this ask. */
-  | { readonly kind: 'readOrders'; readonly symbol: string };
+  | { readonly kind: 'readOrders'; readonly symbol: string }
+  /** No write: `done` only where the exchange's own answer, asked for after this, shows the side flat. */
+  | { readonly kind: 'readPosition'; readonly symbol: string; readonly side: 'long' | 'short' };
 
 /** How a send ended; `poll` answers a `wait`. */
 export type AutoStopSendResult =
@@ -88,6 +90,8 @@ export type AutoStopSendResult =
       readonly message: string;
       readonly mayHaveTakenEffect: boolean;
       readonly venueCode?: string;
+      /** The write took the position's stop away, so no warning may say it is kept. */
+      readonly unprotected?: boolean;
     }
   | { readonly kind: 'accountChanged' }
   | { readonly kind: 'poll' };
@@ -124,6 +128,15 @@ export interface AutoStopSideAsk {
   readonly symbol: string;
   readonly side: AutoStopSide;
   readonly id: number;
+}
+
+/** A shown position Auto SL waits on, as the crate reads it now. */
+export interface AutoStopSideWait {
+  readonly symbol: string;
+  readonly side: AutoStopSide;
+  readonly reason: 'balanceUnread' | 'turnOnPending' | 'listOutOfDate' | 'dataUnread' | 'stopNotShown' | 'placing';
+  /** Its stop loss meanwhile. `unproven`: only an out-of-date list shows it. `notSeen`: that list may hide one. */
+  readonly stop: 'resting' | 'unproven' | 'notSeen' | 'none';
 }
 
 /** The raw stored records the maintainer reads: the mode, and what the server keeps per side. */
@@ -229,6 +242,15 @@ export interface AutoStopCore {
   /** How the last step ended, and the store as it is now: the next step. */
   resolve(input: RunContext & { readonly result: AutoStopSendResult }): AutoStopStep;
   takeEvents(): AutoStopEvent[];
+  /** What Auto SL waits on in this view. A read for the host to show, allowed mid-run. */
+  waits?(
+    input: RunOwner & {
+      readonly view: AutoStopStoreView;
+      readonly now: number;
+      /** Earlier answers for sides the position list no longer shows but cannot clear, to answer again. */
+      readonly kept?: readonly AutoStopSideWait[];
+    },
+  ): AutoStopSideWait[];
   /** The frozen max loss record as held now: what this process's rounds froze, to send to the server. */
   frozen(): unknown;
   /** The exclusions as held now: a side seen flat is forgotten here before any read says so. */
@@ -255,6 +277,7 @@ export interface WasmAutoStopMaintainer {
   beginTighten(json: string): string;
   resolve(json: string): string;
   takeEvents(): string;
+  waits(json: string): string;
   frozen(): string;
   excluded(): string;
   takeOwnedRecord(): string;
@@ -294,6 +317,7 @@ export const wrapWasmMaintainer = (
     beginTighten: (input) => decodeWire(inner.beginTighten(encodeWire(input))),
     resolve: (input) => decodeWire(inner.resolve(encodeWire(input))),
     takeEvents: () => decodeWire(inner.takeEvents()),
+    waits: (input) => decodeWire(inner.waits(encodeWire(input))),
     frozen: () => JSON.parse(inner.frozen()) as unknown,
     excluded: () => JSON.parse(inner.excluded()) as unknown,
     takeOwnedRecord: () => {

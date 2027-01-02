@@ -282,7 +282,11 @@ impl Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }
@@ -349,9 +353,7 @@ impl Backpack {
                 self.seed.live.begin();
                 self.connect_public(cx);
                 self.account_start(cx);
-                if self.options.public_data_only
-                    || self.options.key.as_ref().is_none_or(String::is_empty)
-                {
+                if !self.has_account() {
                     cx.store.set_orders(vec![]);
                     cx.store.set_positions(vec![]);
                     cx.store.set_balance(Default::default());
@@ -571,10 +573,13 @@ impl Backpack {
         if state.generation != generation || !matches!(state.sync, Sync::Waiting(_)) {
             return;
         }
-        let Ok(depth) = serde_json::from_str::<Depth>(response.body) else {
+        let Ok(mut depth) = serde_json::from_str::<Depth>(response.body) else {
             self.recover_book(cx, &symbol);
             return;
         };
+        // Backpack answers both sides in ascending price, so its best bid comes last.
+        depth.bids.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        depth.asks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let Sync::Waiting(buffer) = std::mem::replace(
             &mut state.sync,
             Sync::Live {
@@ -795,6 +800,9 @@ impl Venue for Backpack {
         true
     }
 
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::AsTyped
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Backpack")
     }
@@ -806,6 +814,10 @@ impl Venue for Backpack {
         true
     }
     fn cancel_needs_stored_order(&self) -> bool {
+        true
+    }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
 
@@ -829,6 +841,9 @@ impl Venue for Backpack {
             account: safe_cex_engine::AccountLookup::Query,
             order_book_query: true,
             order_read_covers: true,
+            // Every plain shape carries `reduceOnly`, decreased "to prevent position side reversal" and
+            // expired as `ReduceOnlyNotReduced` or `StopWithoutPosition` (docs.backpack.exchange).
+            closing_orders_only_close: true,
             ..safe_cex_engine::Capabilities::BASE
         }
     }
@@ -1099,7 +1114,11 @@ impl Venue for Backpack {
                         symbol,
                         generation,
                     },
-                    &format!("Backpack HTTP {}: {}", response.status, response.body),
+                    &format!(
+                        "Backpack HTTP {}: {}",
+                        response.status,
+                        trading::refusal_text(response.body)
+                    ),
                 );
                 return;
             }
@@ -1153,7 +1172,11 @@ impl Venue for Backpack {
             self.on_request_failed(
                 cx,
                 pending,
-                &format!("Backpack HTTP {}: {}", response.status, response.body),
+                &format!(
+                    "Backpack HTTP {}: {}",
+                    response.status,
+                    trading::refusal_text(response.body)
+                ),
             );
             return;
         }

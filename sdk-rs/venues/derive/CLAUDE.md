@@ -28,6 +28,11 @@ releases the request, so tests and tapes compute them from the dispatch clock. T
 allows a single Sign operation per step only under a result-header policy, so the order
 step keeps the default policy and adds its login headers itself.
 
+A reduce-only trigger's label starts with `CLOSING_MARK` (`tsro:`), the only sign on any Derive
+row that it closes (TEAL-1145). It counts only on a row with a `trigger_type`. Read labels through
+`read_label`, so callers see their own id. Never
+infer closing from a trigger's side or size.
+
 History walks numbered pages. A page number past `num_pages` returns the last page again,
 so `src/history.rs` stops on `num_pages` and never on an empty page. In a scope where a
 `Cx` escapes, `scripts/check-request-context.py` counts any macro that names a variable
@@ -41,3 +46,7 @@ change a digest only in `statement.rs`, never beside it. Result values are
 `REFERRAL_CODE` in `src/lib.rs` carries Tealstreet's case-sensitive registered code
 from Derive's public referral registry. Order and replacement bodies send it
 as `referral_code`, and omit the optional `extra_fee`.
+
+A refusal that cannot succeed again (`refuses_account`: 14xxx, 16xxx and the JSON-RPC request errors)
+ends startup, on the account's first market list too, because the account is read only after it.
+Everything else is reported and read again.

@@ -1,0 +1,18 @@
+{
+  "source": "The bodies that readIdleReleaseProof in the router's workers/exchange-router/src/idleRelease.ts builds. Change both together. BOOT stands for the bootId of the box's /health.",
+  "idleUser": {
+    "userId": "u",
+    "requestId": "12345678-1234-4234-8234-123456789ab1",
+    "purpose": "return-home"
+  },
+  "returnHome": {
+    "userId": "u",
+    "requestId": "12345678-1234-4234-8234-123456789ab2",
+    "purpose": "return-home",
+    "expectedBootId": "BOOT"
+  },
+  "recovery": {
+    "userId": "u",
+    "requestId": "12345678-1234-4234-8234-123456789ab3"
+  }
+}

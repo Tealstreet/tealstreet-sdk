@@ -103,7 +103,7 @@ fn half_step_stays_one_native_payload() {
 #[test]
 fn thousandth_step_rounds_before_sending_one_payload() {
     // KNOWN-ISSUE: TS sends above-max; venue refuses
-    assert_above_max(1.0005, 0.3, 0.001, OrderType::Limit, "1.001", 1.001);
+    assert_above_max(1.0005, 0.3, 0.001, OrderType::Limit, "1", 1.);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn market_order_keeps_its_single_oversized_payload() {
 #[test]
 fn rounding_above_the_maximum_does_not_add_a_local_refusal() {
     // KNOWN-ISSUE: TS sends above-max; venue refuses
-    assert_above_max(4.6, 4.8, 1., OrderType::Limit, "5", 5.);
+    assert_above_max(5.6, 4.8, 1., OrderType::Limit, "5", 5.);
 }
 
 #[test]

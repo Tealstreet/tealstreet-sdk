@@ -79,7 +79,11 @@ enum Rows {
     Fills(Box<ReadHistoryRows<Execution>>),
     Orders(Box<ReadHistoryRows<HistoricalOrder>>),
     Trades(Box<ReadHistoryRows<Trade>>),
-    Lookup(Vec<safe_cex_engine::model::Order>),
+    Lookup {
+        placed: Option<Box<safe_cex_engine::model::Order>>,
+        /// An unfilled row that ended: evidence only to a caller holding its order ID.
+        ended: Option<Box<safe_cex_engine::model::Order>>,
+    },
 }
 
 /// The venue answers `{"code":0,"data":{"rows":[...]}}`; a bare array also reads.
@@ -458,7 +462,10 @@ impl PhemexPerpetuals {
             Kind::Fills => Rows::Fills(owned_rows(completion)),
             Kind::Orders => Rows::Orders(owned_rows(completion)),
             Kind::Trades => Rows::Trades(owned_rows(completion)),
-            Kind::Lookup => Rows::Lookup(Vec::new()),
+            Kind::Lookup => Rows::Lookup {
+                placed: None,
+                ended: None,
+            },
         };
         self.history.owners.insert(command, root.context().owner());
         self.history.active.insert(command);
@@ -505,7 +512,7 @@ impl PhemexPerpetuals {
             return;
         }
         let (path, at) = match request.rows {
-            Rows::Lookup(_) => ("/api-data/g-futures/orders/by-order-id", HISTORY_ROWS),
+            Rows::Lookup { .. } => ("/api-data/g-futures/orders/by-order-id", HISTORY_ROWS),
             Rows::Fills(_) => ("/api-data/g-futures/trades", HISTORY_ROWS),
             Rows::Orders(_) => ("/api-data/g-futures/orders", HISTORY_ROWS),
             Rows::Trades(_) => ("/md/v2/trade", ArrayAt::Path(&["result", "trades_p"])),
@@ -687,7 +694,7 @@ impl PhemexPerpetuals {
             request.limit
         };
         match request.rows {
-            Rows::Lookup(rows) => {
+            Rows::Lookup { placed, ended } => {
                 #[derive(Serialize)]
                 struct Lookup<'a> {
                     found: bool,
@@ -695,12 +702,15 @@ impl PhemexPerpetuals {
                     order: Option<&'a safe_cex_engine::model::Order>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     definitive: Option<bool>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    ended: Option<&'a safe_cex_engine::model::Order>,
                 }
                 let result = serde_json::to_string(&Lookup {
-                    found: !rows.is_empty(),
-                    order: rows.first(),
+                    found: placed.is_some(),
+                    order: placed.as_deref(),
                     // Neither an empty search nor a refusal row is absence (TEAL-43).
-                    definitive: rows.is_empty().then_some(false),
+                    definitive: placed.is_none().then_some(false),
+                    ended: ended.as_deref(),
                 });
                 match result.map_err(|error| error.to_string()) {
                     Ok(data) => {
@@ -794,7 +804,7 @@ impl PhemexPerpetuals {
 
 fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()> {
     match request.rows {
-        Rows::Lookup(_) => {
+        Rows::Lookup { .. } => {
             let row: crate::account_wire::OrderRow<'_> = serde_json::from_str(text).ok()?;
             if row.symbol != request.native_symbol
                 || Some(row.client_order_id.as_ref()) != request.client_id.as_deref()
@@ -812,8 +822,8 @@ fn decode(cx: &Cx<'_, Pending>, request: &mut Request, text: &str) -> Option<()>
                     status.as_str(),
                     "rejected" | "expired" | "canceled" | "cancelled" | "deactivated"
                 );
-            if !unplaced && let Rows::Lookup(rows) = &mut request.rows {
-                rows.push(order);
+            if let Rows::Lookup { placed, ended } = &mut request.rows {
+                *(if unplaced { ended } else { placed }) = Some(Box::new(order));
             }
         }
         Rows::Fills(_) => {

@@ -72,6 +72,9 @@ export type StoreWorkerOutgoingOp =
   | 'chaser:amended'
   // A Hosted TWAP's own end: `{id, end, ordersExecuted, ordersCount}`.
   | 'twap:complete'
+  // The answer to a typed `grid:plan` action (`GridPlanAnswer`), and a grid's own end (`ActiveGrid`).
+  | 'grid:plan'
+  | 'grid:complete'
   // Native order attribution, independent of RPC settlement and store frames.
   | 'command-progress'
   // Lifecycle

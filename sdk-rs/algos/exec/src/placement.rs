@@ -5,13 +5,15 @@ use std::collections::VecDeque;
 
 #[derive(Clone)]
 pub(crate) struct Placement {
-    symbol: String,
+    pub(crate) symbol: String,
     side: &'static str,
     size: String,
     price: Option<String>,
     best: bool,
     stop: Option<String>,
     reduce: bool,
+    /// A stop loss or take profit.
+    exit: bool,
     post_only: bool,
 }
 pub(crate) fn number(text: &str) -> Option<f64> {
@@ -119,6 +121,7 @@ pub(crate) fn parse(
             best,
             stop: stop.clone(),
             reduce,
+            exit: false,
             post_only: args.iter().any(|a| a == "po"),
         })
         .collect())
@@ -154,6 +157,19 @@ pub(crate) fn adjust(value: f64, step: f64) -> f64 {
     let factor = 10f64.powi(decimals);
     js_round(rounded * factor) / factor
 }
+/// `value` rounded down to a multiple of `step`, as every opening order is (TEAL-1400).
+pub(crate) fn floor(value: f64, step: f64) -> f64 {
+    safe_cex_num::order::floor_to_step(value, step)
+}
+/// The step of an order's amount. MEXC states it in coins while its orders count contracts.
+pub(crate) fn lot_step(store: &Value, market: &Value) -> f64 {
+    let step = positive(n(&market["precision"], "amount"), 1e-8);
+    if store["venue"] == "mexc" {
+        step / positive(n(market, "contractSize"), 1.)
+    } else {
+        step
+    }
+}
 pub(crate) fn native_position(position: &Value, market: &Value) -> Result<f64, String> {
     safe_cex_position_math::native_position_size(
         &safe_cex_position_math::NativeSizeInputs {
@@ -171,6 +187,20 @@ pub(crate) fn native_position(position: &Value, market: &Value) -> Result<f64, S
         },
     )
     .ok_or_else(|| "Position size is unknown".into())
+}
+/// Whether `amount` is all of a position the order's side closes. An unknown size proves nothing.
+fn covers_position(amount: f64, order: &Value, store: &Value, market: &Value) -> bool {
+    let closes = if order["side"] == "sell" {
+        "long"
+    } else {
+        "short"
+    };
+    rows(store, "positions").iter().any(|p| {
+        p["symbol"] == order["symbol"]
+            && p["side"] == closes
+            && native_position(p, market)
+                .is_ok_and(|full| full > 0. && amount >= full * (1. - 1e-9))
+    })
 }
 pub(crate) fn price(text: &str, last: f64) -> Result<f64, String> {
     let text = text.strip_prefix('$').unwrap_or(text);
@@ -196,10 +226,15 @@ impl Placement {
             best: false,
             stop: None,
             reduce,
+            exit: false,
             post_only: false,
         }
     }
-    pub(crate) fn prepare(&self, store: &Value) -> Result<Value, String> {
+    pub(crate) fn for_exit(self) -> Self {
+        Self { exit: true, ..self }
+    }
+    /// The order, and the cut `prepare_order_and_cut` names.
+    pub(crate) fn prepare(&self, store: &Value) -> Result<(Value, Option<String>), String> {
         let symbol = &self.symbol;
         let market = rows(store, "markets")
             .iter()
@@ -238,7 +273,7 @@ impl Placement {
         {
             return Err("Account connection is degraded (private data stream is stale) — refusing to open or increase exposure. Wait for reconnect (run `health`); close / cancel / reduce-only orders stay allowed.".into());
         }
-        let lot = positive(n(&market["precision"], "amount"), 1e-8);
+        let lot = lot_step(store, market);
         let amount = self.size(store, market, last, lot)?;
         if amount <= 0. || !amount.is_finite() {
             return Err(format!(
@@ -253,7 +288,7 @@ impl Placement {
         if let Some(stop) = stop {
             order["stopLoss"] = json!(stop);
         }
-        prepare_order(order, store)
+        prepare_order_and_cut(order, store)
     }
 
     pub(crate) fn size(
@@ -266,11 +301,19 @@ impl Placement {
         let size = self.size.trim();
         let inverse = market["isInverse"] == true;
         let contract = positive(n(market, "contractSize"), 1.);
+        // An opening size rounds down, one that reduces to the nearest lot (TEAL-1400).
+        let reduces = safe_cex_position_math::can_only_reduce(
+            self.reduce,
+            self.exit,
+            market["isSpot"] == true,
+            self.side == "sell",
+        );
+        let round = if reduces { adjust } else { floor };
         let from_notional = |notional: f64| -> Result<f64, String> {
             if inverse {
-                Ok(adjust(notional / contract, lot))
+                Ok(round(notional / contract, lot))
             } else if last != 0. {
-                Ok(adjust(notional / last / contract, lot))
+                Ok(round(notional / last / contract, lot))
             } else {
                 Err("Price data is not available yet for a symbol".into())
             }
@@ -312,7 +355,7 @@ impl Placement {
                         self.symbol
                     )
                 })?;
-            Ok(adjust(native_position(p, market)? * pct / 100., lot))
+            Ok(round(native_position(p, market)? * pct / 100., lot))
         } else {
             let balance = store
                 .get("balance")
@@ -327,18 +370,32 @@ impl Placement {
         }
     }
 }
-fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
+/// What is said about an order's size: nothing, that it was cut, or that it is not sent at all.
+enum Cut {
+    None,
+    Reduced(String),
+    LeftOut(String),
+}
+/// Cuts a reduce-only order to what resting orders and the `earlier` ones of its own batch leave, and says so when
+/// they were the cause.
+fn clamp(
+    order: &mut Value,
+    store: &Value,
+    market: &Value,
+    ticker: &Value,
+    earlier: &[Value],
+) -> Cut {
     if order["reduceOnly"] != true
         || !crate::capabilities::clamp(store["venue"].as_str().unwrap_or(""))
     {
-        return;
+        return Cut::None;
     }
     let price = positive(
         n(order, "price"),
         positive(n(ticker, "mark"), n(ticker, "last")),
     );
     if price == 0. {
-        return;
+        return Cut::None;
     }
     let side = if order["side"] == "buy" {
         "short"
@@ -349,7 +406,7 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         .iter()
         .find(|p| p["symbol"] == order["symbol"] && p["side"] == side && n(p, "contracts") > 0.)
     else {
-        return;
+        return Cut::None;
     };
     let contract = positive(n(market, "contractSize"), 1.);
     let conversion = if market["isInverse"] != true && contract < 1. {
@@ -358,19 +415,28 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
         1.
     };
     let requested = n(order, "amount") * conversion;
-    let mut reduced = requested.min(n(position, "contracts"));
+    let total = n(position, "contracts");
     let lot = positive(n(&market["precision"], "amount"), 1e-8);
     // Half a step absorbs float noise between the position and its rounded native size.
-    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174).
+    // Venues that fill a full market close whatever rests (`fullCloseIgnoresResting`, TEAL-1174, TEAL-1520).
     let ignores_resting = order["type"] == "market"
-        && requested > n(position, "contracts") - lot / 2.
-        && position["positionMode"] == "hedged"
+        && requested > total - lot / 2.
         && crate::capabilities::full_close_ignores_resting(
             store["venue"].as_str().unwrap_or(""),
             store["unifiedAccount"] == true,
         );
+    // They are in no order list yet (TEAL-1534). Beside them no order closes the whole position.
+    let batch: Vec<f64> = earlier
+        .iter()
+        .filter(|o| {
+            o["reduceOnly"] == true && o["symbol"] == order["symbol"] && o["side"] == order["side"]
+        })
+        .map(|o| n(o, "amount") * conversion)
+        .collect();
+    let skips_resting = ignores_resting && batch.is_empty();
+    let (mut reserved, mut ahead) = (batch.iter().sum::<f64>(), 0);
     for o in rows(store, "orders").iter().filter(|o| {
-        !ignores_resting
+        !skips_resting
             && o["symbol"] == order["symbol"]
             && o["side"] == order["side"]
             && o["type"] == "limit"
@@ -382,11 +448,57 @@ fn clamp(order: &mut Value, store: &Value, market: &Value, ticker: &Value) {
                 n(o, "price") <= price
             }
     }) {
-        reduced -= n(o, "amount");
+        reserved += n(o, "amount");
+        ahead += 1;
     }
-    if reduced > 0. {
-        order["amount"] = json!(nearest(reduced, lot) / conversion);
+    // A close that fits what they leave keeps its size (TEAL-1534).
+    let reduced = requested.min(total - reserved);
+    let rounded = nearest(reduced.max(0.), lot);
+    let reserved_text = || {
+        let counted = |count: usize, one: &str, many: &str| {
+            format!("{count} {}", if count == 1 { one } else { many })
+        };
+        let mut by = Vec::new();
+        if ahead > 0 {
+            by.push(counted(ahead, "open close order", "open close orders"));
+        }
+        if !batch.is_empty() {
+            by.push(counted(
+                batch.len(),
+                "earlier order of this batch",
+                "earlier orders of this batch",
+            ));
+        }
+        format!(
+            "{} of your {} position is reserved by {}",
+            nearest(reserved.min(total), lot),
+            order["symbol"].as_str().unwrap_or_default(),
+            by.join(" and ")
+        )
+    };
+    // A zero size is never an order. Alone it is kept as placed, for the exchange to decide.
+    if rounded <= 0. {
+        return if batch.is_empty() {
+            Cut::None
+        } else {
+            Cut::LeftOut(format!(
+                "Order of {} not sent: {}",
+                nearest(requested, lot),
+                reserved_text()
+            ))
+        };
     }
+    let wanted = nearest(requested.min(total), lot);
+    let cut = if (ahead > 0 || !batch.is_empty()) && rounded < wanted {
+        Cut::Reduced(format!(
+            "Reduced from {wanted} to {rounded}: {}",
+            reserved_text()
+        ))
+    } else {
+        Cut::None
+    };
+    order["amount"] = json!(rounded / conversion);
+    cut
 }
 pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), String> {
     if !matches!(
@@ -423,7 +535,48 @@ pub(crate) fn tradfi_preflight(store: &Value, market: &Value) -> Result<(), Stri
     ))
 }
 
-pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, String> {
+pub(crate) fn prepare_order(order: Value, store: &Value) -> Result<Value, String> {
+    prepare_order_and_cut(order, store).map(|(order, _)| order)
+}
+/// The order, and what to tell the trader when resting orders made it smaller.
+pub(crate) fn prepare_order_and_cut(
+    order: Value,
+    store: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let (order, cut) = prepare_beside(order, store, &[])?;
+    Ok(match cut {
+        Cut::None => (order, None),
+        Cut::Reduced(text) | Cut::LeftOut(text) => (order, Some(text)),
+    })
+}
+/// The orders one command sends at once: each reduce-only one counts as reserved for the next.
+#[derive(Default)]
+pub(crate) struct Batch {
+    pub(crate) orders: Vec<Value>,
+    /// What to tell the trader about the orders sent smaller.
+    pub(crate) cuts: Vec<String>,
+    /// And about each one not sent, because the ones before it left nothing.
+    pub(crate) left_out: Vec<String>,
+}
+impl Batch {
+    pub(crate) fn add(&mut self, order: Value, store: &Value) -> Result<(), String> {
+        let (order, cut) = prepare_beside(order, store, &self.orders)?;
+        match cut {
+            Cut::None => self.orders.push(order),
+            Cut::Reduced(text) => {
+                self.orders.push(order);
+                self.cuts.push(text);
+            }
+            Cut::LeftOut(text) => self.left_out.push(text),
+        }
+        Ok(())
+    }
+}
+fn prepare_beside(
+    mut order: Value,
+    store: &Value,
+    earlier: &[Value],
+) -> Result<(Value, Cut), String> {
     let symbol = order["symbol"].as_str().unwrap_or("").to_string();
     let market = rows(store, "markets")
         .iter()
@@ -431,7 +584,7 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
         .ok_or_else(|| format!("Market not found for {symbol}"))?;
     let ticker = priced(store, &symbol);
     tradfi_preflight(store, market)?;
-    let lot = positive(n(&market["precision"], "amount"), 1e-8);
+    let lot = lot_step(store, market);
     let tick = positive(n(&market["precision"], "price"), 0.01);
     let amount = n(&order, "amount");
     let infinity = amount == 0.
@@ -445,28 +598,33 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
             store["venue"].as_str().unwrap_or("this venue")
         ));
     }
-    let reduce_market = order["reduceOnly"] == true && order["type"] == "market";
-    let down = market["isSpot"] == true
-        && matches!(
+    let spot = market["isSpot"] == true;
+    let reduce_market = order["reduceOnly"] == true && order["type"] == "market" && !spot;
+    let down =
+        spot && matches!(
             store["venue"].as_str(),
             Some("hyperliquid" | "hyperliquidspot")
-        )
-        && !reduce_market;
-    let quotient = amount / lot;
-    let closest = js_round(quotient);
-    let mut rounded = if down {
-        clean(
-            (if (quotient - closest).abs() <= quotient.abs().max(1.) * 1e-12 {
-                closest
-            } else {
-                quotient.floor()
-            }) * lot,
-        )
-    } else {
-        nearest(amount, lot)
-    };
+        ) && !reduce_market;
+    let reduces = safe_cex_position_math::can_only_reduce(
+        order["reduceOnly"] == true || order["close"] == true,
+        matches!(
+            order["type"].as_str(),
+            Some("stop_market" | "take_profit_market" | "trailing_stop_market")
+        ),
+        spot,
+        order["side"] == "sell",
+    );
+    let mut rounded = safe_cex_num::order::sendable_size(amount, lot, reduces, down);
     if rounded <= 0. && reduce_market {
-        rounded = amount;
+        // Raw only to close a whole leftover, and only a current list proves it is whole (TEAL-1044).
+        if amount > 0. && store["loaded"]["positionsStale"] == true {
+            return Err(format!(
+                "Your {symbol} position is out of date, so this close under one lot wasn’t sent. Try again in a moment."
+            ));
+        }
+        if covers_position(amount, &order, store, market) {
+            rounded = amount;
+        }
     }
     if !infinity && (!rounded.is_finite() || rounded <= 0.) {
         return Err(format!(
@@ -493,6 +651,85 @@ pub(crate) fn prepare_order(mut order: Value, store: &Value) -> Result<Value, St
             order[field] = json!(rounded);
         }
     }
-    clamp(&mut order, store, market, ticker);
-    Ok(order)
+    let cut = clamp(&mut order, store, market, ticker, earlier);
+    Ok((order, cut))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Batch, prepare_order};
+    use serde_json::{Value, json};
+    use std::slice::from_ref;
+
+    fn row(symbol: &str, side: &str, contracts: f64) -> Value {
+        json!({"symbol":symbol,"side":side,"contracts":contracts})
+    }
+    fn close(
+        venue: &str,
+        side: &str,
+        amount: f64,
+        rows: &[Value],
+        stale: bool,
+    ) -> Result<Value, String> {
+        let store = json!({"venue":venue,"positions":rows,"loaded":{"positionsStale":stale},"orders":[],
+            "markets":[{"symbol":"BTCUSDT","precision":{"amount":0.001,"price":0.5}}],
+            "tickers":[{"symbol":"BTCUSDT","last":50000}]});
+        let order = json!({"symbol":"BTCUSDT","side":side,"type":"market","amount":amount,"reduceOnly":true});
+        prepare_order(order, &store).map(|order| order["amount"].clone())
+    }
+
+    #[test]
+    fn a_batch_counts_only_closes_of_the_same_coin_and_side() {
+        let mut store = json!({"venue":"hyperliquid","orders":[],"loaded":{},
+            "positions":[row("BTCUSDT", "long", 0.01), row("BTCUSDT", "short", 0.01), row("ETHUSDT", "long", 0.01)],
+            "tickers":[{"symbol":"BTCUSDT","last":50000},{"symbol":"ETHUSDT","last":3000}]});
+        store["markets"] = ["BTCUSDT", "ETHUSDT"]
+            .map(|symbol| json!({"symbol":symbol,"precision":{"amount":0.001,"price":0.5}}))
+            .into();
+        let order = |symbol: &str, side: &str| json!({"symbol":symbol,"side":side,"type":"market","amount":0.01,"reduceOnly":true});
+        let mut batch = Batch::default();
+        for (symbol, side) in [("BTCUSDT", "sell"), ("BTCUSDT", "buy"), ("ETHUSDT", "sell")] {
+            batch.add(order(symbol, side), &store).unwrap();
+        }
+        assert!(batch.orders.iter().all(|order| order["amount"] == 0.01));
+        assert!(batch.cuts.is_empty() && batch.left_out.is_empty());
+        batch.add(order("BTCUSDT", "buy"), &store).unwrap();
+        assert_eq!((batch.orders.len(), batch.left_out.len()), (3, 1));
+    }
+
+    #[test]
+    fn a_close_under_one_lot_needs_the_whole_position_on_a_current_list() {
+        let small = "order size 0.0004 rounds to 0 for 'BTCUSDT' — below the venue lot step";
+        let old = "Your BTCUSDT position is out of date, so this close under one lot wasn’t sent. Try again in a moment.";
+        let long = row("BTCUSDT", "long", 0.0004);
+        let short = row("BTCUSDT", "short", 0.0004);
+        let mut unknown = long.clone();
+        unknown["extra"] = json!({"contractsNative":0.0002});
+        // Bitget's sizes pass the reduce-only clamp, which rounds again.
+        for venue in ["binance", "bitget"] {
+            let sent = |side, rows: &[Value], stale| close(venue, side, 0.0004, rows, stale);
+            assert_eq!(sent("sell", from_ref(&long), false).unwrap(), 0.0004);
+            assert_eq!(sent("buy", from_ref(&short), false).unwrap(), 0.0004);
+            assert_eq!(
+                sent("sell", &[short.clone(), long.clone()], false).unwrap(),
+                0.0004
+            );
+            for rows in [
+                vec![],
+                vec![row("BTCUSDT", "long", 0.0008)],
+                vec![row("BTCUSDT", "long", 2.)],
+                vec![row("ETHUSDT", "long", 0.0004)],
+                vec![short.clone()],
+                vec![unknown.clone()],
+            ] {
+                assert_eq!(sent("sell", &rows, false).unwrap_err(), small, "{rows:?}");
+                assert_eq!(sent("sell", &rows, true).unwrap_err(), old, "{rows:?}");
+            }
+            assert_eq!(sent("sell", from_ref(&long), true).unwrap_err(), old);
+            // One lot or more never depends on the list.
+            assert_eq!(close(venue, "sell", 0.002, &[], true).unwrap(), 0.002);
+            let nothing = close(venue, "sell", 0., from_ref(&long), true).unwrap_err();
+            assert!(nothing.contains("below the venue lot step"), "{nothing}");
+        }
+    }
 }

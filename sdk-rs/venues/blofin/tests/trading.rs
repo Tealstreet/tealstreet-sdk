@@ -42,7 +42,7 @@ fn seed_attached_entry(h: &mut Harness, filled: u32) {
     } else {
         "partially_filled"
     };
-    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}"#));
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}","tpTriggerPrice":"65000","slTriggerPrice":"55000","attachAlgoOrders":[{{"attachTpslId":"level-1","tpTriggerPrice":"65000","slTriggerPrice":"55000"}}]}}]}}"#));
     for path in [
         "orders-pending",
         "orders-tpsl-pending",
@@ -523,7 +523,7 @@ fn assert_dispatched_ambiguity_for<'a>(
                         "protective-create" => "stop_market",
                         _ => "conditional",
                     };
-                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":55000,"triggerPrice":61000,"reduceOnly":operation != "algo-create"}])).unwrap();
+                    let orders = serde_json::from_value(serde_json::json!([{"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1,"price":if kind == "stop_market" { 61000 } else { 55000 },"triggerPrice":(operation != "create").then_some(61000),"reduceOnly":operation != "algo-create"}])).unwrap();
                     (
                         Command::PlaceOrders { command: 7, orders },
                         match operation {
@@ -623,6 +623,7 @@ fn assert_dispatched_ambiguity_for<'a>(
             };
             h.handle(1.0, Event::Command(command));
             h.collect();
+            h.cover_reads();
             assert!(
                 h.pending.iter().any(|r| r.url.contains(path)),
                 "{operation}: {:?}",
@@ -940,8 +941,13 @@ fn already_gone_cancel_only_removes_correlated_identity() {
     h.collect();
     h.reply("cancel-batch-orders",r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#);
     assert!(!done(&h));
-    assert!(h.e.store().order("12").is_none());
-    assert!(h.e.store().order("123").is_some());
+    // An order that opens stays until the read; its near-namesake is never touched.
+    use safe_cex_engine::model::OrderStatus;
+    assert_eq!(
+        h.e.store().order("12").unwrap().status,
+        OrderStatus::Canceling
+    );
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 #[test]
 fn rejected_cancel_prevents_amend_replacement() {
@@ -982,9 +988,10 @@ fn a_refused_take_profit_edit_leaves_it_in_place() {
     h.collect();
     let r = h.take("amend-tpsl");
     let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    // The type is sent too since TEAL-1252: without it BloFin resets the leg to last.
     assert_eq!(
         body,
-        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000"})
+        serde_json::json!({"instId":"BTC-USDT","tpslId":"91","newTpTriggerPrice":"66000","newTpTriggerPriceType":"index"})
     );
     h.respond(
         r,
@@ -1126,9 +1133,7 @@ fn settings_rejections_preserve_known_leverage() {
     assert_eq!(h.e.store().setting("BTCUSDT").unwrap().leverage, 20.0);
 }
 #[test]
-fn legacy_split_sizing_uses_rounded_equal_lots_and_native_remainder() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 1000.9 of requested 1001); kept for exact TS parity per Sam's decision
-    // TS:2199-2220 yields 333.3 * 3 + 1.
+fn split_lots_add_up_to_the_order() {
     let mut h = Harness::new();
     h.seed();
     place(
@@ -1143,13 +1148,13 @@ fn legacy_split_sizing_uses_rounded_equal_lots_and_native_remainder() {
         .iter()
         .map(|p| p["size"].as_str().unwrap().parse::<f64>().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(sizes, [333.3, 333.3, 333.3, 1.0]);
+    assert_eq!(sizes, [333.4, 333.3, 333.3, 1.0]);
     assert!(sizes.iter().all(|s| *s <= 500.0));
     let allocated_tenths = sizes
         .iter()
         .map(|size| (size * 10.0).round() as u64)
         .sum::<u64>();
-    assert_eq!(allocated_tenths, 10_009);
+    assert_eq!(allocated_tenths, 10_010);
 }
 #[test]
 fn grouped_normal_batches_keep_their_own_native_receipt_slices() {
@@ -1278,69 +1283,6 @@ fn full_position_combination_preserves_sibling_trigger_reference() {
     h.accept_tpsl(r, "92");
     assert!(!done(&h));
 }
-#[test]
-fn cancel_one_combined_leg_recreates_only_its_sibling() {
-    // An unrecognised reported source recreates on last, as master did; the mark
-    // default is for fresh placements only.
-    for (reported, expected) in [("mark", "mark"), ("weird", "last"), ("market", "last")] {
-        let sources = format!(r#""tpTriggerPriceType":"index","slTriggerPriceType":"{reported}""#);
-        cancel_one_combined_leg_recreates_its_sibling_on(&sources, expected);
-    }
-    // The live push's generic `triggerPriceType` is not the leg's source (2026-12-18).
-    cancel_one_combined_leg_recreates_its_sibling_on(
-        r#""slTriggerPriceType":"mark","triggerPriceType":"last""#,
-        "mark",
-    );
-    cancel_one_combined_leg_recreates_its_sibling_on(r#""triggerPriceType":"mark""#, "last");
-}
-
-fn cancel_one_combined_leg_recreates_its_sibling_on(sources: &str, expected: &str) {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(&r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900",SOURCES,"state":"live"}]}"#.replace("SOURCES", sources));
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 7,
-            ids: vec!["91__take_profit".into()],
-        }),
-    );
-    h.collect();
-    // The amend is tried first (ruled); a refused amend falls back to this path.
-    h.reply(
-        "amend-tpsl",
-        r#"{"code":"102014","msg":"amend refused","data":null}"#,
-    );
-    h.reply(
-        "cancel-tpsl",
-        r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
-    );
-    let timer = h
-        .actions
-        .iter()
-        .rev()
-        .find_map(|a| {
-            if let Action::SetTimer { timer, at_ms } = a
-                && *at_ms == h.now + 1000.0
-            {
-                Some(*timer)
-            } else {
-                None
-            }
-        })
-        .unwrap();
-    let at = h.now + 1000.0;
-    h.handle(at, Event::TimerFired { timer });
-    h.collect();
-    let r = h.take("order-tpsl");
-    let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
-    assert!(p.get("tpTriggerPrice").is_none());
-    assert_eq!(p["slTriggerPrice"], "55000");
-    assert_eq!(p["slTriggerPriceType"], expected, "{sources}: {p}");
-    assert_eq!(p["slOrderPrice"], "54900");
-}
-
 /// Envelope `0` around a refused TP/SL row (`102014`, `tpslId:"0"`), the shape of Codex's
 /// matrix on #4432; live refusals (2026-12-20) came as error envelopes. It fails with
 /// BloFin's reason, not as an empty success (TEAL-954).
@@ -1554,131 +1496,6 @@ fn duplicate_whole_position_code_does_not_prove_a_sized_stop_was_refused() {
 
 const COMBINED_TPSL_91: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"54900","state":"live"}]}"#;
 
-/// Cancels `ids` and answers each call in turn: the TP/SL amend refused, the TP/SL cancel
-/// acknowledged, the stop's put-back with `put_back`, and any other call with `other`.
-fn cancel_with_refused_put_back(
-    ids: &[&str],
-    put_back: (u16, &str),
-    other: (u16, &str),
-) -> Harness {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(COMBINED_TPSL_91);
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live"}]}"#);
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 7,
-            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
-        }),
-    );
-    h.collect();
-    for _ in 0..20 {
-        let Some(index) = h
-            .pending
-            .iter()
-            .position(|r| r.method == safe_cex_engine::Method::Post)
-        else {
-            let pause = h.actions.iter().rev().find_map(|a| match a {
-                Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
-                _ => None,
-            });
-            match pause {
-                Some(pause) if pause <= 1000.0 => {
-                    resume_after(&mut h, pause);
-                    continue;
-                }
-                _ => break,
-            }
-        };
-        let request = h.pending.remove(index);
-        let (status, body) = if request.url.contains("amend-tpsl") {
-            (
-                200,
-                r#"{"code":"102014","msg":"amend refused","data":null}"#,
-            )
-        } else if request.url.contains("cancel-tpsl") {
-            (
-                200,
-                r#"{"code":"0","data":[{"tpslId":"91","code":"0","msg":null}]}"#,
-            )
-        } else if request.url.contains("order-tpsl") {
-            put_back
-        } else {
-            other
-        };
-        h.respond_status(request, status, body);
-    }
-    h
-}
-
-/// A put-back after an acknowledged cancel refused, as a row under envelope `0`, as
-/// BloFin's error envelope or as an HTTP 400: the kept leg is gone, and the command says
-/// so once beside its account and marks the position unprotected (TEAL-954).
-#[test]
-fn a_refused_put_back_after_an_acknowledged_cancel_reports_the_leg_gone() {
-    let refused = r#"{"code":"102014","msg":"Order size is below the minimum","data":null}"#;
-    for put_back in [(200, REFUSED_TPSL_ROW), (200, refused), (400, refused)] {
-        let h = cancel_with_refused_put_back(&["91__take_profit"], put_back, (200, ""));
-        let error = assert_refused_tpsl_row(&h);
-        let message = &error.message;
-        assert!(
-            message.contains("BloFin refused the orders for BTCUSDT"),
-            "{message}"
-        );
-        assert_eq!(
-            message
-                .matches("Your BTCUSDT long position has no stop")
-                .count(),
-            1,
-            "{message}"
-        );
-        assert_eq!(
-            error.protection,
-            Some(safe_cex_engine::error::Protection::Unprotected),
-            "{message}"
-        );
-    }
-}
-
-/// A later call of unknown outcome, sealed by the engine or by BloFin's own Unknown,
-/// still names the refused put-back's leg gone, once and as declined (TEAL-954).
-#[test]
-fn a_refused_put_back_is_named_gone_on_an_unknown_ending() {
-    for other in [
-        (500, "Internal Server Error"),
-        (
-            200,
-            r#"{"code":"0","data":[{"algoId":"78","code":"103013","msg":"internal failure"}]}"#,
-        ),
-    ] {
-        let h = cancel_with_refused_put_back(
-            &["91__take_profit", "78"],
-            (200, REFUSED_TPSL_ROW),
-            other,
-        );
-        let error = h.failures.last().expect("the command fails");
-        let message = &error.message;
-        assert_eq!(
-            error.outcome,
-            Some(safe_cex_engine::Outcome::Unknown),
-            "{message}"
-        );
-        assert_eq!(
-            message
-                .matches("Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement was declined")
-                .count(),
-            1,
-            "{message}"
-        );
-        assert!(
-            !message.contains("replacement wasn’t confirmed"),
-            "{message}"
-        );
-    }
-}
-
 /// A held leg is not named gone while another put-back carrying it may have placed it
 /// (TEAL-954): two whole stops merge the same take profit, the first is refused and the
 /// second's outcome is unknown.
@@ -1740,49 +1557,6 @@ fn a_refused_put_back_does_not_name_a_leg_another_put_back_may_carry() {
             error.message
         );
     }
-}
-
-/// A cancel that found the TP/SL order already gone removed it rather than cancelling it:
-/// its refused put-back does not call the leg cancelled or the position unprotected.
-#[test]
-fn a_refused_put_back_after_an_already_gone_cancel_names_no_leg_gone() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(COMBINED_TPSL_91);
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders {
-            command: 7,
-            ids: vec!["91__take_profit".into()],
-        }),
-    );
-    h.collect();
-    h.reply(
-        "amend-tpsl",
-        r#"{"code":"102014","msg":"amend refused","data":null}"#,
-    );
-    h.reply(
-        "cancel-tpsl",
-        r#"{"code":"0","data":[{"tpslId":"91","code":"1000","msg":"gone"}]}"#,
-    );
-    for _ in 0..3 {
-        if let Some(index) = h.pending.iter().position(|r| r.url.contains("order-tpsl")) {
-            let request = h.pending.remove(index);
-            h.respond(request, REFUSED_TPSL_ROW);
-            break;
-        }
-        let Some(pause) = h.actions.iter().rev().find_map(|a| match a {
-            Action::SetTimer { at_ms, .. } if *at_ms > h.now => Some(*at_ms - h.now),
-            _ => None,
-        }) else {
-            break;
-        };
-        resume_after(&mut h, pause);
-    }
-    let error = h.failures.last().expect("the command fails");
-    assert!(!error.message.contains("has no stop"), "{}", error.message);
-    assert_eq!(error.protection, None);
 }
 
 #[test]
@@ -2220,6 +1994,7 @@ fn normal_batches_partition_instrument_and_margin_without_reordering_ids() {
         tick: TimerId(0),
         now: 0.0,
         start: 0.0,
+        scripts_usdc: false,
     };
     h.collect_at(0.);
     let mut instruments: serde_json::Value = serde_json::from_str(INSTRUMENT).unwrap();
@@ -2493,7 +2268,7 @@ fn retained_protective_and_trigger_orders_keep_their_cancel_family() {
 }
 
 #[test]
-fn ambiguous_placement_ack_cannot_authorize_empty_cancel_all_success() {
+fn an_empty_cancel_all_after_an_ambiguous_placement_ack_says_the_order_may_be_open() {
     let mut h = Harness::new();
     h.seed();
     place(
@@ -2511,56 +2286,52 @@ fn ambiguous_placement_ack_cannot_authorize_empty_cancel_all_success() {
     );
     h.collect();
     assert!(
-        h.actions
-            .iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, .. }))),
+        h.actions.iter().any(
+            |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error })
+                if error.message.contains("may still be open"))
+        ),
         "successful empty ACK does not prove placement absence"
     );
 }
 
 #[test]
-fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch() {
+fn cancellation_missing_from_store_errors_before_any_write() {
     use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
     use safe_cex_engine::{Action, Notice};
-    for mixed in [false, true] {
-        let mut h = Harness::new();
-        h.seed();
-        h.e.store_mut().set_orders(vec![Order {
-            id: "123".into(),
-            parent_id: None,
-            status: OrderStatus::Open,
-            symbol: "BTCUSDT".into(),
-            kind: OrderType::Limit,
-            side: OrderSide::Buy,
-            price: 90.0,
-            amount: 1.0,
-            filled: 0.0,
-            remaining: 1.0,
-            reduce_only: false,
-            close: None,
-            client_order_id: None,
-            time_in_force: None,
-            last_update: 0.0,
-            trigger_type: None,
-            take_profit: None,
-            stop_loss: None,
-            extra: None,
-        }]);
-        h.e.drain_actions().for_each(drop);
-        h.handle(
-            2000.0,
-            Event::Command(Command::CancelOrders {
-                command: 991,
-                ids: if mixed {
-                    vec!["123".into(), "456".into()]
-                } else {
-                    vec!["456".into()]
-                },
-            }),
-        );
-        let actions = h.e.drain_actions().collect::<Vec<_>>();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
-        assert!(
+    let mut h = Harness::new();
+    h.seed();
+    h.e.store_mut().set_orders(vec![Order {
+        id: "123".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    h.e.drain_actions().for_each(drop);
+    h.handle(
+        2000.0,
+        Event::Command(Command::CancelOrders {
+            command: 991,
+            ids: vec!["456".into()],
+        }),
+    );
+    let actions = h.e.drain_actions().collect::<Vec<_>>();
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
@@ -2569,8 +2340,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             )),
             "missing cancellation error: {actions:?}"
         );
-        assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
-    }
+    assert_eq!(h.e.store().order("123").unwrap().status, OrderStatus::Open);
 }
 
 #[test]
@@ -2662,7 +2432,7 @@ fn account_broker_id_changes_the_payload_broker_id_and_never_the_client_order_id
 }
 
 #[test]
-fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
+fn mixed_unknown_cancel_keeps_the_ack_route_and_names_the_missing_order() {
     for cached_first in [false, true] {
         let mut h = Harness::new();
         h.seed();
@@ -2684,6 +2454,15 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
             }),
         );
         h.collect();
+        let cancel = h.take("cancel-batch-orders");
+        let payload: serde_json::Value =
+            serde_json::from_str(cancel.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.as_array().unwrap().len(), 1);
+        assert_eq!(payload[0]["orderId"], "ack-only");
+        h.respond(
+            cancel,
+            r#"{"code":"0","data":[{"orderId":"ack-only","code":"103013","msg":"busy"}]}"#,
+        );
         assert!(
             h.pending
                 .iter()
@@ -2692,7 +2471,7 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
         assert!(h.actions.iter().any(|action| matches!(
             action,
             Action::Notice(Notice::CommandFailed { command: 991, error })
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
+                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t in your open orders list")
         )));
         h.handle(
             3.,
@@ -3114,11 +2893,53 @@ fn a_partly_succeeded_cancel_envelope_stops_but_retains_applied_facts() {
             .as_ref()
             .is_none_or(|partial| partial.order_ids.is_empty())
     );
-    assert!(error.elements.as_ref().unwrap().iter().all(|row| matches!(
-        row.result,
-        safe_cex_engine::write_plan::ElementResult::Applied { .. }
-    )));
-    assert!(h.e.store().order("1000171264712").is_none());
+    // The gone one is not proven cancelled: it may have filled (TEAL-1262).
+    let applied: Vec<_> = error
+        .elements
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            matches!(
+                row.result,
+                safe_cex_engine::write_plan::ElementResult::Applied { .. }
+            )
+        })
+        .collect();
+    assert_eq!(applied, [false, true]);
+    // It stays listed until the order read answers (TEAL-1279).
+    assert_eq!(
+        h.e.store().order("1000171264712").unwrap().status,
+        safe_cex_engine::model::OrderStatus::Canceling
+    );
+}
+
+/// BloFin documents 1000 as an order already cancelled: without the ambiguous text it is
+/// the proof, and nothing is read (TEAL-1262).
+#[test]
+fn a_cancel_answered_already_cancelled_reads_nothing() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    seed_order(&mut h, "12", "");
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["12".into()],
+        }),
+    );
+    h.collect();
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"1","data":[{"orderId":"12","code":"1000"}]}"#,
+    );
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 7, .. })))
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
 }
 
 /// AGT-46: reduce-only stop-market and stop-limit triggers were refused as an
@@ -3194,189 +3015,6 @@ fn opening_triggers_still_validate_their_shape() {
 
 // TEAL-868 PR 1: protection is re-checked when the cancel is released.
 #[test]
-fn tp_removal_fallback_rechecks_size_at_http_release() {
-    // Whether the kept stop resizes after the amend refusal, or ends while it is outstanding.
-    for (changed, ended) in [
-        (true, None),
-        (false, None),
-        (true, Some("canceled")),
-        (true, Some("effective")),
-    ] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
-        h.ws(bracket);
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__take_profit".into()],
-            }),
-        );
-        h.collect();
-        let amend = h.take("amend-tpsl");
-        if let Some(state) = ended {
-            h.ws(&bracket.replace(r#""state":"live""#, &format!(r#""state":"{state}""#)));
-        }
-        h.handle(
-            h.now,
-            Event::HttpResponse {
-                request: amend.id,
-                response: safe_cex_engine::Response {
-                    status: 200,
-                    headers: "",
-                    body: r#"{"code":"102014","msg":"amend refused","data":null}"#,
-                },
-            },
-        );
-        if ended.is_some() {
-            h.collect();
-        } else if changed {
-            h.ws(&bracket.replace(r#""size":"4""#, r#""size":"5""#));
-        } else {
-            h.ws(bracket);
-        }
-        // The unchanged control releases the fallback cancel; a changed size ends the command.
-        assert_eq!(
-            h.requests
-                .iter()
-                .any(|(_, path)| path.contains("cancel-tpsl")),
-            !changed
-        );
-        assert!(
-            !h.requests
-                .iter()
-                .any(|(_, path)| path.contains("order-tpsl"))
-                || !changed
-        );
-        if changed && ended.is_none() {
-            assert_eq!(h.e.store().order("91__stop_loss").unwrap().amount, 0.005);
-        }
-        if changed {
-            let error = h.failures.last().expect("command 7 ends");
-            assert!(error.message.contains("amend refused"), "{}", error.message);
-            assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
-        } else {
-            assert!(h.failures.is_empty());
-        }
-    }
-}
-
-#[test]
-fn multi_id_cancel_rechecks_survivor_size_and_position_at_release() {
-    let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
-    for (field, change) in [
-        (r#""size":"4""#, r#""size":"5""#),
-        (r#""positionSide":"net""#, r#""positionSide":"long""#),
-        (r#""marginMode":"cross""#, r#""marginMode":"isolated""#),
-        (
-            r#""state":"live""#,
-            r#""clientOrderId":"tsother","state":"live""#,
-        ),
-        (
-            r#""slTriggerPriceType":"mark""#,
-            r#""slTriggerPriceType":"last""#,
-        ),
-        (
-            r#""slTriggerPrice":"55000""#,
-            r#""slTriggerPrice":"55000","slOrderPrice":"54900""#,
-        ),
-        (r#""state":"live""#, r#""state":"canceled""#),
-        (r#""side":"sell""#, r#""side":"buy""#),
-        ("", ""),
-    ] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        h.ws(bracket);
-        h.ws(&bracket.replace("91", "92"));
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__take_profit".into(), "92__take_profit".into()],
-            }),
-        );
-        if field.is_empty() {
-            h.collect();
-        } else {
-            h.ws(&bracket.replace(field, change));
-        }
-        assert_eq!(
-            h.requests
-                .iter()
-                .any(|(_, path)| path.contains("cancel-tpsl")),
-            field.is_empty(),
-            "{field}"
-        );
-        if field.is_empty() {
-            assert!(h.failures.is_empty());
-        } else {
-            assert!(
-                h.actions.iter().any(|a| matches!(
-                    a,
-                    Action::Notice(Notice::CommandFailed { command: 7, error })
-                        if error.message.contains("protection changed")
-                )),
-                "{field}"
-            );
-        }
-    }
-}
-
-/// The take-profit kept when its stop is cancelled is checked the same way.
-#[test]
-fn a_kept_take_profit_is_rechecked_at_cancel_release() {
-    let bracket = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpTriggerPriceType":"last","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#;
-    for (field, change) in [
-        (r#""tpTriggerPrice":"65000""#, r#""tpTriggerPrice":"65100""#),
-        (
-            r#""tpTriggerPriceType":"last""#,
-            r#""tpTriggerPriceType":"mark""#,
-        ),
-        (
-            r#""tpTriggerPrice":"65000""#,
-            r#""tpTriggerPrice":"65000","tpOrderPrice":"65100""#,
-        ),
-        ("", ""),
-    ] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        h.ws(bracket);
-        h.ws(&bracket.replace("91", "92"));
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: vec!["91__stop_loss".into(), "92__stop_loss".into()],
-            }),
-        );
-        if field.is_empty() {
-            h.collect();
-        } else {
-            h.ws(&bracket.replace(field, change));
-        }
-        assert_eq!(
-            h.requests
-                .iter()
-                .any(|(_, path)| path.contains("cancel-tpsl")),
-            field.is_empty(),
-            "{field}"
-        );
-        if !field.is_empty() {
-            assert!(
-                h.failures
-                    .last()
-                    .is_some_and(|e| e.message.contains("protection changed")),
-                "{field}"
-            );
-        }
-    }
-}
-
-#[test]
 fn adding_full_position_tp_checks_stop_at_cancel_release() {
     let mut h = Harness::new();
     h.open_private();
@@ -3402,186 +3040,6 @@ fn adding_full_position_tp_checks_stop_at_cancel_release() {
             .message
             .contains("protection changed")
     );
-}
-
-#[test]
-fn every_cancel_chunk_goes_when_its_own_kept_legs_hold() {
-    let frame = |id, size| {
-        format!(
-            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
-        )
-    };
-    // Whether the second chunk's kept stop resizes: never, before the first chunk is
-    // released, or once the first chunk is acknowledged; or it ends then.
-    for (case, chunks_sent) in [
-        ("unchanged", 2),
-        ("before first", 0),
-        ("after first", 1),
-        ("ended after first", 1),
-    ] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        for id in 100..111 {
-            h.ws(&frame(id, 4));
-        }
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
-            }),
-        );
-        if case == "before first" {
-            h.ws(&frame(110, 5));
-        }
-        h.collect();
-        // The first chunk's legs read cancelled once it is acknowledged; that alone
-        // does not refuse the next chunk. Each chunk's put-backs go before the next.
-        let mut restore = 200;
-        for (n, ids) in [100..110, 110..111]
-            .into_iter()
-            .enumerate()
-            .take(chunks_sent)
-        {
-            let count = ids.len();
-            let request = h.take("cancel-tpsl");
-            let replies: Vec<_> = ids
-                .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
-                .collect();
-            h.respond(
-                request,
-                &serde_json::json!({"code":"0", "data":replies}).to_string(),
-            );
-            if case == "after first" && n == 0 {
-                h.ws(&frame(110, 5));
-            }
-            if case == "ended after first" && n == 0 {
-                h.ws(&frame(110, 4).replace(r#""state":"live""#, r#""state":"canceled""#));
-            }
-            resume_after(&mut h, 1000.0);
-            for _ in 0..count {
-                let request = h.take("order-tpsl");
-                h.accept_tpsl(request, restore);
-                restore += 1;
-                if restore < 211 {
-                    resume_after(&mut h, 350.0);
-                }
-            }
-        }
-        let cancels = h
-            .requests
-            .iter()
-            .filter(|(_, path)| path.contains("cancel-tpsl"))
-            .count();
-        assert_eq!(cancels, chunks_sent, "{case}");
-        // A refused later chunk leaves the first chunk's ten stops put back, and none for 110.
-        let restores = h
-            .requests
-            .iter()
-            .filter(|(_, path)| path.contains("order-tpsl"))
-            .count();
-        assert_eq!(restores, [0, 10, 11][chunks_sent], "{case}");
-        if case == "unchanged" {
-            assert_eq!(restore, 211);
-            assert!(h.failures.is_empty(), "{:?}", h.failures.last());
-        } else {
-            assert!(
-                h.failures
-                    .last()
-                    .is_some_and(|e| e.message.contains("protection changed")),
-                "{case}"
-            );
-        }
-    }
-}
-
-#[test]
-fn later_cancel_failure_preserves_stops_from_confirmed_earlier_chunk() {
-    for veto in [true, false] {
-        let mut h = Harness::new();
-        h.open_private();
-        h.seed();
-        // Each bracket's stop is its own price, so a put-back names its bracket.
-        let frame = |id: u32, size| {
-            format!(
-                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"{size}","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"{}","slTriggerPriceType":"mark","state":"live"}}]}}"#,
-                55000 - (id - 100) * 10
-            )
-        };
-        for id in 100..111 {
-            h.ws(&frame(id, 4));
-        }
-        h.handle(
-            1.0,
-            Event::Command(Command::CancelOrders {
-                command: 7,
-                ids: (100..111).map(|id| format!("{id}__take_profit")).collect(),
-            }),
-        );
-        h.collect();
-        let first = h.take("cancel-tpsl");
-        let canceled: Vec<serde_json::Value> =
-            serde_json::from_str(first.body.as_deref().unwrap()).unwrap();
-        assert_eq!(canceled.len(), 10);
-        assert_eq!(canceled[0]["tpslId"], "100");
-        assert_eq!(canceled[9]["tpslId"], "109");
-        let replies: Vec<_> = (100..110)
-            .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
-            .collect();
-        h.respond(
-            first,
-            &serde_json::json!({"code":"0", "data":replies}).to_string(),
-        );
-        if veto {
-            h.ws(&frame(110, 5));
-        }
-        resume_after(&mut h, 1000.0);
-        for id in 200..210 {
-            let request = h.take("order-tpsl");
-            let placement: serde_json::Value =
-                serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-            assert_eq!(
-                placement["slTriggerPrice"],
-                (55000 - (id - 200) * 10).to_string()
-            );
-            assert_eq!(placement["slTriggerPriceType"], "mark");
-            assert!(placement.get("tpTriggerPrice").is_none());
-            h.accept_tpsl(request, id);
-            resume_after(&mut h, 350.0);
-        }
-        if !veto {
-            h.reply("cancel-tpsl", r#"{"code":"0","data":[]}"#);
-        }
-        assert_eq!(
-            h.requests
-                .iter()
-                .filter(|(_, path)| path.contains("cancel-tpsl"))
-                .count(),
-            if veto { 1 } else { 2 }
-        );
-        assert!(
-            !h.pending
-                .iter()
-                .any(|request| request.method == safe_cex_engine::Method::Post)
-        );
-        let stop = h.e.store().order("110__stop_loss").unwrap();
-        assert_eq!(stop.amount, if veto { 0.005 } else { 0.004 });
-        if veto {
-            assert!(
-                h.failures
-                    .last()
-                    .unwrap()
-                    .message
-                    .contains("protection changed")
-            );
-        } else {
-            assert_eq!(
-                h.failures.last().unwrap().outcome,
-                Some(safe_cex_engine::Outcome::Unknown)
-            );
-        }
-    }
 }
 
 #[test]
@@ -3672,54 +3130,6 @@ fn full_position_tp_batch_restores_confirmed_chunk_before_later_veto() {
             .message
             .contains("protection changed")
     );
-}
-
-#[test]
-fn a_cancelled_plain_order_is_read_back_before_any_put_back() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
-    for id in 100..111 {
-        h.ws(&format!(
-            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
-        ));
-    }
-    let mut ids: Vec<String> = (100..111).map(|id| format!("{id}__take_profit")).collect();
-    ids.push("12".into());
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders { command: 7, ids }),
-    );
-    h.collect();
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
-    );
-    assert!(h.pending.is_empty());
-    // Master reads the plain order as cancelled after both take-profit chunks' pauses, before
-    // it puts anything back; here the read goes first, after that same window.
-    resume_after(&mut h, 350.0 + 1000.0 + 1000.0);
-    assert!(
-        !h.requests
-            .iter()
-            .any(|(_, path)| path.contains("order-tpsl") || path.contains("cancel-tpsl"))
-    );
-    h.reply(
-        "order-detail",
-        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#,
-    );
-    let replies: Vec<_> = (100..110)
-        .map(|id| serde_json::json!({"tpslId": id.to_string(), "code": "0"}))
-        .collect();
-    h.reply(
-        "cancel-tpsl",
-        &serde_json::json!({"code":"0", "data":replies}).to_string(),
-    );
-    resume_after(&mut h, 1000.0);
-    let restore = h.take("order-tpsl");
-    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["slTriggerPrice"], "55000");
 }
 
 #[test]
@@ -5818,11 +5228,14 @@ fn every_refusal_reason_is_its_text_or_its_code() {
             );
             assert_eq!(error.outcome, refused);
 
-            // A refused TP/SL amend falls back to a cancel; refusing that ends the command,
-            // whose journal keeps the amend's own refusal.
+            // A refused removal of one half ends the command while BloFin lists both, and its
+            // journal keeps the refusal.
             let mut h = combined_leg_cancel();
             h.reply("amend-tpsl", reply);
-            h.reply("cancel-tpsl", CANCEL_REFUSED);
+            h.reply(
+                "tpslId=91",
+                r#"{"code":"0","data":[{"tpslId":"91","tpTriggerPrice":"65000","slTriggerPrice":"55000"}]}"#,
+            );
             let error = h.failures.last().expect("a refused cancel");
             let expected = format!("BloFin TP/SL amend 102014: {}", reason("102014"));
             assert!(
@@ -6231,7 +5644,7 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     let mut h = alt_markets(1);
     for id in 100..110 {
         h.ws(&format!(
-            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}}]}}"#
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","state":"live"}}]}}"#
         ));
     }
     held_take_profit(&mut h, 0, 120);
@@ -6273,7 +5686,10 @@ fn a_later_cancel_chunk_never_overtakes_an_earlier_one() {
     let message = &h.failures.last().unwrap().message;
     assert_eq!(h.failures.last().unwrap().outcome, None, "{message}");
     for id in 100..110 {
-        assert!(message.contains(&format!("order {id} ")), "{message}");
+        assert!(
+            message.contains(&format!("Order {id} wasn’t cancelled")),
+            "{message}"
+        );
     }
     assert!(!message.contains("120"), "{message}");
     let status = |id: &str| h.e.store().order(id).unwrap().status;
@@ -6461,59 +5877,63 @@ fn a_command_of_only_a_split_merge_sends_nothing() {
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
-/// A put-back waits for every chunk up to its own: here an earlier chunk with nothing to
-/// put back still goes first, in master's chunk order (TEAL-868).
+// TEAL-1194: BloFin only read the trigger of a `conditional`, so a triggered limit rested plainly.
 #[test]
-fn a_put_back_waits_for_every_earlier_chunk() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.seed();
-    for id in 200..210 {
-        h.ws(&format!(
-            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"{id}","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","state":"live"}}]}}"#
-        ));
+fn an_entry_with_a_trigger_is_a_trigger_order() {
+    for (kind, order_price) in [("limit", "60000"), ("market", "-1")] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        place(
+            &mut h,
+            &format!(
+                r#"[{{"symbol":"BTCUSDT","type":"{kind}","side":"sell","amount":1,"price":60000,"triggerPrice":62000,"reduceOnly":true}}]"#
+            ),
+        );
+        let r = h.take("order-algo");
+        let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+        assert_eq!(p["orderType"], "trigger");
+        assert_eq!(p["triggerPrice"], "62000");
+        assert_eq!(p["orderPrice"], order_price);
+        assert_eq!(p["reduceOnly"], "true");
     }
-    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"100","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","slTriggerPrice":"55000","slTriggerPriceType":"mark","state":"live"}]}"#);
-    let mut ids: Vec<String> = (200..210).map(|id| format!("{id}__take_profit")).collect();
-    ids.push("100__take_profit".into());
-    h.handle(
-        1.0,
-        Event::Command(Command::CancelOrders { command: 7, ids }),
-    );
-    h.collect();
-    let mut paths = Vec::new();
-    for _ in 0..3 {
-        let request = h.pending.remove(0);
-        let path = request
-            .url
-            .split('?')
-            .next()
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_owned();
-        let body: serde_json::Value =
-            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-        let reply = if path == "cancel-tpsl" {
-            let rows: Vec<_> = body
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| serde_json::json!({"tpslId":row["tpslId"],"code":"0"}))
-                .collect();
-            paths.push(format!("{path}:{}", rows.len()));
-            serde_json::json!({"code":"0","data":rows}).to_string()
-        } else {
-            assert_eq!(body["slTriggerPrice"], "55000");
-            paths.push(path);
-            tpsl_placement_ack(&request, 300)
-        };
-        h.respond(request, &reply);
-        if paths.len() < 3 {
-            resume_after(&mut h, 1000.0);
-        }
+}
+
+/// `effective` says that an order triggered, not that it is over: it may rest on. Told before the
+/// placement is answered, cancel all still asks for it. A filled one it leaves alone.
+#[test]
+fn cancel_all_asks_for_a_stop_that_took_effect_before_its_answer() {
+    for (state, asked) in [("effective", true), ("filled", false)] {
+        let mut h = Harness::new();
+        h.open_private();
+        h.seed();
+        let order = r#"[{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"triggerPrice":55000,"reduceOnly":true,"price":54900}]"#;
+        place(&mut h, order);
+        let first = h.take("order-algo");
+        h.ws(&format!(r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","algoId":"501","orderType":"trigger","side":"sell","size":"1","triggerPrice":"55000","orderPrice":"54900","triggerPriceType":"last","marginMode":"cross","positionSide":"net","reduceOnly":"true","state":"{state}"}}]}}"#));
+        h.respond(first, r#"{"code":"0","data":{"algoId":"501","code":"0"}}"#);
+        let orders = serde_json::from_str(order).unwrap();
+        h.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders { command: 8, orders }),
+        );
+        h.collect();
+        let second = h.take("order-algo");
+        let symbol = "BTCUSDT".into();
+        h.handle(
+            1.0,
+            Event::Command(Command::CancelSymbolOrders { command: 9, symbol }),
+        );
+        h.collect();
+        h.respond(second, r#"{"code":"0","data":{"algoId":"502","code":"0"}}"#);
+        let cancels: Vec<_> = (h.pending.iter())
+            .filter(|r| r.url.contains("cancel"))
+            .map(|r| r.body.clone().unwrap())
+            .collect();
+        assert_eq!(cancels.len(), usize::from(asked), "{state}: {cancels:?}");
+        assert!(
+            cancels.iter().all(|body| body.contains("501")),
+            "{cancels:?}"
+        );
     }
-    assert_eq!(paths, ["cancel-tpsl:10", "cancel-tpsl:1", "order-tpsl"]);
-    assert!(h.failures.is_empty(), "{:?}", h.failures.last());
 }

@@ -4,11 +4,12 @@ import type { ExchangeName, Order, PlaceOrderOpts } from '@tealstreet/safe-cex/s
 import { tradfiPreflightMessage } from '@tealstreet/safe-cex/src/instrument-class/describe';
 import { classifyMarket } from '@tealstreet/safe-cex/src/instrument-class/resolve';
 import { assertMinimumPrice, roundOrderPrice } from '@tealstreet/script-api-core/src/order/orderPricing';
-import { cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
+import { BatchOrderLeftOutError, cutText } from '@tealstreet/script-api-core/src/order/downSizeReduceOrder';
 import { nativePositionSize, type NativeSizeInputs } from '@tealstreet/script-api-core/src/order/positionSizing';
 import { clampReduceOnlyOrder, prepareOrder } from '@tealstreet/script-api-core/src/order/prepareOrder';
 import { ScriptValidationError } from '@tealstreet/script-api-core/src/order/ScriptValidationError';
 import { gateCliOrder, releaseUnsentCliOrders } from './enforcedRisk/gate';
+import { requireCliMarket } from './requireCliMarket';
 
 /**
  * The CLI's door onto the shared order policy.
@@ -39,12 +40,10 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   notice: (cut: string) => void,
   // Orders this one replaces, so they reserve no position size. `be` keeps them open until this one is listed.
   replacing: readonly Order[] = [],
+  // The orders of the same command sized so far (`ReduceOnlyClampContext.batch`).
+  batch?: PlaceOrderOpts[],
 ): PlaceOrderOpts => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === opts.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${opts.symbol}`);
-
-  // `ExchangeLike.name` is a plain string; every venue check downstream treats
-  // an unrecognised one as "not this venue" and fails closed.
+  const market = requireCliMarket(exchange, opts.symbol);
   const exchangeName = exchange.name as ExchangeName;
 
   // Tradfi preflight. `classifyMarket` reads from `Market.info` with no new
@@ -57,6 +56,33 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
   const tradfiMsg = tradfiPreflightMessage(opts.symbol, exchangeName, classifyMarket(exchangeName, market));
   if (tradfiMsg) throw new ScriptValidationError(tradfiMsg);
 
+  return prepareUnasked(exchange, opts, notice, replacing, batch);
+};
+
+/**
+ * A spike rule's reduce-only order: the same policy without the TradFi preflight. Nobody is there to answer it, and a
+ * position must not stay open over a warning; the venue decides.
+ */
+export const prepareRuleClose = <
+  T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number; reduceOnly: true },
+>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+): PlaceOrderOpts => prepareUnasked(exchange, opts, notice, []);
+
+const prepareUnasked = <T extends { symbol: string; type: PlaceOrderOpts['type']; amount: number }>(
+  exchange: ExchangeLike,
+  opts: T,
+  notice: (cut: string) => void,
+  replacing: readonly Order[],
+  batch?: PlaceOrderOpts[],
+): PlaceOrderOpts => {
+  const market = requireCliMarket(exchange, opts.symbol);
+
+  // `ExchangeLike.name` is a plain string; every venue check downstream treats
+  // an unrecognised one as "not this venue" and fails closed.
+  const exchangeName = exchange.name as ExchangeName;
   const rounded = prepareOrder(opts, { market, exchangeName });
 
   const clamped = clampReduceOnlyOrder(rounded, {
@@ -67,6 +93,7 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
     restingOrders: (exchange.store?.orders ?? []).filter((order) => !replacing.some(({ id }) => id === order.id)),
     ticker: exchange.store?.tickers?.find((t) => t.symbol === opts.symbol),
     bitgetAccountMode: exchange.bitgetAccountMode,
+    batch,
     onCut: (cut) => notice(cutText(cut, market.precision?.amount)),
   });
 
@@ -78,7 +105,8 @@ export const prepareCliOrder = <T extends { symbol: string; type: PlaceOrderOpts
 /**
  * The plural form, for a caller that sends a whole ladder in one venue call —
  * `scale`, via `exchange.placeOrders`. A throw from ANY rung rejects the batch,
- * which is right there: one `placeOrders` either goes or it does not.
+ * which is right there: one `placeOrders` either goes or it does not. Only a
+ * close the rungs before it left nothing for is dropped, and the trader told.
  *
  * `swarm` deliberately does NOT use this. It fires each slice as its own
  * `placeOrder` and settles them independently, so it prepares per slice inside
@@ -90,8 +118,16 @@ export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpt
   notice: (cut: string) => void,
 ): PlaceOrderOpts[] => {
   const prepared: PlaceOrderOpts[] = [];
+  const batch: PlaceOrderOpts[] = [];
   try {
-    for (const order of orders) prepared.push(prepareCliOrder(exchange, order, notice));
+    for (const order of orders) {
+      try {
+        prepared.push(prepareCliOrder(exchange, order, notice, [], batch));
+      } catch (error) {
+        if (!(error instanceof BatchOrderLeftOutError)) throw error;
+        notice(error.message);
+      }
+    }
   } catch (error) {
     // the batch will not go, so the rungs already admitted hold nothing
     releaseUnsentCliOrders(prepared);
@@ -109,8 +145,7 @@ export const prepareCliOrders = <T extends { symbol: string; type: PlaceOrderOpt
  * caller to round a size with the placement rule by accident.
  */
 export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, price: number): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${symbol}`);
+  const market = requireCliMarket(exchange, symbol);
   const rounded = roundOrderPrice(price, market);
   // Rounding itself can produce zero, so a caller's pre-rounding `price > 0`
   // check does not cover this. `bump`/`move` validate the shifted price before
@@ -150,8 +185,7 @@ export const prepareCliAmendPrice = (exchange: ExchangeLike, symbol: string, pri
  * and stays: there IS a market there, and one-to-one is the rule.
  */
 export const nativeCloseSize = (exchange: ExchangeLike, position: NativeSizeInputs & { symbol: string }): number => {
-  const market = exchange.store?.markets?.find((m) => m.symbol === position.symbol);
-  if (!market) throw new ScriptValidationError(`Market not found for ${position.symbol}`);
+  const market = requireCliMarket(exchange, position.symbol);
   const amount = nativePositionSize(position, market);
   if (amount === null)
     throw new ScriptValidationError(

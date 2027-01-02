@@ -47,7 +47,7 @@ fn result<'a>(p: &'a Port, id: &str) -> &'a Value {
         .1
 }
 #[test]
-fn equal_swarm_fires_every_slice_concurrently_and_absorbs_lot_remainder() {
+fn equal_swarm_fires_every_slice_concurrently_and_spreads_the_lots_left_over() {
     let mut p = port();
     let mut e = Exec::default();
     e.handle(&req("swarm buy $500 into 3", "r"), &mut p);
@@ -57,7 +57,7 @@ fn equal_swarm_fires_every_slice_concurrently_and_absorbs_lot_remainder() {
         .iter()
         .map(|c| c.2[0]["amount"].as_f64().unwrap())
         .collect();
-    assert_eq!(sizes, vec![0.003, 0.003, 0.004]);
+    assert_eq!(sizes, vec![0.004, 0.003, 0.003]);
     assert!(p.events.iter().all(|(op, _)| op != "exec-result"));
     for (i, id) in [(2, "third"), (0, "first"), (1, "second")] {
         e.complete(p.calls[i].0, Ok(json!([id])), &mut p);
@@ -78,7 +78,7 @@ fn irregular_weights_match_ts_distribution_and_keep_exact_total_after_rounding()
         .iter()
         .map(|c| c.2[0]["amount"].as_f64().unwrap())
         .collect();
-    assert_eq!(sizes, vec![0.002, 0.006, 0.004]);
+    assert_eq!(sizes, vec![0.003, 0.005, 0.004]);
 }
 #[test]
 fn mixed_unknown_and_success_keep_only_fulfilled_native_ids_and_never_retry_failed_slice() {
@@ -160,6 +160,79 @@ fn a_second_swarm_is_refused_whole_against_calls_from_first_payload() {
     e.handle(&req("swarm buy $5000 into 20", "two"), &mut p);
     assert_eq!(p.calls.len(), 20);
     assert_eq!(result(&p, "two")["success"], false);
+}
+/// A refused swarm sends nothing, so it must not say that its orders were made smaller.
+#[test]
+fn a_swarm_says_its_cuts_only_when_it_goes_out() {
+    let said = |p: &Port| {
+        let logs = p.events.iter().filter(|(op, _)| op == "exec-log");
+        logs.filter(|(_, d)| d["message"].as_str().unwrap().starts_with("Reduced"))
+            .count()
+    };
+    let mut p = port();
+    p.store["venue"] = json!("hyperliquid");
+    // The slices count each other, so only the last one is made smaller.
+    p.store["positions"] = json!([{"symbol":"BTCUSDT","side":"long","contracts":0.1}]);
+    p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.061,"price":49000}]);
+    let mut e = Exec::default();
+    e.handle(&req("swarm sell $2000 into 20 reduce", "first"), &mut p);
+    assert_eq!((p.calls.len(), said(&p)), (20, 1));
+    e.handle(&req("swarm sell $2000 into 20 reduce", "second"), &mut p);
+    assert_eq!((p.calls.len(), said(&p)), (20, 1));
+}
+/// The slices of one swarm are in no order list yet, so each one counts for the next (TEAL-1534).
+#[test]
+fn a_reduce_swarm_counts_its_own_slices() {
+    for (command, sizes, said, summary) in [
+        (
+            "swarm sell $400 into 4 reduce",
+            vec![0.002, 0.002, 0.002, 0.002],
+            vec![],
+            "Swarm placed: 4 BTCUSDT sell order(s)",
+        ),
+        (
+            "swarm sell $450 into 3 reduce",
+            vec![0.003, 0.003, 0.002],
+            vec![
+                "Reduced from 0.003 to 0.002: 0.008 of your BTCUSDT position is reserved by 1 open close order and 2 earlier orders of this batch",
+            ],
+            "Swarm placed: 3 BTCUSDT sell order(s)",
+        ),
+        (
+            "swarm sell $600 into 4 reduce",
+            vec![0.003, 0.003, 0.002],
+            vec![
+                "Reduced from 0.003 to 0.002: 0.008 of your BTCUSDT position is reserved by 1 open close order and 2 earlier orders of this batch",
+                "Order of 0.003 not sent: 0.01 of your BTCUSDT position is reserved by 1 open close order and 3 earlier orders of this batch",
+            ],
+            "Swarm partial: 3 placed, 1 failed",
+        ),
+    ] {
+        let mut p = port();
+        p.store["venue"] = json!("hyperliquid");
+        p.store["positions"] =
+            json!([{"symbol":"BTCUSDT","side":"long","contracts":0.01,"positionMode":"hedged"}]);
+        p.store["orders"] = json!([{"symbol":"BTCUSDT","side":"sell","type":"limit","status":"open","amount":0.002,"price":49000,"reduceOnly":true}]);
+        let mut e = Exec::default();
+        e.handle(&req(command, "r"), &mut p);
+        let sent: Vec<_> = p
+            .calls
+            .iter()
+            .map(|c| c.2[0]["amount"].as_f64().unwrap())
+            .collect();
+        assert_eq!(sent, sizes, "{command}");
+        for i in 0..p.calls.len() {
+            e.complete(p.calls[i].0, Ok(json!([format!("id{i}")])), &mut p);
+        }
+        let logs: Vec<_> = p
+            .events
+            .iter()
+            .filter(|(op, _)| op == "exec-log")
+            .map(|(_, d)| d["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(logs, [said, vec![summary]].concat(), "{command}");
+        assert_eq!(result(&p, "r")["success"], true);
+    }
 }
 #[test]
 fn oversized_tiny_bad_symbol_and_bad_randomness_swarm_refuse_without_dispatch() {

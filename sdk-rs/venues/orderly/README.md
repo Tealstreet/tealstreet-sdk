@@ -18,6 +18,12 @@ example `PERP_XLM_USDC_mythos` becomes `XLMUSDC_mythos`. Private positions
 retain distinct cross/isolated IDs. A selected margin mode controls settings
 and leverage writes without discarding positions in the other mode.
 
+Every order names its margin mode, and it is never a guess (TEAL-1489). `GET /v1/client/margin_modes` lists
+every symbol, so a symbol missing from a complete list is on Cross, Orderly's documented default. When that
+read failed, or a symbol's row was unusable, the first order, leverage change or leverage read on it reads the
+list again. It waits at most 5 s, then is refused unsent. Closing a side's only position uses that position's
+mode and does not wait.
+
 Funding topics use separate sockets with at most 90 subscriptions each. The
 main socket reserves three aggregate topics and supports 97 distinct book or
 candle subscriptions in total. Exceeding that capacity logs an explicit error;
@@ -29,15 +35,9 @@ hyphen. IDs on split orders, brackets or conditional orders fail before any
 write, because the native API cannot preserve the caller's requested identity
 across those operations. Native order IDs remain exact decimal strings.
 
-Ordinary split quantities match the legacy TypeScript formatter: emit
-`ceil(amount / max)` equal rounded lots, then a separately rounded modulo
-remainder. This intentionally preserves legacy under-allocation: 26 with a
-maximum of 5 and step of 1 sends `[4, 4, 4, 4, 4, 4, 1]`, totaling 25.
-KNOWN-ISSUE: legacy TS under-allocates (sum 25 of requested 26); kept for exact TS parity per Sam's decision
-Generated below-minimum tails reach the venue, whose refusal stops the serial
-placement sequence; no local remainder/minimum or hundred-lot gate is added.
-Like Lodash `times`, a lot count above `Number.MAX_SAFE_INTEGER` produces no
-equal lots; a nonzero modulo remainder still produces its separate order.
+The lots of a split order add up to exactly the order (TEAL-1400): `ceil(amount / max)` lots, then the modulo
+remainder. Steps that do not divide evenly go one each to the first lots, and a remainder below the minimum is
+spread over them: 26 with a maximum of 5 and a step of 1 sends `[5, 4, 4, 4, 4, 4, 1]`. More than 10,000 lots is refused.
 Reference: `packages/safe-cex/src/__tests__/reference/orderly/orderly.exchange.ts:1073-1106`.
 
 Standalone stop-loss and take-profit orders accept the app's `triggerPrice`

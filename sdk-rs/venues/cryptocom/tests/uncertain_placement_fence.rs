@@ -128,6 +128,39 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     );
 }
 
+/// TEAL-1409: a stop moves with one amend while another order is unconfirmed, unless Crypto.com
+/// does not say it is reduce-only.
+#[test]
+fn a_reduce_only_stop_moves_beside_an_unconfirmed_order() {
+    for (exec_inst, moves) in [(r#""exec_inst":["REDUCE_ONLY"],"#, true), ("", false)] {
+        let mut h = Harness::new();
+        h.load();
+        let stop = format!(
+            r#"{{"order_id":"8123","instrument_name":"BTCUSD-PERP","order_type":"STOP_LOSS","side":"SELL",{exec_inst}"quantity":"1","trigger_price":"80","cumulative_quantity":"0","status":"ACTIVE","time_in_force":"GOOD_TILL_CANCEL","update_time":1}}"#
+        );
+        h.ws("user.advance.order", &stop);
+        place(&mut h, 1, "first");
+        advance(&mut h, 50.0);
+        let write = h.http("private/create-order");
+        h.event(Event::HttpFailed {
+            request: write.id,
+            error: "response lost after acceptance",
+        });
+        advance(&mut h, 50.0);
+        h.failures.clear();
+        h.event(Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "8123".into(),
+            price: Some(81.0),
+            amount: None,
+        }));
+        advance(&mut h, 50.0);
+        assert_eq!(sent(&h, "advanced/amend-order"), moves, "{exec_inst}");
+        let refused = (h.failures.iter()).any(|e| e.message.contains("still being confirmed"));
+        assert_eq!(refused, !moves, "{exec_inst}: {:?}", h.failures);
+    }
+}
+
 #[test]
 fn a_rejected_row_on_another_market_releases_the_fence() {
     let mut h = Harness::new();
@@ -222,14 +255,8 @@ fn cancel_all(h: &mut Harness, command: u32) {
     }));
 }
 
-fn refused_cancel_all(h: &Harness) -> bool {
-    h.failures
-        .iter()
-        .any(|e| e.message.contains("before cancelling all orders"))
-}
-
 #[test]
-fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() {
+fn cancel_all_goes_out_beside_an_unknown_placement() {
     let mut h = Harness::new();
     h.load();
     place(&mut h, 1, "first");
@@ -242,37 +269,13 @@ fn an_unknown_placement_fences_cancel_all_until_the_fresh_order_read_releases() 
     advance(&mut h, 50.0);
     h.failures.clear();
 
-    // Composed from the store, cancel-all cannot reach the unseen placement: refused NotSent.
     cancel_all(&mut h, 2);
     advance(&mut h, 50.0);
-    assert!(
-        h.failures
-            .iter()
-            .any(|e| e.message.contains("before cancelling all orders")
-                && e.outcome == Some(safe_cex_engine::Outcome::NotSent)),
-        "cancel-all is refused NotSent while the placement is uncertain"
-    );
-    assert!(
-        !sent(&h, "cancel-all-orders"),
-        "nothing is cancelled while fenced"
-    );
-
-    // The fresh account cycle answers clean and releases the fence.
-    h.reply("get-positions", EMPTY);
-    h.reply("user-balance", BALANCE);
-    h.reply("advanced/get-open-orders", EMPTY);
-    h.reply("private/get-open-orders", EMPTY);
-    h.failures.clear();
-    cancel_all(&mut h, 3);
+    assert!(h.failures.is_empty(), "{:?}", h.failures);
+    assert!(sent(&h, "cancel-all-orders"));
+    place(&mut h, 3, "retry");
     advance(&mut h, 50.0);
-    assert!(
-        !refused_cancel_all(&h),
-        "a fresh clean read releases cancel-all"
-    );
-    assert!(
-        sent(&h, "cancel-all-orders"),
-        "cancel-all is sent once released"
-    );
+    assert!(refused_uncertain(&h), "the symbol stays fenced");
 }
 
 fn place_on(h: &mut Harness, command: u32, symbol: &str, client: &str) {

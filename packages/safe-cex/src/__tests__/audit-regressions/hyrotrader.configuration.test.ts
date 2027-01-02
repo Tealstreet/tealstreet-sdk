@@ -3,10 +3,9 @@ import { resolve } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { exchangeMetadata } from '../../exchangeMetadata';
 import { FrameStore } from '../../store/frameStore';
-// Transform the real constructor graph during setup; load() still re-evaluates
-// it after each environment change rather than timing cold imports in a test.
-import '../reference/bybit/hyrotrader.exchange';
+import { HyrotraderExchange } from '../reference/bybit/hyrotrader.exchange';
 
 // The account-options mapper never constructs an exchange. Avoid importing
 // every venue through its unused factory dependency, and fail if it is called.
@@ -16,212 +15,90 @@ vi.mock('../../index', () => ({
   },
 }));
 
-const load = async (rest = '', publicWs = '', privateWs = '', prodRest = '', prodPublicWs = '', prodPrivateWs = '') => {
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_SIMULATOR_REST_URL', rest);
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_SIMULATOR_PUBLIC_WS_URL', publicWs);
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_SIMULATOR_PRIVATE_WS_URL', privateWs);
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_PROD_REST_URL', prodRest);
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_PROD_PUBLIC_WS_URL', prodPublicWs);
-  vi.stubEnv('NEXT_PUBLIC_HYROTRADER_PROD_PRIVATE_WS_URL', prodPrivateWs);
-  vi.resetModules();
-  return import('../../exchanges/bybit/bybit.types');
+const PRODUCTION = 'https://sim-bybit.hyro.trade';
+const DEMO = 'https://sim-tealstreet.hyro.site';
+
+const live: HyrotraderExchange[] = [];
+const create = (hyrotraderMode?: 'demo' | 'production') => {
+  const exchange = new HyrotraderExchange(
+    'hyrotrader',
+    { key: '', secret: '', ...(hyrotraderMode && { extra: { hyrotraderMode } }) },
+    new FrameStore(),
+  );
+  live.push(exchange);
+  return exchange;
 };
 afterEach(() => {
+  live.splice(0).forEach((exchange) => exchange.dispose());
   vi.unstubAllEnvs();
   vi.resetModules();
 });
 
-describe('HyroTrader build-time configuration', () => {
-  // SDK #3487 moved the default; beta setup must name the same endpoint.
-  it('documents the configured default challenge origin in the Rust beta setup', async () => {
-    const { HYROTRADER_DEFAULT_PROD_REST_ORIGIN } = await load();
-    const setup = readFileSync(resolve(__dirname, '../../../../../sdk-rs/venues/bybit/README.md'), 'utf8');
-    const documentedOrigin = setup.match(/default production\/challenge REST to\s+`([^`]+)`/)?.[1];
-    expect(documentedOrigin).toBe(HYROTRADER_DEFAULT_PROD_REST_ORIGIN);
-  });
-
-  it('derives secure socket URLs from the configured REST origin for both networks', async () => {
-    const { HYROTRADER_SIMULATOR_URL, HYROTRADER_SIMULATOR_WS_URL } = await load(' https://simulator.test/// ');
-    expect(HYROTRADER_SIMULATOR_URL).toEqual({ livenet: 'https://simulator.test', testnet: 'https://simulator.test' });
+describe('HyroTrader hosts', () => {
+  it('fixes the production and demo hosts in code, on both network names', async () => {
+    const types = await import('../../exchanges/bybit/bybit.types');
     for (const network of ['livenet', 'testnet'] as const) {
-      expect(HYROTRADER_SIMULATOR_WS_URL.public.linear[network]).toBe('wss://simulator.test/v5/public/linear');
-      expect(HYROTRADER_SIMULATOR_WS_URL.private[network]).toBe('wss://simulator.test/v5/private');
-    }
-  });
-  it('uses explicit public and private socket overrides when supplied', async () => {
-    const { HYROTRADER_SIMULATOR_WS_URL, HYROTRADER_PROD_WS_URL } = await load(
-      'https://simulator.test',
-      'wss://public.test/feed/',
-      'wss://private.test/account/',
-      'https://prod.test',
-      'wss://prod-public.test/feed/',
-      'wss://prod-private.test/account/',
-    );
-    expect(HYROTRADER_SIMULATOR_WS_URL.public.linear.livenet).toBe('wss://public.test/feed');
-    expect(HYROTRADER_SIMULATOR_WS_URL.private.livenet).toBe('wss://private.test/account');
-    expect(HYROTRADER_PROD_WS_URL.public.linear.livenet).toBe('wss://prod-public.test/feed');
-    expect(HYROTRADER_PROD_WS_URL.private.livenet).toBe('wss://prod-private.test/account');
-  });
-
-  it('keeps simulator and production origins separate', async () => {
-    const { HYROTRADER_SIMULATOR_URL, HYROTRADER_PROD_URL, HYROTRADER_PROD_WS_URL } = await load(
-      'https://simulator.test',
-      '',
-      '',
-      'https://prod.test',
-    );
-    expect(HYROTRADER_SIMULATOR_URL.livenet).toBe('https://simulator.test');
-    expect(HYROTRADER_PROD_URL.livenet).toBe('https://prod.test');
-    expect(HYROTRADER_PROD_WS_URL.public.linear.livenet).toBe('wss://prod.test/v5/public/linear');
-    expect(HYROTRADER_PROD_WS_URL.private.livenet).toBe('wss://prod.test/v5/private');
-  });
-
-  it('uses the Hyro-hosted simulator as the default production origin', async () => {
-    const { HYROTRADER_DEFAULT_PROD_REST_ORIGIN, HYROTRADER_PROD_URL, HYROTRADER_PROD_WS_URL } = await load();
-    expect(HYROTRADER_PROD_URL).toEqual({
-      livenet: HYROTRADER_DEFAULT_PROD_REST_ORIGIN,
-      testnet: HYROTRADER_DEFAULT_PROD_REST_ORIGIN,
-    });
-    expect(HYROTRADER_PROD_WS_URL.public.linear.livenet).toBe('wss://sim-tealstreet.hyro.site/v5/public/linear');
-    expect(HYROTRADER_PROD_WS_URL.private.livenet).toBe('wss://sim-tealstreet.hyro.site/v5/private');
-
-    const { HyrotraderExchange } = await import('../reference/bybit/hyrotrader.exchange');
-    const exchange = new HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-    try {
-      expect(exchange.getBybitRestBaseUrl('livenet')).toBe('https://sim-tealstreet.hyro.site');
-    } finally {
-      exchange.dispose();
+      expect(types.HYROTRADER_PROD_URL[network]).toBe(PRODUCTION);
+      expect(types.HYROTRADER_PROD_WS_URL.public.linear[network]).toBe('wss://sim-bybit.hyro.trade/v5/public/linear');
+      expect(types.HYROTRADER_PROD_WS_URL.private[network]).toBe('wss://sim-bybit.hyro.trade/v5/private');
+      expect(types.HYROTRADER_SIMULATOR_URL[network]).toBe(DEMO);
+      expect(types.HYROTRADER_SIMULATOR_WS_URL.public.linear[network]).toBe(
+        'wss://sim-tealstreet.hyro.site/v5/public/linear',
+      );
+      expect(types.HYROTRADER_SIMULATOR_WS_URL.private[network]).toBe('wss://sim-tealstreet.hyro.site/v5/private');
     }
   });
 
-  it('marks bundled demo accounts as demo while using simulator config', async () => {
-    await load('https://simulator.test');
-    const { HyrotraderExchange } = await import('../reference/bybit/hyrotrader.exchange');
-    const exchange = new HyrotraderExchange(
-      'hyrotrader',
-      { key: '', secret: '', extra: { hyrotraderMode: 'demo' } },
-      new FrameStore(),
-    );
-    try {
-      expect(exchange.isDemo).toBe(true);
-      expect(exchange.getBybitRestBaseUrl('livenet')).toBe('https://simulator.test');
-    } finally {
-      exchange.dispose();
-    }
+  it('ignores deployment variables, so a key cannot be sent to another host', async () => {
+    for (const mode of ['PROD', 'SIMULATOR'])
+      for (const part of ['REST', 'PUBLIC_WS', 'PRIVATE_WS'])
+        vi.stubEnv(`NEXT_PUBLIC_HYROTRADER_${mode}_${part}_URL`, 'https://elsewhere.test');
+    vi.resetModules();
+    const types = await import('../../exchanges/bybit/bybit.types');
+    expect(types.HYROTRADER_PROD_URL.livenet).toBe(PRODUCTION);
+    expect(types.HYROTRADER_SIMULATOR_URL.livenet).toBe(DEMO);
+    expect(JSON.stringify(types)).not.toContain('elsewhere.test');
   });
 
-  it('keeps simulator config scoped to bundled demo accounts when production env is unset', async () => {
-    await load('https://simulator.test');
-    const { HyrotraderExchange } = await import('../reference/bybit/hyrotrader.exchange');
-    const exchange = new HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-    try {
-      expect(exchange.isDemo).toBe(false);
-      expect(exchange.getBybitRestBaseUrl('livenet')).toBe('https://sim-tealstreet.hyro.site');
-      expect(exchange.getBybitPublicWsUrl('linear', 'livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/public/linear');
-      expect(exchange.getBybitPrivateWsUrl('livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/private');
-    } finally {
-      exchange.dispose();
-    }
+  it('documents both hosts in the venue setup and probes the production one for latency', () => {
+    const setup = readFileSync(resolve(__dirname, '../../../../../sdk-rs/venues/bybit/README.md'), 'utf8');
+    expect(setup).toContain(`\`${PRODUCTION}\``);
+    expect(setup).toContain(`\`${DEMO}\``);
+    expect(exchangeMetadata.hyrotrader.latencyDomain).toBe(new URL(PRODUCTION).host);
   });
 
-  it('marks unflagged accounts as production', async () => {
-    await load('', '', '', 'https://prod.test');
-    const { HyrotraderExchange } = await import('../reference/bybit/hyrotrader.exchange');
-    const exchange = new HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-    try {
-      expect(exchange.isDemo).toBe(false);
-      expect(exchange.getBybitRestBaseUrl('livenet')).toBe('https://prod.test');
-    } finally {
-      exchange.dispose();
-    }
+  it.each([undefined, 'production'] as const)('sends an ordinary account (mode %s) to production only', (mode) => {
+    const exchange = create(mode);
+    expect(exchange.isDemo).toBe(false);
+    expect(exchange.getBybitRestBaseUrl('livenet')).toBe(PRODUCTION);
+    expect(exchange.getBybitPublicWsUrl('linear', 'livenet')).toBe('wss://sim-bybit.hyro.trade/v5/public/linear');
+    expect(exchange.getBybitPrivateWsUrl('livenet')).toBe('wss://sim-bybit.hyro.trade/v5/private');
   });
 
-  it('reloads real constructors with fresh production origins while existing instances retain their captured config', async () => {
-    await load('https://first.test');
-    const firstModule = await import('../reference/bybit/hyrotrader.exchange');
-    const first = new firstModule.HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-    try {
-      await load('', '', '', 'https://second.test');
-      const secondModule = await import('../reference/bybit/hyrotrader.exchange');
-      const second = new secondModule.HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-      try {
-        expect(first.getBybitRestBaseUrl('livenet')).toBe('https://sim-tealstreet.hyro.site');
-        expect(first.getBybitPublicWsUrl('linear', 'livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/public/linear');
-        expect(first.getBybitPrivateWsUrl('livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/private');
-        expect(second.getBybitRestBaseUrl('livenet')).toBe('https://second.test');
-        expect(second.getBybitPublicWsUrl('linear', 'livenet')).toBe('wss://second.test/v5/public/linear');
-        expect(second.getBybitPrivateWsUrl('livenet')).toBe('wss://second.test/v5/private');
-      } finally {
-        second.dispose();
-      }
-    } finally {
-      first.dispose();
-    }
+  it('sends an explicit demo account to the demo simulator', () => {
+    const exchange = create('demo');
+    expect(exchange.isDemo).toBe(true);
+    expect(exchange.getBybitRestBaseUrl('livenet')).toBe(DEMO);
+    expect(exchange.getBybitPublicWsUrl('linear', 'livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/public/linear');
+    expect(exchange.getBybitPrivateWsUrl('livenet')).toBe('wss://sim-tealstreet.hyro.site/v5/private');
   });
 
-  it('maps hyro demo account records into demo exchange options', async () => {
+  it('maps only an account marked as the demo into demo exchange options', async () => {
     const { accountToExchangeOptions } = await import('../../createExchangeFromAccount');
-    expect(
-      accountToExchangeOptions({
-        exchange: 'hyrotrader',
-        name: 'default-demo',
-        apiKey: 'demo',
-        apiSecret: 'secret',
-        hyrotraderDemo: true,
-      }).extra?.hyrotraderMode,
-    ).toBe('demo');
-    expect(
-      accountToExchangeOptions({
-        exchange: 'hyrotrader',
-        name: 'prod',
-        apiKey: 'prod',
-        apiSecret: 'secret',
-      }).extra?.hyrotraderMode,
-    ).toBe('production');
+    const account = { exchange: 'hyrotrader', name: 'challenge', apiKey: 'key', apiSecret: 'secret' } as const;
+    expect(accountToExchangeOptions({ ...account, hyrotraderDemo: true }).extra?.hyrotraderMode).toBe('demo');
+    expect(accountToExchangeOptions({ ...account, hyrotraderDemo: false }).extra?.hyrotraderMode).toBe('production');
+    expect(accountToExchangeOptions(account).extra?.hyrotraderMode).toBe('production');
   });
 
-  it('does not define public production credential env config', async () => {
-    const types = await load('', '', '', 'https://prod.test');
-    expect(JSON.stringify(types)).not.toContain('NEXT_PUBLIC_HYROTRADER_PROD_API');
-    expect(JSON.stringify(types)).not.toContain('HYROTRADER_PROD_API_SECRET');
-  });
-
-  it('keeps the local REST order-lifecycle fallback engaged for both demo and prod', async () => {
-    // The base `BybitExchange` gates the local REST order-lifecycle fallback
-    // on `isDemo || BYBIT_BRAZIL_SITE_ID`. This branch flipped hyrotrader's
-    // `isDemo` to `false` for prod so journaling/grading classify prod live,
-    // which would silently disable the fallback for prod accounts and let
-    // place/cancel/amend REST responses sit un-reflected in the store until a
-    // private-WS frame arrives. HyroTrader's private WS is simulator-backed
-    // in both modes and its delivery reliability has not yet been
-    // independently measured against Bybit mainnet (see the `probe-coverage`
-    // close-out in `.cursor/plans/hyrotrader-audit_757b4e5d.plan.md`), so
-    // `HyrotraderExchange` overrides the gate to run the fallback
-    // unconditionally. Removing this override without first producing a
-    // probe entry demonstrating mainnet-grade private-WS delivery is a
-    // regression gate.
-    await load('https://simulator.test', '', '', 'https://prod.test');
-    const { HyrotraderExchange } = await import('../reference/bybit/hyrotrader.exchange');
-
-    const demo = new HyrotraderExchange(
-      'hyrotrader',
-      { key: '', secret: '', extra: { hyrotraderMode: 'demo' } },
-      new FrameStore(),
-    );
-    const prod = new HyrotraderExchange('hyrotrader', { key: '', secret: '' }, new FrameStore());
-    try {
-      // The method is `protected` on the base — reach through the instance
-      // for the audit assertion. Any caller shape would be acceptable; the
-      // invariant is that both resolve to `true`.
-      const demoFallback = (demo as unknown as { shouldUseLocalRestOrderLifecycleFallback: () => boolean })
-        .shouldUseLocalRestOrderLifecycleFallback;
-      const prodFallback = (prod as unknown as { shouldUseLocalRestOrderLifecycleFallback: () => boolean })
-        .shouldUseLocalRestOrderLifecycleFallback;
-      expect(demoFallback.call(demo)).toBe(true);
-      expect(prodFallback.call(prod)).toBe(true);
-    } finally {
-      demo.dispose();
-      prod.dispose();
+  it('keeps the local REST order-lifecycle fallback engaged for both demo and production', () => {
+    // The base gates this fallback on `isDemo`. HyroTrader's private WS is simulator-backed in
+    // both modes and its delivery is not yet measured against Bybit mainnet, so both keep it.
+    for (const exchange of [create('demo'), create()]) {
+      const { shouldUseLocalRestOrderLifecycleFallback: fallback } = exchange as unknown as {
+        shouldUseLocalRestOrderLifecycleFallback: () => boolean;
+      };
+      expect(fallback.call(exchange)).toBe(true);
     }
   });
 });

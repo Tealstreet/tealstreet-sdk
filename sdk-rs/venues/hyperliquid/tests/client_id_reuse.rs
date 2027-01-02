@@ -127,7 +127,7 @@ fn an_unknown_placement_holds_its_client_id_on_another_symbol() {
     let (mut e, _) = ready("disabled");
     unknown_placement(&mut e);
     let eth: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":20,"clientOrderId":CLOID
     }))
     .unwrap();
     place(&mut e, 8, vec![eth]);
@@ -161,6 +161,8 @@ fn full_position_stop(cloid: &str) -> PlaceOrderOpts {
 }
 const WAITING: &str =
     r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+const CANCELLED: &str =
+    r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
 
 #[test]
 fn a_placement_after_an_accepted_full_position_stop_of_its_client_id_is_not_sent() {
@@ -399,7 +401,7 @@ fn a_repeated_terminal_frame_for_an_old_order_keeps_a_newer_placements_hold() {
     reply(&mut e, &second[0], 503, "unavailable");
     fire_timers(&mut e);
     let eth: PlaceOrderOpts = serde_json::from_value(json!({
-        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":20,"clientOrderId":CLOID
     }))
     .unwrap();
     place(&mut e, 8, vec![eth]);
@@ -618,14 +620,11 @@ fn assert_cancels_oid_50(actions: &[Action], command: CommandId) {
     let sent = writes(actions);
     assert_eq!(sent.len(), 1, "{actions:?}");
     let body: serde_json::Value = serde_json::from_str(sent[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(
-        body["action"],
-        json!({"type":"cancel","cancels":[{"a":0,"o":50}]})
-    );
+    assert_eq!(cancelled_oids(&body["action"]), [50]);
 }
 
 /// TEAL-1121: an accepted full-position stop answers with no oid, so its cloid is the ID
-/// the caller holds. It cancels the listed row by that row's oid.
+/// the caller holds. It cancels the listed row.
 #[test]
 fn a_full_position_stop_is_cancelled_by_the_client_id_its_placement_returned() {
     for named in [None, Some(false), Some(true)] {
@@ -689,6 +688,170 @@ fn a_client_id_never_sent_or_listed_is_not_among_the_open_orders() {
     let error = failed(&actions, 8).expect("unknown");
     assert!(
         error.message.contains("isn’t among your open orders"),
+        "{error:?}"
+    );
+}
+
+fn trigger_row(oid: u64, cloid: &str, kind: &str, trigger: f64) -> String {
+    json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":oid,"cloid":cloid,
+        "side":"A","limitPx":"76","triggerPx":trigger.to_string(),"origSz":"0","sz":"0",
+        "reduceOnly":true,"orderType":kind,"children":[],"isTrigger":true,"isPositionTpsl":true},"status":"open"}]})
+    .to_string()
+}
+fn amend(e: &mut Engine<Hyperliquid>, command: u32, id: &str, price: f64) {
+    e.handle(
+        safe_cex_engine::test_support::dispatch_now(e).max(2001.0),
+        Event::Command(Command::AmendOrder {
+            command,
+            id: id.into(),
+            price: Some(price),
+            amount: None,
+        }),
+    );
+}
+/// HL re-reads a trigger before replacing it: the read an amend starts with, by the row's oid.
+fn amend_read(actions: &[Action], command: CommandId) -> HttpRequest {
+    assert!(failed(actions, command).is_none(), "{actions:?}");
+    let read = actions.iter().find_map(|a| match a {
+        Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+        _ => None,
+    });
+    let read = read.unwrap_or_else(|| panic!("{actions:?}"));
+    let body: serde_json::Value = serde_json::from_str(read.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["oid"], 50, "{body}");
+    read
+}
+
+/// The one write `actions` holds, as its request and its action.
+fn only_write(actions: &[Action]) -> (HttpRequest, serde_json::Value) {
+    let mut sent = writes(actions);
+    assert_eq!(sent.len(), 1, "{:?}", failed(actions, 9).map(|e| e.message));
+    let write = sent.remove(0);
+    let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+    (write, body["action"].clone())
+}
+fn assert_replacement(action: &serde_json::Value, tag: &str, price: f64) {
+    let sent = &action["orders"][0]["t"]["trigger"];
+    assert_eq!(sent["tpsl"], tag);
+    assert_eq!(sent["triggerPx"], price.to_string());
+}
+
+/// TEAL-1124: an edit by the returned client ID replaces the listed row, as one by its oid does.
+#[test]
+fn a_full_position_trigger_is_amended_by_the_client_id_its_placement_returned() {
+    for (kind, tag, trigger, price) in [
+        ("Stop Market", "sl", 80.0, 82.0),
+        ("Take Profit Market", "tp", 120.0, 122.0),
+    ] {
+        for id in ["50", CLOID] {
+            let (mut e, socket) = accepted_stop();
+            let frame = trigger_row(50, CLOID, kind, trigger);
+            message(&mut e, socket, 2001.0, &frame);
+            amend(&mut e, 9, id, price);
+            let read = amend_read(&fire_timers(&mut e), 9);
+            let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            let row = &frame["data"][0]["order"];
+            let status = json!({"status":"order","order":{"order":row,"status":"open"}});
+            reply(&mut e, &read, 200, &status.to_string());
+            // A whole stop is placed first and cancelled once the new one is listed (TEAL-1158).
+            let placed_first = tag == "sl";
+            if placed_first {
+                let (place, sent) = only_write(&fire_timers(&mut e));
+                assert_replacement(&sent, tag, price);
+                reply(&mut e, &place, 200, WAITING);
+                let new = sent["orders"][0]["c"].as_str().unwrap();
+                let now = safe_cex_engine::test_support::dispatch_now(&e);
+                message(&mut e, socket, now, &trigger_row(51, new, kind, price));
+                assert!(e.store().order("50").is_some(), "{id}: still resting");
+            }
+            let actions = e.drain_plain().collect();
+            let until = safe_cex_engine::test_support::dispatch_now(&e) + 1_000.0;
+            let (cancel, sent) = only_write(&advance_packet_timers(&mut e, actions, until));
+            assert_eq!(cancelled_oids(&sent), [50], "{id}");
+            reply(&mut e, &cancel, 200, CANCELLED);
+            if !placed_first {
+                assert_replacement(&only_write(&fire_timers(&mut e)).1, tag, price);
+            }
+            assert!(e.store().order("50").is_none(), "{id}: the old row is gone");
+        }
+    }
+}
+
+/// An edit sent before the row is listed waits for it, then goes out at once.
+#[test]
+fn an_amend_by_client_id_goes_out_as_soon_as_its_stop_is_listed() {
+    let (mut e, socket) = accepted_stop();
+    subscribe_amend_quote(&mut e, socket, 2001.0);
+    amend(&mut e, 9, CLOID, 82.0);
+    let actions = fire_timers(&mut e);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    assert!(failed(&actions, 9).is_none(), "{actions:?}");
+    let now = safe_cex_engine::test_support::dispatch_now(&e);
+    message(&mut e, socket, now, &stop_row(50, CLOID));
+    amend_read(&fire_timers(&mut e), 9);
+}
+
+#[test]
+fn a_stop_never_listed_refuses_its_amend_as_not_listed_yet() {
+    let (mut e, _) = accepted_stop();
+    amend(&mut e, 9, CLOID, 82.0);
+    let actions = e.drain_plain().collect();
+    let until = safe_cex_engine::test_support::dispatch_now(&e) + 10_001.0;
+    let actions = advance_packet_timers(&mut e, actions, until);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let error = failed(&actions, 9).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(error.message.contains("hasn’t listed order"), "{error:?}");
+    assert!(error.message.contains("wasn’t changed"), "{error:?}");
+}
+
+/// The engine's own stop check judges the listed order: listed already, or listed while it waited.
+#[test]
+fn an_unsafe_stop_edit_by_client_id_is_refused_as_it_is_by_oid() {
+    for (id, listed_first) in [("50", true), (CLOID, true), (CLOID, false)] {
+        let (mut e, socket) = accepted_stop();
+        subscribe_amend_quote(&mut e, socket, 2001.0);
+        let row = stop_row(50, CLOID);
+        if listed_first {
+            message(&mut e, socket, 2001.0, &row);
+        }
+        amend(&mut e, 9, id, 5_000.0);
+        if !listed_first {
+            message(&mut e, socket, 2001.0, &row);
+        }
+        let actions = fire_timers(&mut e);
+        assert!(writes(&actions).is_empty(), "{id}: {actions:?}");
+        let error = failed(&actions, 9).expect("refused");
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{id}");
+        assert!(error.message.contains("over 10x away"), "{id}: {error:?}");
+    }
+}
+
+#[test]
+fn a_second_amend_by_client_id_conflicts_with_the_one_in_flight() {
+    let (mut e, socket) = accepted_stop();
+    subscribe_amend_quote(&mut e, socket, 2001.0);
+    message(&mut e, socket, 2001.0, &stop_row(50, CLOID));
+    amend(&mut e, 9, "50", 82.0);
+    amend_read(&fire_timers(&mut e), 9);
+    amend(&mut e, 10, CLOID, 83.0);
+    let actions = fire_timers(&mut e);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    assert!(failed(&actions, 10).is_some(), "{actions:?}");
+}
+
+#[test]
+fn a_client_id_two_open_orders_share_amends_neither() {
+    let (mut e, socket) = ready("disabled");
+    message(&mut e, socket, 1900.0, &stop_row(50, CLOID));
+    message(&mut e, socket, 1901.0, &stop_row(51, CLOID));
+    amend(&mut e, 8, CLOID, 82.0);
+    let actions = fire_timers(&mut e);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let error = failed(&actions, 8).expect("ambiguous");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("More than one open order"),
         "{error:?}"
     );
 }

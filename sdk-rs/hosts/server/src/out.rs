@@ -12,6 +12,8 @@ pub const OUTBOUND_CAPACITY: usize = 1024;
 #[derive(Default)]
 pub struct Delivery {
     state: Mutex<DeliveryState>,
+    /// A frame just queued wants its proof now, not at the next keepalive.
+    wanted: Notify,
 }
 
 #[derive(Default)]
@@ -22,12 +24,74 @@ struct DeliveryState {
     proven: u64,
     /// The last frame dropped unwritten: a retired account's output.
     dropped: u64,
+    /// The standing notices told on this socket, whichever of its clients told them.
+    told: Vec<Told>,
+}
+
+/// One standing notice told once on a socket.
+struct Told {
+    account: String,
+    order: String,
+    /// The frames that told it, until their proof was passed on.
+    unproved: Option<(u64, u64)>,
 }
 
 impl Delivery {
     /// The number of the last frame queued.
     pub fn queued(&self) -> u64 {
         self.state.lock().unwrap().queued
+    }
+
+    /// Runs `send` unless this socket was already told of `order`, and asks for its proof.
+    pub(crate) fn tell_once(&self, account: &str, order: &str, send: impl FnOnce()) {
+        let mut state = self.state.lock().unwrap();
+        let state_told = &mut state.told;
+        if (state_told.iter()).any(|told| told.account == account && told.order == order) {
+            return;
+        }
+        let before = state.queued;
+        drop(state);
+        send();
+        let mut state = self.state.lock().unwrap();
+        // One that queued nothing can never be proved, so it was not told.
+        if state.queued > before {
+            let unproved = Some((before, state.queued));
+            state.told.push(Told {
+                account: account.to_owned(),
+                order: order.to_owned(),
+                unproved,
+            });
+            self.wanted.notify_one();
+        }
+    }
+
+    /// Passes on the notices of `account` this socket has now proved; `heard` answers whether it took
+    /// one. A notice whose frame was dropped can never be proved, so it is forgotten.
+    pub(crate) fn settle_told(&self, account: &str, heard: impl Fn(&str) -> bool) {
+        let mut state = self.state.lock().unwrap();
+        let (proven, dropped) = (state.proven, state.dropped);
+        state.told.retain_mut(|told| {
+            let Some((before, after)) = told.unproved.filter(|_| told.account == account) else {
+                return true;
+            };
+            if dropped > before {
+                return false;
+            }
+            if proven >= after && heard(&told.order) {
+                told.unproved = None;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn awaits_proof(&self, account: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        (state.told.iter()).any(|told| told.account == account && told.unproved.is_some())
+    }
+
+    /// A notice just queued wants its proof now, not at the next keepalive.
+    pub async fn proof_wanted(&self) {
+        self.wanted.notified().await;
     }
 
     /// The keepalive Ping's payload: how many frames precede it.
@@ -493,6 +557,33 @@ impl Out {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing waits for a proof that cannot come: a notice not queued, or whose frame was dropped.
+    #[test]
+    fn a_notice_that_can_never_be_proved_is_not_waited_for() {
+        let (out, mut sent, _) = Out::channel(8);
+        let delivery = out.delivery();
+        delivery.tell_once("acct", "stop", || {});
+        assert!(!delivery.awaits_proof("acct"));
+
+        let account = out.account("acct");
+        delivery.tell_once("acct", "stop", || assert!(account.send("a".into())));
+        assert!(delivery.awaits_proof("acct"));
+        out.retire_account("acct");
+        assert!(sent.try_recv().is_err(), "dropped unwritten");
+        delivery.settle_told("acct", |_| panic!("not proved"));
+        assert!(!delivery.awaits_proof("acct"));
+
+        let account = out.account("acct");
+        delivery.tell_once("acct", "stop", || assert!(account.send("b".into())));
+        assert_eq!(sent.try_recv().unwrap(), "b", "so it may be told again");
+        delivery.tell_once("acct", "stop", || panic!("told already"));
+        delivery.ponged(&delivery.ping());
+        delivery.settle_told("acct", |_| false);
+        assert!(delivery.awaits_proof("acct"), "the account was busy");
+        delivery.settle_told("acct", |order| order == "stop");
+        assert!(!delivery.awaits_proof("acct"));
+    }
 
     #[test]
     fn only_a_pong_echoing_a_ping_written_after_a_frame_proves_it() {

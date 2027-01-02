@@ -15,6 +15,7 @@ it.each(['webhook', 'webhook status', 'webhook claim', 'webhook release'])(
         preprocessStore: {},
         logger: { info() {} },
         getAdapterContext: () => undefined,
+        typedSymbolRefused: () => false,
         captureStorageSession: () => ({ isCurrent: () => true, assertCurrent() {} }),
         assertStorageSession() {},
         refreshEnforcedRiskSettingsIfStale: async () => {},

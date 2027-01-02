@@ -110,7 +110,8 @@ fn cancel(h: &mut Harness, filled: &str, status: &str) {
     let request = h.take("/api/v3/order?");
     assert_eq!(request.method, Method::Delete);
     h.reply(request.id, 200, "", &ack(filled, status));
-    assert!(h.result(71).unwrap().is_ok());
+    // A row that says it filled was not cancelled (TEAL-1262).
+    assert_eq!(h.result(71).unwrap().is_ok(), status != "FILLED");
 }
 
 #[test]
@@ -676,4 +677,46 @@ fn the_first_order_list_after_a_reconnect_is_kept() {
     h.respond("/api/v3/openOrders", 200, &orders("2"));
     assert!(h.engine.store().order("maker").is_some());
     assert!(!h.engine.store().loaded().orders_stale);
+}
+
+/// TEAL-1306: Spot cancels one order at a time; a refused one stops no other and each answers
+/// for itself, while a rate limit leaves the rest unsent.
+#[test]
+fn several_spot_cancels_each_have_their_own_result() {
+    let row = orders("0");
+    let row = row.trim_start_matches('[').trim_end_matches(']');
+    let second = row.replace("maker", "other").replace("12", "13");
+    let refused = (400, r#"{"code":-2010,"msg":"cancel rejected"}"#);
+    let limited = (429, r#"{"code":-1003,"msg":"Too many requests"}"#);
+    for (answer, sent, expected) in [
+        (refused, vec!["maker", "other"], ["notSent", "applied"]),
+        (limited, vec!["maker"], ["unknown", "notSent"]),
+    ] {
+        let mut h = ready(&format!("[{row},{second}]"));
+        h.event(Event::Command(Command::CancelOrders {
+            command: 72,
+            ids: vec!["maker".into(), "other".into()],
+        }));
+        let mut went = Vec::new();
+        while let Some(at) = h.requests.iter().position(|r| r.method == Method::Delete) {
+            let request = h.requests.remove(at);
+            if request.url.contains("maker") {
+                h.reply(request.id, answer.0, "", answer.1);
+                went.push("maker");
+            } else {
+                let done = ack("0", "CANCELED")
+                    .replace("maker", "other")
+                    .replace("12", "13");
+                h.reply(request.id, 200, "", &done);
+                went.push("other");
+            }
+        }
+        assert_eq!(went, sent);
+        let error = &h.failures.last().expect("a failure").1;
+        let rows = serde_json::to_value(error.elements.as_ref().unwrap()).unwrap();
+        for (index, own) in expected.iter().enumerate() {
+            assert_eq!(rows[index]["index"], index);
+            assert_eq!(rows[index]["status"], *own, "{rows}");
+        }
+    }
 }

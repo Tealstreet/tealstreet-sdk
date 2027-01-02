@@ -12,9 +12,12 @@ import { setEnforcedRiskPolicy } from '@tealstreet/cli-core/src/order/enforcedRi
 import { getAuthState, getProxyTokenFromConfig } from './auth';
 import {
   __resetEnforcedRiskSettingsForTest,
+  confirmEnforcedRiskSettings,
   CRITICAL_BASE_HEADER,
+  enforcedRiskSettingsConfirmed,
   enforcedRiskSettingsCurrent,
   noteEnforcedRiskRevisionPushed,
+  noteEnforcedRiskSettingsLink,
   noteEnforcedRiskSettingsResync,
   readEnforcedRiskSettings,
   readEnforcedRiskSnapshot,
@@ -25,6 +28,8 @@ import {
   writeAutoStopExcludedForget,
   writeAutoStopFrozen,
   disableAutoStopLoss,
+  readSpikeSettings,
+  saveSpikeTriggers,
 } from './enforced-risk-settings';
 import { getStoragePath, runInStorageSession, selectStorageOwner } from './storage-context';
 
@@ -126,6 +131,70 @@ describe('enforced risk setting', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('the last check before Auto SL sends a stop (TEAL-1054)', () => {
+    const body = { ...enabledBody, revision: 4 };
+    const readThen = async (ms: number) => {
+      vi.useFakeTimers();
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      await refreshEnforcedRiskSettings();
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+      await vi.advanceTimersByTimeAsync(ms);
+      fetchMock.mockClear();
+    };
+    /** How long the check took. */
+    const check = async () => {
+      const from = Date.now();
+      let took: number | undefined;
+      void confirmEnforcedRiskSettings().then(() => (took = Date.now() - from));
+      for (let t = 0; t < 1_500 && took === undefined; t += 50) await vi.advanceTimersByTimeAsync(50);
+      return took;
+    };
+    afterEach(() => void vi.useRealTimers());
+
+    it('a read under 2 s old is not asked for again', async () => {
+      await readThen(1_900);
+      expect(await check()).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('an older one is, and its answer counts', async () => {
+      await readThen(10_000);
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      expect(enforcedRiskSettingsConfirmed()).toBe(false);
+      await check();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+    });
+
+    it.each([
+      ['a live link vouches for a read under a minute old', true, 50_000, true],
+      ['not for an older one', true, 61_000, false],
+      ['and nothing does with the link down', false, 5_000, false],
+    ])('with no answer for 1 s, %s', async (_rule, link, age, allowed) => {
+      noteEnforcedRiskSettingsLink(link);
+      await readThen(age);
+      fetchMock.mockImplementation(() => new Promise(() => undefined));
+      expect(await check()).toBeLessThanOrEqual(1_000);
+      expect(enforcedRiskSettingsConfirmed()).toBe(allowed);
+      // what openings and spike rules go by is as it was: their own age limit, never this check
+      expect(enforcedRiskSettingsCurrent()).toBe(age <= 60_000);
+    });
+
+    it('a read that lands after that lifts the hold', async () => {
+      await readThen(5_000);
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      await check();
+      expect(enforcedRiskSettingsConfirmed()).toBe(false);
+      // asking again while held waits for nothing
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      expect(await check()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10);
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      await refreshEnforcedRiskSettings();
+      expect(enforcedRiskSettingsConfirmed()).toBe(true);
+    });
   });
 
   it('is not current for Auto SL when the server does not send the frozen max loss record', async () => {
@@ -484,5 +553,72 @@ describe('enforced risk setting', () => {
     await refreshEnforcedRiskSettings();
     expect(fetchMock).not.toHaveBeenCalled();
     expect(readEnforcedRiskSettings()).toEqual({ status: 'off' });
+  });
+});
+
+describe('spike rules in the synced settings (TEAL-1316)', () => {
+  const rule = (id: string, updatedAt = 1) => ({ id, updatedAt, armed: false });
+  const body = (over: Record<string, unknown> = {}) => ({ ...enabledBody, revision: 9, ...over });
+  const read = async (over: Record<string, unknown> = {}) => {
+    fetchMock.mockResolvedValueOnce(Response.json(body(over)));
+    await refreshEnforcedRiskSettings();
+  };
+
+  it('tells no rules apart from a server that predates them', async () => {
+    await read({ spikeTriggers: null });
+    expect(readSpikeSettings()?.spikeTriggers).toEqual({ rules: [] });
+    await read();
+    expect(readSpikeSettings()?.spikeTriggers).toBeUndefined();
+    await expect(saveSpikeTriggers((stored) => stored)).resolves.toMatchObject({ ok: false });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads locks only while they are on, and the fat finger limit', async () => {
+    const lock = { account: 'main', symbol: 'BTCUSDT', side: 'long' };
+    await read({ positionLocksEnabled: true, positionLocks: [lock, 'x'], fatFingerProtectionCeiling: 500 });
+    expect(readSpikeSettings()).toMatchObject({ positionLocks: [lock], fatFingerCeiling: 500 });
+    await read({ positionLocksEnabled: false, positionLocks: [lock] });
+    expect(readSpikeSettings()).toMatchObject({ positionLocks: [], fatFingerCeiling: 0 });
+  });
+
+  it('keeps the same rules object when a read changed none', async () => {
+    await read({ spikeTriggers: { rules: [rule('a')] } });
+    const first = readSpikeSettings()?.spikeTriggers;
+    await read({ spikeTriggers: { rules: [rule('a')] }, revision: 10 });
+    expect(readSpikeSettings()?.spikeTriggers).toBe(first);
+  });
+
+  it('saves against the revision it read', async () => {
+    await read({ spikeTriggers: { rules: [rule('a')] } });
+    const next = { rules: [rule('a'), rule('b')] };
+    // the database returns a rule's keys in its own order
+    const reordered = next.rules.map(({ id, updatedAt, armed }) => ({ armed, id, updatedAt }));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: reordered } })));
+    await expect(saveSpikeTriggers(() => next)).resolves.toEqual({ ok: true });
+    const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(url).toBe('http://localhost:3000/api/cli/spike-triggers');
+    expect((init.headers as Record<string, string>)[CRITICAL_BASE_HEADER]).toBe('9');
+    expect(JSON.parse(String(init.body))).toEqual({ spikeTriggers: next });
+    expect(readSpikeSettings()).toMatchObject({ revision: 10, spikeTriggers: { rules: reordered } });
+  });
+
+  it('sends nothing for a refused change, and says when another device was first', async () => {
+    await read({ spikeTriggers: { rules: [] } });
+    await expect(saveSpikeTriggers(() => 'No such rule')).resolves.toEqual({ ok: false, message: 'No such rule' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 409 }));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 11, spikeTriggers: { rules: [rule('z')] } })));
+    await expect(saveSpikeTriggers(() => ({ rules: [rule('a')] }))).resolves.toMatchObject({
+      ok: false,
+      message: expect.stringContaining('another device'),
+    });
+    expect(readSpikeSettings()?.spikeTriggers).toEqual({ rules: [rule('z')] });
+  });
+
+  it('does not report a save the answer does not show', async () => {
+    await read({ spikeTriggers: { rules: [rule('a', 1)] } });
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: [rule('a', 1)] } })));
+    fetchMock.mockResolvedValueOnce(Response.json(body({ revision: 10, spikeTriggers: { rules: [rule('a', 1)] } })));
+    await expect(saveSpikeTriggers(() => ({ rules: [rule('a', 2)] }))).resolves.toMatchObject({ ok: false });
   });
 });

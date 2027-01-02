@@ -24,6 +24,10 @@ pub fn starts_job(op: &str) -> bool {
             | "twap:resume"
             | "twap:state"
             | "exec"
+            | "grid:start"
+            | "grid:update"
+            | "grid:resume"
+            | "grid:state"
     )
 }
 
@@ -53,6 +57,8 @@ struct Drain {
     ready: bool,
     forcing: bool,
     forced: bool,
+    /// Installed by `stop_user`, which removes it, until an operator's start takes it over.
+    stop: bool,
     protect_residents: bool,
     rebalance_intent: Option<RebalanceIntent>,
     idle: Option<IdleRelease>,
@@ -169,6 +175,11 @@ impl User {
         Ok(state)
     }
 
+    /// The whole box is going, not only this user.
+    pub(crate) fn box_draining(&self) -> bool {
+        self.box_draining.load(Ordering::Acquire)
+    }
+
     pub fn latched(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         expire_idle(&mut state);
@@ -220,7 +231,11 @@ impl User {
             if let Some(running) = tracked.running.upgrade() {
                 let (rows, waiting) = running.jobs();
                 pending += waiting;
-                for row in rows {
+                // A paused grid never ends by itself: waiting for one would block every release.
+                for row in rows
+                    .iter()
+                    .filter(|row| !(row.kind == "grid" && row.parked))
+                {
                     jobs.push(json!({"accountName":tracked.name,"kind":row.kind,"id":row.id}));
                 }
             }
@@ -375,7 +390,8 @@ impl Users {
         request: &str,
         ttl: Duration,
     ) -> Result<Value, IdleReleaseError> {
-        self.idle_release_guarded(user, request, ttl, IdleReleasePurpose::Recovery, || false)
+        let recovery = IdleReleasePurpose::Recovery;
+        self.idle_release_guarded(user, request, ttl, recovery, || false, || {})
     }
 
     pub(crate) fn idle_release_guarded(
@@ -385,6 +401,7 @@ impl Users {
         ttl: Duration,
         purpose: IdleReleasePurpose,
         has_retained_resident: impl FnOnce() -> bool,
+        latched: impl FnOnce(),
     ) -> Result<Value, IdleReleaseError> {
         let entry = self.get(user);
         let mut state = entry.state.lock().unwrap();
@@ -423,6 +440,7 @@ impl Users {
             ready: true,
             forcing: false,
             forced: false,
+            stop: false,
             protect_residents: false,
             rebalance_intent: None,
             idle: Some(IdleRelease {
@@ -439,6 +457,8 @@ impl Users {
         let id = drain.id.clone();
         state.rebalance_start_token = None;
         state.drain = Some(drain);
+        // Still under the user's lock: no latch can end and no session begin before this ran.
+        latched();
         drop(state);
         let entry = Arc::downgrade(&entry);
         tokio::spawn(async move {
@@ -456,6 +476,33 @@ impl Users {
     pub fn start(&self, user: &str, cap_ms: u64) -> Value {
         self.start_inner(user, cap_ms, None::<fn() -> bool>)
             .expect("an unprotected operator drain cannot refuse a resident")
+    }
+
+    /// A stop's own latch, the one of an earlier stop included. `None` while that one is still
+    /// forcing, or while another is installed: a move or an operator owns that.
+    pub(crate) fn start_stop(&self, user: &str) -> Option<String> {
+        let entry = self.get(user);
+        let mut state = entry.state.lock().unwrap();
+        expire_idle(&mut state);
+        if let Some(drain) = &state.drain {
+            return (drain.stop && !drain.forcing).then(|| drain.id.clone());
+        }
+        state.rebalance_start_token = None;
+        let id = crate::accounts::resume_id();
+        state.drain = Some(Drain {
+            id: id.clone(),
+            started: Instant::now(),
+            cap_ms: DEFAULT_CAP_MS,
+            capped: false,
+            ready: false,
+            forcing: false,
+            forced: false,
+            stop: true,
+            protect_residents: false,
+            rebalance_intent: None,
+            idle: None,
+        });
+        Some(id)
     }
 
     pub(crate) fn start_guarded(
@@ -498,11 +545,15 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                stop: false,
                 protect_residents,
                 rebalance_intent: None,
                 idle: None,
             });
             drain.protect_residents |= protect_residents;
+            if std::mem::take(&mut drain.stop) {
+                (drain.started, drain.cap_ms) = (Instant::now(), cap_ms);
+            }
         }
         Ok(self.status(user))
     }
@@ -554,6 +605,7 @@ impl Users {
                 ready: false,
                 forcing: false,
                 forced: false,
+                stop: false,
                 protect_residents,
                 rebalance_intent: Some(intent),
                 idle: None,
@@ -593,6 +645,27 @@ impl Users {
             return false;
         }
         retire_idle(&mut state);
+        state.drain = None;
+        true
+    }
+
+    /// Removes the latch `start_stop` installed once their sockets have left. True when there is
+    /// nothing more to do: it is gone, or an operator's drain has taken it over.
+    pub(crate) fn release_stop(&self, user: &str, id: &str) -> bool {
+        let Some(entry) = self.find(user) else {
+            return true;
+        };
+        let mut state = entry.state.lock().unwrap();
+        let Some(drain) = state
+            .drain
+            .as_ref()
+            .filter(|drain| drain.stop && drain.id == id)
+        else {
+            return true;
+        };
+        if drain.forcing || state.sockets > 0 {
+            return false;
+        }
         state.drain = None;
         true
     }
@@ -696,7 +769,8 @@ impl Users {
 
 fn idle_proof(user: &str, drain: &Drain, idle: &IdleRelease) -> Value {
     json!({"userTag":crate::accounts::user_tag(user),"drainId":drain.id,
-        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at})
+        "released":true,"checkedAt":idle.checked_at,"expiresAt":idle.expires_at,
+        "bootId":crate::state::boot_id()})
 }
 
 fn idle_refusal(state: &Activity) -> Option<&'static str> {
@@ -789,7 +863,9 @@ mod tests {
         let users = Users::default();
         let before = crate::accounts::now_ms();
         let proof = users.idle_release("u", REQUEST, TTL).unwrap();
-        assert_eq!(proof.as_object().unwrap().len(), 5);
+        // Six since `bootId` joined the proof, so the router can tell which process gave it.
+        assert_eq!(proof.as_object().unwrap().len(), 6);
+        assert_eq!(proof["bootId"], crate::state::boot_id());
         assert_eq!(proof["userTag"], crate::accounts::user_tag("u"));
         assert_eq!(proof["released"], true);
         assert!(proof["checkedAt"].as_u64().unwrap() >= before);
@@ -902,6 +978,7 @@ mod tests {
                 account_flush: Duration::from_millis(60),
                 access: None,
                 router_lease: Default::default(),
+                box_lease: Default::default(),
                 idle_release_ttl: TTL,
             },
             started: std::time::Instant::now(),
@@ -1183,6 +1260,7 @@ mod tests {
                             origin: "test".into(),
                             twap_owner: account.twap_owner.snapshot(),
                             action: Some(Box::new(receipt)),
+                            signing: None,
                         })
                         .unwrap();
                     let frame: Value = tokio::time::timeout(Duration::from_secs(2), async {
@@ -1397,6 +1475,37 @@ mod tests {
     }
 
     #[test]
+    fn a_drain_waits_for_a_grid_until_it_is_paused_and_its_orders_have_ended() {
+        let users = Users::default();
+        let running = tracked(&users, "u");
+        let grid = |paused, settling| {
+            vec![safe_cex_algo_grid::factory::GridJob {
+                id: "g".into(),
+                symbol: "BTC".into(),
+                side: safe_cex_algo_grid::GridSide::Long,
+                paused,
+                settling,
+            }]
+        };
+        users.start("u", DEFAULT_CAP_MS);
+        running.refresh_grids(grid(false, false));
+        let status = users.status("u");
+        assert_eq!(
+            status["runningJobs"],
+            json!([{"accountName":"acct","kind":"grid","id":"g"}])
+        );
+        running.refresh_grids(grid(true, true));
+        let status = users.status("u");
+        assert_eq!(
+            (&status["runningJobs"], &status["pendingStarts"]),
+            (&json!([]), &json!(1))
+        );
+        assert_eq!(status["released"], false);
+        running.refresh_grids(grid(true, false));
+        assert_eq!(users.status("u")["released"], true);
+    }
+
+    #[test]
     fn admission_and_release_are_one_fence_including_pending_exec_handoffs() {
         let users = Arc::new(Users::default());
         let running = tracked(&users, "u");
@@ -1532,6 +1641,77 @@ mod tests {
         assert_eq!(status["released"], false);
         assert!(registry.user_drains.get("u").admit().is_err());
         assert!(registry.user_drains.cancel("u", id));
+    }
+
+    #[test]
+    fn a_stop_removes_its_own_latch_once_the_sockets_left() {
+        let users = Users::default();
+        let socket = users.socket("u");
+        let id = users.start_stop("u").unwrap();
+        assert_eq!(users.status("u")["state"], "closing");
+        assert!(!users.release_stop("u", &id));
+        drop(socket);
+        assert!(users.release_stop("u", &id));
+        assert_eq!(users.status("u")["state"], "off");
+        assert!(users.release_stop("u", &id), "nothing more to do");
+    }
+
+    #[test]
+    fn a_stop_that_did_not_settle_refuses_new_work_until_the_sockets_left() {
+        let users = Users::default();
+        let socket = users.socket("u");
+        let running = tracked(&users, "u");
+        running.refresh(&[], &[json!({"id":"still-running"})], 0);
+        let id = users.start_stop("u").unwrap();
+        assert!(users.begin_force("u", &id).is_some());
+        assert!(users.start_stop("u").is_none(), "still forcing");
+        users.end_force("u", &id);
+        assert!(!users.release_stop("u", &id));
+        assert!(users.get("u").admit().is_err());
+        assert_eq!(
+            users.start_stop("u").as_deref(),
+            Some(id.as_str()),
+            "a repeat goes on"
+        );
+        assert!(users.begin_force("u", &id).is_some(), "and can force again");
+        users.end_force("u", &id);
+        drop(socket);
+        assert!(users.release_stop("u", &id));
+        assert!(users.get("u").admit().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_forced_end_that_never_finishes_its_task_leaves_no_stuck_latch() {
+        let registry = Arc::new(crate::accounts::Registry::new(
+            crate::threads::EngineThreads::start(1).unwrap(),
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+        ));
+        let running = tracked(&registry.user_drains, "u");
+        running.refresh(&[], &[json!({"id":"still-running"})], 0);
+        let started = registry.start_user_drain("u", DEFAULT_CAP_MS);
+        let id = started["drainId"].as_str().unwrap();
+        let force = registry.force_user_drain("u", id).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!registry.user_drains.cancel("u", id), "forcing");
+        // Drops the task where it waits, as a panic there would.
+        force.abort();
+        assert!(force.await.is_err());
+        assert!(registry.user_drains.cancel("u", id));
+    }
+
+    #[test]
+    fn a_drain_started_during_a_stop_outlives_it() {
+        let users = Users::default();
+        let id = users.start_stop("u").unwrap();
+        assert!(users.begin_force("u", &id).is_some());
+        let started = users.start("u", 1234);
+        assert_eq!(started["drainId"], id.as_str());
+        assert_eq!(started["capMs"], 1234);
+        users.end_force("u", &id);
+        assert!(users.release_stop("u", &id), "the stop leaves it alone");
+        assert_eq!(users.proof("u", &id)["released"], true);
+        assert!(users.cancel("u", &id), "only its owner removes it");
     }
 
     #[test]
@@ -1905,8 +2085,9 @@ mod resident_movement_guard_tests {
         let ttl = Duration::from_secs(20);
         for purpose in [IdleReleasePurpose::Recovery, IdleReleasePurpose::ReturnHome] {
             let users = Users::default();
-            let issue =
-                |purpose| users.idle_release_guarded("fixture", "request", ttl, purpose, || false);
+            let issue = |purpose| {
+                users.idle_release_guarded("fixture", "request", ttl, purpose, || false, || {})
+            };
             let proof = issue(purpose).unwrap();
             let other = match purpose {
                 IdleReleasePurpose::Recovery => IdleReleasePurpose::ReturnHome,
@@ -1937,11 +2118,30 @@ mod resident_movement_guard_tests {
                 assert!(entry.state.try_lock().is_err());
                 true
             },
+            || panic!("a refusal latches nothing"),
         );
         assert!(
             matches!(refusal, Err(IdleReleaseError::Refused(body)) if body["reason"] == "delegated-resident")
         );
         assert!(users.status("fixture")["drainId"].is_null());
+        let mut latched = 0;
+        for _ in 0..2 {
+            let ttl = Duration::from_secs(20);
+            let purpose = IdleReleasePurpose::ReturnHome;
+            let mark = || {
+                assert!(entry.state.try_lock().is_err());
+                latched += 1;
+            };
+            users
+                .idle_release_guarded("fixture", "granted", ttl, purpose, || false, mark)
+                .unwrap();
+        }
+        assert_eq!(latched, 1, "a repeated proof installs no second latch");
+        let id = users.status("fixture")["drainId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(users.cancel("fixture", &id));
         assert!(users.reserve_socket("fixture").is_ok());
     }
 }

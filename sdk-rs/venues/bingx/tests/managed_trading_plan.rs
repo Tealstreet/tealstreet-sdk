@@ -58,6 +58,7 @@ fn engine() -> Engine<Bingx> {
         taker_fee: None,
         maker_fee: None,
     }]);
+    support::read_one_way(&mut engine, START);
     engine
 }
 fn orders(count: usize) -> Vec<PlaceOrderOpts> {
@@ -860,12 +861,6 @@ fn ambiguous_http_timestamp_refusal_fences_writes_until_primary_snapshot() {
             "HTTP {status}: follow-up must be refused by the placement fence: {held:?}"
         );
 
-        let cancel = cancel_all(&mut engine, COMMAND + 11, START + 2.5);
-        assert!(
-            !cancel_all_sent(&cancel),
-            "HTTP {status}: cancel-all must stay fenced before reconciliation: {cancel:?}"
-        );
-        assert!(fenced(&cancel, COMMAND + 11));
         assert_fence_clears_only_on_the_primary_snapshot(&mut engine, &after);
     }
 }
@@ -1128,6 +1123,19 @@ fn cancel_packet(actions: &[Action]) -> HttpRequest {
         })
         .expect("one independent cancel")
 }
+fn status_read(actions: &[Action]) -> HttpRequest {
+    let reads: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Http(r) if r.method == Method::Get && r.url.contains("/trade/order?") => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads.len(), 1, "one read of the gone order's own status");
+    reads[0].clone()
+}
 fn order_reads(actions: &[Action]) -> Vec<HttpRequest> {
     actions
         .iter()
@@ -1170,7 +1178,7 @@ fn absent_cancel_keeps_the_row_until_a_fresh_managed_reconciliation_read() {
         "absent cancel requires one fresh-owner reconciliation"
     );
     assert_eq!(reads[0].timeout_ms, Some(20_000));
-    assert_eq!(ids(&actions), Vec::<String>::new());
+    let status = status_read(&actions);
     let done = respond(
         &mut e,
         &reads[0],
@@ -1180,6 +1188,14 @@ fn absent_cancel_keeps_the_row_until_a_fresh_managed_reconciliation_read() {
     );
     assert!(e.store().orders().is_empty());
     assert!(failures(&done).is_empty());
+    let done = respond(
+        &mut e,
+        &status,
+        START + 3.,
+        200,
+        r#"{"code":0,"data":{"order":{"orderId":"old","status":"CANCELLED"}}}"#,
+    );
+    assert_eq!(ids(&done), Vec::<String>::new());
 }
 // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at
 // packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:940-962.
@@ -1207,9 +1223,13 @@ fn independent_cancel_unknown_halts_the_sibling_without_retry() {
     assert_eq!(failures(&next).len(), 1);
     let error = &failures(&next)[0];
     assert_eq!(error.outcome, Some(Outcome::Unknown));
-    const ENGINE_UNKNOWN_TEXT: &str =
-        "We couldn’t confirm this change. Check your open orders before trying again.";
-    assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
+    assert!(
+        error.message.contains(
+            "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open."
+        ),
+        "{}",
+        error.message
+    );
     let rows = error.elements.as_ref().expect("complete cancel report");
     assert_eq!(rows.len(), 2);
     assert!(matches!(
@@ -1218,7 +1238,7 @@ fn independent_cancel_unknown_halts_the_sibling_without_retry() {
     ));
     assert!(matches!(
         &rows[1].result,
-        safe_cex_engine::write_plan::ElementResult::NotSent { error: None }
+        safe_cex_engine::write_plan::ElementResult::NotSent { .. }
     ));
     assert_eq!(
         e.store().order("old-a").unwrap().status,
@@ -1465,11 +1485,11 @@ fn fenced(actions: &[Action], command: u32) -> bool {
     actions.iter().any(|a| {
         matches!(a, Action::Notice(Notice::CommandFailed { command: id, error })
             if *id == command
-                && error.message == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.")
+                && error.message.starts_with("An earlier order hasn’t been confirmed."))
     })
 }
 /// The clearing snapshot is Primary-signed even with a read key configured, and
-/// cancel-all is refused until it commits.
+/// another placement is refused until it commits. Cancel-all goes out meanwhile.
 fn assert_fence_clears_only_on_the_primary_snapshot(
     engine: &mut Engine<Bingx>,
     actions: &[Action],
@@ -1477,9 +1497,8 @@ fn assert_fence_clears_only_on_the_primary_snapshot(
     let reads = order_reads(actions);
     assert_eq!(reads.len(), 1, "one fresh reconciliation snapshot");
     assert_eq!(api_key(&reads[0]), "primary-key", "PostUnknownOrderRead");
-    let refused = cancel_all(engine, COMMAND + 1, START + 3.);
-    assert!(fenced(&refused, COMMAND + 1));
-    assert!(!cancel_all_sent(&refused));
+    place(engine, 1);
+    assert!(fenced(&collect(engine, START + 2.), COMMAND));
     respond(
         engine,
         &reads[0],
@@ -1487,18 +1506,51 @@ fn assert_fence_clears_only_on_the_primary_snapshot(
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let admitted = cancel_all(engine, COMMAND + 2, START + 5.);
-    assert!(!fenced(&admitted, COMMAND + 2));
+    place(engine, 1);
     assert!(
-        cancel_all_sent(&admitted),
+        !fenced(&collect(engine, START + 5.), COMMAND),
         "a clean snapshot clears the fence"
     );
+    let cancelling = cancel_all(engine, COMMAND + 1, START + 6.);
+    assert!(!fenced(&cancelling, COMMAND + 1));
 }
 
-/// The beta ruling keeps cancel-all fenced: an Unknown create may land after
-/// the native DELETE, and BingX has no automatic late-landing cancellation.
+/// An Unknown create may land after the native DELETE: cancel-all goes out, and is not
+/// confirmed even when BingX answers success.
 #[test]
-fn lost_create_fences_cancel_all_until_the_fresh_primary_read() {
+fn cancel_all_goes_out_beside_a_lost_create() {
+    let mut e = engine();
+    place(&mut e, 1);
+    let first = packet(&collect(&mut e, START));
+    e.handle(
+        START + 1.,
+        Event::HttpFailed {
+            request: first.id,
+            error: "transport lost",
+        },
+    );
+    collect(&mut e, START + 1.);
+    let actions = cancel_all(&mut e, COMMAND, START + 2.);
+    let request = (actions.iter())
+        .find_map(|action| match action {
+            Action::Http(r) if r.url.contains("/trade/allOpenOrders") => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the cancel-all goes out");
+    let answered = respond(
+        &mut e,
+        &request,
+        START + 3.,
+        200,
+        r#"{"code":0,"data":{"success":[],"failed":[]}}"#,
+    );
+    let error = &failures(&answered)[0];
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
+}
+
+#[test]
+fn lost_create_fences_the_symbol_until_the_fresh_primary_read() {
     let mut e = engine();
     place(&mut e, 1);
     let first = packet(&collect(&mut e, START));
@@ -1518,7 +1570,7 @@ fn lost_create_fences_cancel_all_until_the_fresh_primary_read() {
 }
 
 #[test]
-fn absent_cancel_fences_cancel_all_until_the_primary_signed_snapshot() {
+fn an_absent_cancel_reads_once_and_blocks_no_new_order() {
     let mut e = engine();
     e.store_mut().set_orders(vec![open_order("old")]);
     e.handle(
@@ -1536,7 +1588,57 @@ fn absent_cancel_fences_cancel_all_until_the_primary_signed_snapshot() {
         200,
         r#"{"code":80016,"msg":"order not exist"}"#,
     );
-    assert_fence_clears_only_on_the_primary_snapshot(&mut e, &actions);
+    assert!(failures(&actions).is_empty());
+    let reads = order_reads(&actions);
+    assert_eq!(reads.len(), 1, "one fresh order read");
+    assert_eq!(api_key(&reads[0]), "primary-key");
+    // It may have filled: it stays counted until the read answers.
+    assert_eq!(
+        e.store().order("old").expect("still listed").status,
+        safe_cex_engine::model::OrderStatus::Open
+    );
+    place(&mut e, 1);
+    let placed = collect(&mut e, START + 2.);
+    let order = packet(&placed);
+    assert!(order_reads(&placed).is_empty(), "no second read");
+    let mut actions = [
+        actions,
+        placed,
+        acknowledge(&mut e, &order, START + 3., 77),
+        respond(
+            &mut e,
+            &reads[0],
+            START + 4.,
+            200,
+            r#"{"code":0,"data":{"orders":[]}}"#,
+        ),
+    ]
+    .concat();
+    // The placement touched the market after that read left, so the engine asks again.
+    assert!(e.store().order("old").is_some());
+    let mut now = START + 4.;
+    while order_reads(&actions).len() < 2 {
+        let (timer, at) = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetTimer { timer, at_ms } if *at_ms > now => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .expect("a re-ask is armed");
+        now = at;
+        assert!(now < START + 10_000., "asked again promptly");
+        e.handle(now, Event::TimerFired { timer });
+        actions.extend(collect(&mut e, now));
+    }
+    respond(
+        &mut e,
+        &order_reads(&actions)[1],
+        now + 1.,
+        200,
+        r#"{"code":0,"data":{"orders":[]}}"#,
+    );
+    assert!(e.store().order("old").is_none(), "the read drops it");
 }
 
 #[test]
@@ -1584,9 +1686,17 @@ fn an_order_read_epoch_cannot_clear_a_later_concurrent_unknown_write() {
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let refused = cancel_all(&mut e, COMMAND + 2, START + 4.);
-    assert!(fenced(&refused, COMMAND + 2));
-    assert!(!cancel_all_sent(&refused));
+    let retry = |e: &mut Engine<Bingx>, command, now| {
+        let mut retried = orders(1);
+        retried[0].client_order_id = Some(format!("epoch-{command}"));
+        let orders = retried;
+        e.handle(
+            now,
+            Event::Command(Command::PlaceOrders { command, orders }),
+        );
+        fenced(&collect(e, now), command)
+    };
+    assert!(retry(&mut e, COMMAND + 2, START + 4.));
     respond(
         &mut e,
         &fresh[0],
@@ -1594,9 +1704,7 @@ fn an_order_read_epoch_cannot_clear_a_later_concurrent_unknown_write() {
         200,
         r#"{"code":0,"data":{"orders":[]}}"#,
     );
-    let admitted = cancel_all(&mut e, COMMAND + 3, START + 6.);
-    assert!(!fenced(&admitted, COMMAND + 3));
-    assert!(cancel_all_sent(&admitted));
+    assert!(!retry(&mut e, COMMAND + 3, START + 6.));
 }
 
 fn coded_placement(e: &mut Engine<Bingx>, code: i64) -> Vec<Action> {
@@ -1653,7 +1761,7 @@ fn undocumented_duplicate_and_unlisted_codes_stay_unknown_until_the_next_read() 
 }
 
 #[test]
-fn missing_order_cancel_uses_the_existing_primary_read_and_symbol_fence() {
+fn missing_order_cancel_uses_the_existing_primary_read_and_blocks_nothing() {
     for body in [
         r#"{"code":109400,"msg":"order not exist"}"#,
         r#"{"code":109421,"msg":"order does not exist"}"#,
@@ -1674,12 +1782,28 @@ fn missing_order_cancel_uses_the_existing_primary_read_and_symbol_fence() {
             "{body}: {:?}",
             failures(&actions)
         );
-        assert_eq!(ids(&actions), Vec::<String>::new());
         assert_eq!(
             e.store().order("old").unwrap().status,
             safe_cex_engine::model::OrderStatus::Open
         );
-        assert_fence_clears_only_on_the_primary_snapshot(&mut e, &actions);
+        let done = respond(
+            &mut e,
+            &status_read(&actions),
+            START + 2.,
+            200,
+            r#"{"code":0,"data":{"order":{"orderId":"old","status":"FILLED"}}}"#,
+        );
+        let error = failures(&done)[0];
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(
+            error.cause_code,
+            Some(safe_cex_engine::ErrorCause::OrderGone)
+        );
+        let reads = order_reads(&actions);
+        assert_eq!(reads.len(), 1, "one fresh order read");
+        assert_eq!(api_key(&reads[0]), "primary-key");
+        let admitted = cancel_all(&mut e, COMMAND + 1, START + 3.);
+        assert!(cancel_all_sent(&admitted), "a cancel blocks nothing");
     }
 }
 

@@ -4,6 +4,7 @@ import { prepareCliOrder } from '../../order/prepareCliOrder';
 import { getExchangeMetadata } from '@tealstreet/safe-cex/src/exchangeMetadata';
 import { OrderSide, OrderTimeInForce, OrderType, PositionSide } from '@tealstreet/safe-cex/src/types';
 import type { ExchangeName } from '@tealstreet/safe-cex/src/types';
+import { isSpotBuy } from '@tealstreet/script-api-core/src/order/spotBuy';
 
 /**
  * A trailing stop on the open position — the "runner" leg.
@@ -68,6 +69,14 @@ export class TrailCommand extends TradingBaseCommand {
       return this.error(`More than one position is open on ${targetSymbol}; close one first.`);
     }
     const position = positions[0];
+    const isLong = position.side === PositionSide.Long;
+    const side = isLong ? OrderSide.Sell : OrderSide.Buy;
+    const market = exchange.store?.markets?.find((m) => m.symbol === targetSymbol);
+    if (isSpotBuy(market, side)) {
+      return this.error(
+        `trail: ${targetSymbol} is a spot market, so there is no position for a trailing buy to close; nothing was placed`,
+      );
+    }
 
     const ticker = exchange.store?.tickers?.find((t) => t.symbol === targetSymbol);
     const last = ticker?.last;
@@ -81,7 +90,6 @@ export class TrailCommand extends TradingBaseCommand {
       return this.error(`trail: "${distanceArg}" is not a usable distance.`);
     }
 
-    const isLong = position.side === PositionSide.Long;
     // The stop sits BEHIND the position: below a long, above a short.
     const price = isLong ? last - distance : last + distance;
     if (price <= 0) {
@@ -93,7 +101,7 @@ export class TrailCommand extends TradingBaseCommand {
         exchange,
         {
           symbol: targetSymbol,
-          side: isLong ? OrderSide.Sell : OrderSide.Buy,
+          side,
           type: OrderType.TrailingStopLoss,
           timeInForce: OrderTimeInForce.GoodTillCancel,
           reduceOnly: true,

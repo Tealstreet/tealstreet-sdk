@@ -22,6 +22,8 @@ pub enum Plan {
     Reply(Value),
     /// Answered from the account's engine store, as `rust.exchange.ts` reads its own.
     Read(StoreRead),
+    /// `fetchUnconfirmedOrders`, answered by the engine at once.
+    Unconfirmed,
     /// A command sent once the account's private sections load (`getAccount` on
     /// `afterLoad` venues, which TS sends after `start()`), or refused after `READ_WAIT`.
     AfterLoad {
@@ -87,6 +89,23 @@ pub fn worker_order_ids(result: Value) -> Value {
             Value::Object(fields)
         }
         other => json!({"orderIds": other}),
+    }
+}
+
+/// `UnconfirmedOrders` in safe-cex: the coins, the whole account, or that the engine cannot tell.
+pub fn unconfirmed_orders(coins: Option<safe_cex_native::UnconfirmedCoins>) -> Value {
+    match coins {
+        None => json!({"kind": "cannotTell"}),
+        Some(coins) if coins.iter().any(|(coin, _)| coin.is_empty()) => json!({"kind": "account"}),
+        Some(coins) => {
+            let coins: Vec<Value> = (coins.into_iter())
+                .map(|(symbol, side)| match side {
+                    Some(side) => json!({"symbol": symbol, "side": side}),
+                    None => json!({"symbol": symbol}),
+                })
+                .collect();
+            json!({"kind": "coins", "coins": coins})
+        }
     }
 }
 
@@ -562,14 +581,15 @@ pub fn translate(
                     true,
                 ))
             } else {
-                one(command(
-                    "cancelOrders",
-                    fields([
-                        ("ids", Value::Array(ids)),
-                        ("orders", Value::Array(descriptors)),
-                    ]),
-                    true,
-                ))
+                let mut out = fields([
+                    ("ids", Value::Array(ids)),
+                    ("orders", Value::Array(descriptors)),
+                ]);
+                // The page's own telemetry sits between them and never crosses.
+                if arg(args, 2)["withoutStop"] == true {
+                    out.insert("withoutStop".into(), true.into());
+                }
+                one(command("cancelOrders", out, true))
             }
         }
         "cancelSymbolOrders" => {
@@ -833,6 +853,7 @@ pub fn translate(
             }),
         },
         // Native account reads, answered from the engine store as rust.exchange.ts does.
+        "fetchUnconfirmedOrders" => one(Plan::Unconfirmed),
         "fetchOrders" => one(Plan::Read(StoreRead::Orders(symbols(arg(args, 0))?))),
         "fetchPositions" => one(Plan::Read(StoreRead::Positions(symbols(arg(args, 0))?))),
         "fetchBalance" => one(Plan::Read(StoreRead::Balance)),
@@ -1277,8 +1298,12 @@ mod tests {
             cancel_with_symbols: true,
             ..caps()
         };
-        web("cancelOrders", orders, &with_symbols);
+        web("cancelOrders", orders.clone(), &with_symbols);
         web("cancelSymbolOrders", json!(["BTCUSDT"]), &caps());
+        // Only the trader's own "cancel anyway" reaches the engine as one (TEAL-1267).
+        assert!(command.get("withoutStop").is_none());
+        let anyway = json!([orders[0], null, {"withoutStop": true}]);
+        assert_eq!(web("cancelOrders", anyway, &caps()).0["withoutStop"], true);
     }
 
     #[test]
@@ -1719,6 +1744,33 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    /// An older server refuses the method by name, which every caller takes for "cannot tell".
+    #[test]
+    fn unconfirmed_orders_answer_by_coin_account_or_cannot_tell() {
+        let plans = translate("fetchUnconfirmedOrders", &[], &caps(), &[], false).unwrap();
+        assert_eq!(plans, [Plan::Unconfirmed]);
+        use safe_cex_engine::model::OrderSide::{Buy, Sell};
+        let held = |rows: &[(&str, Option<_>)]| {
+            unconfirmed_orders(Some(
+                (rows.iter().map(|(coin, side)| ((*coin).to_owned(), *side))).collect(),
+            ))
+        };
+        assert_eq!(unconfirmed_orders(None), json!({"kind": "cannotTell"}));
+        assert_eq!(held(&[]), json!({"kind": "coins", "coins": []}));
+        assert_eq!(
+            held(&[("BTC", Some(Buy)), ("ETH", Some(Sell)), ("SOL", None)]),
+            json!({"kind": "coins", "coins": [
+                {"symbol": "BTC", "side": "buy"},
+                {"symbol": "ETH", "side": "sell"},
+                {"symbol": "SOL"},
+            ]})
+        );
+        assert_eq!(
+            held(&[("", None), ("BTC", None)]),
+            json!({"kind": "account"})
+        );
     }
 
     #[test]

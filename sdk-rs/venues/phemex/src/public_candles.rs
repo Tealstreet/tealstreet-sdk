@@ -5,6 +5,24 @@ use safe_cex_engine::model::Interval;
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::{Cx, Method, Venue};
 
+/// A kline read's `from` and `to` in Unix seconds. Phemex leaves out a candle that opens exactly at
+/// `to`, which callers count as part of the window, so the end is one second later; a page ending
+/// beside stored candles otherwise lost its newest one for good (TEAL-1389). It refuses `from` below 1.
+pub(crate) fn kline_window(
+    resolution: u32,
+    limit: Option<u32>,
+    from_ms: Option<f64>,
+    to_ms: f64,
+) -> (f64, f64) {
+    let to = (to_ms / 1000.).floor() + 1.;
+    let newest = |count: u32| to - resolution as f64 * count.min(1000) as f64;
+    let from = match limit.filter(|count| *count > 0) {
+        Some(count) => newest(count),
+        None => from_ms.map_or_else(|| newest(500), |from| (from / 1000.).floor()),
+    };
+    (from.max(1.), to)
+}
+
 impl PhemexPerpetuals {
     pub(crate) fn fetch_public_candles(
         &mut self,
@@ -40,19 +58,11 @@ impl PhemexPerpetuals {
             return;
         };
         let to = to_ms.unwrap_or(cx.protocol_now());
-        let requested_limit = limit.filter(|n| *n > 0);
-        let default_from = to - n as f64 * 1000. * requested_limit.unwrap_or(500).min(1000) as f64;
-        let from = if requested_limit.is_some() {
-            default_from
-        } else {
-            from_ms.unwrap_or(default_from)
-        };
+        let (from, to) = kline_window(n, limit, from_ms, to);
         let url = format!(
-            "{}/exchange/public/md/v2/kline/list?symbol={}&resolution={n}&from={:.0}&to={:.0}",
+            "{}/exchange/public/md/v2/kline/list?symbol={}&resolution={n}&from={from:.0}&to={to:.0}",
             self.rest(),
             safe_cex_engine::url::encode(self.native_symbol(symbol)),
-            (from / 1000.).floor(),
-            (to / 1000.).ceil(),
         );
         match cx.request_managed(
             context.clone(),

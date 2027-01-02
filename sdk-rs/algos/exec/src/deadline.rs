@@ -1,4 +1,5 @@
-use super::{Exec, Host, Pending, call_outcome, log, message_of, reply};
+use super::outcome::{Legs, call_outcome};
+use super::{Chain, Exec, Host, Pending, log, message_of, reply};
 use serde_json::{Value, json};
 
 pub(super) struct ExpiredOutcome {
@@ -25,6 +26,11 @@ impl Exec {
         result: Result<Value, Value>,
         host: &mut impl Host,
     ) {
+        if let Some(legs) = pending.legs.take() {
+            pending.succeeded += usize::from(result.is_ok());
+            self.complete_expired_legs(pending, legs, host);
+            return;
+        }
         let previous_successes = pending.succeeded;
         // A nuke sends many calls, and its error can drop an earlier unanswered one.
         let nothing_sent = result
@@ -33,7 +39,7 @@ impl Exec {
             .is_some_and(|error| call_outcome(error) == "notSent")
             && previous_successes == 0
             && pending.failed == 0
-            && !pending.native_summary
+            && (!pending.native_summary || pending.whole_outcome)
             && self.only_step_begun(pending.activity, pending.chain);
         let confirmed = result.is_ok();
         pending.succeeded += usize::from(confirmed);
@@ -92,6 +98,31 @@ impl Exec {
         );
     }
 
+    fn complete_expired_legs(&mut self, pending: Pending, legs: Legs, host: &mut impl Host) {
+        // `finish_expired` lists the order IDs itself.
+        let (settled, message) = legs.settle(false);
+        let completed = settled.error.is_none();
+        let nothing_sent =
+            settled.nothing_sent() && self.only_step_begun(pending.activity, pending.chain);
+        self.finish_expired(
+            pending.activity,
+            pending.chain,
+            &pending.req_id,
+            ExpiredOutcome {
+                message: if completed {
+                    format!("The last request completed. {}", pending.success_message())
+                } else {
+                    message
+                },
+                order_ids: settled.ids,
+                error: settled.error,
+                completed,
+                nothing_sent,
+            },
+            host,
+        );
+    }
+
     pub(super) fn finish_expired(
         &mut self,
         activity: (u64, usize),
@@ -107,16 +138,22 @@ impl Exec {
             completed,
             nothing_sent,
         } = outcome;
-        let skipped_steps = chain
-            .and_then(|id| self.chains.remove(&id))
-            .is_some_and(|chain| !chain.steps.is_empty());
+        let mut left = chain.and_then(|id| self.chains.remove(&id));
+        let skipped_steps = left.as_ref().is_some_and(|chain| !chain.steps.is_empty());
+        let stopped = left
+            .as_mut()
+            .filter(|_| !completed)
+            .and_then(Chain::stop_after_close);
         let success = completed && !skipped_steps;
         let mut message = format!("Command reached its time limit. {message}");
         if skipped_steps {
             if !message.ends_with(['.', '?', '!']) {
                 message.push('.');
             }
-            message.push_str(" Remaining command steps were not run.");
+            match stopped {
+                Some(stopped) => message.push_str(&format!(" {stopped}.")),
+                None => message.push_str(" Remaining command steps were not run."),
+            }
         }
         if !order_ids.is_empty() {
             let ids = order_ids

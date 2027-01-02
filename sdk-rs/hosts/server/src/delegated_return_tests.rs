@@ -1449,7 +1449,7 @@ async fn an_alert_order_during_the_referral_wait_is_the_residents_and_after_the_
             }
             let (may_start, authority) = f.account.automation_gates(now_ms() + 60_000);
             let authority = authority.expect("the venue fences its writes");
-            assert!(may_start(), "the account is still Delegated");
+            assert!(may_start().is_some(), "the account is still Delegated");
             let guard = authority().expect("the alert's leg goes out under the resident");
             drop(guard);
             assert!(
@@ -1468,13 +1468,16 @@ async fn an_alert_order_during_the_referral_wait_is_the_residents_and_after_the_
             let (joined, _browser) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             assert!(Arc::ptr_eq(&joined, &f.account), "returned in place");
-            assert!(!may_start(), "an alert's next leg is refused not sent");
+            assert!(
+                may_start().is_none(),
+                "an alert's next leg is refused not sent"
+            );
             assert!(
                 authority().is_none(),
                 "and one already queued sends nothing"
             );
             let (may_start, authority) = joined.automation_gates(now_ms() + 60_000);
-            assert!(!may_start() && authority.and_then(|authority| authority()).is_none());
+            assert!(may_start().is_none() && authority.and_then(|authority| authority()).is_none());
             registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;

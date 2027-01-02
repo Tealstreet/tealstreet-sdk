@@ -178,7 +178,7 @@ async fn every_unhosted_venue_refuses_before_mutating_a_running_cosigned_account
                 if venue == "hyrotrader" {
                     assert_eq!(
                         safe_cex_native::resolve::rest_base_url(venue, false),
-                        Ok("https://sim-tealstreet.hyro.site")
+                        Ok("https://sim-bybit.hyro.trade")
                     );
                     assert_eq!(
                         refuse_unhosted(venue),

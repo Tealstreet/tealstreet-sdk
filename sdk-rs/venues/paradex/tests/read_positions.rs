@@ -108,7 +108,9 @@ fn a_read_in_flight_is_followed_by_a_new_one() {
     h.respond(stale, 200, &format!("{{\"results\":[{POSITION}]}}"));
     assert_eq!(
         h.result(39),
-        Ok(r#"{"skipped":[],"open":[{"symbol":"BTC-USD-PERP","side":"long","contracts":2.0}]}"#),
+        Ok(
+            r#"{"skipped":[],"open":[{"symbol":"BTC-USD-PERP","side":"long","contracts":2.0,"marginType":"cross"}]}"#
+        ),
         "its own read answers it"
     );
     assert!(!finished(&h, 41), "the older read cannot");
@@ -236,6 +238,7 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
             Ok(format!(r#"{{"skipped":["{market}"],"open":[]}}"#).as_str())
         );
         assert_eq!(open(&h), 0.0, "the store is flat: its rows are absent");
+        assert_eq!(h.e.store().positions_complete_except().join(","), market);
 
         let flat = row.replace("\"size\":\"2\"", "\"size\":\"0\"");
         let (mut h, _) = loaded();

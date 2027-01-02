@@ -39,7 +39,7 @@ import {
 // This compares the orders sent; the mock's positions never move, so do not wait for them to close.
 vi.mock('./confirmClosed', async (original) => ({
   ...(await original<typeof import('./confirmClosed')>()),
-  confirmClosed: vi.fn(async () => undefined),
+  confirmClosed: vi.fn(async () => ({})),
 }));
 
 const TICKERS: Record<string, { symbol: string; last: number; bid: number; ask: number; mark: number; index: number }> =
@@ -170,9 +170,16 @@ class SizeConverter extends TradingBaseCommand {
   override sizingSide(...args: Parameters<TradingBaseCommand['sizingSide']>) {
     return super.sizingSide(...args);
   }
-  convert(exchange: ExchangeLike, symbol: string, size: OrderSize, side: PositionSide | undefined, price?: number) {
+  convert(
+    exchange: ExchangeLike,
+    symbol: string,
+    size: OrderSize,
+    side: PositionSide | undefined,
+    price?: number,
+    closing = false,
+  ) {
     // A USD size goes straight to the notional conversion: `${usd}` turns exponential at 1e21.
-    if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price);
+    if (size.kind === 'usd') return this.notionalToSize(exchange, symbol, size.usd, price, false, closing);
     const token = `${size.percent}${size.scope === 'balance' ? '%bal' : '%pos'}`;
     return this.parseSizeAndConvertIfUsd(exchange, symbol, token, true, side, size.defaultScope, price);
   }
@@ -225,7 +232,7 @@ function expectedOrders(actions: ClassifiedOrderAction[], positions: Position[])
           price,
           stopLoss: action.stopLoss && resolvePrice(action.stopLoss, symbol),
           takeProfit: action.takeProfit && resolvePrice(action.takeProfit, symbol),
-          amount: positive(converter.convert(exchange, symbol, action.size, sizedOn, price)),
+          amount: positive(converter.convert(exchange, symbol, action.size, sizedOn, price, action.reduceOnly)),
         }),
       ];
     }

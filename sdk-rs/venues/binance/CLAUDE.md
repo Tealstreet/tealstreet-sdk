@@ -27,3 +27,15 @@ A refused Spot user-data subscription names Binance's code and message, with any
 `request ip` suffix cut (TEALSTREET-NEXT-EFC). A -1021 reads `/api/v3/time` once per socket
 and resubscribes on that socket; a second -1021 or an unreadable time retires it. Other
 refusals, such as -2015, retire straight away as before.
+
+Every Spot ticker connection also carries `btcusdt@ticker` (one of its 1,024 streams), and the
+engine's data-silence limit watches only that stream: BTC sends about once a second, while a
+quiet market sends nothing for minutes. Without it a connection that answers probes but sends
+no prices was never replaced (TEAL-1312). Do not watch the other tickers, or a connection of
+quiet markets is redialled over and over. A borrowed copy never writes BTC's price, and probe
+replies are `Control::Unwatched`.
+
+Portfolio Margin declares `closing_orders_only_close` (TEAL-1409), proven live in both position modes: a reduce-only order
+without a position is refused or, once triggered, rejected, and a larger one fills only the position. USD-M and COIN-M were
+not checked and stay `false`. The variant tells them apart. In one-way mode a market close beside a full-size resting
+reduce-only limit is refused with -4118.

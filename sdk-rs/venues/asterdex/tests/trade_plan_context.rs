@@ -343,7 +343,7 @@ fn a_placement_is_one_managed_plan_leg_with_its_native_result() {
 }
 
 #[test]
-fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_stays_idempotent() {
+fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_ends_as_its_own_status_says() {
     let mut e = engine();
     let sent = command(&mut e, cancel());
     managed(&sent, 1);
@@ -354,6 +354,14 @@ fn a_cancel_is_a_managed_plan_leg_and_an_unknown_order_stays_idempotent() {
         400,
         r#"{"code":-2011,"msg":"Unknown order sent."}"#,
     );
+    assert!(terminal(&done).is_none(), "held until the order's status");
+    let read = write(&done, Method::Get, "/order").clone();
+    let id = query(&delete.url, "orderId").unwrap();
+    assert_eq!(query(&read.url, "orderId"), Some(id));
+    let row = format!(
+        r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","executedQty":"0","origQty":"1","price":"1","type":"LIMIT","side":"BUY"}}"#
+    );
+    let done = answer(&mut e, &read, 200, &row);
     assert!(terminal(&done).expect("one terminal").is_ok());
 }
 
@@ -940,6 +948,63 @@ fn an_unknown_placement_fences_its_symbol_until_a_fresh_order_read() {
     write(&admitted, Method::Post, "/order");
 }
 
+/// TEAL-1409: on API V3 a plain reduce-only order can only close, so it passes the fence.
+/// V1 is not proven, and an order that could open waits on both.
+#[test]
+fn only_a_plain_v3_close_passes_an_unknown_placement() {
+    // Every V3 test needs its own wallet: the process keeps one nonce sequence per wallet, so a
+    // parallel test on the same one makes this test's signature stale before `drain` claims it.
+    let secret = "06".repeat(32);
+    let wallet = safe_cex_crypto::ethereum::private_key_address(&secret).unwrap();
+    let v3 = || {
+        let mut e = support::engine(Options {
+            api_version: Some(safe_cex_venue_asterdex::sign::Version::V3),
+            application_id: Some(wallet.clone()),
+            key: Some(wallet.clone()),
+            secret: Some(secret.clone()),
+            ..Options::default()
+        });
+        e.store_mut().set_markets(vec![market()]);
+        e
+    };
+    for (on_v3, kind, price, reduce_only, passes) in [
+        (true, "market", None, true, true),
+        (true, "limit", Some(9500.0), true, true),
+        (true, "stop_market", Some(9000.0), true, true),
+        (true, "take_profit_market", Some(9600.0), true, true),
+        (true, "market", None, false, false),
+        (false, "market", None, true, false),
+    ] {
+        let case = format!("v3 {on_v3} {kind} reduceOnly {reduce_only}");
+        let mut e = if on_v3 { v3() } else { engine() };
+        let sent = command(&mut e, place());
+        let lost = write(&sent, Method::Post, "/order").clone();
+        let failed = answer(&mut e, &lost, 503, "upstream timeout");
+        let error = terminal(&failed).expect("one terminal").unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{case}: {error:?}");
+        let mut order = json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":1.0,"reduceOnly":reduce_only});
+        if let Some(price) = price {
+            order["price"] = json!(price);
+        }
+        let close = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: COMMAND,
+                orders: vec![serde_json::from_value(order).unwrap()],
+            },
+        );
+        let posted = close.requests.iter().any(|r| r.method == Method::Post);
+        assert_eq!(posted, passes, "{case}: {:?}", close.requests);
+        if passes {
+            assert!(terminal(&close).is_none(), "{case}");
+        } else {
+            let error = terminal(&close).expect("one terminal").unwrap_err();
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{case}: {error:?}");
+            assert!(error.legacy_text().contains("confirm"), "{case}: {error:?}");
+        }
+    }
+}
+
 /// A fresh read with a rejected row is not a clean snapshot, so it cannot
 /// prove the uncertain order absent; the symbol stays fenced.
 #[test]
@@ -987,51 +1052,27 @@ fn a_rejected_row_on_another_market_releases_the_fence() {
     write(&command(&mut e, place()), Method::Post, "/order");
 }
 
-/// Cancel-all keeps the engine's default fence: refused NotSent while a
-/// placement is Unknown, because it could miss the uncertain order. Cancel by
-/// ID stays admitted; the fresh read releases cancel-all too.
+/// Neither cancel can place an order, so both go out while a placement is Unknown.
 #[test]
-fn an_unknown_placement_fences_cancel_all_but_not_cancel_by_id() {
+fn an_unknown_placement_fences_neither_cancel_all_nor_cancel_by_id() {
     let mut e = engine();
     let sent = command(&mut e, place());
     let lost = write(&sent, Method::Post, "/order").clone();
-    let failed = answer(&mut e, &lost, 503, "upstream timeout");
-    let fresh = failed
-        .requests
-        .iter()
-        .find(|r| r.url.contains("/openOrders"))
-        .expect("the reconcile read starts at once")
-        .clone();
-    let cancel_all = || Command::CancelSymbolOrders {
+    answer(&mut e, &lost, 503, "upstream timeout");
+    let by_id = command(&mut e, cancel());
+    let delete = write(&by_id, Method::Delete, "/order").clone();
+    answer(&mut e, &delete, 200, r#"{"status":"CANCELED"}"#);
+    let cancel_all = Command::CancelSymbolOrders {
         command: COMMAND,
         symbol: "BTCUSDT".into(),
     };
-    let refused = command(&mut e, cancel_all());
-    assert!(
-        refused.requests.iter().all(|r| r.method != Method::Delete),
-        "no cancel-all while the placement is Unknown"
-    );
-    let error = terminal(&refused).expect("one terminal").unwrap_err();
-    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
-    assert_eq!(
-        error.legacy_text(),
-        "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders."
-    );
-    // Cancel by ID cannot place, so it is admitted.
-    let by_id = command(&mut e, cancel());
-    let delete = write(&by_id, Method::Delete, "/order").clone();
-    // The fresh read releases the fence; the cancel's reply then settles it.
-    answer(&mut e, &fresh, 200, "[]");
-    answer(&mut e, &delete, 200, r#"{"status":"CANCELED"}"#);
-    // Admitted now; the fresh read showed no open orders, so there is nothing to cancel.
-    let mut admitted = command(&mut e, cancel_all());
+    let admitted = command(&mut e, cancel_all);
     let sweep = write(&admitted, Method::Delete, "/allOpenOrders").clone();
-    admitted = answer(&mut e, &sweep, 200, r#"{"code":"200","msg":"done"}"#);
-    assert!(
-        terminal(&admitted).expect("one terminal").is_ok(),
-        "cancel-all is admitted after the fresh read: {:?}",
-        terminal(&admitted)
-    );
+    let swept = answer(&mut e, &sweep, 200, r#"{"code":"200","msg":"done"}"#);
+    // The Unknown order may still arrive, so "all cancelled" would be wrong.
+    let error = terminal(&swept).expect("one terminal").unwrap_err();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(error.message.contains("may still be open"), "{error:?}");
 }
 
 /// Delegates admission and owned address setup to the fixture provider, so
@@ -1089,13 +1130,18 @@ impl safe_cex_engine::signing::Signer for Refusing {
 /// and the business signature itself is what refuses.
 #[test]
 fn a_refused_write_signature_is_not_sent() {
+    let secret = "07".repeat(32);
     for (options, immediate) in [
         Options {
             key: Some("synthetic-key".into()),
             secret: Some("synthetic-secret".into()),
             ..Options::default()
         },
-        Options::v3_wallet(),
+        Options {
+            key: Some(safe_cex_crypto::ethereum::private_key_address(&secret).unwrap()),
+            secret: Some(secret),
+            ..Options::v3_wallet()
+        },
     ]
     .into_iter()
     .flat_map(|options| [(options.clone(), true), (options, false)])

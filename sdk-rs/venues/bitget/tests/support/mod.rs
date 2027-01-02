@@ -7,7 +7,7 @@ use safe_cex_venue_bitget::{BitgetFutures, Options as NativeOptions, Product};
 type Options = FixtureOptions;
 
 // Bitget Classic contracts/tickers examples, reduced to the fields we consume.
-pub const CONTRACTS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","baseCoin":"BTC","quoteCoin":"USDT","symbolStatus":"normal","minTradeUSDT":"5","pricePlace":"1","priceEndStep":"1","sizeMultiplier":"0.001","minTradeNum":"0.001","maxOrderQty":"120","maxLever":"125"}]}"#;
+pub const CONTRACTS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","baseCoin":"BTC","quoteCoin":"USDT","symbolStatus":"normal","minTradeUSDT":"0.15","pricePlace":"1","priceEndStep":"1","sizeMultiplier":"0.001","minTradeNum":"0.001","maxOrderQty":"120","maxLever":"125"}]}"#;
 pub const TICKERS: &str = r#"{"code":"00000","data":[{"symbol":"BTCUSDT","bidPr":"99.9","askPr":"100.1","lastPr":"100","indexPrice":"99","changeUtc24h":"0.01","baseVolume":"1000","quoteVolume":"100000","fundingRate":"0.0001"}]}"#;
 
 pub struct Harness {
@@ -196,6 +196,20 @@ impl Harness {
                 body,
             },
         });
+    }
+    /// Answers the Classic status read of a regular order a cancel found gone (TEAL-1262).
+    #[allow(dead_code)]
+    pub fn answer_gone(&mut self, id: &str, state: &str, filled: &str) {
+        let read = self.take("/api/v2/mix/order/detail?");
+        assert!(
+            read.url.contains("symbol=BTCUSDT") && read.url.ends_with(&format!("orderId={id}")),
+            "{}",
+            read.url
+        );
+        let row = format!(
+            r#"{{"code":"00000","data":{{"orderId":"{id}","symbol":"BTCUSDT","size":"1","baseVolume":"{filled}","state":"{state}"}}}}"#
+        );
+        self.reply(read.id, 200, &row);
     }
     pub fn respond(&mut self, path: &str, status: u16, body: &str) {
         let r = self.take(path);

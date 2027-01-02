@@ -15,6 +15,8 @@ pub(crate) struct Observed {
     pub requests: usize,
     pub sockets: usize,
     pub reads: usize,
+    /// Whose open orders Hyperliquid was asked for.
+    pub orders_of: Vec<String>,
     pub registration_urls: Vec<String>,
     pub refused: usize,
     pub writes: Vec<Value>,
@@ -367,16 +369,26 @@ impl Transport for MockVenue {
                         {"universe":[{"name":"BTC","szDecimals":5,"maxLeverage":50}]},
                         [{"midPx":"55000","markPx":"55000","oraclePx":"55000","prevDayPx":"54000"}]
                     ]),
+                    "spotMetaAndAssetCtxs" => json!([
+                        {"tokens":[{"name":"USDC","index":0,"szDecimals":8},{"name":"PURR","index":1,"szDecimals":0}],
+                            "universe":[{"name":"PURR/USDC","tokens":[1,0],"index":0}]},
+                        [{"coin":"PURR/USDC","midPx":"0.2","markPx":"0.2","prevDayPx":"0.2","dayNtlVlm":"1"}]
+                    ]),
                     "perpDexs" => json!([null]),
                     "userAbstraction" => json!("disabled"),
                     "maxBuilderFee" => json!(30),
+                    "userRole" => json!({"role":"missing"}),
                     "userFees" => json!({"userCrossRate":"0.00045","userAddRate":"0.00015"}),
                     "clearinghouseState" => {
                         assert_eq!(body["user"], self.key);
                         json!({"assetPositions":[],"marginSummary":{"accountValue":"1000","totalMarginUsed":"0"},"time":1})
                     }
                     "spotClearinghouseState" => json!({"balances":[]}),
-                    "frontendOpenOrders" => json!([]),
+                    "frontendOpenOrders" => {
+                        let user = body["user"].as_str().unwrap().to_owned();
+                        self.observed.lock().unwrap().orders_of.push(user);
+                        json!([])
+                    }
                     "referral" if self.unreferred => json!({"referredBy":null}),
                     "referral" => {
                         json!({"referredBy":{"referrer":"0x0000000000000000000000000000000000000009","code":"TEALSTREET"}})

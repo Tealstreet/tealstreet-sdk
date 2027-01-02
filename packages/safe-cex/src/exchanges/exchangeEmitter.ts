@@ -9,7 +9,15 @@ export class ExchangeEmitter extends TinyEmitter {
     super();
   }
 
+  /** Takes an error to show later, or never; `show` delivers it. */
+  holdError?: (message: unknown, show: () => void) => boolean;
+
   emit(event: string, ...args: unknown[]): this {
+    if (event === 'error' && this.holdError?.(args[0], () => this.deliver(event, args))) return this;
+    return this.deliver(event, args);
+  }
+
+  private deliver(event: string, args: unknown[]): this {
     const diagnostic =
       event === 'log' ||
       event === 'exec-log' ||

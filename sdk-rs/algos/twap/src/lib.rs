@@ -55,8 +55,11 @@ pub struct ChaserProgress {
     pub stopped: bool,
     /// Finished: its cancel has settled and its remainder is final.
     pub ended: bool,
-    /// A placement or cancellation has not proved whether an order remains open.
+    /// A placement or cancellation has not proved whether an order remains open, or how much
+    /// of one filled: `remaining_size` must not be placed again.
     pub order_may_be_open: bool,
+    /// It stopped because the account's setup refuses every order.
+    pub account_refused: bool,
 }
 
 /// Read-only views of the engine store and the chaser runtime.
@@ -65,6 +68,17 @@ pub trait TwapMarketView {
     /// The stored ticker is too old to quote from (`AlgoStore::is_stale`).
     #[cfg(feature = "ticker-interest")]
     fn is_stale(&self, _symbol: &str) -> bool {
+        false
+    }
+    /// The account's live updates are missing, and this side could open
+    /// (`AlgoStore::opens_without_updates`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_without_updates(&self, _symbol: &str, _side: OrderSide) -> bool {
+        false
+    }
+    /// The stored price may be old, and this side could open (`AlgoStore::opens_on_old_price`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn opens_on_old_price(&self, _symbol: &str, _side: OrderSide) -> bool {
         false
     }
     /// `None` once the chaser runtime has dropped the chaser.
@@ -156,6 +170,16 @@ fn known_refusal(error: &SliceFailure) -> bool {
                     | safe_cex_engine::error::Outcome::Rejected
             )
         ) || error.elements.as_ref().is_some_and(|rows| !rows.is_empty()))
+}
+
+/// Nothing of this refused slice can have reached the exchange.
+fn surely_unsent(error: &SliceFailure) -> bool {
+    use safe_cex_engine::write_plan::ElementResult;
+    error.outcome == Some(safe_cex_engine::error::Outcome::NotSent)
+        && retained_order_ids(error).is_empty()
+        && (error.elements.as_ref()).is_none_or(|rows| {
+            (rows.iter()).all(|row| matches!(row.result, ElementResult::NotSent { .. }))
+        })
 }
 
 fn retained_order_ids(error: &SliceFailure) -> Vec<String> {
@@ -256,6 +280,9 @@ pub enum TwapEffect {
     },
     /// A user-facing error log (`LogSeverity.Error`).
     Log { message: String },
+    /// A user-facing warning.
+    #[cfg(not(target_arch = "wasm32"))]
+    Warn { message: String },
     /// Send `{ op: 'twap:stateUpdate', data }` to the account's clients.
     StateUpdate { data: Value },
     /// Host-side diagnostics the TS worker wrote to `console.error`.

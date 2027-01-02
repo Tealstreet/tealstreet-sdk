@@ -60,5 +60,20 @@
  *         smaller than asked, which used to be silent (TEAL-1174).
  * 2.4.1 — `getCombinedBalance` leaves the demo account out beside a real one,
  *         so a size taken from it is never based on demo money (TEAL-591).
+ * 2.4.2 — `api.constants.ExchangeName` gains `okxspot` and `okxdemospot` (TEAL-756).
+ * 2.5.0 — `cancelOrder` / `cancelOrders` may reject for an order that was
+ *         already gone: on the venues `CoreExchange.cancelOrder` names, one that
+ *         filled first (`causeCode: 'ORDER_GONE'`) or whose end is unconfirmed
+ *         no longer resolves as cancelled (TEAL-1262). Orders may carry
+ *         `positionSide`, the hedge leg the venue names (TEAL-487).
+ *         `closePosition` failing on a later leg no longer reports the whole
+ *         close as not sent; the error names the orders already sent
+ *         (TEAL-1108). An order refused because the account's markets have not
+ *         loaded says so (TEAL-1250).
+ * 2.6.0 — `updateOrder` resolves with `UpdateOrderResult`: `sentSize`, the new
+ *         total as sent, when the edit changed the size (TEAL-1400).
+ * 2.6.1 — The reduce-only orders of one `placeOrders` call count each other.
+ *         One the earlier orders leave nothing for is not sent and is named
+ *         in `cuts` with `sentSize: 0`, or as `notSent` in `results` (TEAL-1534).
  */
-export const CORE_API_VERSION = '2.4.1';
+export const CORE_API_VERSION = '2.6.1';

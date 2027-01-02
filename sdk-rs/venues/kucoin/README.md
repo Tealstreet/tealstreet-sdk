@@ -92,7 +92,7 @@ Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
 
-## Reduce-only market closes larger than the position (TEAL-1092)
+## Orders KuCoin cancels instead of refusing (TEAL-1092, TEAL-1184)
 
 KuCoin accepts a reduce-only market order larger than the open position, then cancels all of it.
 Nothing fills and the position stays open. The placement reply is a plain success, and the
@@ -100,9 +100,13 @@ Nothing fills and the position stays open. The placement reply is a plain succes
 (captured live 2026-12-23; it arrived before the HTTP reply). The app sends such an order when its
 position is stale or shrank meanwhile.
 
-So the engine remembers the client order ID of each reduce-only market placement until its terminal
-event. An unfilled cancel of one is reported once as `ORDER_REJECTED`. Fills, limit orders, stops
-and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
+A reduce-only limit larger than the position and a post-only order that would trade end the same way
+(captured live 2026-12-24): `canceled` is their only event, while an accepted order starts with
+`open` or `match`.
+
+So the engine remembers the client order ID of each placement until its first event. An unfilled
+cancel as that first event is reported once as `ORDER_REJECTED`; any other is the acceptance. Later
+cancels and orders placed elsewhere stay silent. The size is not trimmed: KuCoin decides against the live
 position, which the engine's copy may trail. A cancel missed while the private socket is down is
 not reported. A repeated client order ID or a replayed event does not repeat the message. The web
 shows it as a yellow warning (`packages/safe-cex/src/health/errorPatterns.ts`).
@@ -111,6 +115,32 @@ This relies on one engine both placing the close and receiving KuCoin's order ev
 worker in LOCAL, the hosted server in COSIGNED and DELEGATED. KuCoin is not in `FRAME_FED_VENUES`, so
 the page never places. Adding it there would silence the message; `tests/private.rs` pins this.
 The TypeScript reference has no such message.
+
+## Stops and take profits for the whole position (TEAL-1543)
+
+KuCoin also cancels a fired stop or take profit that is larger than what is left of the position. Nothing fills, the
+position stays open and the stop is gone. An order sent with `closeOrder: true` and no `size` has no size to be wrong:
+it closes what is open when it fires. Measured live 2027-01-01, in one-way and in hedge mode:
+
+| Order, when it fires                      | Result                          |
+| ----------------------------------------- | ------------------------------- |
+| `closeOrder`, after a partial close       | closes the rest                 |
+| `closeOrder`, after the position grew     | closes all of it                |
+| `closeOrder`, the position closed by hand | KuCoin cancels the order itself |
+| Sized, larger than the position           | cancelled whole, position stays |
+
+KuCoin accepts a `closeOrder` stop while no position is open yet. When one of two fires, it cancels the other.
+
+- A reduce-only stop or take profit at least as large as the position is sent as `closeOrder`. The rule is shared with
+  Hyperliquid (`engine/src/whole_stop.rs`): market orders of the same command count as filled, a stop with
+  `attachedStopScope: "order"` keeps its size, and so does a smaller one.
+- A size edit decides again; one of a whole-position stop with its own limit price is refused. A price edit keeps what
+  the stop was, and so does putting the old stop back.
+- KuCoin reports the cancel of a fired stop as `triggered` on `advancedOrders`, then `canceled` with `filledSize` 0 on
+  `tradeOrders`, without a reason. While the position is shown open that is reported as `CHILD_LEG_FAILED` with
+  `fired: true`. A stop cancelled before it fires is called `cancel`, on `advancedOrders`, and stays silent.
+- The stops KuCoin makes for an entry sent through `st-orders` carry the entry's size. One larger than what is left is
+  cancelled the same way; the message covers it.
 
 ## Futures account reads refusing the key
 

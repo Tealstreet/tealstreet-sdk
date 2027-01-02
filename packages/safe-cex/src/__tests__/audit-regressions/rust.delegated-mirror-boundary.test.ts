@@ -41,6 +41,8 @@ const writes: Record<string, unknown[]> = {
   changeStpMode: ['EXPIRE_TAKER'],
   changeAccountTier: ['premium'],
   scheduleCancel: [undefined],
+  filledPartsDue: [],
+  coverFilledPart: ['synthetic-order'],
 };
 const exchanges: RustEngineExchange[] = [];
 afterEach(() => exchanges.splice(0).forEach((exchange) => exchange.dispose()));
@@ -139,6 +141,15 @@ function fixture(
   attachSource();
   return { exchange, native, source, constructed, loader, module, releaseLoader, attachSource };
 }
+
+it('takes the stored price of a DELEGATED account for live: its server streams every ticker and reads none', async () => {
+  const f = fixture();
+  const row = { symbol: 'BTCUSDT', last: 5 };
+  f.exchange.store.tickersBySymbol.BTCUSDT = row as never;
+  expect(f.exchange.isTickerStale('BTCUSDT')).toBe(false);
+  expect(await f.exchange.fetchTicker('BTCUSDT')).toBe(row);
+  expect(f.source).toEqual([]);
+});
 
 it.each(Object.keys(writes))('DELEGATED %s uses neither the page engine nor generic source writer', async (method) => {
   const venue =

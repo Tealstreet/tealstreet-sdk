@@ -14,13 +14,15 @@ test('restart state passes the scope and exact bytes through to the engine', () 
     exportRestartState: (scope) => (seen.push(['export', scope]), new Uint8Array([7, 8])),
     restoreRestartState: (scope, bytes) => (seen.push(['restore', scope, [...bytes]]), scope === 'bingx:a' ? 0 : -1),
     restartLinkCount: () => 4,
+    restartLinksDropped: () => 1,
   });
   assert.deepEqual([...host.exportRestartState('bingx:a')], [7, 8]);
   assert.equal(host.restoreRestartState('bingx:a', new Uint8Array([1, 2]).buffer), true);
   assert.equal(host.restoreRestartState('bingx:b', new Uint8Array([1])), false);
-  assert.deepEqual(host.restartLinks(), { held: 4, refusal: 'account' });
+  assert.deepEqual(host.restartLinks(), { held: 4, droppedOpen: 1, refusal: 'account' });
   assert.equal(host.restoreRestartState('bingx:a', new Uint8Array([1, 2])), true);
-  assert.deepEqual(host.restartLinks(), { held: 4 });
+  assert.deepEqual(host.restartLinks(), { held: 4, droppedOpen: 1 });
+  assert.deepEqual(rig({ restartLinkCount: () => 4 }).restartLinks(), { held: 4 });
   assert.deepEqual(seen.slice(0, 3), [
     ['export', 'bingx:a'],
     ['restore', 'bingx:a', [1, 2]],

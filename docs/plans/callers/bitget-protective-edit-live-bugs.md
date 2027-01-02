@@ -6,7 +6,7 @@ Open Orders. A released transport failure remains Unknown as before.
 
 Classic TP/SL native modification supplies the retained trigger on amount-only
 edits and keeps a known native execution price and trigger source. Source frames
-carry execution prices in Bitget VENUE_STATE version 2. Version 1 remains readable
+carry execution prices in Bitget VENUE_STATE from version 2 on. Version 1 remains readable
 with no execution-price evidence, preserving account detection and other writes.
 A modify without retained execution evidence refuses NotSent and asks for a
 refresh; it never guesses zero (market). Unknown or malformed versions are refused.

@@ -55,40 +55,38 @@ runs:
       with:
         node-version: 22
     - uses: actions/checkout@v7
+      env:
+        # The full history can take GitHub a minute to prepare; the callers' step limits leave room for it.
+        GIT_HTTP_LOW_SPEED_TIME: 90
+        GIT_LIMIT_SECONDS: 120
       with:
         ref: ${{ github.event.pull_request.head.sha }}
         path: sdk
         fetch-depth: 0
         filter: blob:none
         persist-credentials: false
-    # The base job resolves NX master and copybara/sdk-import-ready once; every other job is pinned to them.
-    # Full commit history without blobs lets the base step test ancestry and merge.
-    - uses: actions/checkout@v7
-      with:
-        repository: Tealstreet/tealstreet-next
-        ref: ${{ inputs.master || 'master' }}
-        path: nx
-        fetch-depth: 0
-        filter: blob:none
-        ssh-key: ${{ inputs.nx-key }}
-        persist-credentials: false
     # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
-    # files it changed would conflict. The key lives only for this step's blob fetches.
-    - name: Select the NX baseline and the SDK revision it carries
+    # files it changed would conflict. The key lives only for this step.
+    - name: Check out NX and select the baseline and the SDK revision it carries
       id: baseline
       shell: bash
       env:
         NX_KEY: ${{ inputs.nx-key }}
         SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        NX_MASTER: ${{ inputs.master }}
         NX_READY: ${{ inputs.ready }}
+        GIT_SSH_VARIANT: ssh
+      # The HTTP stall limits do not reach SSH, and a stuck server still answers its keep-alives. So each
+      # connection may last 150 seconds (all of them together take about 40), and nx-base.mjs tries again.
       run: |
         ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
         trap 'rm -rf "$ssh_dir"' EXIT
         (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
         unset NX_KEY
         printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
-        GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
-          node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE" "$NX_READY"
+        GIT_SSH_COMMAND="timeout -k 10 150 ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+          node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE" \
+            git@github.com:Tealstreet/tealstreet-next.git "$NX_MASTER" "$NX_READY"
     - name: Apply the exact SDK PR delta with conflict refusal
       id: overlay
       shell: bash
@@ -128,10 +126,13 @@ runs:
       shell: bash
       env:
         SEED: ${{ steps.seed.outputs.dir }}
+        YARN_VERSION: ${{ steps.seed.outputs.version }}
       run: |
         mkdir -p "$RUNNER_TEMP/nx-yarn"
         if [ -d "$SEED" ]; then mv "$SEED" "$RUNNER_TEMP/nx-yarn/$(basename "$SEED")"; fi
-        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install corepack yarn install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
+        export YARN_CACHE_FOLDER="$RUNNER_TEMP/nx-yarn"
+        node gate/.github/scripts/fast-yarn.mjs "$HOME/.cache/node/corepack/v1/yarn/$YARN_VERSION" "$RUNNER_TEMP/fast-yarn"
+        node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install "$RUNNER_TEMP/fast-yarn/bin/yarn" install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
         corepack yarn global add bun@1.4.3
         corepack yarn global bin >> "$GITHUB_PATH"
     - name: Prepare NX internal packages and Next types

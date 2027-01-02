@@ -9,6 +9,7 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, TimerId, VenueError, num,
+    whole_stop,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -360,6 +361,15 @@ fn preflight_native(orders: &[PlaceOrderOpts], stop_limit: Option<f64>) -> Resul
     }
     Ok(())
 }
+/// KuCoin cancels a fired stop larger than what is left of the position, whole, and the position stays
+/// open (TEAL-1543). One sent as `closeOrder` has no size and closes what is open when it fires.
+fn mark_whole(store: &safe_cex_engine::Store, orders: &mut [PlaceOrderOpts]) {
+    for order in orders.iter_mut().filter(|order| advanced(order.kind)) {
+        // A stop is sent reduce-only unless it was told otherwise.
+        order.reduce_only.get_or_insert(true);
+    }
+    whole_stop::mark_whole(store, orders, &|_| false);
+}
 fn trigger(value: Option<StopTriggerType>) -> &'static str {
     match value {
         Some(StopTriggerType::MarkPrice) => "MP",
@@ -632,8 +642,13 @@ impl Kucoin {
             kind: OrderIdentityKind::ClientOrderId,
             identity: payload.client_oid.clone(),
         };
-        if reduce && !limit && !is_stop {
-            self.account_market_close_sent(&payload.client_oid);
+        if !is_stop {
+            self.account_placement_sent(crate::account::Undecided {
+                client_order_id: payload.client_oid.clone(),
+                market: !limit,
+                reduce_only: reduce,
+                post_only: payload.post_only == Some(true),
+            });
         }
         let mut step = post(
             if has_attached {
@@ -707,10 +722,10 @@ impl Kucoin {
         if virtual_stop && amount.is_some() {
             return Err("KuCoin attached stop size is controlled by its parent".into());
         }
-        if parent.close == Some(true) && amount.is_some() {
-            return Err("KuCoin full-position stop size is controlled by closeOrder".into());
-        }
         let stop_limit = native_stop_limit(parent);
+        if parent.close == Some(true) && amount.is_some() && stop_limit.is_some() {
+            return Err("KuCoin full-position stop-limit size is controlled by closeOrder".into());
+        }
         let native = parent
             .extra
             .as_ref()
@@ -719,11 +734,11 @@ impl Kucoin {
         if !positive(native) && parent.close != Some(true) {
             return Err("KuCoin replacement has no remaining native lots".into());
         }
-        let opts = PlaceOrderOpts {
+        let mut opts = PlaceOrderOpts {
             symbol: parent.symbol.clone(),
             kind: parent.kind,
             side: parent.side,
-            amount: if parent.close == Some(true) {
+            amount: if parent.close == Some(true) && amount.is_none() {
                 0.0
             } else if virtual_stop {
                 native
@@ -757,11 +772,15 @@ impl Kucoin {
             tp_trigger_type: tp_trigger,
             sl_trigger_type: sl_trigger,
             client_order_id: None,
-            close: parent.close,
+            // A size given to a stop that closes the whole position makes it an ordinary one.
+            close: parent.close.filter(|_| amount.is_none()),
             attached_stop_scope: None,
             replaces_order_id: None,
         };
         preflight_native(std::slice::from_ref(&opts), stop_limit)?;
+        if amount.is_some() && stop_limit.is_none() {
+            mark_whole(cx.store, std::slice::from_mut(&mut opts));
+        }
         Ok((parent.clone(), opts))
     }
 
@@ -854,8 +873,9 @@ impl Kucoin {
     ) -> Result<VecDeque<Step>, String> {
         let mut steps = VecDeque::new();
         match input {
-            Command::PlaceOrders { orders, .. } => {
+            Command::PlaceOrders { mut orders, .. } => {
                 preflight(&orders)?;
+                mark_whole(cx.store, &mut orders);
                 for order in orders {
                     steps.push_back(self.format_placement(cx, &order, None)?);
                 }

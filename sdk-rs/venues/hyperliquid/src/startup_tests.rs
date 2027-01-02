@@ -810,6 +810,26 @@ fn market_found_by_a_discovery_retry_gets_a_seeded_setting() {
     reply(&mut e, &req, 2000.0, &tuple(UNIVERSE, GOOD));
     let setting = e.store().setting("ETH-PERP").expect("seeded setting");
     assert_eq!(setting.leverage, 20.0);
+    assert_eq!(
+        setting.margin_type, None,
+        "the account's own is not read yet"
+    );
+}
+
+#[test]
+fn without_an_account_a_coin_is_on_the_venue_default_mode() {
+    let mut e = connect(false, false);
+    let req = http(
+        &prepared_now(&mut e).into_iter().collect::<Vec<_>>(),
+        "metaAndAssetCtxs",
+    );
+    reply(&mut e, &req, 1000.0, &tuple(UNIVERSE, GOOD));
+    let req = http(
+        &prepared_now(&mut e).into_iter().collect::<Vec<_>>(),
+        "perpDexs",
+    );
+    reply(&mut e, &req, 1000.0, "[null]");
+    let setting = e.store().setting("BTC-PERP").expect("seeded setting");
     assert_eq!(setting.margin_type, Some(MarginType::Cross));
 }
 

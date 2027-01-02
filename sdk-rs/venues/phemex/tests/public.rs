@@ -84,7 +84,7 @@ fn daily_candle_to_preserves_the_callers_day_instead_of_shifting_back() {
         .unwrap();
     assert!(
         req.url
-            .ends_with("resolution=86400&from=1699827200&to=1700000000"),
+            .ends_with("resolution=86400&from=1699827201&to=1700000001"),
         "{}",
         req.url
     );
@@ -151,7 +151,7 @@ fn an_unchanged_packed_ticker_keeps_its_references_fresh() {
 fn candle_limit_selects_a_bounded_recent_window_even_with_an_old_from() {
     let now = 1_700_000_000_000.;
     let week_ago = now - 7. * 24. * 60. * 60. * 1000.;
-    for (limit, expected_from) in [(500, 1_699_970_000u64), (5_000, 1_699_940_000)] {
+    for (limit, expected_from) in [(500, 1_699_970_001u64), (5_000, 1_699_940_001)] {
         let (mut e, _) = started();
         e.handle(
             now,
@@ -174,9 +174,43 @@ fn candle_limit_selects_a_bounded_recent_window_even_with_an_old_from() {
         assert_eq!(
             url,
             format!(
-                "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTCUSDT&resolution=60&from={expected_from}&to=1700000000"
+                "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTCUSDT&resolution=60&from={expected_from}&to=1700000001"
             )
         );
+    }
+}
+
+/// Measured live 2026-12-29: `to` equal to a candle's open leaves that candle out, one second
+/// later includes it, and `from=0` is refused with code 30000 (TEAL-1389).
+#[test]
+fn candle_window_includes_the_candle_that_opens_at_its_end() {
+    use safe_cex_engine::model::Interval;
+    let end = 1_699_999_980_000.; // A minute boundary.
+    for (interval, limit, window) in [
+        (Interval::M1, 1, "&from=1699999921&to=1699999981"),
+        (Interval::M1, 3, "&from=1699999801&to=1699999981"),
+        (Interval::Mo1, 1000, "&from=1&to=1699999981"),
+    ] {
+        let (mut e, _) = started();
+        e.handle(
+            end,
+            Event::Command(Command::FetchCandles {
+                command: 7,
+                symbol: "BTCUSDT".into(),
+                interval,
+                from_ms: None,
+                to_ms: Some(end),
+                limit: Some(limit),
+            }),
+        );
+        let url = safe_cex_engine::test_support::prepared_actions(&mut e, end)
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.url),
+                _ => None,
+            })
+            .unwrap();
+        assert!(url.ends_with(window), "{url}");
     }
 }
 
@@ -184,9 +218,9 @@ fn candle_limit_selects_a_bounded_recent_window_even_with_an_old_from() {
 fn candle_from_only_and_default_500_bar_windows_keep_their_existing_semantics() {
     let now = 1_700_000_000_000.;
     for (limit, from_ms, expected_from) in [
-        (None, None, 1_699_970_000u64),
+        (None, None, 1_699_970_001u64),
         (None, Some(1_699_395_200_000.), 1_699_395_200),
-        (Some(0), None, 1_699_970_000),
+        (Some(0), None, 1_699_970_001),
         (Some(0), Some(1_699_395_200_000.), 1_699_395_200),
     ] {
         let (mut e, _) = started();
@@ -208,7 +242,7 @@ fn candle_from_only_and_default_500_bar_windows_keep_their_existing_semantics() 
                 _ => None,
             })
             .unwrap();
-        assert!(url.ends_with(&format!("&from={expected_from}&to=1700000000")));
+        assert!(url.ends_with(&format!("&from={expected_from}&to=1700000001")));
     }
 }
 
@@ -253,7 +287,7 @@ fn candle_reads_fail_without_http_during_the_shared_rate_limit_pause() {
     e.handle(now + 60_000., candles(9));
     assert!(safe_cex_engine::test_support::prepared_actions(&mut e, now + 60_000.).into_iter().any(|a| matches!(
         a,
-        Action::Http(r) if r.url == "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTCUSDT&resolution=60&from=1699970060&to=1700000060"
+        Action::Http(r) if r.url == "https://api.phemex.com/exchange/public/md/v2/kline/list?symbol=BTCUSDT&resolution=60&from=1699970061&to=1700000061"
     )));
 }
 #[test]

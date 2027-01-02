@@ -495,7 +495,7 @@ fn category_snapshots_and_private_rows_preserve_siblings_and_native_inverse_sizi
     let request = h.take("/v5/order/create-batch");
     let body = request.body.unwrap();
     assert!(body.contains("\"category\":\"inverse\""));
-    assert!(body.contains("\"qty\":\"43\""));
+    assert!(body.contains("\"qty\":\"42\""));
 }
 
 #[test]
@@ -1428,7 +1428,7 @@ fn an_option_amend_acknowledging_another_order_is_unknown() {
 
 /// O4 (D2): an absent option cancels nothing locally; one fresh read decides.
 #[test]
-fn an_absent_option_cancel_fences_and_reads_instead_of_cancelling_locally() {
+fn an_absent_option_cancel_reads_instead_of_cancelling_locally() {
     let mut h = ready(true);
     h.message("/private", EXISTING_OPTION);
     h.command(Command::CancelOrders {

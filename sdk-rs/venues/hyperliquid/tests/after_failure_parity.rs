@@ -115,7 +115,10 @@ fn amend_source_trace_failure(
                 Action::Http(request) if request.url.ends_with("/exchange") => {
                     let body: Value =
                         serde_json::from_str(request.body.as_deref().expect("body")).expect("wire");
-                    let kind = body["action"]["type"].as_str().expect("action type");
+                    let kind = match body["action"]["type"].as_str().expect("action type") {
+                        "cancelByCloid" => "cancel",
+                        kind => kind,
+                    };
                     writes.push(kind.to_owned());
                     assert!(
                         writes.len() <= expected.len(),
@@ -219,6 +222,7 @@ fn documented_replacement_refusal_is_declined_not_unknown() {
     for refusal in [
         "Post only order would have immediately matched, bbo was 109.5. asset=0",
         "Insufficient margin to place order. asset=0",
+        "Order price cannot be more than 80% away from the reference price asset=0",
     ] {
         let (failure, events, mut engine) = amend_trace_failure(
             false,

@@ -11,13 +11,15 @@ use super::exact::{
     ExactBudget, ExactOptions, ExactScope, ExactWorld, affine_most, exact_venue_worlds,
 };
 use super::exposure::{
-    WORKING_STOP, conversion_ready, costs_ready, covers_every_entry, entry_side_of,
+    WORKING_STOP, conversion_ready, costs_ready, covers_every_entry, entry_of_stop, entry_side_of,
     is_working_opening_order, model_trade, side_position, valid_price, valid_size,
+    waiting_entry_stops,
 };
 use super::{
     BeyondCause, EPSILON, EntrySet, EntrySource, LOSS_EPSILON, ModelOptions, SidePosition,
     StopOverride, TradeModel,
 };
+use crate::attached_legs::is_waiting_entry_leg;
 use crate::messages::*;
 use crate::settings::{AccountPolicy, EnforcedPolicy};
 use crate::types::*;
@@ -640,19 +642,33 @@ fn exact_farthest_stop(
         )
     };
     let budget = ExactBudget::fresh();
+    // past a stop-limit's kept limit the stop protects nothing and the edit refuses, though the listing may admit it
+    // there (TEAL-493)
+    let limit = limit_of(book, edit).filter(|price| valid_price(Some(*price)));
+    let past_limit = |price: f64| {
+        limit.is_some_and(|limit| {
+            if is_long {
+                limit > price
+            } else {
+                limit < price
+            }
+        })
+    };
     let mut lo = 0.0;
     let mut hi = ((edit.to_price - strict).abs() / tick - EPSILON).floor();
     while lo < hi && budget.steps.get() > 0 {
         let mid = ((lo + hi) / 2.0).ceil();
-        if exactly_admits(
-            book,
-            side,
-            &StopEdit {
-                to_price: price_at(mid),
-                ..edit.clone()
-            },
-            &budget,
-        ) {
+        if !past_limit(price_at(mid))
+            && exactly_admits(
+                book,
+                side,
+                &StopEdit {
+                    to_price: price_at(mid),
+                    ..edit.clone()
+                },
+                &budget,
+            )
+        {
             lo = mid;
         } else {
             hi = mid - 1.0;
@@ -1473,6 +1489,22 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
     } else {
         change == SizeChange::Same && closer
     };
+    // The edit keeps the limit (TEAL-493). A stop-limit on the wrong side of it at both triggers protects nothing before
+    // or after, in every venue world as in the walk, so the edit changes no risk. A stop past the market fires there,
+    // where a limit beyond it is wrong-side.
+    let wrong_side_at = |trigger: f64| {
+        rests_past_market
+            || limit.is_some_and(|limit| {
+                if is_long {
+                    limit > trigger
+                } else {
+                    limit < trigger
+                }
+            })
+    };
+    if lowers && wrong_side_at(from) && wrong_side_at(to) {
+        return allow();
+    }
     let entries_on_side = has_working_entries(book, side);
     if lowers && !entries_on_side && limit.is_none() {
         return allow();
@@ -1762,7 +1794,15 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
             f64::NEG_INFINITY
         },
     );
-    if (surely_unbounded || after.committed_loss.is_finite())
+    // a waiting entry's own stop is in no slice of the stopped part, so moved farther there it always adds loss (TEAL-1404)
+    let adds_unseen = farther
+        && left_unbounded
+        && book
+            .orders
+            .iter()
+            .any(|order| order.id == edit.order_id && is_waiting_entry_leg(order, &book.orders));
+    if !adds_unseen
+        && (surely_unbounded || after.committed_loss.is_finite())
         && stopped_loss(&after).is_finite()
         && stopped_loss(&after)
             <= (if left_unbounded {
@@ -1784,8 +1824,9 @@ fn modelled(book: &Book, side: PositionSide, edit: &StopEdit, mode: AmendMode) -
     }
     let fitting =
         max_loss_stop_price(book, side, &edit.order_id, edit.to_native_size).filter(|fitting| {
+            // never past a stop-limit's kept limit, where it protects nothing and the edit refuses (TEAL-493)
             let at = walk_at(*fitting, &[]);
-            covers_every_entry(&at) && at.committed_loss.is_finite()
+            at.override_stop_priced && covers_every_entry(&at) && at.committed_loss.is_finite()
         });
     if let Some(fitting) = fitting
         && mode == AmendMode::Snap
@@ -1981,6 +2022,65 @@ fn same_size_closer(side: PositionSide, edit: &StopEdit) -> bool {
         }
 }
 
+/// TS: entryStopEdit. An edit of a waiting entry's own stop, which closes what that entry fills and no more: refused
+/// where it would close less of it than before, allowed where price and cover stay, and else judged by its price alone.
+fn entry_stop_edit(
+    book: &Book,
+    side: PositionSide,
+    edit: &StopEdit,
+) -> Result<StopEdit, Box<StopEditDecision>> {
+    let as_asked = || Ok(edit.clone());
+    if !matches!(&book.policy, AccountPolicy::Enforced(_)) || not_enforced_market(&book.ctx.market)
+    {
+        return as_asked();
+    }
+    let stops = waiting_entry_stops(book);
+    let Some(entry) = stops
+        .iter()
+        .find(|row| row.id == edit.order_id)
+        .and_then(|stop| entry_of_stop(book, entry_side_of(side), stop))
+    else {
+        return as_asked();
+    };
+    let change = size_change(edit);
+    if !valid_price(Some(edit.to_price))
+        || change == SizeChange::Unknown
+        || (change == SizeChange::Larger
+            && edit.to_native_size != Some(StopSize::Whole)
+            && edit.reduce_only != Some(true))
+    {
+        return as_asked();
+    }
+    if change == SizeChange::Smaller
+        && let Some(StopSize::Native(to)) = edit.to_native_size
+    {
+        let from = match edit.from_native_size {
+            Some(StopSize::Native(from)) => from,
+            _ => f64::INFINITY,
+        };
+        let covered = math_min((book.native_remaining)(entry), from);
+        if covered.is_nan() || to < covered - EPSILON {
+            return Err(Box::new(refusal(
+                StopEditRefusal::StopCoversLess,
+                None,
+                MessageInfo::StopCoversLess(StopCoversLessParams { smallest: covered }),
+                format!(
+                    "Stop not made smaller: it would cover less of its order than it does now. The smallest size that works is {}.",
+                    js_number_string(covered)
+                ),
+                None,
+            )));
+        }
+    }
+    if edit.to_price == edit.from_price {
+        return Err(Box::new(allow()));
+    }
+    Ok(StopEdit {
+        from_native_size: edit.to_native_size,
+        ..edit.clone()
+    })
+}
+
 /// Judge a stop edit from its captured old and new terms, and append the same warning as the budget.
 pub fn decide_stop_edit(
     book: &Book,
@@ -1988,6 +2088,10 @@ pub fn decide_stop_edit(
     edit: &StopEdit,
     mode: AmendMode,
 ) -> StopEditDecision {
+    let edit = &match entry_stop_edit(book, side, edit) {
+        Ok(edit) => edit,
+        Err(decision) => return *decision,
+    };
     let mut decision = naming_stranded(book, side, edit, with_fallback(book, side, edit, mode));
     let AccountPolicy::Enforced(policy) = &book.policy else {
         return decision;

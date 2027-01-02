@@ -17,6 +17,7 @@ import { FrameStore } from './frameStore';
 let fixtures: Record<string, number[]>;
 const symbols = ['ZERO/USD'];
 const ids = ['zero'];
+const sizes = [{ contractSize: 10 }];
 const frame = (name: string) => new Frame(Uint8Array.from(fixtures[name]).buffer);
 
 beforeAll(() => {
@@ -45,57 +46,57 @@ describe('Rust market data frames', () => {
   it('decodes native snapshots with mutable zero-price levels and immutable retained baselines', () => {
     const reader = new BookFrames();
     const snapshot = frame('snapshot');
-    const book = reader.read(snapshot, symbols, ids)[0].orderbook;
+    const book = reader.read(snapshot, symbols, ids, sizes)[0].orderbook;
     expect(book).toEqual({
       bids: [
-        { price: 2, amount: 1, total: 1 },
-        { price: 0, amount: 2, total: 3 },
+        { price: 2, amount: 1, total: 1, amountBase: 10, amountQuote: 20 },
+        { price: 0, amount: 2, total: 3, amountBase: 20, amountQuote: 0 },
       ],
-      asks: [{ price: 3, amount: 4, total: 4 }],
+      asks: [{ price: 3, amount: 4, total: 4, amountBase: 40, amountQuote: 120 }],
     });
     const retained = structuredClone(book);
     structuredClone(snapshot.buffer, { transfer: [snapshot.buffer] });
     expect(snapshot.buffer.byteLength).toBe(0);
     book.bids[0].amount = 999;
     book.asks = [];
-    const delta = reader.read(frame('delta'), symbols, ids)[0].orderbook;
+    const delta = reader.read(frame('delta'), symbols, ids, sizes)[0].orderbook;
     expect(delta).toEqual({
       bids: [
-        { price: 1, amount: 5, total: 5 },
-        { price: 0, amount: 2, total: 7 },
+        { price: 1, amount: 5, total: 5, amountBase: 50, amountQuote: 50 },
+        { price: 0, amount: 2, total: 7, amountBase: 20, amountQuote: 0 },
       ],
-      asks: [{ price: 0, amount: 3, total: 3 }],
+      asks: [{ price: 0, amount: 3, total: 3, amountBase: 30, amountQuote: 0 }],
     });
     expect(retained.bids[0].amount).toBe(1);
-    expect(reader.read(frame('empty'), symbols, ids)[0].orderbook).toEqual({ bids: [], asks: [] });
+    expect(reader.read(frame('empty'), symbols, ids, sizes)[0].orderbook).toEqual({ bids: [], asks: [] });
   });
 
   it('requires a fresh snapshot after market identity changes or explicit clearing', () => {
     const reader = new BookFrames();
-    expect(() => reader.read(frame('delta'), symbols, ids)).toThrow(/snapshot required/);
-    reader.read(frame('snapshot'), symbols, ids);
-    reader.read(frame('idle'), symbols, ['replacement']);
-    expect(() => reader.read(frame('delta'), symbols, ['replacement'])).toThrow(/snapshot required/);
-    reader.read(frame('snapshot'), symbols, ids);
+    expect(() => reader.read(frame('delta'), symbols, ids, sizes)).toThrow(/snapshot required/);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
+    reader.read(frame('idle'), symbols, ['replacement'], sizes);
+    expect(() => reader.read(frame('delta'), symbols, ['replacement'], sizes)).toThrow(/snapshot required/);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
     reader.clear();
-    expect(() => reader.read(frame('delta'), symbols, ids)).toThrow(/snapshot required/);
-    expect(() => reader.read(frame('snapshot'), [], [])).toThrow(/unknown market/);
+    expect(() => reader.read(frame('delta'), symbols, ids, sizes)).toThrow(/snapshot required/);
+    expect(() => reader.read(frame('snapshot'), [], [], [])).toThrow(/unknown market/);
   });
 
   it('rejects corrupt snapshots without silently sorting, coercing or advancing the baseline', () => {
     const reader = new BookFrames();
-    reader.read(frame('snapshot'), symbols, ids);
+    reader.read(frame('snapshot'), symbols, ids, sizes);
     for (const name of ['invalid', 'unordered', 'negative', 'invalidTotal', 'invalidDelta']) {
-      expect(() => reader.read(frame(name), symbols, ids)).toThrow(/invalid|sorted/);
+      expect(() => reader.read(frame(name), symbols, ids, sizes)).toThrow(/invalid|sorted/);
     }
-    expect(reader.read(frame('delta'), symbols, ids)[0].orderbook.bids.at(-1)?.total).toBe(7);
+    expect(reader.read(frame('delta'), symbols, ids, sizes)[0].orderbook.bids.at(-1)?.total).toBe(7);
   });
 
   it('caches a frame once while consumers can use the generated mutable book contract', () => {
     const reader = new BookFrames();
     const snapshot = frame('snapshot');
-    const result = reader.read(snapshot, symbols, ids);
-    expect(reader.read(snapshot, symbols, ids)).toBe(result);
+    const result = reader.read(snapshot, symbols, ids, sizes);
+    expect(reader.read(snapshot, symbols, ids, sizes)).toBe(result);
     const book: OrderBook = structuredClone(result[0].orderbook);
     book.bids.reverse();
     sortOrderBook(book);
@@ -114,10 +115,10 @@ describe('Rust market data frames', () => {
         symbol: 'ZERO/USD',
         orderbook: {
           bids: [
-            { price: 2, amount: 1, total: 1 },
-            { price: 0, amount: 2, total: 3 },
+            { price: 2, amount: 1, total: 1, amountBase: 1, amountQuote: 2 },
+            { price: 0, amount: 2, total: 3, amountBase: 2, amountQuote: 0 },
           ],
-          asks: [{ price: 3, amount: 4, total: 4 }],
+          asks: [{ price: 3, amount: 4, total: 4, amountBase: 4, amountQuote: 12 }],
         },
       },
     ]);

@@ -174,6 +174,23 @@ fn identity_outputs_keep_twap_labels_local_and_preserve_owner_ids() {
 }
 
 #[test]
+fn a_device_hears_the_ownership_record_under_its_own_label() {
+    let owned = |name: &str| {
+        serde_json::json!({ "autoStopOwned": {
+            "holds": { name: { "side": { "at": 1.0, "held": false, "ids": [] } } },
+            "ids": { name: { "auto-1": 1.0 } },
+        } })
+    };
+    let output = crate::envelope::with_account_label(
+        crate::envelope::msg("first", "auto-stop-owned", owned("first")),
+        "second",
+    );
+    let output: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(output["d"]["accountName"], "second");
+    assert_eq!(output["d"]["data"], owned("second"));
+}
+
+#[test]
 fn private_hosted_and_public_accounts_select_their_identity_paths() {
     let private = InitPayload {
         exchange_name: "bybitinverse".into(),
@@ -384,11 +401,13 @@ fn bybit_demo_on_testnet_shares_the_bybit_testnet_actor() {
     );
 }
 
-const CAPTURED_PASSPHRASE_VENUES: [&str; 9] = [
+const CAPTURED_PASSPHRASE_VENUES: [&str; 11] = [
     "okx",
     "okxeu",
     "okxdemo",
     "okxeudemo",
+    "okxspot",
+    "okxdemospot",
     "bitget",
     "bitgetinverse",
     "bitgetusdc",
@@ -676,11 +695,16 @@ fn okx_environment_aliases_eu_keep_one_actor_identity() {
     check_okx_environment_alias_identity("okxeu", "okxeudemo");
 }
 
+#[test]
+fn okx_environment_aliases_spot_keep_one_actor_identity() {
+    check_okx_environment_alias_identity("okxspot", "okxdemospot");
+}
+
 #[tokio::test]
 async fn effective_demo_aliases_keep_one_actor_and_the_settings_gate() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo")] {
+            for (base, demo) in [("okx", "okxdemo"), ("okxeu", "okxeudemo"), ("okxspot", "okxdemospot")] {
                 for (resident, proposed) in [(base, demo), (demo, base)] {
                     let registry = tests::registry();
                     let first = InitPayload {
@@ -1987,4 +2011,35 @@ fn venue_account_is_the_same_for_every_login_and_distinct_per_venue_account() {
         })
         .is_err()
     );
+}
+
+/// TEAL-1517: `key` names the streamed account, so nothing but an address may get that far.
+#[test]
+fn a_hyperliquid_account_is_counted_by_an_address_never_by_a_secret() {
+    let at = |digit: &str| format!("0x{}", digit.repeat(40));
+    for venue in ["hyperliquid", "hyperliquidspot"] {
+        let init = |key: &str, vault: Option<&str>, main: Option<&str>| InitPayload {
+            exchange_name: venue.into(),
+            key: key.into(),
+            hyperliquid_signer_address: Some(at("b")),
+            vault: vault.map(Into::into),
+            application_id: main.map(Into::into),
+            ..init()
+        };
+        let (key, vault, main) = (at("a"), at("c"), at("d"));
+        let counted = |init: &InitPayload| {
+            identity::registry_name("u", init).expect("admitted");
+            identity::hyperliquid_stream_account(init)
+        };
+        assert_eq!(counted(&init(&key, None, None)), key);
+        assert_eq!(counted(&init(&key[2..], Some(""), Some(""))), key);
+        assert_eq!(counted(&init(&key, None, Some(&main))), main);
+        assert_eq!(counted(&init(&key, Some(&vault), None)), vault);
+        assert_eq!(counted(&init(&key, Some(&vault), Some(&main))), vault);
+
+        let private_key = format!("0x{}", "1".repeat(64));
+        for refused in [private_key.as_str(), &private_key[2..], "synthetic-key", ""] {
+            assert!(identity::registry_name("u", &init(refused, None, None)).is_err());
+        }
+    }
 }

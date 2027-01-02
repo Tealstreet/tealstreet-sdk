@@ -169,7 +169,7 @@ impl<const TESTNET: bool> Venue for HyroTrader<TESTNET> {
             let slash = target.find('/').expect("forwarded Hyro path");
             assert_eq!(
                 &target[..slash],
-                "sim-tealstreet.hyro.site",
+                "sim-bybit.hyro.trade",
                 "wrong Hyro upstream authority"
             );
             &target[slash..]

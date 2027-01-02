@@ -48,3 +48,11 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "net", "i
 [[test]]
 name = "nonce_drain"
 required-features = ["nonce-drain"]
+
+[[test]]
+name = "repeated_prices"
+required-features = ["venues"]
+
+[[example]]
+name = "account-records"
+required-features = ["venues"]

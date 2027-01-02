@@ -89,7 +89,9 @@ for (const side of [PositionSide.Long, PositionSide.Short]) {
         { ...book, plannedStops: undefined, orders: [] },
       ]) {
         const refused = enforceOpeningRisk(held, beyond, 'cap');
-        expect(refused).toMatchObject({ send: false, decision: { reason: 'beyondLastStop' } });
+        // the unread entry is stranded whatever this order brings, so it is named before the order's own stop
+        const reason = held.orders.length > 0 ? 'beyondLastStop' : 'ownStopWrongSide';
+        expect(refused).toMatchObject({ send: false, decision: { reason } });
         if (refused.send) throw new Error('expected refusal');
         expect('unknownBracketEntries' in refused.decision).toBe(false);
       }

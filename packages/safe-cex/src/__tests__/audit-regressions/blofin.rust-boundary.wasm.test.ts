@@ -51,6 +51,7 @@ it.each([false, true])(
         if (path.endsWith('/tickers')) return ok([{ instId: 'BTC-USDT', last: '60000' }]);
         if (path.endsWith('/margin-mode')) return ok({ marginMode: 'cross' });
         if (path.endsWith('/position-mode')) return ok({ positionMode: 'net_mode' });
+        if (path.endsWith('/account/config')) return ok({ accountLevel: '0' });
         if (path.endsWith('/batch-leverage-info'))
           return ok(
             hedged
@@ -149,7 +150,9 @@ it.each([false, true])(
       for (const current of [store, main.store]) {
         expect(current.loaded.balance).toBe(true);
         // Rule 5: 7b723d8837 emits an explicit native balance.info clear.
-        expect(current.balance).toEqual({ used: 0, free: 0, total: 0, upnl: 0, info: null });
+        const empty = { used: 0, free: 0, total: 0, upnl: 0 };
+        // USDT and USDC are separate BloFin accounts, each listed by currency (TEAL-1380).
+        expect(current.balance).toEqual({ ...empty, info: null, currencies: { USDT: empty, USDC: empty } });
         expect(current.orders.find((order) => order.id === 'native-order')).toMatchObject({
           amount: 0.004,
           filled: 0.003,

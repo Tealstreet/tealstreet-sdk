@@ -13,7 +13,7 @@ import { resolveSharedListSymbol, readsAsOtherMarket } from '../../utils/resolve
  *
  * The limit is checked in `TradingBaseCommand.enforceFatfinger`, called
  * by every sized order command (buy / sell / scale / swarm / twap /
- * chase) before placing each individual order. Per-individual matching
+ * chase, and a stop that buys on Spot) before placing each individual order. Per-individual matching
  * means `buy 1, repeat 11` is allowed even if the running total would
  * exceed the limit — same as ichibot.
  */

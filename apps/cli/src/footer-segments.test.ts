@@ -65,6 +65,8 @@ describe('renderSegment', () => {
     expect(r({ type: 'totalpnl' }, baseState({ totalUpnl: 1200 }))).toBe('Σ +$1,200');
     expect(r({ type: 'mark' }, baseState({ mark: 64210 }))).toBe('mark 64,210');
     expect(r({ type: 'last' }, baseState({ last: 64205 }))).toBe('64,205');
+    expect(r({ type: 'last' }, baseState({ last: 0.000000012345 }))).toBe('0.000000012345');
+    expect(r({ type: 'last' }, baseState({ last: 64205.33333, market: { precision: { price: 0.1 } } }))).toBe('64,205.333');
     expect(r({ type: 'funding' }, baseState({ fundingRate: 0.0001 }))).toBe('fund 0.0100%');
     expect(r({ type: 'clock' }, baseState())).toBe('14:22:09');
     expect(r({ type: 'text', text: 'hi' }, baseState())).toBe('hi');

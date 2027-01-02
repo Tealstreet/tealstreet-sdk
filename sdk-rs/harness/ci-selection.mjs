@@ -105,6 +105,8 @@ export function selectCi({ paths, manifests, full = false, documents = { paths: 
       consumerTests = true; integrationTests.push(path); continue;
     }
     if (/^sdk-rs\/hosts\/wasm\/js\/.*\.test\.mjs$/.test(path)) { consumerTests = true; continue; }
+    // Only `Rust / native released-reader` reads these, and native jobs run on every PR.
+    if (/^sdk-rs\/harness\/released-(?:app\.json|(?:reader|server)(?:\.check)?\.mjs)$/.test(path)) continue;
     if (/^\.github\/tests\//.test(path) ||
         /\.(?:test|integration)\.[cm]?[jt]s$/.test(path)) continue;
     full = true; reasons.push(path);

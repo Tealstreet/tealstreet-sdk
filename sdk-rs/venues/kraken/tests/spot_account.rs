@@ -1224,3 +1224,30 @@ fn missing_execution_timestamps_use_protocol_utc_after_a_host_correction() {
     );
     assert_eq!(e.store().order("O-100").unwrap().price, kept_price);
 }
+
+/// TEAL-566: a sale over a size cap counts only coins read since the stream's gap.
+#[test]
+fn currency_balances_are_current_again_once_read_after_a_reconnect() {
+    let (mut e, _, private) = ready(false);
+    safe_cex_engine::test_support::balances_are_read_again_after_a_reconnect(
+        &mut e,
+        NOW,
+        private.unwrap(),
+        |r| r.url.contains("/Balance"),
+        |sent| {
+            sent.contains(r#""channel":"balances""#)
+                .then(|| r#"{"channel":"balances","type":"snapshot","data":[]}"#.into())
+        },
+        |r| {
+            let url = &r.url;
+            let body = if url.ends_with("/Balance") {
+                BALANCE
+            } else if url.ends_with("GetWebSocketsToken") {
+                r#"{"error":[],"result":{"token":"next-token","expires":900}}"#
+            } else {
+                return None;
+            };
+            Some(body.into())
+        },
+    );
+}

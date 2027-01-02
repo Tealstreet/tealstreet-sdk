@@ -254,13 +254,23 @@ export interface OpeningOrderSizing {
   readonly reason: string;
 }
 
-/** Resting orders cut a reduce-only order, so it went out smaller than asked. Sizes are NATIVE. */
+/**
+ * Resting orders, or earlier orders of the same `placeOrders` call, cut a reduce-only order, so it went out smaller
+ * than asked. Sizes are NATIVE.
+ */
 export interface ReducedOrderCut {
   readonly symbol: string;
   readonly requestedSize: number;
+  /** 0 when the earlier orders left nothing for it: it was not sent and has no ID. */
   readonly sentSize: number;
   /** "Reduced from 1 to 0.5: 0.5 of your BTCUSDT position is reserved by 1 open close order" */
   readonly reason: string;
+}
+
+export interface UpdateOrderResult {
+  /** The order's new total as sent, fills included, in the unit the edit's `amount` is in. An edit rounds a size to the
+   *  market's step, so it can differ from the one asked for. Absent when the edit changed no size. */
+  readonly sentSize?: number;
 }
 
 export interface PlaceOrderResult {
@@ -293,7 +303,7 @@ export interface PlaceOrdersResult {
   readonly orderIds: readonly string[];
   /** One per sized-down group: a same-symbol, same-side ladder is sized as one. */
   readonly sizing?: readonly OpeningOrderSizing[];
-  /** One per reduce-only order sent smaller than asked. */
+  /** One per reduce-only order sent smaller than asked, or not sent because the orders before it took the size. */
   readonly cuts?: readonly ReducedOrderCut[];
   /** Present under an acknowledged host policy. Includes every input in its original order. */
   readonly results?: readonly BatchOrderResult[];
@@ -418,9 +428,17 @@ export interface CoreStorage {
 export interface CoreExchange {
   placeOrder(opts: PlaceOrderOptions): Promise<PlaceOrderResult>;
   placeOrders(opts: readonly PlaceOrderOptions[]): Promise<PlaceOrdersResult>;
+  /** On AsterDEX, Binance, BingX, Bitget, Bitunix, BloFin, Bybit, Hyperliquid, Kraken futures, OKX, Paradex and
+   *  Phemex, an order the exchange says is already gone resolves only once it is proven cancelled: one that filled
+   *  just before the cancel rejects (`causeCode: 'ORDER_GONE'`), and one whose end the venue cannot confirm
+   *  rejects with an unknown outcome (TEAL-1262). Other venues may still resolve for an order that had filled.
+   *  Part of a cancelled order may have filled first, so read its fills before placing it again. */
   cancelOrder(orderId: string, opts?: { account?: string; symbol?: string }): Promise<void>;
+  /** As `cancelOrder`: any order that filled first, or whose end is unconfirmed, rejects the whole call. */
   cancelOrders(filter: CancelFilter, opts?: { account?: string }): Promise<{ canceled: number }>;
-  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<void>;
+  /** A new size on an order that opens rounds down to the market's step, on one that only closes to the nearest;
+   *  `sentSize` is what went out. */
+  updateOrder(orderId: string, patch: UpdateOrderPatch, opts?: { account?: string }): Promise<UpdateOrderResult>;
   /** Move the stop loss attached to a resting entry (TEAL-541). It is an `updateOrder` of the attached stop's own
    *  row, so the host's amend checks apply; refused when the entry carries no attached stop (adding one is not
    *  supported). */

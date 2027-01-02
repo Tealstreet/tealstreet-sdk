@@ -1,5 +1,9 @@
 //! Sequenced trading jobs; preflight and signatures complete before any placement.
+mod filled_part;
+mod separate;
+mod stop_first;
 use crate::{ApexOmni, Pending, sign};
+use filled_part::{Call, FilledPart, Memory};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -12,9 +16,13 @@ use safe_cex_engine::request_context::{
     PreflightPolicy, PreflightPurpose, RetryPolicy, UnprovenEvidence,
 };
 use safe_cex_engine::{
-    Command, CommandId, CredentialSlot, Cx, ErrorKind, Outcome, Response, VenueError, num,
+    Command, CommandId, CredentialSlot, Cx, ErrorKind, MAX_PLANNED_ORDERS, Outcome, Response,
+    VenueError, num, too_many_orders,
 };
+use safe_cex_engine::{Level, log::code};
+use separate::{Edit, Kept, Removing, Separate};
 use serde::Deserialize;
+use stop_first::StopMove;
 
 const APEX: CodeTable = CodeTable {
     rows: &[
@@ -81,7 +89,27 @@ enum Accepted {
     AmendCancel,
     /// A read of the amended order: its cancel's terminal proof.
     ConfirmCancel,
+    /// A separate stop or take profit for the part of an amended entry that filled.
+    Cover(Box<Separate>),
+    /// A read of that order: ApeX's `PENDING` answer does not prove it rests.
+    ConfirmCover(Box<Separate>),
+    /// A read of a separate leg an earlier edit left, by its client id, then of every order.
+    Look(String),
+    LookAll(String),
+    /// A read of the leg ApeX makes of a whole fill.
+    Own(OrderType),
+    /// A read of the order after one that never answered: ApeX can be reached again.
+    Reach,
+    /// A read of the positions, for how much of the filled part is held.
+    Held,
+    /// A separate leg's cancel, and the read that proves it.
+    Drop(String),
+    ConfirmDrop(String),
     CancelSymbol(String),
+    /// A call that gives a filled part its stop, or ends its order.
+    Part(Call),
+    /// A call that moves a stop with the new one placed first.
+    Move(stop_first::Call),
     Leverage(String, f64),
 }
 enum Step {
@@ -94,6 +122,15 @@ enum Step {
         Vec<[u8; 36]>,
     ),
     Delay,
+    /// Decided once the command's turn comes: the orders named, and whether their stops may go.
+    Cancels(Vec<String>, bool),
+    Keep(String),
+    /// Expanded into requests once they are due (`ApexOmni::expand`).
+    Look(String),
+    Cover(f64, separate::Phase),
+    CoverRest(OrderType),
+    DropOld,
+    Settle,
 }
 struct Job {
     command: CommandId,
@@ -109,6 +146,15 @@ struct Job {
     protect: Option<Box<StopProtect>>,
     /// The put-back of a refused stop replacement is in flight.
     restoring: bool,
+    edit: Box<Edit>,
+    /// What looks after the filled parts of the orders it names.
+    part: Option<Box<FilledPart>>,
+    /// The stop this edit moves, with the new one placed first.
+    moving: Option<Box<StopMove>>,
+    /// The amended order filled whole: nothing replaces it.
+    filled_whole: bool,
+    /// Why the replacement can't be built, told once the filled part is covered.
+    unbuilt: Option<String>,
     telemetry: Option<crate::unknown_outcome::NativeSource>,
 }
 pub struct Request {
@@ -127,10 +173,40 @@ struct LateTrade {
     cancel_ids: Vec<String>,
     clients: Vec<String>,
 }
+impl Job {
+    /// ApeX makes both legs of a whole fill together: with one proven, the other is not called
+    /// missing only because the edit ended before it was read.
+    fn trust_unread_leg(&mut self) {
+        if self.edit.proven.is_empty() {
+            return;
+        }
+        let unread = self.steps.iter().filter_map(|step| match step {
+            Step::Write(_, Accepted::Own(kind), ..) => Some(*kind),
+            _ => None,
+        });
+        self.edit.proven.extend(unread);
+    }
+    fn next_call(&self) -> SerialCall {
+        match self.steps.front() {
+            Some(Step::Write(_, Accepted::Part(call), ..)) if call.reads() => SerialCall {
+                timeout_ms: filled_part::READ_TIMEOUT_MS,
+                ..read_call()
+            },
+            Some(Step::Write(_, Accepted::Move(stop_first::Call::Read), ..)) => SerialCall {
+                timeout_ms: filled_part::READ_TIMEOUT_MS,
+                ..read_call()
+            },
+            Some(Step::Write(request, ..)) if request.method == safe_cex_engine::Method::Get => {
+                read_call()
+            }
+            _ => mutation_call(),
+        }
+    }
+}
 /// The order an amend asked for: a virtual leg's own kind and closing side, not its parent's.
 type Replaced = (String, OrderSide, OrderType);
 /// How a message names an amended order of `kind`.
-fn what(kind: OrderType) -> &'static str {
+pub(crate) fn what(kind: OrderType) -> &'static str {
     match kind {
         OrderType::StopLoss => "stop",
         OrderType::TakeProfit => "take profit",
@@ -144,11 +220,29 @@ fn gone_text((symbol, side, kind): &Replaced, unknown: bool) -> String {
         safe_cex_engine::error::order_gone_text(symbol, unknown)
     }
 }
+fn unproven_text(replaced: Option<&Replaced>) -> String {
+    let what = replaced.map_or_else(
+        || "order".to_owned(),
+        |(symbol, _, kind)| format!("{symbol} {}", what(*kind)),
+    );
+    format!(
+        "Your {what} wasn’t replaced because its cancellation wasn’t confirmed. Check your open orders before trying again."
+    )
+}
 /// Cancel-proof reads before an amend's replacement is unproven: Unknown.
 const CONFIRM_POLLS: u32 = 30;
 const CONFIRM_MS: u32 = 100;
 /// Put-back order ids kept for a later cancel naming the original.
 const RESTORED_KEPT: usize = 64;
+/// A fill's position row can arrive after the fill.
+pub(crate) const POSITION_LAG_MS: f64 = 5000.0;
+
+/// One `/v3/order` answer.
+#[derive(Deserialize)]
+struct OrderEnvelope<'a> {
+    #[serde(borrow)]
+    data: Option<crate::private_wire::OrderRow<'a>>,
+}
 
 /// The last check before an amended stop's cancel: a refusal leaves it untouched.
 #[derive(Clone)]
@@ -262,6 +356,12 @@ pub struct Trading {
     amendment: Option<Amendment>,
     /// A put-back's original id and the ids standing in for it.
     restored: VecDeque<(String, Vec<String>)>,
+    /// Separate legs of partly filled orders, from before they are sent.
+    separate: VecDeque<Kept>,
+    removal: Option<Removing>,
+    /// Edits the engine ended after their cancel, one for each order, until told (`tell_ended`).
+    ended: VecDeque<Box<Edit>>,
+    memory: Memory,
 }
 
 /// An amend's write: its one native resend of a proven refusal stays.
@@ -814,6 +914,8 @@ impl ApexOmni {
                 Command::PlaceOrders { .. }
                     | Command::AmendOrder { .. }
                     | Command::CancelOrders { .. }
+                    | Command::CancelOrdersWithoutStop { .. }
+                    | Command::CoverFilledPart { .. }
                     | Command::CancelSymbolOrders { .. }
                     | Command::SetLeverage { .. }
             )
@@ -824,15 +926,22 @@ impl ApexOmni {
             slot: CredentialSlot::Primary,
             reference: identity.credential.clone(),
         });
-        // An amend reads its cancel's proof with the same (only) ApeX key.
-        let amend = matches!(&command, Command::AmendOrder { .. });
+        // An amend reads its cancel's proof with the same (only) ApeX key, and a filled part's stop
+        // is judged from reads.
+        let reads = matches!(
+            &command,
+            Command::AmendOrder { .. }
+                | Command::CancelOrders { .. }
+                | Command::CoverFilledPart { .. }
+        );
+        let without_stop = matches!(&command, Command::CancelOrdersWithoutStop { .. });
         let Ok(preflight) = cx.begin_preflight(PreflightPolicy {
             purpose: if read_only {
                 PreflightPurpose::ReadOnly
             } else {
                 PreflightPurpose::WriteAfterReads
             },
-            read_credential: credential.clone().filter(|_| amend),
+            read_credential: credential.clone().filter(|_| reads),
             write_credential: if read_only { None } else { credential },
         }) else {
             return Ok(());
@@ -862,7 +971,9 @@ impl ApexOmni {
                 }
                 (command, vec![Step::Amend(id, price, amount)], true)
             }
-            Command::CancelOrders { command, mut ids } => {
+            Command::CoverFilledPart { command, id } => (command, vec![Step::Keep(id)], true),
+            Command::CancelOrders { command, mut ids }
+            | Command::CancelOrdersWithoutStop { command, mut ids } => {
                 // A screen still showing a put-back's original cancels what stands for it.
                 for (old, new) in &self.trading.restored {
                     if ids.iter().any(|id| parent_id(id) == old) {
@@ -870,32 +981,14 @@ impl ApexOmni {
                         ids.extend(new.iter().cloned());
                     }
                 }
-                let mut unique = HashSet::new();
-                let mut steps = vec![];
-                for id in ids {
-                    let id = parent_id(&id).to_owned();
-                    if !valid_id(&id) {
-                        let error = "ApeX Omni cancel requires an order ID".to_owned();
-                        cx.command_error(command, &error);
-                        let _ = cx.fail_preflight(
-                            &preflight,
-                            not_sent(error).kind(ErrorKind::InvalidInput),
-                        );
-                        return Ok(());
-                    }
-                    if unique.insert(id.clone()) {
-                        if unique.len() > 1 && (unique.len() - 1) % 10 == 0 {
-                            steps.push(Step::Delay);
-                        }
-                        steps.push(Step::Write(
-                            sign::Request::form("/v3/delete-order", vec![pair("id", id.clone())]),
-                            Accepted::Cancel(vec![id]),
-                            Vec::new(),
-                            Vec::new(),
-                        ));
-                    }
+                if !ids.iter().all(|id| valid_id(parent_id(id))) {
+                    let error = "ApeX Omni cancel requires an order ID".to_owned();
+                    cx.command_error(command, &error);
+                    let _ = cx
+                        .fail_preflight(&preflight, not_sent(error).kind(ErrorKind::InvalidInput));
+                    return Ok(());
                 }
-                (command, steps, false)
+                (command, vec![Step::Cancels(ids, without_stop)], false)
             }
             Command::CancelSymbolOrders { command, symbol } => {
                 let Some(market) = cx.store.market(&symbol) else {
@@ -1027,6 +1120,11 @@ impl ApexOmni {
                 replaces: None,
                 protect: None,
                 restoring: false,
+                edit: Box::default(),
+                part: None,
+                moving: None,
+                filled_whole: false,
+                unbuilt: None,
                 telemetry: None,
             });
         } else {
@@ -1041,6 +1139,11 @@ impl ApexOmni {
                 replaces: None,
                 protect: None,
                 restoring: false,
+                edit: Box::default(),
+                part: None,
+                moving: None,
+                filled_whole: false,
+                unbuilt: None,
                 telemetry: None,
             });
             self.drive_trading(cx);
@@ -1091,8 +1194,35 @@ impl ApexOmni {
                         .order(parent_id(&id))
                         .expect("replacement validated parent");
                     let amended = cx.store.order(&id).expect("replacement validated target");
-                    let replaced = (amended.symbol.clone(), amended.side, amended.kind);
+                    let mut replaced = (amended.symbol.clone(), amended.side, amended.kind);
                     let mut stop = stop_protect(cx, &id, &order)?;
+                    let first = stop.take_if(|stop| {
+                        let orders = replacement.len();
+                        stop_first::moves_first(&stop.guard, parent.filled, orders)
+                    });
+                    if let Some(stop) = first {
+                        job.amending = false;
+                        job.moving = Some(StopMove::new(stop.guard));
+                        prepared.extend(replacement.into_iter().map(stop_first::placement));
+                        continue;
+                    }
+                    *job.edit = Edit {
+                        entry: parent.id.clone(),
+                        order: Some(order.clone()),
+                        total: parent.amount,
+                        filled: parent.filled,
+                        own: self.account.leg_clients(&parent.id),
+                        ..Default::default()
+                    };
+                    let mut left_out = 0;
+                    if parent.filled > 0.0 && separate::has_legs(&order) {
+                        left_out = self.trading.adopt(cx.store, &parent.id);
+                        prepared.extend(self.plan_separate(cx, parent, &order).map_err(presented)?);
+                        // The filled part keeps its own legs, so only the entry can be lost.
+                        stop = None;
+                        replaced = (parent.symbol.clone(), parent.side, parent.kind);
+                        job.edit.covered = true;
+                    }
                     if let Some(stop) = stop.as_mut() {
                         stop.market_trigger = market_trigger;
                     }
@@ -1127,16 +1257,28 @@ impl ApexOmni {
                         polls: 0,
                         read_retried: false,
                     });
+                    if left_out > 0 {
+                        let text = format!(
+                            "ApeX: {left_out} separate stops of an edited order are not remembered, since the list is full"
+                        );
+                        cx.notice(Level::Info, code::ROW_SKIPPED, text);
+                    }
                 }
+                Step::Cancels(ids, without_stop) => {
+                    let (steps, part) = self.plan_cancels(cx, &ids, without_stop);
+                    prepared.extend(steps);
+                    job.part = part;
+                }
+                Step::Keep(id) => job.part = self.keep_part(cx, &id),
                 step => prepared.push_back(step),
             }
         }
-        if prepared.is_empty() {
+        if prepared.is_empty() && job.part.is_none() {
             cx.done_empty_plan(&job.preflight, "[]".into())
                 .map_err(|e| e.venue_error())?;
             return Ok(());
         }
-        let needs = if job.placements {
+        let needs = if job.placements || job.part.is_some() {
             sign::CONTRACT_NEEDS
         } else {
             sign::REST_NEEDS
@@ -1154,19 +1296,25 @@ impl ApexOmni {
         };
         // An amend streams: its cancel's proof is read before the replacement,
         // and a refused stop replacement may be followed by one put-back.
-        if self.trading.amendment.is_some() {
+        // A filled part's stop is proven before its order is cancelled.
+        if self.trading.amendment.is_some() || job.part.is_some() || job.moving.is_some() {
+            job.steps = prepared;
+            self.expand(cx, job).map_err(presented)?;
+            self.part_steps(cx, job)?;
             let (plan, _) = cx
                 .admit_serial_plan(
                     &job.preflight,
-                    mutation_call(),
+                    job.next_call(),
                     SerialPolicy {
                         credential: Some(credential),
                         pacing: None,
-                        refusals_complete: false,
+                        // A refused cancel of an order that had filled ends like a taken one.
+                        refusals_complete: job.edit.covered
+                            || job.part.is_some()
+                            || job.moving.is_some(),
                     },
                 )
                 .map_err(|error| error.venue_error())?;
-            job.steps = prepared;
             job.plan = Some(plan);
             return Ok(());
         }
@@ -1181,6 +1329,10 @@ impl ApexOmni {
                 }
                 _ => unreachable!("native preparation expanded"),
             }
+        }
+        // Each order keeps room for one resend.
+        if let Some(reason) = too_many_orders("ApeX", MAX_PLANNED_ORDERS / 2, waits.len()) {
+            return Err(not_sent(reason).kind(ErrorKind::InvalidInput));
         }
         let calls: Vec<_> = waits
             .iter()
@@ -1239,9 +1391,8 @@ impl ApexOmni {
         let slot = match cx.plan_slots(&plan) {
             Ok(slots) => slots.into_iter().next(),
             Err(error) => {
-                let _ = cx.fail_plan(&plan, error.venue_error());
                 self.trading.active = Some(job);
-                return;
+                return self.fail_edit(cx, &plan, error.venue_error(), false);
             }
         };
         let Some(slot) = slot else {
@@ -1251,21 +1402,36 @@ impl ApexOmni {
         let Some(Step::Write(unsigned, accepted, receipts, contracts)) = job.steps.pop_front()
         else {
             self.trading.active = Some(job);
-            let _ = cx.fail_plan(
-                &plan,
-                VenueError::new("ApeX Omni native plan has no next request")
-                    .kind(ErrorKind::Internal),
-            );
-            return;
+            let error = VenueError::new("ApeX Omni native plan has no next request")
+                .kind(ErrorKind::Internal);
+            return self.fail_edit(cx, &plan, error, false);
         };
         let intent = match &accepted {
-            Accepted::Place => Some(Intent::Place),
+            Accepted::Place | Accepted::Cover(_) | Accepted::Move(stop_first::Call::Place) => {
+                Some(Intent::Place)
+            }
             Accepted::Cancel(_) | Accepted::CancelSymbol(_) => Some(Intent::Cancel),
-            Accepted::AmendCancel => Some(Intent::Amend),
-            Accepted::ConfirmCancel => None,
+            Accepted::AmendCancel
+            | Accepted::Drop(_)
+            | Accepted::Move(stop_first::Call::Cancel) => Some(Intent::Amend),
+            Accepted::ConfirmCancel
+            | Accepted::ConfirmCover(_)
+            | Accepted::Look(_)
+            | Accepted::LookAll(_)
+            | Accepted::Own(..)
+            | Accepted::Reach
+            | Accepted::Held
+            | Accepted::Move(stop_first::Call::Read)
+            | Accepted::ConfirmDrop(_) => None,
+            Accepted::Part(Call::Place) => Some(Intent::Place),
+            Accepted::Part(call) => call.cancels().map(|_| Intent::Cancel),
             Accepted::Leverage(..) => Some(Intent::Setting),
         };
         let context = match intent {
+            _ if matches!(accepted, Accepted::Part(Call::Place)) => {
+                let stop = job.part.as_ref().and_then(|part| part.sends.as_ref());
+                cx.plan_cancel_cover_leg_context(&plan, &slot, stop)
+            }
             Some(intent) => cx.plan_leg_context_with_intent(&plan, &slot, intent),
             None => cx.plan_leg_context(&plan, &slot),
         };
@@ -1273,12 +1439,16 @@ impl ApexOmni {
             Ok(context) => context,
             Err(error) => {
                 self.trading.active = Some(job);
-                let _ = cx.fail_plan(&plan, error.venue_error());
-                return;
+                return self.fail_edit(cx, &plan, error.venue_error(), false);
             }
         };
         let cancel_ids = match &accepted {
             Accepted::Cancel(ids) => ids.clone(),
+            Accepted::Part(call) => call.cancels().cloned().into_iter().collect(),
+            Accepted::Drop(client) => self.trading.native_id(client).into_iter().collect(),
+            Accepted::Move(stop_first::Call::Cancel) => (job.moving.iter())
+                .map(|moving| moving.about().to_owned())
+                .collect(),
             Accepted::AmendCancel => self
                 .trading
                 .amendment
@@ -1312,6 +1482,34 @@ impl ApexOmni {
                 what(*kind)
             );
             let _ = cx.present_plan_failure(&plan, words);
+        }
+        // The same for a separate leg, and for the calls after one, whose words it replaced.
+        let words = match &accepted {
+            Accepted::Cover(cover) => Some(cover.unconfirmed_text()),
+            Accepted::Drop(client) => {
+                let mark = self.account.mark_orders();
+                self.trading.removing(client, job.filled_whole, mark)
+            }
+            Accepted::AmendCancel if job.edit.covered => Some(unproven_text(job.replaces.as_ref())),
+            Accepted::Place if job.edit.covered => {
+                job.replaces.as_ref().map(|r| gone_text(r, true))
+            }
+            _ if job.part.is_some() => job.part.as_ref().and_then(|part| part.if_lost()),
+            _ => job.moving.as_ref().map(|moving| moving.unconfirmed()),
+        };
+        if let Some(words) = words {
+            let _ = cx.present_plan_failure(&plan, words);
+        }
+        job.edit.cancelling |= matches!(accepted, Accepted::AmendCancel);
+        if job.edit.cancelling {
+            self.trading.memory.settle(&job.edit.entry);
+        }
+        if let Accepted::Cover(leg) = &accepted {
+            job.edit.covered = true;
+            job.edit.named[separate::slot(leg.kind)] = leg.amount;
+            if let Some(lost) = self.trading.record(leg, cx.now) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, lost);
+            }
         }
         cx.command_progress(job.command, receipts);
         let delivery = Request {
@@ -1405,8 +1603,20 @@ impl ApexOmni {
         {
             source.status = None;
         }
-        if matches!(delivery.accepted, Accepted::ConfirmCancel) {
-            return self.confirm_failed(cx, &delivery, false);
+        match delivery.accepted.clone() {
+            Accepted::ConfirmCancel => return self.confirm_failed(cx, &delivery, false),
+            Accepted::ConfirmCover(_)
+            | Accepted::Look(_)
+            | Accepted::LookAll(_)
+            | Accepted::Own(..)
+            | Accepted::Reach
+            | Accepted::Held
+            | Accepted::ConfirmDrop(_) => return self.separate_response(cx, delivery, None),
+            Accepted::Part(call) if call.reads() => {
+                return self.part_response(cx, &delivery, &call, None);
+            }
+            Accepted::Move(stop_first::Call::Read) => return self.move_read(cx, &delivery, None),
+            _ => {}
         }
         // A released call that failed without a refusal may have executed.
         let unknown = !matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
@@ -1415,12 +1625,37 @@ impl ApexOmni {
 
     /// Fails a call's Plan, saying so when it was an amend's replacement.
     fn fail_delivery(
-        &self,
+        &mut self,
         cx: &mut Cx<'_, Pending>,
         delivery: &Request,
         error: impl Into<VenueError>,
         unknown: bool,
     ) -> Result<(), safe_cex_engine::request_context::Error> {
+        if (self.trading.active.as_ref()).is_some_and(|job| job.part.is_some()) {
+            self.part_write_failed(cx, delivery, error.into(), unknown);
+            return Ok(());
+        }
+        if matches!(delivery.accepted, Accepted::Move(_)) {
+            self.move_failed(cx, delivery, error.into(), unknown);
+            return Ok(());
+        }
+        if let Accepted::Cover(leg) = &delivery.accepted {
+            let leg = leg.clone();
+            return self.cover_failed(cx, delivery, &leg, error, unknown);
+        }
+        if unknown && let Accepted::Drop(client) = &delivery.accepted {
+            let client = client.clone();
+            return self.drop_unknown(cx, delivery, &client, error.into());
+        }
+        // The order stands, and so do the legs its filled part got.
+        if let Some(job) = &self.trading.active
+            && matches!(delivery.accepted, Accepted::AmendCancel)
+            && !unknown
+        {
+            for stays in self.trading.stays_texts(&job.edit.entry) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, stays);
+            }
+        }
         let job = self
             .trading
             .active
@@ -1473,9 +1708,19 @@ impl ApexOmni {
         if unknown {
             self.emit_native_unknown(cx, delivery, &error, false);
         }
+        self.tell_uncovered(cx);
         match gone {
             Some(gone) => cx.fail_plan_noted(&delivery.plan, error, &gone),
             None => cx.fail_plan(&delivery.plan, error),
+        }
+    }
+
+    /// The engine could not take an answer to a write. An edit whose cancel was sent ends here, so
+    /// that what is uncovered is told; any other command is the engine's to end.
+    fn unrecorded(&mut self, cx: &mut Cx<'_, Pending>, delivery: &Request, error: VenueError) {
+        let mut active = self.trading.active.iter();
+        if active.any(|job| job.edit.cancelling) {
+            let _ = self.fail_delivery(cx, delivery, error, true);
         }
     }
 
@@ -1515,13 +1760,16 @@ impl ApexOmni {
         pending: &Pending,
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), VenueError> {
-        let Pending::Trade(Request {
-            accepted: Accepted::AmendCancel,
-            ..
-        }) = pending
-        else {
+        let Pending::Trade(Request { accepted, .. }) = pending else {
             return Ok(());
         };
+        if let Accepted::Move(call) = accepted {
+            let moving = self.trading.active.as_ref().and_then(|j| j.moving.as_ref());
+            return moving.map_or(Ok(()), |m| m.veto(*call, store, release.time.raw_ms));
+        }
+        if !matches!(accepted, Accepted::AmendCancel) {
+            return Ok(());
+        }
         match self
             .trading
             .amendment
@@ -1543,9 +1791,18 @@ impl ApexOmni {
             .as_ref()
             .is_some_and(|job| owner.matches_preflight(&job.preflight))
         {
-            self.trading.active = None;
+            let seen = self.trading.amendment.take().map_or(0.0, |a| a.filled);
+            let ended = self.trading.active.take().map(|mut job| {
+                job.trust_unread_leg();
+                job.edit
+            });
+            if let Some(mut edit) = ended.filter(|e| e.cancelling && !e.judged) {
+                edit.filled = edit.filled.max(seen);
+                // A later edit of the same order knows more.
+                self.trading.ended.retain(|e| e.entry != edit.entry);
+                self.trading.ended.push_back(edit);
+            }
             self.trading.waiting = false;
-            self.trading.amendment = None;
             return self.trading.queue.front().map(|job| job.preflight.clone());
         }
         None
@@ -1584,6 +1841,11 @@ impl ApexOmni {
         closed: bool,
         timestamp: f64,
     ) {
+        if (terminal || closed)
+            && let Some(moving) = (self.trading.active.as_mut()).and_then(|j| j.moving.as_mut())
+        {
+            moving.note_ended(id, filled);
+        }
         if let Some(amendment) = self.trading.amendment.as_mut()
             && amendment.id == id
             && filled.is_finite()
@@ -1620,7 +1882,7 @@ impl ApexOmni {
     /// False once the Plan has failed.
     fn replace_after_cancel(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) -> bool {
         let Some(mut amendment) = self.trading.amendment.take() else {
-            let _ = cx.fail_plan(plan, "ApeX Omni amendment state is unavailable");
+            self.fail_edit(cx, plan, "ApeX Omni amendment state is unavailable", false);
             return false;
         };
         if let Some(mut stop) = amendment.stop.take()
@@ -1629,15 +1891,46 @@ impl ApexOmni {
             stop.restorable &= amendment.filled <= amendment.baseline_filled;
             job.protect = Some(stop);
         }
+        if let Some(job) = self.trading.active.as_mut() {
+            job.edit.filled = amendment.filled;
+        }
         if amendment.overflow {
             let error = "ApeX Omni amendment exceeded the observed fill limit";
-            let _ = cx.fail_plan(plan, error);
+            self.fail_edit(cx, plan, error, false);
             return false;
         }
         // The amended total less fills: those since planning come off too.
         let additional =
             crate::account::subtract(amendment.filled, amendment.baseline_filled).max(0.0);
         amendment.order.amount = crate::account::subtract(amendment.order.amount, additional);
+        let mut late = Vec::new();
+        let filled_whole = amendment.filled >= amendment.total_amount;
+        if additional > 0.0 && !filled_whole && separate::has_legs(&amendment.order) {
+            let market = cx.store.market(&amendment.order.symbol);
+            let small = market.filter(|m| additional < m.limits.amount.min);
+            if let Some(text) = small.map(|m| separate::too_small_text(m, additional)) {
+                cx.notice(Level::Warn, code::ORDER_PARTIALLY_FILLED, text);
+            } else {
+                late.push(Step::Cover(additional, separate::Phase::Late));
+            }
+        }
+        if let Some(job) = self.trading.active.as_mut() {
+            job.filled_whole = filled_whole;
+            job.edit.rest = additional;
+            if filled_whole && separate::has_legs(&amendment.order) {
+                late.push(Step::Settle);
+            }
+        }
+        if !late.is_empty()
+            && !filled_whole
+            && let Some(job) = self.trading.active.as_mut()
+        {
+            // Every filled part has legs of its own now, so only the entry can be lost.
+            job.protect = None;
+            let order = &amendment.order;
+            amendment.replaced = (order.symbol.clone(), order.side, order.kind);
+            job.replaces = Some(amendment.replaced.clone());
+        }
         if !amendment.terminal
             && amendment.filled < amendment.total_amount
             && amendment.order.amount > 0.0
@@ -1665,18 +1958,26 @@ impl ApexOmni {
             match prepared {
                 Ok(prepared) => {
                     if let Some(job) = self.trading.active.as_mut() {
-                        job.steps = prepared.into();
+                        late.extend(prepared);
+                        job.steps = late.into();
+                    }
+                }
+                Err(error) if !late.is_empty() => {
+                    if let Some(job) = self.trading.active.as_mut() {
+                        job.steps = late.into();
+                        job.unbuilt = Some(error);
                     }
                 }
                 Err(error) => {
                     // The cancel landed: a replacement that cannot be built is refused.
                     let gone = gone_text(&amendment.replaced, false);
+                    self.tell_uncovered(cx);
                     let _ = cx.fail_plan_noted(plan, error, &gone);
                     return false;
                 }
             }
         } else if let Some(job) = self.trading.active.as_mut() {
-            job.steps.clear();
+            job.steps = late.into();
         }
         true
     }
@@ -1692,14 +1993,10 @@ impl ApexOmni {
             ));
         }
         self.trading.waiting = false;
-        if let Err(error) = cx.continue_serial_plan_after(
-            &delivery.plan,
-            &delivery.slot,
-            &delivery.context,
-            CONFIRM_MS,
-            read_call(),
-        ) {
-            let _ = cx.fail_plan(&delivery.plan, error.venue_error());
+        let (plan, slot, context) = (&delivery.plan, &delivery.slot, &delivery.context);
+        let next = cx.continue_serial_plan_after(plan, slot, context, CONFIRM_MS, read_call());
+        if next.is_err() {
+            self.cancel_unproven(cx, delivery, true);
         }
     }
 
@@ -1710,16 +2007,16 @@ impl ApexOmni {
         delivery: Request,
         response: Response<'_>,
     ) {
-        #[derive(Deserialize)]
-        struct Envelope<'a> {
-            #[serde(borrow)]
-            data: Option<crate::private_wire::OrderRow<'a>>,
-        }
         let Some(amendment) = self.trading.amendment.as_mut() else {
-            let _ = cx.fail_plan(&delivery.plan, "ApeX Omni amendment state is unavailable");
+            self.fail_edit(
+                cx,
+                &delivery.plan,
+                "ApeX Omni amendment state is unavailable",
+                false,
+            );
             return;
         };
-        let row = serde_json::from_str::<Envelope<'_>>(response.body)
+        let row = serde_json::from_str::<OrderEnvelope<'_>>(response.body)
             .ok()
             .filter(|_| (200..300).contains(&response.status))
             .and_then(|envelope| envelope.data)
@@ -1732,8 +2029,29 @@ impl ApexOmni {
                 .filled
                 .max(row.cum_success_fill_size.unwrap_or(0.0));
             amendment.terminal |= row.status != "CANCELED";
+            if row.status == "FILLED" {
+                amendment.filled = amendment.filled.max(amendment.total_amount);
+            }
             amendment.closed = true;
         }
+        let closed = amendment.closed;
+        if let Some(job) = self.trading.active.as_mut()
+            && let Some(error) = job.edit.refused.take()
+            && !closed
+        {
+            // ApeX refused the cancel and the order still stands.
+            self.trading.waiting = false;
+            let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
+            let refused = Request {
+                accepted: Accepted::AmendCancel,
+                ..delivery
+            };
+            let _ = self.fail_delivery(cx, &refused, error, false);
+            return;
+        }
+        let Some(amendment) = self.trading.amendment.as_mut() else {
+            return;
+        };
         if !amendment.closed {
             if amendment.polls >= CONFIRM_POLLS {
                 return self.cancel_unproven(cx, &delivery, true);
@@ -1762,18 +2080,11 @@ impl ApexOmni {
     /// The cancel was taken but never proven: nothing replaces or restores it.
     fn cancel_unproven(&mut self, cx: &mut Cx<'_, Pending>, delivery: &Request, data: bool) {
         self.trading.waiting = false;
+        self.tell_uncovered(cx);
         self.trading.amendment = None;
-        let what = self
-            .trading
-            .active
-            .as_ref()
-            .and_then(|job| job.replaces.as_ref())
-            .map_or_else(
-                || "order".to_owned(),
-                |(symbol, _, kind)| format!("{symbol} {}", what(*kind)),
-            );
-        let mut error = unknown(format!(
-            "Your {what} wasn’t replaced because its cancellation wasn’t confirmed. Check your open orders before trying again."
+        let replaced = self.trading.active.as_ref();
+        let mut error = unknown(unproven_text(
+            replaced.and_then(|job| job.replaces.as_ref()),
         ));
         error.presents = true;
         // Only here is it unknown whether the original stands: reconcile it.
@@ -1788,22 +2099,40 @@ impl ApexOmni {
     /// An amend's accepted call: the next one, or its terminal.
     fn continue_amend(&mut self, cx: &mut Cx<'_, Pending>, delivery: &Request) {
         self.trading.waiting = false;
+        self.trading.removal = None;
+        let mut job = self.trading.active.take().expect("an active amend");
+        let expanded = self.expand(cx, &mut job);
+        let next = job.next_call();
+        self.trading.active = Some(job);
+        if let Err(reason) = expanded {
+            let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
+            let mut error = VenueError::new(reason);
+            error.presents = true;
+            self.fail_edit(cx, &delivery.plan, error, true);
+            return;
+        }
         let job = self.trading.active.as_ref().expect("an active amend");
         if !job.steps.is_empty() {
-            match cx.continue_serial_plan(
-                &delivery.plan,
-                &delivery.slot,
-                &delivery.context,
-                mutation_call(),
-            ) {
+            match cx.continue_serial_plan(&delivery.plan, &delivery.slot, &delivery.context, next) {
                 Ok(_) => self.drive_trading(cx),
-                Err(error) => {
-                    let _ = self.fail_delivery(cx, delivery, error.venue_error(), false);
-                }
+                Err(error) => self.fail_edit(cx, &delivery.plan, error.venue_error(), false),
             }
             return;
         }
         let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
+        self.tell_uncovered(cx);
+        if let Some(text) = self.tell_left(cx) {
+            let mut error = VenueError::new(text).kind(ErrorKind::Rejected);
+            error.presents = true;
+            let _ = cx.fail_plan(&delivery.plan, error);
+            return;
+        }
+        let job = self.trading.active.as_ref().expect("an active amend");
+        if let (Some(error), Some(replaced)) = (&job.unbuilt, &job.replaces) {
+            let gone = gone_text(replaced, false);
+            let _ = cx.fail_plan_noted(&delivery.plan, error.as_str(), &gone);
+            return;
+        }
         if !job.restoring {
             let _ = cx.done_plan(&delivery.plan, serde_json::to_string(&job.ids).unwrap());
             return;
@@ -1830,6 +2159,40 @@ impl ApexOmni {
             self.trading.restored.push_back((old, ids.clone()));
         }
         let _ = cx.fail_plan(&delivery.plan, error.partial_ids(&ids));
+    }
+
+    /// A definite refusal inside an edit that is not the edit's end: a refused cancel may mean
+    /// the order filled, and a refused removal leaves a leg that is read, then told.
+    fn after_refusal(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: &Request,
+        error: &VenueError,
+    ) -> bool {
+        match &delivery.accepted {
+            Accepted::Part(call) if call.cancels().is_some() => {
+                self.part_cancel_refused(cx, delivery, call, error);
+                true
+            }
+            Accepted::Drop(client) => {
+                self.drop_accepted(cx, delivery, client);
+                true
+            }
+            Accepted::Move(stop_first::Call::Cancel) => {
+                self.move_cancel_refused(cx, delivery);
+                true
+            }
+            Accepted::AmendCancel => {
+                let Some(job) = self.trading.active.as_mut().filter(|j| j.edit.covered) else {
+                    return false;
+                };
+                job.edit.refused = Some(error.clone());
+                let id = job.edit.entry.clone();
+                self.confirm_next(cx, delivery, &id);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// A definite refusal of a stop's replacement proves nothing replaced it:
@@ -1920,8 +2283,24 @@ impl ApexOmni {
         {
             source.status = Some(response.status);
         }
-        if matches!(delivery.accepted, Accepted::ConfirmCancel) {
-            return self.confirm_response(cx, delivery, response);
+        match delivery.accepted.clone() {
+            Accepted::ConfirmCancel => return self.confirm_response(cx, delivery, response),
+            Accepted::ConfirmCover(_)
+            | Accepted::Look(_)
+            | Accepted::LookAll(_)
+            | Accepted::Own(..)
+            | Accepted::Reach
+            | Accepted::Held
+            | Accepted::ConfirmDrop(_) => {
+                return self.separate_response(cx, delivery, Some(response));
+            }
+            Accepted::Part(call) if call.reads() => {
+                return self.part_response(cx, &delivery, &call, Some(response));
+            }
+            Accepted::Move(stop_first::Call::Read) => {
+                return self.move_read(cx, &delivery, Some(response));
+            }
+            _ => {}
         }
         let envelope = serde_json::from_str::<crate::Envelope<'_>>(response.body).ok();
         let code = envelope
@@ -1953,9 +2332,10 @@ impl ApexOmni {
             } else {
                 crate::failure_text(code.unwrap_or(i64::from(response.status)), message)
             };
-            let Ok(fact) = cx.classify_write(&delivery.context, &APEX, native.as_ref(), message)
-            else {
-                return;
+            let fact = cx.classify_write(&delivery.context, &APEX, native.as_ref(), message);
+            let fact = match fact {
+                Ok(fact) => fact,
+                Err(error) => return self.unrecorded(cx, &delivery, error.venue_error()),
             };
             // Rate responses cannot prove a write was refused. Weaken the fact
             // before either a resend grant or a protective put-back is chosen.
@@ -1993,6 +2373,9 @@ impl ApexOmni {
                 }
             } else if !self.put_back(cx, &delivery, &error) {
                 let unknown = error.outcome == Some(Outcome::Unknown);
+                if !unknown && self.after_refusal(cx, &delivery, &error) {
+                    return;
+                }
                 let _ = self.fail_delivery(cx, &delivery, error, unknown);
             }
             return;
@@ -2005,7 +2388,14 @@ impl ApexOmni {
         struct Data {
             id: String,
         }
-        let placed = if matches!(delivery.accepted, Accepted::Place) {
+        let places = matches!(
+            delivery.accepted,
+            Accepted::Place
+                | Accepted::Cover(_)
+                | Accepted::Part(Call::Place)
+                | Accepted::Move(stop_first::Call::Place)
+        );
+        let placed = if places {
             serde_json::from_str::<Envelope>(response.body)
                 .ok()
                 .and_then(|e| e.data)
@@ -2014,28 +2404,21 @@ impl ApexOmni {
         } else {
             None
         };
-        if matches!(delivery.accepted, Accepted::Place) && placed.is_none() {
+        if places && placed.is_none() {
             let message = "ApeX Omni placement response has no order ID";
             let _ = cx.http_write_unproven(&delivery.context, message);
             let error = VenueError::new(message).kind(ErrorKind::Internal);
             let _ = self.fail_delivery(cx, &delivery, error, true);
             return;
         }
-        if cx
-            .http_write_fact(
-                &delivery.context,
-                WriteFact::Accepted {
-                    order_ids: if matches!(delivery.accepted, Accepted::Place) {
-                        placed.iter().cloned().collect()
-                    } else {
-                        delivery.late.cancel_ids.clone()
-                    },
-                },
-                None,
-            )
-            .is_err()
-        {
-            return;
+        let order_ids = if places {
+            placed.iter().cloned().collect()
+        } else {
+            delivery.late.cancel_ids.clone()
+        };
+        let accepted = WriteFact::Accepted { order_ids };
+        if let Err(error) = cx.http_write_fact(&delivery.context, accepted, None) {
+            return self.unrecorded(cx, &delivery, error.venue_error());
         }
         match delivery.accepted.clone() {
             Accepted::Place => {
@@ -2048,12 +2431,37 @@ impl ApexOmni {
                 self.account.note_placed();
                 self.heal_orders(cx);
             }
-            Accepted::Cancel(ids) => self.note_cancel(cx, &ids),
+            Accepted::Cover(leg) => {
+                self.account.note_placed();
+                self.heal_orders(cx);
+                return self.cover_accepted(cx, &delivery, *leg, &placed.unwrap());
+            }
+            Accepted::Drop(client) => return self.drop_accepted(cx, &delivery, &client),
+            Accepted::Cancel(ids) => {
+                if let Some(part) = (self.trading.active.as_mut()).and_then(|j| j.part.as_mut()) {
+                    (ids.iter().filter_map(|id| cx.store.order(id)))
+                        .for_each(|order| part.note_cancelled(order));
+                }
+                self.note_cancel(cx, &ids);
+            }
+            Accepted::Part(call) => {
+                if placed.is_some() {
+                    self.account.note_placed();
+                    self.heal_orders(cx);
+                }
+                return self.part_written(cx, &delivery, &call, placed);
+            }
+            Accepted::Move(_) => {
+                if placed.is_some() {
+                    self.account.note_placed();
+                    self.heal_orders(cx);
+                }
+                return self.move_written(cx, &delivery, placed);
+            }
             Accepted::AmendCancel => {
                 let Some(amendment) = self.trading.amendment.as_mut() else {
-                    let _ =
-                        cx.fail_plan(&delivery.plan, "ApeX Omni amendment state is unavailable");
-                    return;
+                    let error = "ApeX Omni amendment state is unavailable";
+                    return self.fail_edit(cx, &delivery.plan, error, false);
                 };
                 if let Some(parent) = cx.store.order(&amendment.id) {
                     amendment.filled = amendment.filled.max(parent.filled);
@@ -2071,7 +2479,16 @@ impl ApexOmni {
                     return;
                 }
             }
-            Accepted::ConfirmCancel => unreachable!("cancel proof is read apart"),
+            Accepted::ConfirmCancel
+            | Accepted::ConfirmCover(_)
+            | Accepted::Look(_)
+            | Accepted::LookAll(_)
+            | Accepted::Own(..)
+            | Accepted::Reach
+            | Accepted::Held
+            | Accepted::ConfirmDrop(_) => {
+                unreachable!("proofs are read apart")
+            }
             Accepted::CancelSymbol(symbol) => {
                 let ids = cx
                     .store
@@ -2104,6 +2521,9 @@ impl ApexOmni {
         let job = self.trading.active.as_ref().unwrap();
         if job.amending {
             return self.continue_amend(cx, &delivery);
+        }
+        if job.part.is_some() {
+            return self.part_continue(cx, &delivery);
         }
         if job.steps.is_empty() {
             let result = if job.placements {
@@ -2147,7 +2567,7 @@ pub(crate) fn capture_unproven(
         }
         evidence.venue_message(envelope.msg.as_ref());
     }
-    if matches!(delivery.accepted, Accepted::Place) {
+    if matches!(delivery.accepted, Accepted::Place | Accepted::Cover(_)) {
         #[derive(Deserialize)]
         struct Envelope {
             data: Option<Data>,
@@ -2202,6 +2622,13 @@ pub(crate) fn failure(code: Option<i64>, status: u16, message: String) -> VenueE
 /// The write may have executed; reconcile before resending.
 pub(crate) fn unknown(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::Unknown)
+}
+
+/// The same, in words the user reads as they are.
+fn presented(message: String) -> VenueError {
+    let mut error = not_sent(message);
+    error.presents = true;
+    error
 }
 
 /// Refused before any delivery was sent.

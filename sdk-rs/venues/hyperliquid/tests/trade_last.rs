@@ -135,3 +135,86 @@ fn a_trade_print_moves_neither_mark_nor_live_upnl() {
     assert_eq!(e.store().balance().upnl, 20.0, "uPnL values at the mid");
     assert_eq!(e.store().balance().free, balance.free);
 }
+
+/// `[row, flags]` of every ticker receipt in the next frame.
+fn receipts(e: &mut Engine<Hyperliquid>) -> Vec<(u32, u32)> {
+    let Some(frame) = e.take_frame(9000.) else {
+        return Vec::new();
+    };
+    safe_cex_engine::wire::sections(frame)
+        .filter(|(kind, _)| *kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        .flat_map(|(_, bytes)| bytes.as_chunks::<8>().0)
+        .map(|row| {
+            let word = |at: usize| u32::from_le_bytes(row[at..at + 4].try_into().unwrap());
+            (word(0), word(4))
+        })
+        .collect()
+}
+
+#[test]
+fn a_mid_is_receipted_as_no_trade_and_a_print_as_one() {
+    let (mut e, s) = ready("disabled");
+    let row = e
+        .store()
+        .tickers()
+        .iter()
+        .position(|ticker| ticker.symbol == "BTC-PERP")
+        .unwrap() as u32;
+    mids(&mut e, s, 1500.0, "101");
+    assert_eq!(receipts(&mut e), [], "nothing is counted until a host asks");
+    command(
+        &mut e,
+        1600.0,
+        Command::SetTickerReceipts {
+            symbols: vec!["BTC-PERP".into()],
+        },
+    );
+    mids(&mut e, s, 1700.0, "101");
+    assert_eq!(
+        receipts(&mut e),
+        [(row, 2)],
+        "an unchanged mid is delivered"
+    );
+    command(&mut e, 2000.0, book(true));
+    message(&mut e, s, 2100.0, &trades("BTC", "104", 2100));
+    assert_eq!(
+        receipts(&mut e),
+        [(row, 2)],
+        "a subscribe replays old prints"
+    );
+    message(&mut e, s, 2150.0, &trades("BTC", "104", 2150));
+    assert_eq!(receipts(&mut e), [(row, 3)]);
+    mids(&mut e, s, 2200.0, "102");
+    assert_eq!(receipts(&mut e), [(row, 1)], "the mid left last alone");
+    command(&mut e, 2300.0, book(false));
+    mids(&mut e, s, 2400.0, "103");
+    assert_eq!(
+        receipts(&mut e),
+        [(row, 2)],
+        "unwatched, last is the mid again"
+    );
+}
+
+#[test]
+fn prints_replayed_after_a_reconnect_are_receipted_as_no_trade() {
+    let (mut e, s) = ready("disabled");
+    command(&mut e, 2000.0, book(true));
+    command(
+        &mut e,
+        2000.0,
+        Command::SetTickerReceipts {
+            symbols: vec!["BTC-PERP".into()],
+        },
+    );
+    message(&mut e, s, 2100.0, &trades("BTC", "104", 2100));
+    message(&mut e, s, 2200.0, &trades("BTC", "105", 2200));
+    let flags = |e: &mut Engine<Hyperliquid>| receipts(e).last().map(|(_, flags)| *flags);
+    assert_eq!(flags(&mut e), Some(3));
+    let (s, now) = reconnect(&mut e, s, 3000.0);
+    mids(&mut e, s, now + 1.0, "107");
+    assert_eq!(flags(&mut e), Some(2));
+    message(&mut e, s, now + 2.0, &trades("BTC", "120", 2900));
+    assert_eq!((last(&e).0, flags(&mut e)), (120.0, Some(2)));
+    message(&mut e, s, now + 3.0, &trades("BTC", "106", 9000));
+    assert_eq!(flags(&mut e), Some(3));
+}

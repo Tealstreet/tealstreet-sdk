@@ -129,8 +129,9 @@ export function buildBitgetInverseTape() {
   const amended = normal('inverse-btc-amended', 'BTCUSD', '350', '48000', 'generated-inverse-amend');
   orderEvent(1800, [{ ...createdBtc, status: 'canceled' }]);
   orderEvent(2000, [amended]);
-  command(2400, 'cancelOrders', { ids: [amended.orderId, createdEth.orderId] });
-  for (const [base, id] of [['BTC', amended.orderId], ['ETH', createdEth.orderId]]) {
+  // TypeScript cancels in the order of its open orders, Rust in the order named (TEAL-1306).
+  command(2400, 'cancelOrders', { ids: [createdEth.orderId, amended.orderId] });
+  for (const [base, id] of [['ETH', createdEth.orderId], ['BTC', amended.orderId]]) {
     http('POST', '/api/v2/mix/order/batch-cancel-orders', '', {
       successList: [{ orderId: id }], failureList: [],
     }, { symbol: `${base}USD`, orderIdList: [{ orderId: id }], marginCoin: base, productType: 'coin-futures' });

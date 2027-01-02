@@ -118,6 +118,10 @@ then the payload. Absent optional numbers are `NaN`; absent strings are
 | 20 | `UNDERLYING_TOKENS` (optional replace with MARKETS) | `u32 n`; `u32 market[n]`; `u32 strings[n][2]` (venue token name, optional full name): the token behind a wrapped pair, e.g. Hyperliquid `UBTC`/`Unit Bitcoin` behind `BTC/USDC`; applied as `market.info.hlTokenName`/`hlTokenFullName` |
 | 21 | `ACCOUNT_READ` (optional marker) | Empty payload; a current private-state read, rather than a new streaming observation. Apply values without advancing order/position freshness IDs; the normal stream retains its pending changes. |
 
+A new enum value in `CAPABILITIES` can stop every released reader from loading the account
+(TEAL-1299). `sdk-rs/hosts/wasm/CLAUDE.md` lists what the JS reader does with an unknown value of
+each field, and what a server must not send yet.
+
 The envelope remains FORMAT 1; native `sections()` and JS reject other formats.
 Section revision 0 preserves the layouts above. Revision 1 has explicit fixed
 extensions (all absent optional numbers are NaN and strings are `0xFFFFFFFF`):

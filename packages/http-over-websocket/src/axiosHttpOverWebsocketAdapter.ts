@@ -14,6 +14,7 @@ import type { ConnectionCloseDiagnostic, TimerLatenessBucket } from './connectio
 import { HOWWebSocket } from './HOWWebSocket';
 import { CreateAxiosHttpOverWebsocketAdapterOptions, HOWWebSocketAuthState, LatencyEntry } from './types';
 
+import { startAnswerWait } from './answerWait';
 import { budgetDiagnostic, requestBudgetMs, requestClass, type RequestClass } from './requestBudget';
 
 export class UnsupportedVenueRouteError extends Error {
@@ -446,8 +447,10 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
     await sleep(0);
     // The socket may have closed, or reached the token's end, during that fetch.
     const isStillDue = howWebSocket.isRenewalDue() && howWebSocket.acceptedToken === previous;
-    if (isStillDue && token && token !== previous && !isTokenExpired(token)) {
+    const isNew = token && token !== previous && token !== howWebSocket.refusedToken;
+    if (isStillDue && isNew && !isTokenExpired(token)) {
       await sendAndWait(token);
+      if (howWebSocket.authState === HOWWebSocketAuthState.Bad) howWebSocket.refusedToken = token;
       // A refused token ends the session on the tunnel; the previous one opens it again.
       if (howWebSocket.authState === HOWWebSocketAuthState.Bad && !isTokenExpired(previous))
         await sendAndWait(previous);
@@ -469,6 +472,14 @@ const renewBeforeExpiry = async (howWebSocket: HOWWebSocket, getToken: () => Pro
 
 const renewOnce = (howWebSocket: HOWWebSocket, getToken: () => Promise<string>): Promise<string> =>
   refreshBadAuthOnce(howWebSocket, () => renewBeforeExpiry(howWebSocket, getToken)).catch(() => '');
+
+/** The tunnel asks once per token, so a renewal that found no newer one is tried again only when told to. */
+const retryRenewal = async (howWebSocket: HOWWebSocket, isNewTokenKnown: boolean): Promise<void> => {
+  if (isNewTokenKnown && howWebSocket.renewal === 'due') await howWebSocket.renew?.();
+  if (howWebSocket.renewal !== 'failed') return;
+  howWebSocket.renewal = 'due';
+  await howWebSocket.renew?.();
+};
 
 function requestPacket(config: InternalAxiosRequestConfig, exact = false) {
   if (exact && (config.params !== undefined || (config.data !== undefined && typeof config.data !== 'string')))
@@ -548,6 +559,12 @@ export type DisposableAxiosAdapter = AxiosAdapter & {
   prepare(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
   /** Opaque TS/legacy requests only; never managed engine release proof. */
   prepareLegacy(config: InternalAxiosRequestConfig): Promise<PreparedTunnelRequest>;
+  reconnect(): void;
+  /**
+   * Signs in with a newer token if a renewal the tunnel asked for has failed. With `isNewTokenKnown`, also
+   * straight after one that is still trying.
+   */
+  renew(isNewTokenKnown: boolean): void;
   dispose(): void;
 };
 
@@ -635,6 +652,7 @@ const createAxiosHttpOverWebsocketAdapter = (
         websocketRequest.url,
         (config as InternalAxiosRequestConfig & { requestClass?: RequestClass }).requestClass,
       );
+      const isWrite = (config as InternalAxiosRequestConfig & { isWrite?: boolean }).isWrite === true;
       const timeoutMs = requestBudgetMs(kind, config.timeout);
       const deadline = startedAt + timeoutMs;
       // Set once the deadlines exist below; how far past its own deadline an expiry ran.
@@ -839,7 +857,7 @@ const createAxiosHttpOverWebsocketAdapter = (
             }
             if (remainingTime() <= 0) throw createTimeoutError();
             howWebSocket.sendToken(authFrame(token));
-            howWebSocket.renew = () => void renewOnce(howWebSocket, getProxyToken);
+            howWebSocket.renew = () => renewOnce(howWebSocket, getProxyToken);
           } catch (err: any) {
             if (err?.name === 'WebSocketNotReadyError' && retries < MAX_RETRIES) {
               // WebSocket closed between our check and send, wait for reconnect
@@ -1009,16 +1027,20 @@ const createAxiosHttpOverWebsocketAdapter = (
                     return;
                   }
                   const onAbort = () => {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     howWebSocket.off('sub:' + nonce);
                     removeAbort(onAbort);
                     reject(abortError());
                   };
-                  const timeoutTimer = setTimeout(() => {
-                    removeAbort(onAbort);
-                    howWebSocket.off('sub:' + nonce);
-                    reject(createTimeoutError(routeContext));
-                  }, responseTimeoutMs);
+                  const cancelTimeout = startAnswerWait(
+                    responseTimeoutMs,
+                    () => {
+                      removeAbort(onAbort);
+                      howWebSocket.off('sub:' + nonce);
+                      reject(createTimeoutError(routeContext));
+                    },
+                    () => isWrite,
+                  );
                   addAbort(onAbort);
 
                   howWebSocket.once('sub:' + nonce, async (data: any) => {
@@ -1058,7 +1080,8 @@ const createAxiosHttpOverWebsocketAdapter = (
                       // Tunnel frames carry only {data, status, headers}, so without this
                       // the response config is empty and per-request suppression flags
                       // are lost.
-                      if (remainingTime() <= 0) throw createTimeoutError(routeContext);
+                      // A write's answer counts however late: it says what the venue did.
+                      if (remainingTime() <= 0 && !isWrite) throw createTimeoutError(routeContext);
                       resolve({ ...data, config });
                     } catch (error) {
                       if (
@@ -1077,7 +1100,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                       (tunnelError as any).config = config;
                       reject(tunnelError);
                     } finally {
-                      clearTimeout(timeoutTimer);
+                      cancelTimeout();
                       removeAbort(onAbort);
                     }
                   });
@@ -1098,7 +1121,7 @@ const createAxiosHttpOverWebsocketAdapter = (
                       routeContext,
                     );
                   } catch (error) {
-                    clearTimeout(timeoutTimer);
+                    cancelTimeout();
                     removeAbort(onAbort);
                     howWebSocket.off('sub:' + nonce);
                     reject(error);
@@ -1118,6 +1141,13 @@ const createAxiosHttpOverWebsocketAdapter = (
     tunnelLatency: () => lastSocket?.tunnelLatency,
     prepare: (config: InternalAxiosRequestConfig) => prepare(config),
     prepareLegacy: (config: InternalAxiosRequestConfig) => prepare(config, true),
+    /** Replaces this adapter's own sockets. A request one already took and nobody answers fails, and is never sent again. */
+    reconnect: () => {
+      for (const socket of ownedSockets.values()) socket.replaceSocket();
+    },
+    renew: (isNewTokenKnown: boolean) => {
+      for (const socket of ownedSockets.values()) void retryRenewal(socket, isNewTokenKnown);
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;

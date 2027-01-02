@@ -223,6 +223,8 @@ pub struct NetworkTransport {
     request_budget: Option<RequestBudget>,
     venue: Option<Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
+    /// Where this account's private sockets leave from, and the account they count for.
+    stream_addresses: Option<(Arc<crate::stream_addresses::StreamAddresses>, Arc<str>)>,
     bans: &'static egress_bans::Table,
 }
 
@@ -251,6 +253,7 @@ impl NetworkTransport {
             request_budget: None,
             venue: None,
             report_user: None,
+            stream_addresses: None,
             bans: egress_bans::Table::process(),
         }
     }
@@ -289,6 +292,16 @@ impl NetworkTransport {
             .is_none_or(|budget| budget(class, startup))
     }
 
+    /// Private sockets leave from `account`'s address among `addresses`.
+    pub fn with_stream_addresses(
+        mut self,
+        addresses: Arc<crate::stream_addresses::StreamAddresses>,
+        account: &str,
+    ) -> Self {
+        self.stream_addresses = Some((addresses, account.into()));
+        self
+    }
+
     /// A host-owned, generation-bound authority checked at each final IO handoff.
     pub fn with_io_guard(mut self, guard: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
         self.io_guard = Some(guard);
@@ -318,6 +331,15 @@ pub(crate) async fn open_socket(
     url: &str,
     headers: Vec<(String, String)>,
 ) -> Result<crate::routing::Socket, String> {
+    open_socket_via(url, headers, None).await
+}
+
+/// `via` is dialled in place of the URL's host, which TLS still has to prove.
+async fn open_socket_via(
+    url: &str,
+    headers: Vec<(String, String)>,
+    via: Option<std::net::SocketAddr>,
+) -> Result<crate::routing::Socket, String> {
     let mut request = url
         .into_client_request()
         .map_err(|error| error.to_string())?;
@@ -326,6 +348,9 @@ pub(crate) async fn open_socket(
             HeaderName::from_bytes(name.as_bytes()).map_err(|error| error.to_string())?,
             HeaderValue::from_str(&value).map_err(|error| error.to_string())?,
         );
+    }
+    if let Some(via) = via {
+        return open_socket_at(request, &[via], CONNECT_TIMEOUT).await;
     }
     let (host, port) = socket_authority(&request)?;
     let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
@@ -527,6 +552,7 @@ pub(crate) fn request_cause(error: &str) -> &'static str {
         ("account IO authority expired", "io_expired"),
         ("tunnel request failed", "tunnel_upstream"),
         ("HTTP tunnel handoff failed", "tunnel_handoff"),
+        ("HTTP tunnel sign-in ended", "tunnel_sign_in"),
         ("HTTP tunnel connection failed", "tunnel_open"),
         ("tunnel closed", "tunnel_closed"),
         ("timed out", "timeout"),
@@ -733,6 +759,8 @@ impl Transport for NetworkTransport {
         let guard = self.io_guard.clone();
         let venue = self.venue.clone();
         let report_user = self.report_user.clone();
+        let stream_addresses = (self.stream_addresses.clone())
+            .filter(|_| matches!(channel, Some(safe_cex_engine::SocketChannel::Private)));
         let headers = headers
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value))
@@ -771,8 +799,30 @@ impl Transport for NetworkTransport {
                     ),
                     None => (url, direct_headers, None, None),
                 };
+                // Held until this socket ends.
+                let lease = match &stream_addresses {
+                    Some((addresses, account)) => {
+                        match addresses.take(account, std::time::Instant::now()) {
+                            Some(lease) => Some(lease),
+                            None => {
+                                let code = safe_cex_engine::socket::ADDRESSES_FULL;
+                                let _ = events.send(HostEvent::WsClosed(socket, code));
+                                return;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let via = lease.as_ref().and_then(|lease| lease.proxy());
+                // An HTTP answer came from the venue, so the way to it is fine.
+                let unreachable = |error: &str| {
+                    if let Some(lease) = lease.as_ref().filter(|_| !error.starts_with("HTTP error"))
+                    {
+                        lease.unreachable(std::time::Instant::now());
+                    }
+                };
                 let opening = async {
-                    let mut ws = open_socket(&target, headers).await?;
+                    let mut ws = open_socket_via(&target, headers, via).await?;
                     if let Some(upstream) = relay {
                         let state = routing.as_ref().ok_or("relay requires routing")?;
                         authenticate_relay(&mut ws, &state.tokens, &upstream).await?;
@@ -791,8 +841,8 @@ impl Transport for NetworkTransport {
                         },
                         result = &mut opening => match result {
                             Ok(Ok(ws)) => break ws,
-                            Ok(Err(error)) => { log_open_failure(&target, &error, venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
-                            Err(_) => { log_open_failure(&target, "timed out after 15s", venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
+                            Ok(Err(error)) => { unreachable(&error); log_open_failure(&target, &error, venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
+                            Err(_) => { unreachable("timed out"); log_open_failure(&target, "timed out after 15s", venue.as_deref(), report_user.as_ref()); let _ = events.send(HostEvent::WsClosed(socket, 1006)); return; }
                         },
                     }
                 };
@@ -825,6 +875,11 @@ impl Transport for NetworkTransport {
                         message = writer.next() => match message {
                             Ok(Some(Message::Text(text))) => {
                                 if let (Some(state), Some(key)) = (&routing, &key) { state.message(key, &text); }
+                                if let Some(lease) = lease.as_ref().filter(|_| crate::stream_addresses::is_refusal(&text))
+                                    && lease.refused(std::time::Instant::now())
+                                {
+                                    break (1006, "this address is full; trying another".to_owned());
+                                }
                                 let _ = events.send(HostEvent::WsMessage(socket, text.to_string()));
                             }
                             Ok(Some(Message::Binary(bytes))) if binary => {
@@ -949,6 +1004,103 @@ impl NetworkTransport {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod stream_address_tests {
+    use super::*;
+    use crate::stream_addresses::StreamAddresses;
+    use futures_util::{SinkExt, StreamExt};
+
+    /// A proxy that says `first` on every socket it is given.
+    async fn proxy(first: &'static str) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let said = ws.send(Message::Text(first.into()));
+                let _ = tokio::time::timeout(Duration::from_secs(5), said).await;
+                tokio::spawn(async move { while ws.next().await.is_some() {} });
+            }
+        });
+        address
+    }
+
+    async fn first_event(transport: &NetworkTransport, socket: u64) -> (HostEvent, impl Sized) {
+        let (events, mut heard) = mpsc::unbounded_channel();
+        // Nothing resolves this name, so only a dial through an address can open it.
+        let connection = transport.connect_socket(
+            false,
+            SocketId(socket),
+            "ws://streams.invalid/ws".into(),
+            vec![],
+            Some(safe_cex_engine::SocketChannel::Private),
+            None,
+            events,
+        );
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), heard.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if !matches!(event, HostEvent::WsOpened(_)) {
+                // The socket lives as long as both of these.
+                return (event, (connection, heard));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_the_venue_itself_closes_no_address() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let work = async {
+                    let _ = tcp.read(&mut [0; 2048]).await;
+                    let busy = b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n";
+                    let _ = tcp.write_all(busy).await;
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), work).await;
+            }
+        });
+        let addresses = StreamAddresses::new(vec![address], 3, 10);
+        let transport = NetworkTransport::new().with_stream_addresses(addresses.clone(), "0xa");
+        let (event, _) = first_event(&transport, 1).await;
+        assert!(matches!(event, HostEvent::WsClosed(_, 1006)));
+        assert_eq!(addresses.health().free, Some(3), "open to everybody");
+    }
+
+    #[tokio::test]
+    async fn a_refused_or_dead_address_is_left_for_the_next_and_none_left_is_said() {
+        let refusing =
+            proxy(r#"{"channel":"error","data":"Cannot track more than 15 total users."}"#).await;
+        let dead = {
+            let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            gone.local_addr().unwrap()
+        };
+        let good = proxy("hello").await;
+        let addresses = StreamAddresses::new(vec![refusing, dead, good], 1, 10);
+        let transport = NetworkTransport::new().with_stream_addresses(addresses.clone(), "0xa");
+        for socket in 1..=2 {
+            let (event, _) = first_event(&transport, socket).await;
+            assert!(matches!(event, HostEvent::WsClosed(_, 1006)), "{socket}");
+        }
+        let (event, _open) = first_event(&transport, 3).await;
+        assert!(matches!(event, HostEvent::WsMessage(_, text) if text == "hello"));
+        assert_eq!(addresses.health().per_proxy, [0, 0, 1]);
+        assert_eq!(addresses.health().refusals, 1);
+
+        let full = StreamAddresses::new(vec![good], 1, 10);
+        let first = NetworkTransport::new().with_stream_addresses(full.clone(), "0xa");
+        let (_, _held) = first_event(&first, 4).await;
+        let other = NetworkTransport::new().with_stream_addresses(full, "0xb");
+        let (event, _) = first_event(&other, 5).await;
+        let full = safe_cex_engine::socket::ADDRESSES_FULL;
+        assert!(matches!(event, HostEvent::WsClosed(_, code) if code == full));
     }
 }
 
@@ -1324,6 +1476,10 @@ mod security_tests {
             (
                 "HTTP tunnel handoff failed (class=history)",
                 "tunnel_handoff",
+            ),
+            (
+                "HTTP tunnel sign-in ended before the request was sent (class=orderWrite)",
+                "tunnel_sign_in",
             ),
             ("HTTP tunnel connection failed: timed out", "tunnel_open"),
             (

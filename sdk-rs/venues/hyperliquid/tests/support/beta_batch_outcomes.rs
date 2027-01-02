@@ -115,8 +115,8 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
             } else {
                 ("10", "9")
             };
-            // The published batch journal keeps a plain cancel's terminal miss `applied`, which
-            // TWAP and the chaser read as gone (TEAL-58).
+            // An already-gone row is unproven when a refused sibling ends the command: never
+            // `applied`, since the order may have filled (TEAL-1262).
             let row = failed(&actions)
                 .elements
                 .as_ref()
@@ -125,10 +125,18 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
                         .find(|row| row.element.index == usize::from(!success_first))
                 })
                 .map(|row| &row.result);
-            assert!(
-                matches!(row, Some(safe_cex_engine::write_plan::ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
-                "{row:?}"
-            );
+            use safe_cex_engine::write_plan::ElementResult;
+            if accepted == r#""success""# {
+                assert!(
+                    matches!(row, Some(ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
+                    "{row:?}"
+                );
+            } else {
+                assert!(
+                    matches!(row, Some(ElementResult::Unknown { .. })),
+                    "{row:?}"
+                );
+            }
             assert!(e.store().order(cancelled).is_none());
             assert_eq!(
                 e.store().order(refused).unwrap().status,
@@ -145,12 +153,11 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
 
 fn unknown_cancel_batch(unknown_index: usize) -> Vec<Action> {
     let (mut e, socket) = ready("disabled");
-    open_order(&mut e, socket, 1500.);
     message(
         &mut e,
         socket,
         1501.,
-        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":10,"cloid":"0x11111111111111111111111111111111","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":11,"side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
+        r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"cloid":"0x99999999999999999999999999999999","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":10,"cloid":"0x11111111111111111111111111111111","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"},{"order":{"coin":"BTC","oid":11,"cloid":"0x22222222222222222222222222222222","side":"B","limitPx":"90","origSz":"1","sz":"1","orderType":"Limit","tif":"Gtc"},"status":"open"}]}"#,
     );
     e.drain_plain().for_each(drop);
     e.handle(
@@ -162,10 +169,8 @@ fn unknown_cancel_batch(unknown_index: usize) -> Vec<Action> {
     );
     let request = write(&mut e);
     assert_eq!(
-        body(&request)["action"],
-        serde_json::json!({"type":"cancel","cancels":[
-            {"a":0,"o":9},{"a":0,"o":10},{"a":0,"o":11}
-        ]})
+        support::cancelled_oids(&body(&request)["action"]),
+        [9, 10, 11]
     );
     let mut statuses = vec![serde_json::json!("success"); 3];
     statuses[unknown_index] = serde_json::json!({"error":"unclassified cancel result"});
@@ -338,8 +343,14 @@ fn confirmed_cancel_does_not_emit_unknown_guidance_or_diagnostics() {
             })
             .to_string(),
         );
-        let actions = e.drain_plain().collect::<Vec<_>>();
+        let mut actions = e.drain_plain().collect::<Vec<_>>();
         assert!(e.store().order("9").is_none());
+        if status != "success" {
+            let read = cancel_after_fill::status_read(&actions).expect("its final status");
+            support::answer_final(&mut e, &read, "canceled", 1., 1.);
+            let last = e.drain_plain().collect::<Vec<_>>();
+            actions.extend(support::answer_open_orders(&mut e, &last, &[]));
+        }
         assert_eq!(
             actions
                 .iter()

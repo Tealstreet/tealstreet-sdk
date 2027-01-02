@@ -9,7 +9,7 @@ use safe_cex_crypto::{
     signer::LocalSigner,
 };
 use safe_cex_engine::signing::{Identities, Identity, KeyRef, Operation, Provider, SignResult};
-use safe_cex_venues::hosted_join_proof::Account;
+use safe_cex_venues::hosted_join_proof::{Account, Refusal};
 use std::sync::Arc;
 
 const NOW: u64 = 1_700_000_000_000;
@@ -150,6 +150,80 @@ fn malformed_or_foreign_challenges_refuse_before_provider_work() {
     assert!(
         account.prepare(&raw, NOW + 15_001, &[9; 32]).is_err(),
         "expired challenge"
+    );
+}
+
+fn refusal(now: u64) -> String {
+    let (account, _, _, raw, _) = fixture("backpack", Family::Ed25519);
+    let Err(error) = account.prepare(&raw, now, &[9; 32]) else {
+        panic!("an out-of-date challenge must be refused")
+    };
+    error.message
+}
+
+#[test]
+fn a_slow_clock_is_named_with_how_far_and_which_way() {
+    for (behind_ms, amount) in [
+        (5_001, "5 seconds"),
+        (60_000, "60 seconds"),
+        (180_000, "3 minutes"),
+        (7_200_000, "2 hours"),
+        (259_200_000, "3 days"),
+    ] {
+        assert_eq!(
+            refusal(NOW - behind_ms),
+            format!(
+                "Your computer's clock is about {amount} behind, so this account could not connect. Turn on automatic date and time, then reconnect the account."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_fast_clock_and_a_late_request_share_wording_true_of_both() {
+    for (ahead_ms, amount) in [(15_001, "15 seconds"), (180_000, "3 minutes")] {
+        assert_eq!(
+            refusal(NOW + ahead_ms),
+            format!(
+                "This account could not connect. Either your computer's clock is about {amount} ahead, or the connection request arrived late. Check that automatic date and time is on, then reconnect the account."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_malformed_or_foreign_request_never_blames_the_clock() {
+    let (account, _, _, raw, _) = fixture("backpack", Family::Ed25519);
+    let foreign = raw.replace("\"backpack\"", "\"hyperliquid\"");
+    for invalid in [foreign.as_str(), "{}"] {
+        let Err(error) = account.prepare(invalid, NOW - 180_000, &[9; 32]) else {
+            panic!("an invalid request must be refused")
+        };
+        assert_eq!(error.message, "Invalid signing request");
+    }
+}
+
+#[test]
+fn an_unread_key_is_named_without_showing_it() {
+    let ids = Identities {
+        primary: Some(Identity::new(KeyRef("private-looking-ref".into()), None)),
+        secondary: None,
+    };
+    for ids in [Identities::default(), ids] {
+        let Err(error) = Account::capture("backpack", &ids, &options()) else {
+            panic!("an account without a key must be refused")
+        };
+        assert_eq!(
+            Refusal::of_capture(error).message,
+            "This account's API key could not be read on this device, so it could not connect. Enter the key again, then reconnect the account."
+        );
+    }
+    let Err(error) = Account::capture("bybit", &Default::default(), &options()) else {
+        panic!("a venue without this proof must be refused")
+    };
+    assert_eq!(
+        Refusal::of_capture(error).message,
+        "Signing operation is not supported"
     );
 }
 

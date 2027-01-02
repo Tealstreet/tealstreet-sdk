@@ -613,6 +613,11 @@ describe('BreakevenCommand', () => {
       ['a fresh read shows it flat', { read: 'flat' }, true],
       ['the positions are not loaded and cannot be read', { loaded: {} }, false],
       ['the list is loaded but not proven complete', { loaded: { positions: true, positionsComplete: false } }, false],
+      [
+        'the list is out of date',
+        { loaded: { positions: true, positionsComplete: true, positionsStale: true } },
+        false,
+      ],
       ['the list is proven complete', { loaded: { positions: true, positionsComplete: true } }, true],
     ])(
       'says the position closed only when that is proven: %s',
@@ -688,5 +693,13 @@ describe('BreakevenCommand', () => {
     await expect(cmd.execute(ctx(['be'], ex))).rejects.toThrow();
     expect(ex.cancelOrders).not.toHaveBeenCalled();
     expect(ex.updateOrder).not.toHaveBeenCalled();
+  });
+});
+
+describe('BreakevenCommand on a spot exchange', () => {
+  it.each(['bybitspot', 'kucoinspot', 'hyperliquidspot'])('refuses on %s and touches no order', async (name) => {
+    const ex = makeExchange([pos()], [order({})], name, { isSpot: true });
+    await expect(new BreakevenCommand().execute(ctx(['be'], ex))).rejects.toThrow('does not support Full');
+    for (const send of [ex.placeOrder, ex.updateOrder, ex.cancelOrders]) expect(send).not.toHaveBeenCalled();
   });
 });

@@ -103,6 +103,27 @@ describe('auto stop loss wording (TEAL-615)', () => {
     expect(on.decision).toEqual(off.decision);
   });
 
+  // Auto stop loss's own wait clears; a stop on the wrong side never does, so each keeps its own words (TEAL-1281)
+  it('words a typed stop on the wrong side as that, and a position not stopped yet as before', () => {
+    const typed = (attachedStop: number) => marketBuy(60_000, 0.001, { attachedStop });
+    const waiting = refusal(auto(enforcedRiskBook({ positions: [openPosition(LONG, 0.01, 60_000)] })), typed(59_000));
+    expect(waiting.decision).toMatchObject({ reason: 'noStop' });
+    expect(waiting.message).toBe(
+      'Not sent. Auto stop loss hasn’t placed this trade’s stop yet. Try again once it’s placed.',
+    );
+    const stopped = { positions: [openPosition(LONG, 0.01, 60_000)], orders: [stopOrder(LONG, 59_500)] };
+    for (const book of [enforcedRiskBook(), enforcedRiskBook(stopped)]) {
+      for (const candidate of [typed(61_000), limitBuy(59_900, 0.001, { attachedStop: 59_950 })]) {
+        const wrong = refusal(auto(book), candidate);
+        expect(wrong.message).toBe(
+          "Not sent. Your stop loss is on the wrong side of the entry price, so it doesn't protect this trade.",
+        );
+        expect(JSON.stringify(wrong.messageInfo)).toContain('"reason":"ownStopWrongSide"');
+        expect(refusal(book, candidate).message).toBe(wrong.message);
+      }
+    }
+  });
+
   it.each<[string, EnforcedRiskBook, string]>([
     [
       'one resting entry whose stop could be added',

@@ -69,12 +69,15 @@ fn request(output: Vec<Action>) -> HttpRequest {
     request
 }
 fn reply(engine: &mut Engine<Okx>, request: &HttpRequest, at: f64, body: &str) {
+    reply_with(engine, request, at, 200, body);
+}
+fn reply_with(engine: &mut Engine<Okx>, request: &HttpRequest, at: f64, status: u16, body: &str) {
     engine.handle(
         at,
         Event::HttpResponse {
             request: request.id,
             response: Response {
-                status: 200,
+                status,
                 headers: "",
                 body,
             },
@@ -405,6 +408,131 @@ fn failed_first_query_page_is_a_typed_rejection_not_an_empty_result() {
         assert!(failed(&output)[0].message.starts_with("OKX history: "));
     }
 }
+/// A page OKX's edge did not answer (TEALSTREET-NEXT-E76), or `None` for a lost connection.
+fn unanswered(
+    engine: &mut Engine<Okx>,
+    request: &HttpRequest,
+    at: f64,
+    reply: Option<(u16, &str)>,
+) {
+    match reply {
+        Some((status, body)) => reply_with(engine, request, at, status, body),
+        None => engine.handle(
+            at,
+            Event::HttpFailed {
+                request: request.id,
+                error: "connection reset",
+            },
+        ),
+    }
+}
+const ERROR_PAGE: &str = "<!DOCTYPE html><html><title>520</title></html>";
+const UNANSWERED: [Option<(u16, &str)>; 4] = [
+    Some((520, ERROR_PAGE)),
+    Some((200, ERROR_PAGE)),
+    Some((
+        503,
+        r#"{"code":"50001","msg":"Service \"temporarily\" unavailable"}"#,
+    )),
+    None,
+];
+
+#[test]
+fn an_unanswered_page_is_read_once_more_and_completes_the_history() {
+    for lost in UNANSWERED {
+        for query in [orders(), public_trades()] {
+            let mut engine = ready();
+            deliver(&mut engine, NOW, query, None);
+            let first = request(actions(&mut engine, NOW));
+            unanswered(&mut engine, &first, NOW + 10., lost);
+            let output = actions(&mut engine, NOW + 10.);
+            assert!(done(&output).is_none(), "{lost:?} {}", first.url);
+            assert!(
+                failed(&output).is_empty(),
+                "{lost:?} {}: {}",
+                first.url,
+                failed(&output)[0].message
+            );
+            let timer = paced(&output, NOW + 1_010.);
+            engine.handle(NOW + 1_010., Event::TimerFired { timer });
+            let again = request(actions(&mut engine, NOW + 1_010.));
+            assert_eq!(again.url, first.url, "the same page");
+            reply(&mut engine, &again, NOW + 1_020., &support::envelope(""));
+            let output = actions(&mut engine, NOW + 1_020.);
+            assert_eq!(done(&output), Some("[]"), "{lost:?}");
+        }
+    }
+}
+
+#[test]
+fn a_page_unanswered_twice_says_okx_is_unavailable_and_quotes_no_web_page() {
+    let mut engine = ready();
+    deliver(&mut engine, NOW, orders(), None);
+    let first = request(actions(&mut engine, NOW));
+    reply_with(&mut engine, &first, NOW + 10., 520, ERROR_PAGE);
+    let timer = paced(&actions(&mut engine, NOW + 10.), NOW + 1_010.);
+    engine.handle(NOW + 1_010., Event::TimerFired { timer });
+    let again = request(actions(&mut engine, NOW + 1_010.));
+    reply_with(&mut engine, &again, NOW + 1_020., 520, ERROR_PAGE);
+    let output = actions(&mut engine, NOW + 1_020.);
+    strict_failure(&output);
+    let error = failed(&output)[0];
+    assert_eq!(
+        error.message,
+        "OKX history: OKX is unavailable right now (HTTP 520)"
+    );
+    assert_eq!(error.kind, Some(ErrorKind::VenueUnavailable));
+}
+
+#[test]
+fn a_later_page_unanswered_twice_keeps_the_accepted_rows() {
+    let mut engine = ready();
+    deliver(&mut engine, NOW, orders(), None);
+    let mut current = request(actions(&mut engine, NOW));
+    reply(&mut engine, &current, NOW + 10., &page(0));
+    for (sent, at) in [(NOW + 110., NOW + 120.), (NOW + 1_120., NOW + 1_130.)] {
+        let timer = paced(&actions(&mut engine, sent), sent);
+        engine.handle(sent, Event::TimerFired { timer });
+        current = request(actions(&mut engine, sent));
+        reply_with(&mut engine, &current, at, 520, ERROR_PAGE);
+    }
+    let output = actions(&mut engine, NOW + 1_130.);
+    assert!(failed(&output).is_empty());
+    assert_eq!(order_ids(done(&output).unwrap()).len(), 100);
+    assert_eq!(incomplete_markers(&output).len(), 1);
+}
+
+#[test]
+fn a_refused_page_or_one_without_time_for_another_is_not_read_again() {
+    for (status, body, wait, message) in [
+        (403, ERROR_PAGE, None, "OKX refused the read (HTTP 403)"),
+        (429, ERROR_PAGE, None, "OKX refused the read (HTTP 429)"),
+        (
+            400,
+            r#"{"code":"51000","msg":"Parameter \"begin\" error"}"#,
+            None,
+            "OKX 51000: Parameter \"begin\" error",
+        ),
+        (
+            520,
+            ERROR_PAGE,
+            Some(20_000),
+            "OKX is unavailable right now (HTTP 520)",
+        ),
+    ] {
+        let mut engine = ready();
+        deliver(&mut engine, NOW, orders(), wait);
+        let first = request(actions(&mut engine, NOW));
+        reply_with(&mut engine, &first, NOW + 10., status, body);
+        let output = actions(&mut engine, NOW + 10.);
+        strict_failure(&output);
+        assert_eq!(
+            failed(&output)[0].message,
+            format!("OKX history: {message}")
+        );
+    }
+}
+
 #[test]
 fn native_lookup_transport_failure_is_strict_and_has_no_definitive_absence() {
     let mut engine = ready();

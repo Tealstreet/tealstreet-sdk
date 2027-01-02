@@ -258,7 +258,11 @@ fn mark(e: &mut Engine<Hyperliquid>, socket: SocketId, at: f64, px: f64) {
 fn replace_after_read(e: &mut Engine<Hyperliquid>, read: &HttpRequest, row: &Value) -> HttpRequest {
     let a = size_reply(e, read, row);
     let cancel = write(&a);
-    assert_eq!(action(cancel)["type"], "cancel");
+    let named = match row["cloid"].is_null() {
+        true => "cancel",
+        false => "cancelByCloid",
+    };
+    assert_eq!(action(cancel)["type"], named);
     reply(
         e,
         cancel,
@@ -285,6 +289,7 @@ fn definitive_fallback_refusal_restores_exact_original_once() {
         "Order has invalid price.",
         "Invalid TP/SL price.",
         "Price must be divisible by tick size.",
+        "Order price cannot be more than 80% away from the reference price",
     ] {
         let row = order("Take Profit Market", "120", "0");
         let (mut e, socket) = setup(&row);
@@ -1288,7 +1293,7 @@ fn released_cancel_keeps_replacement_and_restored_result_after_original_intent_e
         .unwrap();
     let actions = size_reply(&mut e, read, &row);
     let cancel = write(&actions).clone();
-    assert_eq!(action(&cancel)["type"], "cancel");
+    assert_eq!(action(&cancel)["type"], "cancelByCloid");
     e.handle(2010., Event::TimerFired { timer });
     assert!(
         !prepared_now(&mut e)

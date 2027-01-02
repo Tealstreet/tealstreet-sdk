@@ -155,6 +155,7 @@ struct State {
     attempts: u32,
     stopped: bool,
     stop_reason: String,
+    account_refused: bool,
     current: Vec<String>,
     orders_released: bool,
     /// The orders it let go: a hosted nuke names them, and never cancels them again.
@@ -173,6 +174,12 @@ struct State {
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
     fill_ids: HashSet<String>,
+    /// Fills of orders whose placement has not answered yet: (order, fill, amount).
+    early_fills: Vec<(String, Option<String>, f64)>,
+    /// Cancelled orders the venue's own fills list has answered for.
+    fills_read: HashSet<String>,
+    /// The user was told an order's fill could not be read.
+    fills_unread_told: bool,
     /// What each order was placed for, in placement units.
     placed: HashMap<String, f64>,
     remaining: f64,
@@ -224,6 +231,15 @@ pub struct Chase {
     pub position_seen: Cell<Option<f64>>,
     /// Ticker changes seen, to tell a chase that has stopped getting market data.
     pub tickers_seen: Cell<u64>,
+    /// It opens, and the account's live updates are missing: its order stays, and is not moved.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub waits_for_updates: Cell<bool>,
+    /// A re-quote was due while the chase waited for a price or updates: looked at again after.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub held_back: Cell<bool>,
+    /// When the last placement was answered, and whether its order was seen dropped right after.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub landed: Cell<Option<(Instant, bool)>>,
     /// A placement is on the wire: its order may land, so nothing finishes the chase yet.
     placing: Cell<bool>,
     placing_ended: Notify,
@@ -274,6 +290,12 @@ impl Chase {
             verify_fills: Cell::new(false),
             position_seen: Cell::new(None),
             tickers_seen: Cell::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            waits_for_updates: Cell::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            held_back: Cell::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            landed: Cell::new(None),
             placing: Cell::new(false),
             placing_ended: Notify::new(),
             #[cfg(any(not(target_arch = "wasm32"), feature = "phemex-trading-capacity"))]
@@ -368,6 +390,15 @@ impl Chase {
         self.wake.notify_one();
     }
 
+    /// The account's setup refused its order, as it would refuse any other.
+    pub fn set_account_refused(&self) {
+        self.state.borrow_mut().account_refused = true;
+    }
+
+    pub fn account_refused(&self) -> bool {
+        self.state.borrow().account_refused
+    }
+
     fn recalculate(state: &mut State, size: f64) {
         let remaining = size - state.filled_by.values().sum::<f64>();
         // Summed fills land a float hair off the size; that is filled.
@@ -430,6 +461,35 @@ impl Chase {
         let filled = state.filled_by.entry(order_id.into()).or_default();
         *filled = filled.max(events);
         self.finish_if_filled(&mut state, "Fully filled via fill events");
+    }
+
+    /// A fill for an order this chase does not know, seen while its placement is on the wire:
+    /// the venue can report the fill before it answers the placement. [`Self::set_current`]
+    /// counts it if the order proves to be this chase's.
+    pub fn hold_early_fill(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
+        if self.is_placing() {
+            self.state.borrow_mut().early_fills.push((
+                order_id.to_owned(),
+                fill_id.map(str::to_owned),
+                amount,
+            ));
+        }
+    }
+
+    pub fn note_fills_read(&self, ids: &[String]) {
+        self.state
+            .borrow_mut()
+            .fills_read
+            .extend(ids.iter().cloned());
+    }
+
+    pub fn fills_read(&self, order_id: &str) -> bool {
+        self.state.borrow().fills_read.contains(order_id)
+    }
+
+    /// True the first time, for the caller that tells the user.
+    pub fn claim_fills_unread(&self) -> bool {
+        !std::mem::replace(&mut self.state.borrow_mut().fills_unread_told, true)
     }
 
     /// An absolute fill from REST or the store; only ever raises.
@@ -522,10 +582,22 @@ impl Chase {
                 state.ever.push(id.clone());
             }
         }
-        if !state.orders_released {
+        let early = std::mem::take(&mut state.early_fills);
+        let kept = !state.orders_released;
+        if kept {
             state.current = ids;
         }
-        !state.orders_released
+        drop(state);
+        for (order_id, fill_id, amount) in early {
+            if self.placed_order(&order_id) {
+                self.add_fill_amount(&order_id, fill_id.as_deref(), amount);
+            }
+        }
+        kept
+    }
+
+    fn placed_order(&self, order_id: &str) -> bool {
+        self.state.borrow().ever.iter().any(|id| id == order_id)
     }
 
     /// Orders it holds now are let go; one landing later too, unless [`Self::take_over`].
@@ -645,7 +717,14 @@ impl Chase {
         let filled = self.filled_by(order_id);
         let state = self.state.borrow();
         let rests = match (state.placed.get(order_id), step) {
-            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => adjust(*placed, step),
+            // An opening order is sent rounded down (TEAL-1400), a reduce-only one to the nearest step.
+            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => {
+                if self.options.reduce_only() {
+                    adjust(*placed, step)
+                } else {
+                    safe_cex_engine::num::floor_to_step(*placed, step)
+                }
+            }
             (Some(placed), _) => *placed,
             (None, _) => state.row_amounts.get(order_id).copied().unwrap_or(0.0),
         };
@@ -686,6 +765,23 @@ impl Chase {
 
     pub fn take_fresh_order(&self) -> bool {
         std::mem::replace(&mut self.state.borrow_mut().fresh_order, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_fresh_order(&self) -> bool {
+        self.state.borrow().fresh_order
+    }
+
+    /// Its order is gone: whether the venue dropped it as it landed. Once seen so it stays so,
+    /// until the next placement. A later cancel is somebody's.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dropped_on_landing(&self, within_ms: u128) -> bool {
+        let Some((at, seen)) = self.landed.get() else {
+            return false;
+        };
+        let dropped = seen || at.elapsed().as_millis() <= within_ms;
+        self.landed.set(Some((at, dropped)));
+        dropped
     }
 
     pub fn set_fresh_order(&self, fresh: bool) {

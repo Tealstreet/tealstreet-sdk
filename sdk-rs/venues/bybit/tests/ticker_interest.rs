@@ -833,6 +833,13 @@ fn stale(h: &Harness, symbol: &str) -> bool {
 
 #[test]
 fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
+    let receipted = |h: &mut Harness| {
+        let now = h.now;
+        h.engine.take_frame(now).is_some_and(|frame| {
+            safe_cex_engine::wire::sections(frame)
+                .any(|(kind, _)| kind == safe_cex_engine::wire::section::TICKER_RECEIPTS)
+        })
+    };
     let v = Variant::Linear;
     let mut h = ready(v, Some(symbols(&[])));
     assert_eq!(
@@ -842,6 +849,9 @@ fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     );
     run(&mut h, v, 10_000.0);
     assert!(stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    h.command(Command::SetTickerReceipts {
+        symbols: vec!["SOLUSDT".into()],
+    });
     algo_read(&mut h, 40, "SOLUSDT");
     assert_eq!(streaming(&h, v), BTreeSet::from(["SOL".to_owned()]));
     assert!(h.result(40).is_none());
@@ -849,7 +859,9 @@ fn an_algo_reads_a_stale_ticker_into_the_store_and_streams_it_for_a_while() {
     assert!(h.result(40).unwrap().is_ok());
     assert_eq!(last(&h, "SOLUSDT"), 3100.0);
     assert!(!stale(&h, "SOLUSDT") && stale(&h, "ETHUSDT"));
+    assert!(!receipted(&mut h), "a read is no delivery");
     snapshot(&mut h, v, "SOLUSDT", "3110");
+    assert!(receipted(&mut h));
     run(&mut h, v, 10_000.0);
     assert!(!stale(&h, "SOLUSDT"), "streamed, so live");
     run(&mut h, v, 60_000.0);
@@ -992,4 +1004,48 @@ fn a_position_opened_on_a_stale_ticker_is_sized_by_its_own_mark() {
     h.flush_subscriptions();
     let positions = h.engine.store().positions();
     assert_eq!(positions[0].contracts, 1.5);
+}
+
+#[test]
+fn a_page_engine_agrees_with_its_worker_on_which_prices_are_live() {
+    let v = Variant::Linear;
+    let mut worker = ready(v, Some(symbols(&["ETHUSDT".into()])));
+    snapshot(&mut worker, v, "ETHUSDT", "3100");
+    let frame = worker.engine.snapshot_frame(worker.now).to_vec();
+    let mut engine = support::engine(Options {
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    engine.set_frame_fed().unwrap();
+    let mut page = Harness::started_engine(engine);
+    page.now = worker.now;
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    let follow = |worker: &mut Harness, page: &mut Harness| {
+        page.now = worker.now;
+        if let Some(frame) = worker.engine.take_frame_owned(worker.now, false) {
+            page.engine.apply_frame(page.now, &frame, false).unwrap();
+        }
+    };
+    follow(&mut worker, &mut page);
+    assert!(stale(&page, "SOLUSDT"), "a listed row is old on arrival");
+
+    // A quiet market whose stream is up stays live; a refreshed row does not become so.
+    run(&mut worker, v, 30_000.0);
+    refresh(&mut worker, v, "3010");
+    follow(&mut worker, &mut page);
+    assert_eq!(last(&page, "SOLUSDT"), 3010.0);
+    for h in [&worker, &page] {
+        assert!(!stale(h, "ETHUSDT") && stale(h, "SOLUSDT"));
+    }
+
+    // The stream moves to SOL, and the page follows without being told.
+    name(&mut worker, symbols(&["SOLUSDT".into()]));
+    run(&mut worker, v, 40_000.0);
+    snapshot(&mut worker, v, "SOLUSDT", "3200");
+    run(&mut worker, v, 10_000.0);
+    follow(&mut worker, &mut page);
+    for h in [&worker, &page] {
+        assert!(stale(h, "ETHUSDT") && !stale(h, "SOLUSDT"));
+    }
 }

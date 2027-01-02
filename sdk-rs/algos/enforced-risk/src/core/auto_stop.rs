@@ -110,6 +110,7 @@ fn candidate_of(options: &AutoStopOptions, entry_side: OrderSide, legs: Vec<Leg>
         Some(head) => Candidate {
             side: head.side,
             legs,
+            own_stop: false,
             reduce_only: head.reduce_only,
             closes_position: head.closes_position,
             position_side: head.position_side,
@@ -118,6 +119,7 @@ fn candidate_of(options: &AutoStopOptions, entry_side: OrderSide, legs: Vec<Leg>
         None => Candidate {
             side: entry_side,
             legs,
+            own_stop: false,
             reduce_only: None,
             closes_position: None,
             position_side: None,

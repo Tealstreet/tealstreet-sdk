@@ -47,7 +47,9 @@ ws(PRIVATE, { op: 'login', data: { result: true } });
 ws(PRIVATE, { ch: 'position', data: { event: 'UPDATE', ...position() } });
 const execution = { symbol: 'ETHUSDT', orderId: '1001', side: 'Buy', type: 'Limit', qty: '1', price: '3000', clientId: 'web', effect: 'POST_ONLY' };
 ws(PRIVATE, orderEvent('CREATE', { ...execution, dealAmount: '0', averagePrice: '0', orderStatus: 'NEW' }));
-ws(PRIVATE, orderEvent('UPDATE', { ...execution, dealAmount: '0.4', averagePrice: '2999.5', orderStatus: 'PART_FILLED' }));
+// Filled at once: a later fill waits for its real trade in Rust, where the TypeScript works a price out of the
+// averages (TEAL-1453, venues/bitunix/tests/fill_trades.rs).
+ws(PRIVATE, orderEvent('UPDATE', { ...execution, dealAmount: '0', averagePrice: '0', orderStatus: 'NEW' }));
 ws(PRIVATE, orderEvent('CLOSE', { ...execution, dealAmount: '1', averagePrice: '2999.2', orderStatus: 'FILLED' }));
 const transient = { orderId: 'second', positionId: 'position-1', symbol: 'BTCUSDT', side: 'Sell', type: 'TPSL', tpPrice: '100200', tpQty: '0.001', tpStopType: 'Last' };
 ws(PRIVATE, { ch: 'tpsl', data: { event: 'CREATE', ...transient } });

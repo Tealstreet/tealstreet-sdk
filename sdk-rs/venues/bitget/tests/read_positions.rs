@@ -72,7 +72,7 @@ fn classic_read_commits_then_it_succeeds() {
     assert_eq!(
         result(&h, 40),
         Some(&Ok(
-            r#"{"skipped":[],"open":[{"symbol":"BTCUSDT","side":"long","contracts":2.0}]}"#
+            r#"{"skipped":[],"open":[{"symbol":"BTCUSDT","side":"long","contracts":2.0,"marginType":"cross"}]}"#
                 .to_owned()
         ))
     );
@@ -253,5 +253,9 @@ fn a_row_on_an_unknown_market_fails_the_command() {
         read(&mut h, 70);
         h.respond(CLASSIC, 200, &row);
         assert!(matches!(result(&h, 70), Some(Err(_))), "size {size}");
+        assert_eq!(
+            h.engine.store().positions_complete_except().join(","),
+            "DOGEUSDT"
+        );
     }
 }

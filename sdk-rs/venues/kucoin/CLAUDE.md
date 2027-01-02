@@ -6,5 +6,17 @@ it or when it cannot be read. The edge moves with mark, so a refusal after the c
 the order was cancelled (TEAL-242). See `sdk-rs/venues/kucoin/README.md` "Futures limit amends".
 
 KuCoin accepts a reduce-only market order larger than the position, then cancels it unfilled with
-no reason. The private order event is the only signal, so the engine reports it from there, matched
-by client order ID (TEAL-1092). See the README's "Reduce-only market closes larger than the position".
+no reason; so do a reduce-only limit and a crossing post-only order. An order's first private event
+decides it, matched by client order ID (TEAL-1092, TEAL-1184). See the README's "Orders KuCoin
+cancels instead of refusing".
+
+A fired stop larger than what is left of the position is cancelled too, and the position stays open (TEAL-1543). A
+stop for the whole position therefore goes out as `closeOrder` without a size (`mark_whole`, shared rule in
+`engine/src/whole_stop.rs`). See the README's "Stops and take profits for the whole position".
+
+Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live
+2026-12-30). `allTickers` has none, and its `size` is one trade, so both start at 0. Never seed them from
+`contracts/active`: its `volumeOf24h` and `turnoverOf24h` are twice what the stream and the candles show.
+
+KuCoin Futures declares `closing_orders_only_close` (TEAL-1409): its docs reject or cancel a reduce-only order that would
+grow a position. It does not declare `enforces_reduce_only`, since a bracket's legs carry no flag of their own.

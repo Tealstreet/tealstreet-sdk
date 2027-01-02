@@ -29,6 +29,8 @@
   "lighter": false,
   "lighter-robinhood": false,
   "okx": false,
+  "okxspot": false,
+  "okxdemospot": false,
   "okxdemo": false,
   "okxeu": false,
   "okxeudemo": false,

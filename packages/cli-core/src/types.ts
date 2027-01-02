@@ -1,3 +1,4 @@
+import type { SecondPosition } from '@tealstreet/safe-cex/src/store/secondPosition';
 import type {
   ExchangeName,
   Market,
@@ -53,6 +54,8 @@ export interface WebSocketLike {
 export interface ExchangeLike {
   name: string;
   readonly bitgetAccountMode?: 'classic' | 'uta';
+  /** OKX positions `store.positions` leaves out: the listed one has their ID. */
+  readonly secondPositions?: readonly SecondPosition[];
   /** Synchronize native private state before making a store-based decision. */
   syncAccountState?: () => void;
   /** Ask the exchange for these symbols' open orders; `store.hasOrdersReadCover` tells when the answer is in. */
@@ -60,6 +63,13 @@ export interface ExchangeLike {
   /** A positions read issued by this call, in the store when it resolves; only with `capabilities.freshPositions`. */
   readPositions?: () => Promise<PositionList>;
   capabilities?: { freshPositions?: boolean };
+  /**
+   * `positionsRequestedAt`: when the last read that proved the shown positions was asked for, on the engine's clock.
+   * That clock follows the server's time, so compare it with `engineTime`, never with `Date.now()`.
+   */
+  getHealth?: () => { readonly positionsRequestedAt?: number | null } | undefined;
+  /** The engine's clock now. */
+  engineTime?: () => number;
   store?: {
     markets?: Market[];
     orders?: Order[];
@@ -111,7 +121,7 @@ export interface ExchangeLike {
   placeOrder?: (opts: PlaceOrderOpts) => Promise<string[]>;
   placeOrders?: (opts: PlaceOrderOpts[]) => Promise<string[]>;
   updateOrder?: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders?: (orders: Order[]) => Promise<void>;
+  cancelOrders?: (orders: Order[], telemetry?: null, options?: { withoutStop?: boolean }) => Promise<void>;
   cancelSymbolOrders?: (symbol: string) => Promise<void>;
   // Nuke methods
   nuke?: (retries?: number) => Promise<void | NukeResult>;
@@ -123,6 +133,8 @@ export interface ExchangeLike {
   setLeverage?: (symbol: string, leverage: number, side?: PositionSide) => Promise<void>;
   setAllLeverage?: (leverage: number) => Promise<void>;
   fetchLeverageForSymbol?: (symbol: string) => Promise<FetchedLeverage | null>;
+  /** What selecting a coin does: read the account's own settings for it into the store. */
+  updateSymbolMetadata?: (symbol: string) => Promise<void>;
   // Margin mode — `(isolated, symbol)`, the order safe-cex declares.
   changeMarginType?: (isolated: boolean, symbol?: string) => Promise<void>;
   // OHLCV data
@@ -196,6 +208,8 @@ export interface CLIPlatformAdapter {
   createExchange(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   startExchange(exchange: ExchangeLike): Promise<void>;
   stopExchange(exchange: ExchangeLike): Promise<void>;
+  /** Connect a saved account, or join its connect if one is running: one account never gets two connections. */
+  connectAccount?(account: ExchangeAccountConfig): Promise<ExchangeLike>;
   /** Get exchange instance by account name (returns undefined if not connected) */
   getExchange?(accountName: string): ExchangeLike | undefined;
   /** Check if an account is connected */

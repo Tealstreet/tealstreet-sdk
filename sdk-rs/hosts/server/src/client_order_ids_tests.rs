@@ -245,6 +245,14 @@ fn client_id_okxeudemo() {
     assert_eq!(actual, json!(HEX), "okxeudemo: native hex contract");
 }
 
+#[test]
+fn client_id_okxspot() {
+    for venue in ["okxspot", "okxdemospot"] {
+        let actual = serde_json::to_value(client_order_id(venue, INTENT)).unwrap();
+        assert_eq!(actual, json!(HEX), "{venue}: native hex contract");
+    }
+}
+
 // Derive's `label` holds 64 bytes and round-trips on order rows, so the UUID fits.
 #[test]
 fn client_id_derive() {
@@ -332,7 +340,8 @@ fn client_id_audit_covers_every_hosted_delegated_venue() {
             .collect::<std::collections::BTreeSet<_>>(),
         audited
     );
-    for venue in ["bingxspot", "txflow"] {
+    // OKX Spot is held until its live check on our servers passes (TEAL-1256); `client_id_okxspot` audits its IDs.
+    for venue in ["bingxspot", "txflow", "okxspot", "okxdemospot"] {
         assert!(!crate::delegated::enabled(venue));
     }
 }

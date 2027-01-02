@@ -951,21 +951,23 @@ fn guarded_snapshot_omissions_keep_live_store_order_and_closed_sides_stay_remove
     );
 }
 
+/// Both sides are already listed long first, so a read that lists them short first moves
+/// neither; only rows not listed yet take the provider's order (TEAL-1263).
 #[test]
-fn guarded_rest_rows_keep_the_provider_order_when_both_sides_are_present() {
+fn guarded_rest_rows_keep_their_listed_place_when_the_read_reverses_them() {
     let (mut e, socket) = ready_with_account(&hedged_account(false));
     let stale = begin_position_heal(&mut e, socket, 100.0);
     position_update(&mut e, socket, 1110.0, "LONG", "3");
     position_update(&mut e, socket, 1120.0, "SHORT", "4");
     response(&mut e, &stale, 3000.0, &hedged_account(true));
-    assert_eq!(position_ids(&e), ["BTCUSDT:short", "BTCUSDT:long"]);
+    assert_eq!(position_ids(&e), ["BTCUSDT:long", "BTCUSDT:short"]);
     assert_eq!(
         e.store()
             .positions()
             .iter()
             .map(|position| position.contracts)
             .collect::<Vec<_>>(),
-        [4.0, 3.0]
+        [3.0, 4.0]
     );
 }
 
@@ -1787,5 +1789,40 @@ fn an_uncarried_market_leaves_the_carried_ones_covered_and_an_unnamed_one_does_n
         response(&mut e, &read, 60.0, &body);
         assert_eq!(covered(&mut e, 60.0), proves, "{symbol}");
         assert!(e.store().order("stop").is_none(), "never claimed");
+    }
+}
+
+/// `isPositionTpsl` rows belong to the stream; an order list without one does not remove it.
+#[test]
+fn the_stop_of_a_filled_order_stays_listed() {
+    let leg = |status: &str, flag: bool| {
+        format!(
+            r#"{{"id":"leg","symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"{status}","size":"2","price":"49750","triggerPrice":"50000","triggerPriceType":"INDEX","reduceOnly":true,"isPositionTpsl":{flag},"cumSuccessFillSize":"0"}}"#
+        )
+    };
+    let listed = |e: &TestEngine| {
+        e.store()
+            .order("leg")
+            .is_some_and(|order| order.status == OrderStatus::Open && order.amount == 2.0)
+    };
+    let read_empty = |e: &mut TestEngine, now: f64| {
+        let read = orders_request(ask_for_cover(e, now));
+        response(e, &read, now + 1.0, r#"{"data":[]}"#);
+    };
+    for (flag, kept) in [(true, true), (false, false)] {
+        let (mut e, socket) = ready();
+        let rows = format!(r#"{{"orders":[{}]}}"#, leg("UNTRIGGERED", flag));
+        ws(&mut e, socket, 100.0, &frame("delta", &rows));
+        assert!(listed(&e));
+        read_empty(&mut e, 2000.0);
+        assert_eq!(listed(&e), kept, "isPositionTpsl {flag}");
+        if !kept {
+            continue;
+        }
+        // Its own end removes it, and no later list brings it back.
+        let rows = format!(r#"{{"orders":[{}]}}"#, leg("CANCELED", flag));
+        ws(&mut e, socket, 3000.0, &frame("delta", &rows));
+        read_empty(&mut e, 5000.0);
+        assert!(!listed(&e));
     }
 }

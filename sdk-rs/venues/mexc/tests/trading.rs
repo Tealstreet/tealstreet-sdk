@@ -879,10 +879,51 @@ fn the_minimum_is_counted_in_contracts_not_base() {
     assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
-/// Whole contracts pass through, and half a contract or more rounds to the nearest one.
+/// The host puts these on the placement's answer, so a high log level must not hide them (TEAL-1400).
 #[test]
-fn contract_sizes_round_to_the_nearest_whole_contract() {
-    for (amount, vol) in [(200.0, "\"vol\":200.0"), (0.6, "\"vol\":1.0")] {
+fn a_cut_size_is_told_for_its_command_at_any_log_level() {
+    let mut e = ready();
+    e.set_log_level(safe_cex_engine::log::Level::Error);
+    let mut cut = order();
+    cut.amount = 1.5;
+    let mut close = order();
+    (close.amount, close.reduce_only) = (1.5, Some(true));
+    e.handle(
+        200.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![order(), close, cut],
+        }),
+    );
+    let told: Vec<_> = drained(&mut e)
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::Event(event)) if event.code == "order.size_rounded" => {
+                Some(event.fields)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [vec![
+            ("command", 9_u32.into()),
+            ("index", 2_u32.into()),
+            ("symbol", "BTCUSDT".into()),
+            ("entered", 1.5.into()),
+            ("rounded", 1.0.into()),
+        ]]
+    );
+}
+
+/// Whole contracts pass through, and a part of one is left out (TEAL-1400).
+#[test]
+fn contract_sizes_round_down_to_a_whole_contract() {
+    for (amount, vol) in [
+        (200.0, "\"vol\":200.0"),
+        (1.5, "\"vol\":1.0"),
+        (2.999, "\"vol\":2.0"),
+    ] {
         let mut e = ready();
         let mut opts = order();
         opts.amount = amount;
@@ -2084,7 +2125,7 @@ fn an_explicit_zero_regular_amend_does_not_become_a_full_position_order() {
 }
 
 #[test]
-fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
+fn an_amend_that_leaves_no_whole_contract_is_refused_before_the_cancel() {
     let (mut e, _) = amend_fixture();
     e.handle(
         300.0,
@@ -2103,7 +2144,7 @@ fn an_amend_below_the_contract_minimum_is_refused_before_the_cancel() {
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-            if error.message.contains("the order is unchanged"))
+            if error.message.contains("already filled"))
         ),
         "{actions:?}"
     );
@@ -2197,7 +2238,7 @@ fn a_market_close_without_an_amount_closes_the_whole_position() {
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. })
-                if error.message.contains("MEXC order requires a positive native amount"))
+                if error.message == "Order size 0 for BTCUSDT is not a valid size.")
         ),
         "{actions:?}"
     );
@@ -3711,8 +3752,19 @@ fn ordinary_failure_envelopes_keep_the_base_classification() {
             "2006.5",
             Some(Outcome::Rejected),
         ),
+        (
+            r#"{"success":false,"code":6001}"#,
+            "6001",
+            Some(Outcome::Rejected),
+        ),
+        (
+            r#"{"success":false,"code":6002,"message":"Your futures position-opening has been restricted."}"#,
+            "6002",
+            Some(Outcome::Rejected),
+        ),
         (r#"{"success":false,"code":3001}"#, "3001", None),
         (r#"{"success":false,"code":3001.5}"#, "3001.5", None),
+        (r#"{"success":false,"code":6003}"#, "6003", None),
     ] {
         let mut e = ready();
         e.handle(
@@ -4552,7 +4604,12 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
                 let mut stop = order();
                 stop.kind = kind;
                 stop.amount = amount;
+                stop.price = Some(61000.0);
                 stop.trigger_price = Some(61000.0);
+                // An opening trigger order can't cover a whole position, so its 0 is refused as a size.
+                if amount == 0.0 && kind == OrderType::Conditional {
+                    continue;
+                }
                 stop.stop_loss = stop_loss;
                 stop.take_profit = take_profit;
                 e.handle(
@@ -4716,4 +4773,25 @@ fn http_write_refusal_keeps_the_venue_code_and_request_class() {
         };
         assert_eq!((error.kind, error.outcome), by_status, "{status} {body}");
     }
+}
+
+/// TEAL-1370: a sized close names the native close side, never the one that opens.
+#[test]
+fn a_sized_close_order_closes_the_held_side() {
+    let mut e = with_long_position();
+    let opts: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":60,"price":60000,"close":true}"#,
+    )
+    .unwrap();
+    e.handle(
+        400.0,
+        Event::Command(Command::PlaceOrders {
+            command: 9,
+            orders: vec![opts],
+        }),
+    );
+    let sent = requests(&mut e);
+    let body = sent[0].body.clone().unwrap();
+    assert!(body.contains("\"side\":4"), "{body}");
+    assert!(body.contains("\"reduceOnly\":true"), "{body}");
 }

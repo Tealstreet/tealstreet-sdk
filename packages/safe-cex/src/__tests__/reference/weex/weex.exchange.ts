@@ -48,6 +48,7 @@ import { omitUndefined } from '../../../utils/omitUndefined';
 import { adjust } from '../../../utils/safe-math';
 import { uuid } from '../../../utils/uuid';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1167,7 +1168,7 @@ export class WeexExchange extends BaseExchange {
       throw new Error(message);
     }
 
-    const amount = adjust(opts.amount, market.precision.amount);
+    const amount = orderSize(opts, market.precision.amount);
     const price = opts.price ? adjust(opts.price, market.precision.price) : undefined;
     const positionSide = REVERSE_POSITION_SIDE[this.inferPositionSide(opts)];
 

@@ -2,13 +2,16 @@
 //! the store does not hold. Per-symbol hedge mode picks `positionIdx` (a flat
 //! hedge-mode symbol has no position row to say so), and position-bound TP/SL
 //! ids route a stop amend to the position's trading stop, while trailing
-//! take-profit ids refuse an amend.
+//! take-profit ids refuse an amend. The streamed tickers say which prices are live.
 //!
 //! Encoding (version 1): u8 version; u32 mode count, then per mode u8
 //! category, u8 hedged, u16 length, symbol bytes; u32 bound count, then per
 //! id u16 length, id bytes; then, optionally, u32 trailing take-profit count
-//! and per id u16 length, id bytes. The server and the browser may run
+//! and per id u16 length, id bytes; then, once a host narrowed the tickers, the
+//! streamed symbols the same way. The server and the browser may run
 //! different builds: an older reader ignores the tail, a newer one reads none.
+//! A position TP/SL's creation time travels as one more bound entry, `id@milliseconds`: the
+//! tail has no room left, and to an older reader it is an ID no order has.
 use crate::paths::Category;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,7 +21,9 @@ const VERSION: u8 = 1;
 pub(crate) struct VenueState {
     pub modes: BTreeMap<(u8, String), bool>,
     pub bound: BTreeSet<String>,
+    pub created: BTreeMap<String, u64>,
     pub trailing_profit: BTreeSet<String>,
+    pub streams: Option<BTreeSet<String>>,
 }
 
 pub(crate) fn category_code(category: Category) -> u8 {
@@ -45,7 +50,12 @@ impl VenueState {
             out.push(u8::from(*hedged));
             text(&mut out, symbol);
         }
-        for ids in [&self.bound, &self.trailing_profit] {
+        let mut bound = self.bound.clone();
+        bound.extend(self.created.iter().map(|(id, time)| format!("{id}@{time}")));
+        for ids in [&bound, &self.trailing_profit]
+            .into_iter()
+            .chain(&self.streams)
+        {
             out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
             for id in ids {
                 text(&mut out, id);
@@ -68,9 +78,21 @@ impl VenueState {
             let symbol = text_at(bytes, &mut at)?;
             state.modes.insert((category, symbol), hedged);
         }
-        state.bound = ids_at(bytes, &mut at)?;
+        for id in ids_at(bytes, &mut at)? {
+            match id.split_once('@').map(|(id, time)| (id, time.parse())) {
+                Some((id, Ok(time))) => {
+                    state.created.insert(id.to_owned(), time);
+                }
+                _ => {
+                    state.bound.insert(id);
+                }
+            }
+        }
         if at < bytes.len() {
             state.trailing_profit = ids_at(bytes, &mut at)?;
+        }
+        if at < bytes.len() {
+            state.streams = Some(ids_at(bytes, &mut at)?);
         }
         Some(state)
     }
@@ -112,6 +134,7 @@ mod tests {
         state.modes.insert((1, "BTCUSD".into()), false);
         state.bound.insert("stop-1".into());
         state.bound.insert("trailing-tp".into());
+        state.created.insert("stop-1".into(), 1_798_815_690_705);
         state.trailing_profit.insert("trailing-tp".into());
         let bytes = state.encode();
         assert_eq!(VenueState::decode(&bytes), Some(state));
@@ -126,5 +149,12 @@ mod tests {
         };
         let without_tail = &bytes[..bytes.len() - (4 + 2 + "trailing-tp".len())];
         assert_eq!(VenueState::decode(without_tail), Some(older));
+        for streams in [BTreeSet::new(), BTreeSet::from(["BTCUSDT".into()])] {
+            let narrowed = VenueState {
+                streams: Some(streams),
+                ..VenueState::decode(&bytes).unwrap()
+            };
+            assert_eq!(VenueState::decode(&narrowed.encode()), Some(narrowed));
+        }
     }
 }

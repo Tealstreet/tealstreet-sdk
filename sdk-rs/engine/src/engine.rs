@@ -11,6 +11,7 @@ pub use address_nonce_setup::{AddressSetupSlots, SetupRetirement};
 
 pub use crate::ControlFrame;
 use crate::book::{Book, BookSide};
+use crate::builder_fee::BuilderFee;
 use crate::capabilities::{AccountLookup, Capabilities};
 use crate::error::{ErrorKind, VenueError};
 use crate::json::{ArrayAt, ArraySplitter, ItemCheck};
@@ -439,6 +440,8 @@ pub struct Fill {
     pub order_id: String,
     pub symbol: String,
     pub side: OrderSide,
+    /// 0 when the venue gave nothing to price it with. The fill still happened, so
+    /// it is announced; anything that adds up money must skip its price.
     pub price: f64,
     pub amount: f64,
 }
@@ -716,8 +719,11 @@ pub enum VenueAction {
     RegisterCancelChecks {
         orders: Vec<crate::model::CancelOrderRef>,
     },
+    /// The partly filled entries that `Command::CoverFilledPart` is due for (`cover_due`), on a
+    /// venue with `Capabilities::attached_stop_starts_when_whole`.
+    FilledPartsDue,
     /// Reads one ticker into the store unless its price is already current
-    /// (`Venue::stale_tickers`). Fails when the price could not be read.
+    /// (`Venue::ticker_stale`). Fails when the price could not be read.
     #[cfg(feature = "command-ticker-interest")]
     ReadTicker { symbol: String },
     /// Succeeds only once a positions read issued after this command has
@@ -789,9 +795,6 @@ const REPEAT_REPAIR_WINDOW_MS: f64 = 10.0 * 60_000.0;
 #[cfg(feature = "order-locks")]
 const UNCERTAIN_PLACEMENT: &str = "An earlier order hasn’t been confirmed. Check your open orders before placing or editing orders.";
 #[cfg(feature = "order-locks")]
-const UNCERTAIN_CANCEL_ALL: &str =
-    "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders.";
-#[cfg(feature = "order-locks")]
 fn fence_refusal(message: &str, hold: Option<&str>) -> VenueError {
     match hold {
         Some(hold) => VenueError::new(format!("{message}. {hold}")),
@@ -825,6 +828,67 @@ fn enforced_close<V: Venue>(venue: &V, store: &Store, command: &Command) -> bool
     let capabilities = venue.capabilities();
     matches!(command, Command::PlaceOrders { orders, .. } if !orders.is_empty()
         && orders.iter().all(|order| capabilities.reduce_only_enforced(store, order)))
+}
+
+/// `command` moves, in place, a stop or take profit that only closes, is no larger after it,
+/// and is none of the unconfirmed orders (TEAL-1409).
+#[cfg(feature = "order-locks")]
+fn closing_stop_move<V: Venue>(
+    venue: &V,
+    store: &Store,
+    locks: &crate::order_locks::OrderLocks,
+    command: &Command,
+) -> bool {
+    let Command::AmendOrder { amount, .. } = command else {
+        return false;
+    };
+    let Some(order) = locks.stop_apart(command, store) else {
+        return false;
+    };
+    order.reduce_only
+        && order.filled == 0.0
+        && (store.market(&order.symbol)).is_some_and(|market| market.is_spot != Some(true))
+        && amount.is_none_or(|amount| amount > 0.0 && amount <= order.amount)
+        && venue.moves_stop_in_place(
+            store,
+            order,
+            amount.filter(|amount| *amount != order.amount),
+        )
+}
+
+/// Why the fence refuses `command`. A stop known to be another order says it still stands, and
+/// that a new one can be added where the fence lets one through.
+#[cfg(feature = "order-locks")]
+fn uncertain_placement<V: Venue>(
+    venue: &V,
+    store: &Store,
+    locks: &crate::order_locks::OrderLocks,
+    command: &Command,
+) -> String {
+    let Some(order) = locks.stop_apart(command, store) else {
+        return UNCERTAIN_PLACEMENT.into();
+    };
+    let adds = venue
+        .capabilities()
+        .plain_closes_enforced(store, &order.symbol);
+    kept_stop(order.kind, adds)
+}
+
+/// `adds`: a new one can be placed meanwhile.
+#[cfg(feature = "order-locks")]
+fn kept_stop(kind: crate::model::OrderType, adds: bool) -> String {
+    let what = match kind {
+        crate::model::OrderType::TakeProfit => "take profit",
+        _ => "stop",
+    };
+    let add = if adds {
+        format!(" You can add a new {what}, then cancel the old one.")
+    } else {
+        String::new()
+    };
+    format!(
+        "Your {what} wasn’t moved, because another order on this coin is still being confirmed. The old {what} is still active.{add}"
+    )
 }
 
 /// The command and reason when a venue's option record refuses it before I/O.
@@ -894,9 +958,18 @@ pub enum Command {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     /// Which non-option tickers stream (TEAL-943); reaches `Venue::on_ticker_interest`.
     SetTickerInterest {
         interest: TickerInterest,
+    },
+    /// The account's builder rate, for jobs that have not decided theirs yet
+    /// (TEAL-758); reaches `Venue::on_builder_fee`.
+    SetBuilderFee {
+        fee: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -919,9 +992,37 @@ pub enum Command {
         command: CommandId,
         orders: Vec<PlaceOrderOpts>,
     },
+    /// Orders of which at least one has a size in coins or dollars. The engine turns it into
+    /// `PlaceOrders` before anything else reads it (TEAL-1400).
+    PlaceSizedOrders {
+        command: CommandId,
+        orders: Vec<crate::order_size::SizedOrder>,
+    },
+    /// A resting order's new total size, fills included, and optionally its price. The engine
+    /// turns it into the venue's own amend the same way.
+    AmendOrderSize {
+        command: CommandId,
+        id: String,
+        symbol: String,
+        size: crate::order_size::OrderSize,
+        price: Option<f64>,
+    },
     CancelOrders {
         command: CommandId,
         ids: Vec<String>,
+    },
+    /// The trader's own "cancel anyway" after [`crate::error::CANCEL_HELD`]: no stop is placed
+    /// for what has filled. Any other venue reads it as `CancelOrders` (TEAL-1267).
+    CancelOrdersWithoutStop {
+        command: CommandId,
+        ids: Vec<String>,
+    },
+    /// Gives the filled part of a resting entry a stop of its own, or takes those stops back once
+    /// the entry's own works. Safe to repeat; only where
+    /// `attached_stop_starts_when_whole` (TEAL-1292).
+    CoverFilledPart {
+        command: CommandId,
+        id: String,
     },
     /// Cancel using caller-supplied routing context before Store sees the order.
     CancelOrdersWithSymbols {
@@ -1023,8 +1124,10 @@ impl Command {
     pub(crate) fn write_intent(&self) -> crate::classify::Intent {
         use crate::classify::Intent;
         match self {
-            Self::PlaceOrders { .. } => Intent::Place,
+            Self::PlaceOrders { .. } | Self::PlaceSizedOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
+            | Self::CancelOrdersWithoutStop { .. }
+            | Self::CoverFilledPart { .. }
             | Self::CancelOrdersWithSymbols { .. }
             | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
@@ -1032,7 +1135,9 @@ impl Command {
                 action: VenueAction::CancelAccountOrders,
                 ..
             } => Intent::Cancel,
-            Self::AmendOrder { .. } | Self::AmendOrderWithSymbol { .. } => Intent::Amend,
+            Self::AmendOrder { .. }
+            | Self::AmendOrderSize { .. }
+            | Self::AmendOrderWithSymbol { .. } => Intent::Amend,
             Self::SetLeverage { .. }
             | Self::SetMarginType { .. }
             | Self::SetPositionMode { .. }
@@ -1047,7 +1152,9 @@ impl Command {
             | Self::FetchOptionChains { .. }
             | Self::FetchAccountGreeks { .. }
             | Self::SetTickerSymbols { .. }
+            | Self::SetTickerReceipts { .. }
             | Self::SetTickerInterest { .. }
+            | Self::SetBuilderFee { .. }
             | Self::SubscribeOrderBook { .. }
             | Self::UnsubscribeOrderBook { .. }
             | Self::SubscribeCandles { .. }
@@ -1066,9 +1173,13 @@ impl Command {
     pub fn completion_id(&self) -> Option<CommandId> {
         match self {
             Self::PlaceOrders { command, .. }
+            | Self::PlaceSizedOrders { command, .. }
+            | Self::AmendOrderSize { command, .. }
             | Self::AmendOrderWithSymbol { command, .. }
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
+            | Self::CancelOrdersWithoutStop { command, .. }
+            | Self::CoverFilledPart { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
             | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
@@ -1127,6 +1238,7 @@ pub enum Query {
     /// The account's own executions.
     Fills {
         symbol: Option<String>,
+        /// One venue order id. Hyperliquid also takes several joined by commas, one read for all.
         order_id: Option<String>,
         from_ms: Option<f64>,
         to_ms: Option<f64>,
@@ -2363,6 +2475,7 @@ struct IoCore {
     #[cfg(feature = "session-bearer")]
     bearer_woken: Vec<u64>,
     http_pacing: crate::request_context::SendPacing,
+    pub(crate) order_pace: crate::order_pace::OrderPace,
     http_responses: crate::request_context::ReconciliationResponses,
     http_write_revision: u64,
     entropy: Option<crate::entropy::Entropy>,
@@ -2371,11 +2484,15 @@ struct IoCore {
     /// Setting commands in flight: a venue may issue its request after the dispatch window,
     /// so the request registry alone cannot say a command was a setting.
     setting_commands: std::collections::HashSet<CommandId>,
+    held_openings: crate::held_openings::HeldOpenings,
+    untold_sizes: crate::order_size::UntoldSizes,
     /// Writes no user asked for (Hyperliquid's setReferrer): their terminal is silent.
     #[cfg(feature = "command-referrer")]
     background_writes: std::collections::HashSet<CommandId>,
     #[cfg(feature = "order-locks")]
     active_commands: std::collections::HashSet<CommandId>,
+    #[cfg(feature = "cancel-split")]
+    cancel_splits: crate::cancel_split::Splits,
     #[cfg(feature = "order-locks")]
     /// Each order read's order-lock epoch and its release (row sequence, send).
     order_read_tokens: crate::IdMap<RequestId, (u64, crate::order_read_cover::OrderReadMark)>,
@@ -2393,6 +2510,8 @@ struct IoCore {
     cancel_refresh: Option<(Option<Vec<String>>, f64)>,
     actions: Actions,
     placement_acks: crate::placement_acks::PlacementAcks,
+    #[cfg(feature = "command-cover-filled-part")]
+    cover_due: crate::cover_due::CoverDue,
     /// One engine timer for the earliest execution-group deadline.
     execution_timer: Option<(TimerId, f64)>,
     /// Tracked caller-wait Read roots: (deadline, command, generation).
@@ -2474,9 +2593,16 @@ struct IoCore {
     delivered_slot: Option<CredentialSlot>,
     /// Each retried read's latest Error time and digit-normalised text, by call site.
     retried_failures: HashMap<&'static str, (f64, String)>,
+    /// Orders last reported by `Cx::order_accepted`, newest last.
+    accepted_orders: std::collections::VecDeque<String>,
     /// Working orders reported `orders.unreadable` and not yet cleared: (id, symbol).
     unreadable_orders: Vec<(String, String)>,
+    /// More were reported than `UNREADABLE_ORDERS_TOLD`, so `unreadable_orders` misses some.
+    unreadable_orders_cut: bool,
     exchange_cancels: crate::exchange_cancel::Reported,
+    /// Cancels whose success waits for how an already-gone order ended (TEAL-1262).
+    #[cfg(feature = "gone-orders")]
+    gone_orders: crate::gone_order::GoneOrders,
     #[cfg(feature = "managed-sockets")]
     socket_driver: crate::socket_driver::Driver,
     #[cfg(feature = "managed-sockets")]
@@ -2690,14 +2816,19 @@ impl Default for IoCore {
             #[cfg(feature = "session-bearer")]
             bearer_woken: Vec::new(),
             http_pacing: Default::default(),
+            order_pace: Default::default(),
             entropy: None,
             #[cfg(feature = "order-locks")]
             order_locks: crate::order_locks::OrderLocks::default(),
             setting_commands: Default::default(),
+            held_openings: Default::default(),
+            untold_sizes: Default::default(),
             #[cfg(feature = "command-referrer")]
             background_writes: Default::default(),
             #[cfg(feature = "order-locks")]
             active_commands: Default::default(),
+            #[cfg(feature = "cancel-split")]
+            cancel_splits: Default::default(),
             #[cfg(feature = "order-locks")]
             order_read_tokens: Default::default(),
             #[cfg(feature = "order-locks")]
@@ -2710,6 +2841,8 @@ impl Default for IoCore {
             cancel_refresh: None,
             actions: Actions::default(),
             placement_acks: Default::default(),
+            #[cfg(feature = "command-cover-filled-part")]
+            cover_due: Default::default(),
             execution_timer: None,
             read_roots: Vec::with_capacity(256),
             #[cfg(feature = "write-preflight-wait")]
@@ -2765,8 +2898,12 @@ impl Default for IoCore {
             socket_backoffs: Vec::new(),
             delivered_slot: None,
             retried_failures: HashMap::new(),
+            accepted_orders: Default::default(),
             unreadable_orders: Vec::new(),
+            unreadable_orders_cut: false,
             exchange_cancels: Default::default(),
+            #[cfg(feature = "gone-orders")]
+            gone_orders: Default::default(),
             #[cfg(feature = "managed-sockets")]
             socket_driver: Default::default(),
             #[cfg(feature = "managed-sockets")]
@@ -2817,7 +2954,7 @@ struct CoreIo<'a> {
 /// The venue-independent view of `Cx<P>`; see `CoreIo`.
 pub(crate) struct CoreCx<'a> {
     pub(crate) now: f64,
-    #[cfg(feature = "metadata-freshness")]
+    #[cfg(any(feature = "metadata-freshness", feature = "cancel-split"))]
     store: &'a mut Store,
     io: CoreIo<'a>,
 }
@@ -2843,7 +2980,7 @@ impl<P> Cx<'_, P> {
     pub(crate) fn core(&mut self) -> CoreCx<'_> {
         CoreCx {
             now: self.now,
-            #[cfg(feature = "metadata-freshness")]
+            #[cfg(any(feature = "metadata-freshness", feature = "cancel-split"))]
             store: &mut *self.store,
             io: self.io.core_io(),
         }
@@ -2879,6 +3016,22 @@ impl<P> Cx<'_, P> {
         algorithm: crate::signing::Algorithm,
     ) -> Result<[u8; 32], crate::signing::SignError> {
         self.io.core.verified_public_key(slot, algorithm)
+    }
+}
+
+#[cfg(feature = "order-locks")]
+impl<P> Cx<'_, P> {
+    /// The refusal for an edit of a stop or take profit that is not made in place, while another
+    /// order on `symbol` is unconfirmed; `adds`: a new one can be placed meanwhile.
+    pub fn stop_edit_held(
+        &self,
+        symbol: &str,
+        kind: crate::model::OrderType,
+        adds: bool,
+    ) -> Option<VenueError> {
+        let locks = &self.io.core.order_locks;
+        (locks.holds(symbol))
+            .then(|| fence_refusal(&kept_stop(kind, adds), self.io.core.fence_hold.as_deref()))
     }
 }
 
@@ -3292,6 +3445,52 @@ impl<P> Cx<'_, P> {
         self.core().close_socket_transport(socket)
     }
 
+    /// For a venue that sends `command`'s orders through `request`, which the engine cannot
+    /// hold: whether the next one may go, waits, or is never sent.
+    pub fn order_turn(&mut self, command: CommandId) -> crate::OrderTurn {
+        match self.io.core.order_pace.take_turn(command, self.now) {
+            crate::OrderTurn::Go => crate::OrderTurn::Go,
+            crate::OrderTurn::Stop(reason) => crate::OrderTurn::Stop(reason),
+            crate::OrderTurn::Wait(ms) => {
+                let timer = self.set_timer(ms);
+                self.io.core.order_pace.turn = Some(timer);
+                crate::OrderTurn::Wait(timer)
+            }
+        }
+    }
+
+    /// Whether `command` is a spaced placement of several orders. A venue that runs one job at a
+    /// time must let every other command run between two of its orders.
+    pub fn is_ladder(&self, command: CommandId) -> bool {
+        self.io.core_ref().core.order_pace.is_ladder(command)
+    }
+
+    /// Why `command`, a placement still queued, may send nothing (`stopped_early`).
+    pub fn placement_over(&self, command: CommandId) -> Option<&'static str> {
+        let pace = &self.io.core_ref().core.order_pace;
+        pace.over(command, self.now)
+    }
+
+    /// Why `command`, a placement that has sent nothing yet, may send nothing at all: the trader
+    /// cancelled everything after it. Its own deadline counts for several orders (`placement_over`).
+    pub fn placement_dropped(&self, command: CommandId) -> Option<&'static str> {
+        let pace = &self.io.core_ref().core.order_pace;
+        pace.dropped(command)
+            .or_else(|| pace.over(command, self.now))
+    }
+
+    /// The trader cancelled one of `command`'s orders: its unsent ones are never sent.
+    pub fn stop_ladder(&mut self, command: CommandId) {
+        self.io.core.order_pace.stop(command);
+        self.io.core.wake_order_turns(self.now);
+    }
+
+    /// When `command`'s caller stops waiting for it.
+    pub fn command_deadline(&self, command: CommandId) -> Option<f64> {
+        let waits = &self.io.core_ref().core.command_waits;
+        waits.stamp(command).map(|(_, at)| at)
+    }
+
     /// Issue a request; `pending` comes back with its response.
     pub fn request(
         &mut self,
@@ -3642,10 +3841,27 @@ impl<P> Cx<'_, P> {
         self.core().notice_error(level, code, error)
     }
 
+    /// The exchange itself said that order `id` has ended, so nothing of it is open. Never for an
+    /// order that was only replaced, left out of a list or assumed to be cancelled.
+    pub fn order_ended(&mut self, _id: &str) {
+        #[cfg(feature = "cancel-split")]
+        self.io.core.cancel_splits.over(_id);
+    }
+
     /// The venue took this acknowledged order. A venue that decides after its placement
-    /// answer reports each order's decision here or through [`Self::order_rejected`], so a
-    /// host can wait for it; an undecided row is reported through neither.
+    /// answer reports each order's decision here or through [`Self::exchange_cancelled`], so a
+    /// host can wait for it; an undecided row is reported through neither. Call it for every
+    /// decided row: only an order's first one is reported.
     pub fn order_accepted(&mut self, id: &str) {
+        const KEPT: usize = 64;
+        let accepted = &mut self.io.core.accepted_orders;
+        if accepted.iter().any(|known| known == id) {
+            return;
+        }
+        accepted.push_back(id.into());
+        if accepted.len() > KEPT {
+            accepted.pop_front();
+        }
         self.event(
             Level::Info,
             log_code::ORDER_ACCEPTED,
@@ -3654,14 +3870,25 @@ impl<P> Cx<'_, P> {
         );
     }
 
-    /// The venue refused this acknowledged order after its placement answer.
-    pub fn order_rejected(&mut self, order: &crate::model::Order, error: &VenueError) {
+    /// The account's order stream is subscribed: decisions on orders sent from here on arrive.
+    pub fn order_stream_live(&mut self) {
+        self.event(
+            Level::Info,
+            log_code::ORDER_STREAM_LIVE,
+            "Order updates connected",
+            Vec::new(),
+        );
+    }
+
+    /// The venue dropped this acknowledged leg because its entry ended. Only a host waiting on
+    /// the placement needs it; the user is told about the entry, so it is `Info`.
+    pub fn leg_dropped(&mut self, leg: &crate::model::Order, error: &VenueError) {
         let fields = vec![
-            ("orderId", order.id.as_str().into()),
-            ("orderType", order.kind.as_str().into()),
+            ("orderId", leg.id.as_str().into()),
+            ("orderType", leg.kind.as_str().into()),
         ];
         self.core()
-            .notice_error_with(Level::Error, log_code::ORDER_REJECTED, error, fields)
+            .notice_error_with(Level::Info, log_code::ORDER_REJECTED, error, fields)
     }
 
     #[inline]
@@ -3708,6 +3935,11 @@ impl<P> Cx<'_, P> {
     #[inline]
     pub fn command_progress(&mut self, command: CommandId, receipts: Vec<OrderIdentityReceipt>) {
         self.core().command_progress(command, receipts)
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
     }
 
     /// `Notice::PlacementNativeId`; nothing is sent when an identity is empty.
@@ -4164,13 +4396,24 @@ impl<P> Cx<'_, P> {
     pub fn orders_stream_resumed(&mut self) {
         self.io.core.sockets.orders_stale = true;
         self.io.core.sockets.positions_stale |= self.store.loaded().positions_stale;
+        self.store.renew_currency_balances_gap(self.now);
+    }
+
+    /// The venue refuses this account's streams, or sends nothing on them. Its lists stay out of
+    /// date until `false`, whatever a read shows: nobody would hear of the next change.
+    pub fn set_account_stream_refused(&mut self, refused: bool) {
+        self.io.core.sockets.account_refused = refused;
     }
 
     /// A working order the venue reported but the SDK cannot read: the account's order list
     /// stays stale while it rests, so the user is told once, naming it (TEAL-935).
     pub fn order_unreadable(&mut self, id: &str, symbol: &str) {
         let known = &mut self.io.core.unreadable_orders;
-        if known.iter().any(|(known, _)| known == id) || known.len() >= UNREADABLE_ORDERS_TOLD {
+        if known.iter().any(|(known, _)| known == id) {
+            return;
+        }
+        if known.len() >= UNREADABLE_ORDERS_TOLD {
+            self.io.core.unreadable_orders_cut = true;
             return;
         }
         known.push((id.to_owned(), symbol.to_owned()));
@@ -4178,13 +4421,15 @@ impl<P> Cx<'_, P> {
         self.event(event.level, event.code, event.message, event.fields);
     }
 
-    /// `id` ended or became readable: clears its `orders.unreadable` notice.
-    pub fn order_readable(&mut self, id: &str) {
+    /// `id` ended or became readable: clears its `orders.unreadable` notice; true when it had one.
+    pub fn order_readable(&mut self, id: &str) -> bool {
         let known = &mut self.io.core.unreadable_orders;
-        if let Some(index) = known.iter().position(|(known, _)| known == id) {
-            let (id, symbol) = known.remove(index);
-            self.orders_readable_notice(&id, &symbol);
-        }
+        let Some(index) = known.iter().position(|(known, _)| known == id) else {
+            return false;
+        };
+        let (id, symbol) = known.remove(index);
+        self.orders_readable_notice(&id, &symbol);
+        true
     }
 
     /// A complete listing of the account's orders: every told order not in `still` is gone.
@@ -4197,6 +4442,9 @@ impl<P> Cx<'_, P> {
                 self.orders_readable_notice(&id, &symbol);
             }
         }
+        let known = &self.io.core.unreadable_orders;
+        let untold = |id: &&str| !known.iter().any(|(known, _)| known == id);
+        self.io.core.unreadable_orders_cut = still.iter().any(untold);
     }
 
     /// Whether an `orders.unreadable` order is still outstanding.
@@ -4219,6 +4467,35 @@ impl<P> Cx<'_, P> {
     /// Retain the order freshness marker after a venue publishes an incomplete list.
     pub fn hold_order_coverage(&mut self) {
         self.store.mark_orders_stale(self.now);
+    }
+
+    /// A working order on `symbol` can't be read: only that symbol's rows go stale (TEAL-992).
+    /// With no market of that name, the whole list does.
+    pub fn hold_order_coverage_on(&mut self, symbol: &str) {
+        if self.store.market(symbol).is_none() {
+            self.hold_order_coverage();
+        } else {
+            self.store.mark_orders_stale_on(symbol);
+        }
+    }
+
+    /// The whole account was just listed by a read sent at `sent`, but for orders on `symbols` the
+    /// SDK can't read. A gap since `sent`, or a symbol naming no market, holds the whole list.
+    pub fn hold_order_coverage_only_on(&mut self, sent: f64, symbols: &[String]) {
+        let named = symbols.iter().all(|s| self.store.market(s).is_some());
+        if !named || !self.store.orders_listed_except(sent, symbols) {
+            self.hold_order_coverage();
+        }
+    }
+
+    /// On a stream with no gap since: a symbol none of whose told orders is still unreadable is
+    /// current again. Does nothing from when one went untold until a listing shows none did.
+    pub fn release_readable_symbols(&mut self) {
+        let told = &self.io.core.unreadable_orders;
+        if !self.io.core.unreadable_orders_cut {
+            self.store
+                .retain_orders_stale_symbols(|symbol| told.iter().any(|(_, held)| held == symbol));
+        }
     }
 
     /// `commit_orders_read` for rows drawn from several independent reads: the
@@ -4304,6 +4581,36 @@ impl<P> Cx<'_, P> {
     /// Queue an execution for the next frame.
     pub fn fill(&mut self, fill: Fill) {
         self.io.core.fills.push((fill, None));
+    }
+
+    /// `fill`, whose price was taken from its order's rounded average. No fill is past its
+    /// order's `limit`. Up to one price step past it is rounding, so the price is the limit;
+    /// further past it, the price is not this fill's. Never for a price that is sent for the
+    /// fill or follows exactly from two totals: the limit may have been changed since.
+    pub fn within_limit(&self, fill: Fill, limit: Option<f64>) -> Fill {
+        let Some(limit) = limit else {
+            return fill;
+        };
+        let past = match fill.side {
+            OrderSide::Buy => fill.price - limit,
+            OrderSide::Sell => limit - fill.price,
+        };
+        if fill.price <= 0.0 || past <= 0.0 {
+            return fill;
+        }
+        let step = self.store.market(&fill.symbol).map(|m| m.precision.price);
+        let rounding = step.is_some_and(|step| past <= step * (1.0 + 1e-9));
+        let price = if rounding { limit } else { 0.0 };
+        Fill { price, ..fill }
+    }
+
+    /// A fill held back because the price it states is no price. A corrected report announces it.
+    pub fn fill_price_refused(&mut self, order_id: &str, symbol: &str) {
+        self.notice(
+            Level::Warn,
+            log_code::ROW_SKIPPED,
+            format!("A fill of order {order_id} on {symbol} is held back: its price is not valid."),
+        );
     }
 
     /// Preserve optional per-execution financials without inventing values for
@@ -4409,6 +4716,116 @@ impl crate::engine::CoreCx<'_> {
 
     pub(crate) fn exchange_cancels(&mut self) -> &mut crate::exchange_cancel::Reported {
         &mut self.io.core.exchange_cancels
+    }
+
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn gone_orders(&mut self) -> &mut crate::gone_order::GoneOrders {
+        &mut self.io.core.gone_orders
+    }
+
+    /// The terminal a held cancel owes. Its physical write ended when it was held.
+    #[cfg(feature = "gone-orders")]
+    pub(crate) fn publish_gone_cancel(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) {
+        #[cfg(feature = "cancel-split")]
+        {
+            let named = self.io.core.cancel_splits.named_gone(command);
+            self.publish_joined_cancels(command, &named, &result);
+        }
+        #[cfg(feature = "cancel-split")]
+        let result = match self.io.core.cancel_splits.proven(
+            command,
+            result,
+            self.store,
+            &self.io.core.order_locks,
+        ) {
+            crate::cancel_split::Proven::Whole(result) => result,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Held) => return,
+            crate::cancel_split::Proven::Part(crate::cancel_split::Terminal::Ends(result)) => {
+                return self.publish_kept_cancel(command, result);
+            }
+        };
+        self.publish_cancel(command, result);
+    }
+
+    /// The terminal of a cancel that kept its wait and send authority until now.
+    #[cfg(feature = "cancel-split")]
+    fn publish_kept_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
+        self.io.finish_command_wait(command);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.io.core.request_contexts.clear_authority(command);
+        self.io.core.active_commands.remove(&command);
+        self.publish_cancel(command, result);
+    }
+
+    /// Ends the cancels that waited only for `command`, which had `named` orders.
+    #[cfg(feature = "cancel-split")]
+    fn publish_joined_cancels(
+        &mut self,
+        command: CommandId,
+        named: &[String],
+        result: &Result<String, VenueError>,
+    ) {
+        for (command, result) in self.io.core.cancel_splits.ended(
+            command,
+            named,
+            result,
+            self.store,
+            &self.io.core.order_locks,
+        ) {
+            self.publish_kept_cancel(command, result);
+        }
+        self.date_cancel_doubts();
+    }
+
+    /// An order list asked for from now on settles what a cancel-all could not be sure of.
+    #[cfg(feature = "cancel-split")]
+    fn date_cancel_doubts(&mut self) {
+        let core = &mut *self.io.core;
+        if core.cancel_splits.wants_newer(core.order_locks.token()) {
+            core.order_locks.advance();
+        }
+    }
+
+    /// `command` gives up its orders with `result`, its own part's where it goes out in parts.
+    #[cfg(feature = "cancel-split")]
+    pub(crate) fn cancel_names_ended(
+        &mut self,
+        command: CommandId,
+        result: &Result<String, VenueError>,
+    ) {
+        let core = &mut *self.io.core;
+        let named = core.order_locks.named_by(command);
+        #[cfg(feature = "gone-orders")]
+        if result.is_ok() && core.gone_orders.found(command) {
+            // `publish_gone_cancel` says how its orders ended.
+            return core.cancel_splits.keep_named(command, named);
+        }
+        self.publish_joined_cancels(command, &named, result);
+    }
+
+    #[cfg(any(feature = "gone-orders", feature = "cancel-split"))]
+    fn publish_cancel(&mut self, command: CommandId, result: Result<String, VenueError>) {
+        let unknown =
+            matches!(&result, Err(error) if error.outcome == Some(crate::Outcome::Unknown));
+        self.io.core.actions.push(Action::Notice(match result {
+            Ok(result) => Notice::CommandDone { command, result },
+            Err(error) => Notice::CommandFailed { command, error },
+        }));
+        if unknown {
+            self.event(
+                Level::Warn,
+                unknown_outcome::OUTCOME_UNKNOWN,
+                unknown_outcome::UNKNOWN_OUTCOME_TEXT,
+                vec![
+                    ("command", command.into()),
+                    ("outcome", Value::StaticStr("unknown")),
+                ],
+            );
+        }
     }
 
     /// [`Self::notice_error`] whose event also carries `fields`, first.
@@ -4582,6 +4999,54 @@ impl crate::engine::CoreCx<'_> {
         }
     }
 
+    /// The terminal the caller gets for `command`; `None` when it was one part of a split
+    /// cancel, whose next part keeps the command, its wait and its send authority.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_part_ended(
+        &mut self,
+        command: CommandId,
+        result: Result<String, VenueError>,
+    ) -> Option<Result<String, VenueError>> {
+        let terminal = self.io.core.cancel_splits.terminal(
+            command,
+            result,
+            self.store,
+            &self.io.core.order_locks,
+        );
+        self.date_cancel_doubts();
+        match terminal {
+            crate::cancel_split::Terminal::Ends(result) => Some(result),
+            crate::cancel_split::Terminal::Held => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.io.core.request_contexts.unbind_authority(command);
+                None
+            }
+        }
+    }
+
+    /// Whether this part of a split cancel found an order gone: the part then ends with
+    /// that order's proof in `publish_gone_cancel`, and the next one waits for it.
+    #[cfg(all(feature = "cancel-split", feature = "gone-orders"))]
+    fn cancel_part_proves(
+        &mut self,
+        command: CommandId,
+        result: &Result<String, VenueError>,
+    ) -> bool {
+        let core = &mut *self.io.core;
+        if result.is_err() || !core.gone_orders.found(command) || !core.cancel_splits.prove(command)
+        {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        core.request_contexts.unbind_authority(command);
+        true
+    }
+
+    #[cfg(all(feature = "cancel-split", not(feature = "gone-orders")))]
+    fn cancel_part_proves(&mut self, _: CommandId, _: &Result<String, VenueError>) -> bool {
+        false
+    }
+
     // One non-generic seal/retire/publish path, including success conversion.
     #[inline(never)]
     fn finish_command(
@@ -4636,6 +5101,7 @@ impl crate::engine::CoreCx<'_> {
         seal: request_context_registry::Seal,
     ) -> Result<(), crate::request_context::Error> {
         let mut write_sealed = false;
+        let sealed_failure = matches!(seal, request_context_registry::Seal::Failure(..));
         let mut reports = Vec::new();
         let mut result = match seal {
             request_context_registry::Seal::Stale => {
@@ -4660,13 +5126,29 @@ impl crate::engine::CoreCx<'_> {
                     };
                     reports.push(message);
                 }
-                let mut error = error;
-                if let Some(present) = self.io.core.write_failure_text {
-                    error.message = present(&error);
-                }
                 Err(error)
             }
         };
+        #[cfg(feature = "cancel-split")]
+        let part = (self.io.core.cancel_splits.has(command)).then(|| result.clone());
+        // The caller hears only the last part of a split cancel (TEAL-1306).
+        #[cfg(feature = "cancel-split")]
+        let held = if self.cancel_part_proves(command, &result) {
+            true
+        } else if let Some(joined) = self.cancel_part_ended(command, result.clone()) {
+            result = joined;
+            false
+        } else {
+            true
+        };
+        #[cfg(not(feature = "cancel-split"))]
+        let held = false;
+        if sealed_failure
+            && let Err(error) = &mut result
+            && let Some(present) = self.io.core.write_failure_text
+        {
+            error.message = present(error);
+        }
         // Presentation sees the final journal outcome, including engine-owned
         // failures; it cannot change evidence, partial IDs or reconciliation.
         if let Err(error) = &mut result
@@ -4707,7 +5189,16 @@ impl crate::engine::CoreCx<'_> {
         if let Some(timer) = self.io.core.request_contexts.independent_timer(command) {
             self.io.core.actions.push(Action::ClearTimer { timer });
         }
-        self.io.finish_command_wait(command);
+        #[cfg(feature = "gone-orders")]
+        let gone_deadline = {
+            let bound = self.now + crate::gone_order::GONE_BOUND_MS;
+            // The caller's own wait may end sooner.
+            let wait = self.io.core.command_waits.stamp(command);
+            wait.map_or(bound, |(_, at)| at.min(bound))
+        };
+        if !held {
+            self.io.finish_command_wait(command);
+        }
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
             self.io.core.http_owner_poison = true;
@@ -4733,6 +5224,8 @@ impl crate::engine::CoreCx<'_> {
                 .err()
                 .is_some_and(|error| error.outcome == Some(crate::Outcome::Unknown));
             let unscoped = self.io.core.order_locks.settle_mark(command, unknown);
+            #[cfg(feature = "cancel-split")]
+            self.cancel_names_ended(command, part.as_ref().unwrap_or(&result));
             let marked = self.io.core.order_locks.finish(command, result.is_err());
             // Every uncertain seal asks again, even for an already-uncertain
             // symbol: an earlier in-flight read may predate this write.
@@ -4775,6 +5268,23 @@ impl crate::engine::CoreCx<'_> {
         }
         #[cfg(not(feature = "order-locks"))]
         let _ = write_sealed;
+        #[cfg(feature = "gone-orders")]
+        let result = match result {
+            Ok(result) => match self.gone_orders().hold(command, result, gone_deadline) {
+                // Published by `settle_gone_orders`, inside the bound.
+                Ok(()) => {
+                    self.io.entry_completed(command);
+                    return Ok(());
+                }
+                Err(result) => Ok(result),
+            },
+            Err(error) => Err(error),
+        };
+        #[cfg(feature = "gone-orders")]
+        self.gone_orders().forget(command);
+        let result = self.io.core.held_openings.finish(command, result);
+        // Still untold: the engine refused the command, so its sizes never went out.
+        self.io.core.untold_sizes.take(Some(command));
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
@@ -4785,19 +5295,21 @@ impl crate::engine::CoreCx<'_> {
                         .and_then(|source| source.cause)
                         .or(error.cause_code);
                 }
-                if error
-                    .cause_code
-                    .is_some_and(crate::ErrorCause::expected_refusal)
-                    && error.outcome != Some(crate::Outcome::Rejected)
-                {
-                    error.cause_code = None;
-                }
+                error.clear_unsafe_expected_refusal();
                 if credential_evidence {
                     count_auth_failure(self.io.core, Some(&error));
                 }
                 Notice::CommandFailed { command, error }
             }
         };
+        #[cfg(feature = "command-cover-filled-part")]
+        if let Notice::CommandDone { .. } | Notice::CommandFailed { .. } = &notice {
+            let error = match &notice {
+                Notice::CommandFailed { error, .. } => Some(error),
+                _ => None,
+            };
+            self.io.core.cover_due.finished(command, error, self.now);
+        }
         self.io.entry_completed(command);
         let event = match (
             &notice,
@@ -4827,7 +5339,9 @@ impl crate::engine::CoreCx<'_> {
             }
             _ => None,
         };
-        self.io.core.actions.push(Action::Notice(notice));
+        if !held {
+            self.io.core.actions.push(Action::Notice(notice));
+        }
         if let Some(event) = event {
             push_event(
                 &mut self.io.core.actions,
@@ -4878,7 +5392,8 @@ impl<V: Venue> Clone for HttpRelease<V> {
 }
 
 /// One exchange implementation. All methods are synchronous and must not block.
-const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. Check your network connection.";
+const PUBLIC_FEED_UNAVAILABLE_TEXT: &str = "Live market data couldn’t connect; charts and order books aren’t updating. We’re still trying. If this continues, your network or region may be blocking the exchange.";
+const PUBLIC_FEED_RECOVERED_TEXT: &str = "Live market data reconnected";
 
 /// One notice per outage when no public socket opens. A connect timeout or a backoff
 /// timer always delivers an event while a feed is failing, so `is_due` needs no timer.
@@ -4905,11 +5420,13 @@ impl PublicFeedWatch {
         self.attempts.insert(socket);
         self.serial += 1;
     }
-    fn opened(&mut self, socket: SocketId) {
-        if self.attempts.remove(&socket) {
-            self.deadline = None;
-            self.noticed = false;
+    /// True when this open ends an outage that was noticed.
+    fn opened(&mut self, socket: SocketId) -> bool {
+        if !self.attempts.remove(&socket) {
+            return false;
         }
+        self.deadline = None;
+        std::mem::take(&mut self.noticed)
     }
     fn closed(&mut self, socket: SocketId) {
         self.attempts.remove(&socket);
@@ -4955,7 +5472,7 @@ mod public_feed_watch_tests {
     fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
         let mut watch = PublicFeedWatch::default();
         watch.attempted(SocketId(1));
-        watch.opened(SocketId(1));
+        assert!(!watch.opened(SocketId(1)), "nothing was noticed");
         assert!(!watch.is_due(300.));
         watch.attempted(SocketId(2));
         assert!(!watch.is_due(19000.));
@@ -4979,7 +5496,7 @@ mod public_feed_watch_tests {
         assert!(watch.is_due(20000.));
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(45000.), "one notice per outage");
-        watch.opened(SocketId(1));
+        assert!(watch.opened(SocketId(1)), "the noticed outage is over");
         watch.attempted(SocketId(1));
         assert!(!watch.is_due(50000.));
         assert!(
@@ -5234,6 +5751,11 @@ pub trait Venue {
     fn http_pacing(&self) -> &[crate::request_context::Pacing] {
         &[]
     }
+    /// The exchange's documented order limit, when one order goes per request. The engine
+    /// spaces every placement of several orders inside it (`order_pace`).
+    fn order_limit(&self) -> Option<crate::OrderLimit> {
+        None
+    }
     /// Flat immutable sets share the registered primitive clocks.
     fn http_pacing_sets(&self) -> &[crate::request_context::PacingSet] {
         &[]
@@ -5268,6 +5790,21 @@ pub trait Venue {
         false
     }
 
+    /// Whether placement sends a stop-loss or take-profit whose `price` differs from its
+    /// `triggerPrice` as a native stop-limit (TEAL-1178). The engine refuses that order
+    /// `NotSent` elsewhere; a declaring venue formats `PlaceOrderOpts::stop_limit_price`.
+    #[inline]
+    fn places_stop_limits(&self) -> bool {
+        false
+    }
+
+    /// How placement takes a limit or market order carrying a `triggerPrice` (TEAL-1194). An
+    /// adapter that ignores the trigger would put it straight on the book, so the default refuses.
+    #[inline]
+    fn trigger_entries(&self) -> crate::model::TriggerEntries {
+        crate::model::TriggerEntries::Unsupported
+    }
+
     /// Whether every write a command makes is a managed request owned by that command's entry
     /// (or an execution it joins), so a host send authority reaches it (TEAL-872). A venue with
     /// any unmanaged command write (`Cx::request` plus a legacy signing selection) keeps false,
@@ -5281,16 +5818,28 @@ pub trait Venue {
         false
     }
 
+    /// The fee this account's orders add to the market's maker and taker rates, as a fraction of
+    /// notional: a builder fee. Fixed at construction.
+    fn added_fee_rate(&self) -> f64 {
+        0.0
+    }
+
     /// Whether every working order this venue reports but cannot read reaches the user as
     /// `orders.unreadable` while it keeps the order list stale (`Cx::order_unreadable`, TEAL-935).
     /// Only such a venue's stale list holds the hosted resident Auto SL: elsewhere it would wait
-    /// silently, so it keeps reading a loaded list until per-symbol coverage lands (TEAL-992).
+    /// silently, so it keeps reading a loaded list.
     #[inline]
     fn reports_unreadable_orders() -> bool
     where
         Self: Sized,
     {
         false
+    }
+
+    /// Notices told once whose cause still stands, each naming its order in `orderId`. A native host
+    /// replays one to a joining client until some client has heard it (TEAL-1424).
+    fn standing_notices(&self) -> Vec<LogEvent> {
+        Vec::new()
     }
 
     /// Whether this venue may open HTTP Preflights (and so Plans). Engine<V> reads
@@ -5415,6 +5964,18 @@ pub trait Venue {
         false
     }
 
+    /// Read one gone order's own final status and answer `Cx::gone_order_read` with the
+    /// read's token, whatever happens to the read. Called outside any command entry, one
+    /// order at a time (`crate::gone_order`).
+    #[cfg(feature = "gone-orders")]
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Self::Pending>,
+        read: crate::gone_order::GoneRead,
+    ) {
+        cx.gone_order_read(read.token, None);
+    }
+
     /// A `RefreshOrders` ask at a source whose reads prove no cover
     /// (`refreshes_orders` false): read soon if it can, bounding its own rate.
     /// It opens no epoch, grants no authority, and the ask is answered at once.
@@ -5500,6 +6061,84 @@ pub trait Venue {
     fn answers_cancel_with_symbols(&self) -> bool {
         self.capabilities().cancel_with_symbols
     }
+    /// The engine gives this venue a cancel of several orders in parts, so a refusal about
+    /// one order never keeps another from its cancel (TEAL-1306). Only for a venue that
+    /// refuses with `NotSent` before anything went out.
+    #[cfg(feature = "cancel-split")]
+    fn splits_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// Which cancels may share one part. The default sends each order on its own.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_group(&self, _order: &crate::model::Order) -> crate::cancel_split::CancelGroup {
+        crate::cancel_split::CancelGroup::ALONE
+    }
+    /// Whether a part of which nothing could leave is tried again in halves rather than each family
+    /// alone. Only for a venue whose shared cancel treats every order as its own cancel would.
+    #[cfg(feature = "cancel-split")]
+    fn halves_unsent_cancels() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// An unclear answer about one order leaves the cancels after it unsent.
+    #[cfg(feature = "cancel-split")]
+    fn unclear_cancel_stops_the_rest() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// What an entry shares with the stop-loss and take-profit orders its cancel also ends, for
+    /// a venue that links them by client ID. They then stay in one part, as `parent_id` rows do.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family(&self, _order: &crate::model::Order) -> Option<String> {
+        None
+    }
+    /// Whether this order's family is an entry and its stops. False for orders that only end
+    /// together: none of them waits for an entry to be cancelled first.
+    #[cfg(feature = "cancel-split")]
+    fn cancel_family_has_entry(&self, _order: &crate::model::Order) -> bool {
+        true
+    }
+    /// `cancel_family` for an order whose placement the venue accepted but whose row has not arrived,
+    /// when it can be cancelled by this ID. `None` for any other ID.
+    #[cfg(feature = "cancel-split")]
+    fn acknowledged_cancel_family(&self, _id: &str) -> Option<String> {
+        None
+    }
+    /// A symbol's cancel ends well while a late row still lists an order that is already cancelled:
+    /// the exchange has a request for the whole symbol, or the venue's own list leaves such an order
+    /// out or goes on past it. Elsewhere the engine names only the orders that are left, by ID.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        false
+    }
+    /// A symbol's cancel built from the venue's own rows (`symbol_cancel_misses_unseen`) also names
+    /// every accepted order without one. Elsewhere the engine cancels such an order by its ID.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        false
+    }
+    /// The venue puts a cancel-all ahead of its own queued placements and waits for those under way
+    /// itself, so it always gets one as it came. Such a venue needs no `cancel-split`, but a build
+    /// with others has it.
+    fn runs_own_cancel_all(&self) -> bool {
+        false
+    }
+    /// `asked` cancels an order that the cancel `running` already has, and gets its answer. If
+    /// `running` still waits in the venue's own queue, it belongs where `asked` would now stand.
+    fn cancel_asked_again(
+        &mut self,
+        _cx: &mut Cx<'_, Self::Pending>,
+        _running: CommandId,
+        _asked: &Command,
+    ) where
+        Self: Sized,
+    {
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -5537,6 +6176,10 @@ pub trait Venue {
     fn restart_link_count(&self) -> Option<u32> {
         None
     }
+    /// How many restart links were dropped for room while maybe still in use.
+    fn restart_links_dropped(&self) -> Option<u32> {
+        None
+    }
     /// Host scheduling reply for an unissued background intent; zero negotiates support.
     fn on_background_read_admission(
         &mut self,
@@ -5556,16 +6199,39 @@ pub trait Venue {
     fn cancel_needs_stored_order(&self) -> bool {
         false
     }
+    /// A placement may answer with its client id, so a cancel or amend may name one. It is
+    /// swapped for the listed row's id before any check, lock or venue sees it (TEAL-1124).
+    fn orders_named_by_client_id(&self) -> bool {
+        false
+    }
     /// The venue judges this stop or take profit edit's trigger itself: it may turn
     /// the order into the other kind by where the new price lies, or check a native
     /// kind the stored one does not show. The engine then keeps only its implausible-price guard.
     fn judges_protective_amend(&self, _store: &Store, _order: &crate::model::Order) -> bool {
         false
     }
-    /// Refuse cancel-all while a placement outcome is unknown. A venue that opts
-    /// out must itself cancel any late-landing order once its fresh read proves it.
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        true
+    /// Whether this edit of a stop or take profit leaves as one request that changes the order in
+    /// place, or keeps the old stop until the new one is listed. The engine lets only such an
+    /// edit go while another order on the symbol is unconfirmed: one that cancels first could
+    /// lose the stop with its answer (TEAL-1409). `order.reduce_only` must be the exchange's own
+    /// word where this says `true`, never worked out from the order's side.
+    fn moves_stop_in_place(
+        &self,
+        _store: &Store,
+        _order: &crate::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the stop or take profit attached to entry `order` covers the whole position. No
+    /// stop is known to be another order than such an entry while it is unconfirmed.
+    fn entry_stop_covers_position(
+        &self,
+        _store: &Store,
+        _order: &crate::model::PlaceOrderOpts,
+    ) -> bool {
+        false
     }
 
     /// Refuse a placement or amend on a symbol whose earlier placement is
@@ -5580,10 +6246,10 @@ pub trait Venue {
         None
     }
 
-    /// Tickers whose stored price may be old because nothing streams them
-    /// (`ticker_interest`). An algo reads one again before it prices an order from it.
-    fn stale_tickers(&self, _store: &Store, _now: f64) -> Vec<String> {
-        Vec::new()
+    /// The stored price may be old because nothing streams this ticker
+    /// (`ticker_interest`). It is read again before an order is priced from it.
+    fn ticker_stale(&self, _store: &Store, _symbol: &str, _now: f64) -> bool {
+        false
     }
 
     /// The smallest order on `market`, in this venue's order-amount units. The
@@ -5594,6 +6260,35 @@ pub trait Venue {
         _kind: crate::model::OrderType,
     ) -> crate::order_minimum::OrderMinimum {
         crate::order_minimum::OrderMinimum::of_market(market)
+    }
+
+    /// Whether the engine rounds opening orders down to [`Self::order_minimum`]'s step
+    /// (TEAL-1400). Off only where that step is not known to be in the order's own unit.
+    fn rounds_openings_down(&self) -> bool {
+        true
+    }
+
+    /// What the engine's size checks need to know of this venue.
+    fn size_rules(&self) -> crate::order_minimum::SizeRules<'_> {
+        crate::order_minimum::SizeRules {
+            rounds_down: self.rounds_openings_down(),
+            sizeless_close: self.closes_whole_without_size(),
+            close_stops_ignore_size: self.close_stops_ignore_size(),
+            in_coins: &[],
+            venue: self.display_name(),
+        }
+    }
+
+    /// Whether a typed size of 0 on a plain order marked `close` closes the whole position
+    /// here. The engine refuses it elsewhere (TEAL-1400).
+    fn closes_whole_without_size(&self) -> bool {
+        false
+    }
+
+    /// Whether a stop loss or take profit marked `close` closes the whole position here whatever
+    /// its size says, so that a size too small to send does not refuse it.
+    fn close_stops_ignore_size(&self) -> bool {
+        false
     }
 
     /// What this venue answers beyond the common commands; the engine gates
@@ -5622,7 +6317,6 @@ pub trait Venue {
     }
     /// The command whose venue change an unmanaged request carries, so a host can keep
     /// that command's send authority. `None` for reads and shared prerequisites.
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
     }
@@ -5653,9 +6347,9 @@ pub trait Venue {
     ) {
         self.on_signing_receipt(target, release.receipt());
     }
-    /// The host proved this released request never left it (`Engine::http_not_sent`).
+    /// The host proved this released request never reached the venue: it never left the host
+    /// (`Engine::http_not_sent`), or our own proxy refused it before forwarding. Its slot is free.
     /// Undo what `on_signing_release` recorded; `on_http_preparation_failed` follows.
-    #[cfg(not(target_arch = "wasm32"))]
     fn on_release_withdrawn(&mut self, _request: RequestId, _pending: &mut Self::Pending) {}
     /// Shared dispatch signing failure, typed before transport. Composite jobs
     /// retain earlier attempt outcomes when projecting this attempted notSent.
@@ -5878,6 +6572,13 @@ pub trait Venue {
     /// The host named the tickers it reads. A venue that streams by interest must add
     /// every symbol the account holds, works or has a feed open on; others ignore it.
     fn on_ticker_interest(&mut self, _cx: &mut Cx<'_, Self::Pending>, _interest: TickerInterest) {}
+    /// The host learned the trader's builder rate. Only venues with per-trader rates act.
+    fn on_builder_fee(&mut self, _fee: BuilderFee) {}
+    /// Whether this symbol's stored `last` is a trade print. A venue that ever fills it
+    /// with a mid or mark must say so; a price trigger never acts on one (TEAL-750).
+    fn last_is_trade(&self, _store: &Store, _symbol: &str) -> bool {
+        true
+    }
     /// Revalue account-derived state after host-owned public prices change.
     fn on_public_feed(&mut self, _cx: &mut Cx<'_, Self::Pending>) {}
     fn on_timer(&mut self, cx: &mut Cx<'_, Self::Pending>, timer: TimerId);
@@ -5976,6 +6677,9 @@ pub struct Engine<V: Venue> {
     ack_timer: Option<(TimerId, f64)>,
     #[cfg(feature = "order-locks")]
     reconcile_timer: Option<(TimerId, f64)>,
+    /// The next status read or bound of a held cancel.
+    #[cfg(feature = "gone-orders")]
+    gone_timer: Option<(TimerId, f64)>,
     /// Set while dispatching released commands, which must not be held again.
     releasing: bool,
     /// Frame-fed: the data source's market table, between ingested frames.
@@ -5984,6 +6688,10 @@ pub struct Engine<V: Venue> {
     /// host time); a source frame lifts it only once written well after.
     #[cfg(feature = "order-locks")]
     fence_marks: Vec<(u64, f64)>,
+    /// Frame-fed: holds taken over from an earlier engine, by symbol: the epoch
+    /// each was sealed at, and when it ends even if no read ever covers it.
+    #[cfg(feature = "order-locks")]
+    carried_holds: Vec<(String, u64, f64)>,
     /// Frame-fed: the uncertain symbols `orders.held` last named.
     #[cfg(feature = "order-locks")]
     orders_held: Vec<String>,
@@ -6131,6 +6839,7 @@ impl<V: Venue> Engine<V> {
             },
         )?;
         core.sockets.business_orders = V::business_carries_orders();
+        core.order_pace.limit = venue.order_limit();
         core.independent_write_plans = V::independent_write_plans();
         core.native_independent_write_plans = V::native_independent_write_plans();
         core.fences_command_writes = V::fences_command_writes();
@@ -6157,10 +6866,14 @@ impl<V: Venue> Engine<V> {
             ack_timer: None,
             #[cfg(feature = "order-locks")]
             reconcile_timer: None,
+            #[cfg(feature = "gone-orders")]
+            gone_timer: None,
             releasing: false,
             ingest: Default::default(),
             #[cfg(feature = "order-locks")]
             fence_marks: Vec::new(),
+            #[cfg(feature = "order-locks")]
+            carried_holds: Vec::new(),
             #[cfg(feature = "order-locks")]
             orders_held: Vec::new(),
             source_clock_offset: None,
@@ -6391,6 +7104,8 @@ impl<V: Venue> Engine<V> {
             ));
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         self.store.set_clock(now);
         let parsed = match crate::ingest::parse(frame) {
             Ok(parsed) => parsed,
@@ -6403,6 +7118,10 @@ impl<V: Venue> Engine<V> {
                 return Err(error);
             }
         };
+        self.ingest.frame_written_at = self.source_clock_offset.and_then(|offset| {
+            let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
+            stamp.is_finite().then_some(stamp - offset)
+        });
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
         let applied =
@@ -6461,6 +7180,7 @@ impl<V: Venue> Engine<V> {
             if read_covers {
                 let read = applied.orders_read.as_ref()?;
                 Some(crate::ingest::ReadCovers {
+                    from_reads: true,
                     account: read.account.map(host_time),
                     symbols: (read.symbols.iter())
                         .map(|(symbol, sent)| (symbol.clone(), host_time(*sent)))
@@ -6469,6 +7189,7 @@ impl<V: Venue> Engine<V> {
             } else {
                 let stamp = f64::from_le_bytes(frame[8..16].try_into().expect("parsed header"));
                 Some(crate::ingest::ReadCovers {
+                    from_reads: false,
                     account: Some(host_time(stamp)),
                     symbols: Vec::new(),
                 })
@@ -6483,16 +7204,18 @@ impl<V: Venue> Engine<V> {
         if applied.orders {
             #[cfg(feature = "order-locks")]
             if read_covers {
-                if let Some(covers) = &applied.orders_read {
-                    self.lift_on_read_covers(covers, host_time, now);
+                match &applied.orders_read {
+                    Some(covers) => self.lift_on_read_covers(covers, host_time, now),
+                    // A hold older than the first snapshot could not be asked for before it.
+                    None => self.announce_orders_held(now),
                 }
             } else if let Some(cover) = cover {
                 let lifted = self
                     .fence_marks
                     .iter()
-                    .filter(|(_, at)| *at <= cover)
-                    .map(|(token, _)| *token)
-                    .max();
+                    .take_while(|(_, at)| *at <= cover)
+                    .last()
+                    .map(|(token, _)| *token);
                 if let Some(token) = lifted {
                     self.io.core.order_locks.reconciled(None, token);
                     self.fence_marks.retain(|(mark, _)| *mark > token);
@@ -6740,6 +7463,11 @@ impl<V: Venue> Engine<V> {
             .collect()
     }
 
+    /// `Venue::standing_notices`, for a host to replay until a client has heard them.
+    pub fn standing_notices(&self) -> Vec<LogEvent> {
+        self.venue.standing_notices()
+    }
+
     /// Native hosts surface a rejected trusted-provider update as an ordinary notice.
     pub fn report_public_feed_error(&mut self, error: &str) {
         push_event(
@@ -6769,6 +7497,126 @@ impl<V: Venue> Engine<V> {
         }
     }
 
+    /// The symbols a frame-fed engine's uncertain writes still hold, comma-joined as
+    /// `orders.held` names them (`""`: the account); `None` once every hold is lifted.
+    pub fn held_orders(&self) -> Option<String> {
+        #[cfg(feature = "order-locks")]
+        if self.source_read_covers {
+            let standing = (self.io.core.order_locks.uncertain_epochs())
+                .map(|(symbol, _)| symbol.to_owned())
+                .collect();
+            return held_symbols(standing).map(|(_, named)| named);
+        }
+        None
+    }
+
+    /// What the engine replacing this frame-fed one must hold: every symbol with a
+    /// placement or amend in flight or Unknown, named as [`Engine::held_orders`] does,
+    /// whether or not the source has read covers.
+    pub fn unanswered_orders(&self) -> Option<String> {
+        #[cfg(feature = "order-locks")]
+        if self.io.core.frame_fed {
+            let mut symbols = self.io.core.order_locks.unanswered();
+            symbols.sort();
+            symbols.dedup();
+            return held_symbols(symbols).map(|(_, named)| named);
+        }
+        None
+    }
+
+    /// The coins (`""`: the account) with a placement or amend that has no answer yet, or whose
+    /// answer was lost and no fresh order read has settled it, each with the side of those orders
+    /// where all of them are known to share one. So is a coin whose accepted order has no row yet, and
+    /// one whose cancel-all ended Unknown, both from the record that cancel-all itself decides by.
+    /// `None` where this venue's engine cannot tell.
+    pub fn unconfirmed_orders(&self) -> Option<Vec<(String, Option<crate::model::OrderSide>)>> {
+        #[cfg(feature = "order-locks")]
+        {
+            let known = self.io.core.order_locks.unconfirmed();
+            #[cfg(feature = "cancel-split")]
+            let known = {
+                let core = &self.io.core;
+                let more = core
+                    .cancel_splits
+                    .unconfirmed(&self.store, &core.order_locks);
+                crate::order_locks::with_symbols(known, more)
+            };
+            known
+        }
+        #[cfg(not(feature = "order-locks"))]
+        None
+    }
+
+    /// Stops and take profits on `symbol` that are none of its unanswered orders, comma-joined:
+    /// the engine replacing this frame-fed one lets only these move (TEAL-1409).
+    pub fn stops_apart(&self, symbol: &str) -> String {
+        #[cfg(feature = "order-locks")]
+        return self.io.core.order_locks.apart(symbol).join(",");
+        #[cfg(not(feature = "order-locks"))]
+        {
+            let _ = symbol;
+            String::new()
+        }
+    }
+
+    /// When fence `token` was raised, never earlier than the one before it: a symbol sealed
+    /// again keeps waiting until its carried order can no longer land.
+    #[cfg(feature = "order-locks")]
+    fn mark_fence(&mut self, token: u64, at: f64) {
+        let before = self.fence_marks.last().map_or(at, |(_, before)| *before);
+        self.fence_marks.push((token, at.max(before)));
+    }
+
+    /// Hold `symbol` (`""`: the account) for an order an earlier engine left without an
+    /// answer. It may still land until `lands_by`, so only a read sent after both that
+    /// and this call lifts it. At `ends_at` it ends unread: no read may ever cover it.
+    /// `apart` is that engine's [`Engine::stops_apart`], empty when it named none.
+    pub fn hold_orders(
+        &mut self,
+        now: f64,
+        symbol: &str,
+        lands_by: f64,
+        ends_at: f64,
+        apart: &str,
+    ) {
+        #[cfg(feature = "order-locks")]
+        if self.io.core.frame_fed {
+            let locks = &mut self.io.core.order_locks;
+            let standing = (locks.uncertain_epochs())
+                .find(|(name, _)| *name == symbol)
+                .map(|(_, epoch)| epoch);
+            let carried = (self.carried_holds.iter())
+                .position(|(name, ..)| name == symbol)
+                .map(|at| self.carried_holds.swap_remove(at));
+            let apart: Vec<String> = apart.split(',').map(str::to_owned).collect();
+            locks.fence_apart(Some(&[symbol.to_owned()]), &apart);
+            let token = locks.token();
+            // This engine's own unanswered write waits for its read, however long.
+            if standing.is_none() || standing == carried.as_ref().map(|(_, epoch, _)| *epoch) {
+                let ends_at = carried.map_or(ends_at, |(.., end)| end.max(ends_at));
+                self.carried_holds.push((symbol.to_owned(), token, ends_at));
+            }
+            self.mark_fence(token, now.max(lands_by));
+            self.reconcile_uncertain(now);
+        }
+        #[cfg(not(feature = "order-locks"))]
+        let _ = (now, symbol, lands_by, ends_at, apart);
+    }
+
+    /// End each carried hold whose time is up. One a newer fence sealed again stands.
+    #[cfg(feature = "order-locks")]
+    fn end_carried_holds(&mut self, now: f64) {
+        let locks = &mut self.io.core.order_locks;
+        self.carried_holds.retain(|(symbol, epoch, ends_at)| {
+            if *ends_at <= now {
+                locks.lift(Some(symbol), *epoch);
+            }
+            locks
+                .uncertain_epochs()
+                .any(|(name, sealed)| name == symbol && sealed == *epoch)
+        });
+    }
+
     /// The venue's restart state sealed for the host's account `scope`
     /// (`crate::restart_state`); `None` when the venue keeps none.
     pub fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
@@ -6776,8 +7624,9 @@ impl<V: Venue> Engine<V> {
         crate::restart_state::seal(scope, &payload)
     }
 
-    /// Restore a record [`Engine::export_restart_state`] sealed for this same
-    /// `scope`. A refusal (another scope, version, a malformed record) applies nothing.
+    /// Merge in a record [`Engine::export_restart_state`] sealed for this same
+    /// `scope`, by an earlier engine or another tab's. A refusal (another scope,
+    /// version, a malformed record) applies nothing.
     pub fn restore_restart_state(
         &mut self,
         scope: &str,
@@ -6790,6 +7639,11 @@ impl<V: Venue> Engine<V> {
     /// [`Venue::restart_link_count`].
     pub fn restart_link_count(&self) -> Option<u32> {
         self.venue.restart_link_count()
+    }
+
+    /// [`Venue::restart_links_dropped`].
+    pub fn restart_links_dropped(&self) -> Option<u32> {
+        self.venue.restart_links_dropped()
     }
 
     pub fn store(&self) -> &Store {
@@ -6843,6 +7697,11 @@ impl<V: Venue> Engine<V> {
         self.commands_received
     }
 
+    /// `Venue::added_fee_rate`.
+    pub fn added_fee_rate(&self) -> f64 {
+        self.venue.added_fee_rate()
+    }
+
     /// `Venue::reports_unreadable_orders` (TEAL-935).
     pub fn reports_unreadable_orders(&self) -> bool {
         V::reports_unreadable_orders()
@@ -6854,9 +7713,29 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
-    /// The venue's [`Venue::stale_tickers`], for hosts whose algos price orders.
+    /// [`Venue::ticker_stale`], for a host about to price an order.
+    pub fn ticker_stale(&self, symbol: &str, now: f64) -> bool {
+        self.venue.ticker_stale(&self.store, symbol, now)
+    }
+
+    /// A connection that brought prices ended or went silent (`Store::quotes_ended`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_ended(&mut self, socket: SocketId) {
+        self.store.quotes_ended(socket);
+    }
+
+    /// Where the prices in the events until the next call come from.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quotes_come_from(&mut self, source: crate::store::QuoteSource) {
+        self.store.quotes_come_from(source);
+    }
+
+    /// Every [`Venue::ticker_stale`] row, for hosts whose algos price orders.
     pub fn stale_tickers(&self, now: f64) -> Vec<String> {
-        self.venue.stale_tickers(&self.store, now)
+        let rows = self.store.tickers().iter().map(|ticker| &ticker.symbol);
+        rows.filter(|symbol| self.ticker_stale(symbol, now))
+            .cloned()
+            .collect()
     }
 
     /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
@@ -6877,6 +7756,7 @@ impl<V: Venue> Engine<V> {
     pub fn start(&mut self, now: f64) {
         self.assert_live();
         self.io.core.dispatch_now = now;
+        self.store.set_clock(now);
         self.expire_read_roots(now);
         if std::mem::replace(&mut self.started, true) {
             return;
@@ -6917,15 +7797,31 @@ impl<V: Venue> Engine<V> {
             self.preempt_visible_cancels(now);
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
         {
             let deadline = command_entry::wait_deadline(now, command_entry::default_wait(command));
             self.io.receive_command_wait(id, deadline, now);
+            self.io.note_placement(id, command);
         }
         match &event {
-            Event::WsOpened { socket } => self.io.core.public_feed_watch.opened(*socket),
+            Event::WsOpened { socket } => {
+                if self.io.core.public_feed_watch.opened(*socket) {
+                    // Pushed like the notice it ends, so no log level can hide one of the pair.
+                    self.io
+                        .core
+                        .actions
+                        .push(Action::Notice(Notice::Event(LogEvent {
+                            level: Level::Info,
+                            code: log_code::PUBLIC_FEED_RECOVERED,
+                            message: PUBLIC_FEED_RECOVERED_TEXT.to_owned(),
+                            fields: Vec::new(),
+                        })));
+                }
+            }
             Event::WsClosed { socket, .. } | Event::WsRouteExhausted { socket } => {
                 self.io.core.public_feed_watch.closed(*socket)
             }
@@ -6977,8 +7873,11 @@ impl<V: Venue> Engine<V> {
             self.preempt_visible_cancels(now);
         }
         self.expire_read_roots(now);
+        #[cfg(feature = "order-locks")]
+        self.end_carried_holds(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
+            self.io.note_placement(id, &command);
         }
         self.handle_received(now, Event::Command(command));
         self.settle_store();
@@ -7029,18 +7928,42 @@ impl<V: Venue> Engine<V> {
 
     /// What an entry point owes the store once its event is handled.
     fn settle_store(&mut self) {
+        #[cfg(feature = "cancel-split")]
+        self.note_sent_cancel_alls();
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.settle_stream_gap();
     }
 
+    /// A venue may keep a cancel-all queued behind earlier orders: what those answered before its
+    /// first request left is covered by it.
+    #[cfg(feature = "cancel-split")]
+    fn note_sent_cancel_alls(&mut self) {
+        for id in self.io.core.cancel_splits.unsent() {
+            let managed = (self.io.core.managed_http.values()).any(|own| own.is_for(id));
+            let sent = managed
+                || (self.io.pending.values())
+                    .any(|own| self.venue.http_write_command(&own.value) == Some(id));
+            if sent {
+                self.io.core.cancel_splits.sent(id);
+            }
+        }
+    }
+
     fn settle_stream_gap(&mut self) {
+        let sockets = &mut self.io.core.sockets;
+        if sockets.account_refused {
+            sockets.orders_stale |= !self.store.orders_stale_everywhere();
+            sockets.positions_stale |= !self.store.loaded().positions_stale;
+        }
         if std::mem::take(&mut self.io.core.sockets.orders_stale) {
             self.store.mark_orders_stale(self.io.core.dispatch_now);
         }
         // Frame-fed, the source's STATUS says it, whatever this engine's own sockets do.
         if std::mem::take(&mut self.io.core.sockets.positions_stale) && !self.io.core.frame_fed {
             self.store.mark_positions_stale(self.io.core.dispatch_now);
+            self.store
+                .mark_currency_balances_stale(self.io.core.dispatch_now);
         }
     }
 
@@ -7168,6 +8091,18 @@ impl<V: Venue> Engine<V> {
             self.reconcile_timer = None;
             // The full end-of-event path: deferred commands, the reconcile
             // drain itself and shared tickers.
+            self.finish_event_scope(now);
+            if self.venue.cancel_needs_stored_order() {
+                self.release_held(now);
+            }
+            self.flush_preflight_readiness(now);
+            return;
+        }
+        #[cfg(feature = "gone-orders")]
+        if let Event::TimerFired { timer } = &event
+            && self.gone_timer.is_some_and(|(own, _)| own == *timer)
+        {
+            self.gone_timer = None;
             self.finish_event_scope(now);
             if self.venue.cancel_needs_stored_order() {
                 self.release_held(now);
@@ -7399,6 +8334,120 @@ impl<V: Venue> Engine<V> {
         );
     }
 
+    #[inline(never)]
+    fn settle_size(&mut self, command: &mut Command) -> Option<SettledSizes> {
+        let venue = &self.venue;
+        let capabilities = venue.capabilities();
+        let rules = crate::order_size::Rules {
+            minimum: &|market, kind| venue.order_minimum(market, kind),
+            sizes: venue.size_rules(),
+            quantity_units: capabilities.quantity_units as u32,
+        };
+        settle_size(
+            &rules,
+            &self.store,
+            command,
+            capabilities.amend_with_symbol,
+            &mut self.io.core.untold_sizes,
+        )
+    }
+
+    /// Ends the long placements a cancel-all covers and names those it must wait for.
+    #[inline(never)]
+    fn stop_covered_ladders(&mut self, now: f64, command: &Command) -> Option<Vec<CommandId>> {
+        let symbol = match command {
+            Command::CancelSymbolOrders { symbol, .. } => symbol.as_str(),
+            Command::Venue {
+                action: VenueAction::CancelAccountOrders,
+                ..
+            } => "",
+            _ => return None,
+        };
+        let core = &mut self.io.core;
+        core.order_pace.limit?;
+        core.wake_order_turns(now);
+        let waits = &core.command_waits;
+        let behind = core
+            .order_pace
+            .stop_covered(symbol, |id| waits.stamp(id).is_some());
+        (!behind.is_empty()).then_some(behind)
+    }
+
+    #[cfg(not(feature = "cancel-split"))]
+    fn cancel_split_waits(&self, _: CommandId) -> bool {
+        false
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel_split_waits(&self, command: CommandId) -> bool {
+        self.io.core.cancel_splits.waits(command)
+    }
+
+    /// Gives a venue the next part of a split cancel: the same command, with the caller
+    /// wait it arrived with. False when none is due.
+    #[cfg(feature = "cancel-split")]
+    fn send_next_cancel_part(&mut self) -> bool {
+        let now = self.io.core.dispatch_now;
+        let core = &mut self.io.core;
+        let command = match core.cancel_splits.next(&self.store, &core.order_locks) {
+            None => return false,
+            Some(crate::cancel_split::Next::Send(command)) => command,
+            Some(crate::cancel_split::Next::Ends(command, result)) => {
+                let mut cx = Cx {
+                    now,
+                    store: &mut self.store,
+                    io: &mut self.io,
+                };
+                cx.core().publish_kept_cancel(command, result);
+                return true;
+            }
+        };
+        let id = command.completion_id();
+        if let Some(id) = id {
+            core.active_commands.remove(&id);
+        }
+        // Its host took the command's send authority back between two parts (TEAL-872).
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = id
+            && self.io.core.cancel_splits.fenced(id)
+            && self
+                .io
+                .core
+                .request_contexts
+                .command_authority(id)
+                .is_none()
+        {
+            Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            }
+            .refuse_before_entry(id, crate::cancel_split::withdrawn());
+            self.io.core.cancel_splits.dispatched();
+            return true;
+        }
+        let carried = id.map(|id| {
+            let wait = self.io.core.command_waits.stamp(id);
+            (id, wait.map(|(receipt, _)| receipt))
+        });
+        let outer = self.io.core.command_waits.carry(carried);
+        let core = &mut self.io.core;
+        for id in core.cancel_splits.renamed() {
+            if self.venue.cancel_needs_stored_order() && self.store.order(&id).is_none() {
+                core.placement_acks.expect(id, now);
+            }
+        }
+        // Entry held it for the orders it named then; an edit's new ID may still have to arrive.
+        let waits = (core.placement_acks).awaits(&self.store, &command, now);
+        let was_releasing = std::mem::replace(&mut self.releasing, !waits);
+        self.handle_received(now, Event::Command(command));
+        self.releasing = was_releasing;
+        self.io.core.command_waits.carry(outer);
+        self.io.core.cancel_splits.dispatched();
+        self.settle_store();
+        true
+    }
+
     fn handle_event_scoped(&mut self, now: f64, mut event: Event<'_>, _physical_timeout: bool) {
         self.store.set_clock(now);
         // A new event cannot borrow an in-flight managed command's generation.
@@ -7407,17 +8456,30 @@ impl<V: Venue> Engine<V> {
         if let Event::Command(command) = &event
             && let Some(id) = command.completion_id()
             && (self.io.core.request_contexts.command_live(id, now)
-                || self.io.core.request_contexts.holds_bound_authority(id))
+                || self.io.core.request_contexts.holds_bound_authority(id)
+                || self.cancel_split_waits(id))
         {
             self.duplicate_command();
             return;
+        }
+        let mut sized = None;
+        if let Event::Command(
+            command @ (Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }),
+        ) = &mut event
+        {
+            sized = self.settle_size(command);
         }
         if self.venue.cancel_needs_stored_order() && !self.releasing {
             if let Event::Command(Command::PlaceOrders { command, .. }) = &event {
                 self.io.core.placement_acks.placing(*command);
             } else if matches!(
                 &event,
-                Event::Command(Command::CancelOrders { .. } | Command::AmendOrder { .. })
+                Event::Command(
+                    Command::CancelOrders { .. }
+                        | Command::CancelOrdersWithoutStop { .. }
+                        | Command::CoverFilledPart { .. }
+                        | Command::AmendOrder { .. }
+                )
             ) {
                 // Moved, not cloned, into the hold.
                 let Event::Command(command) = event else {
@@ -7438,6 +8500,11 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
+        if self.venue.orders_named_by_client_id()
+            && let Event::Command(command) = &mut event
+        {
+            crate::placement_acks::resolve_client_ids(&self.store, command);
+        }
         if self.public_feed_policy() != PublicFeedPolicy::Direct
             && matches!(&event, Event::WsOpened { socket } | Event::WsBinary { socket, .. }
             | Event::WsMessage { socket, .. } | Event::WsClosed { socket, .. }
@@ -7452,6 +8519,21 @@ impl<V: Venue> Engine<V> {
             && !self.io.core.active_commands.insert(id)
         {
             self.duplicate_command();
+            return;
+        }
+        if let Event::Command(command) = &event
+            && let Some(behind) = self.stop_covered_ladders(now, command)
+            // Where orders are locked, `cancel_split` waits for the ladder itself, and lets the
+            // other orders go first.
+            && !(cfg!(feature = "cancel-split")
+                && self.venue.guard_order_mutations()
+                && matches!(command, Command::CancelSymbolOrders { .. }))
+        {
+            let Event::Command(command) = event else {
+                unreachable!()
+            };
+            let receipt = self.io.core.command_waits.receipt_of(&command);
+            self.io.core.order_pace.hold(command, receipt, behind);
             return;
         }
         self.begin_event_scope();
@@ -7475,6 +8557,21 @@ impl<V: Venue> Engine<V> {
                 Event::Command(Command::SetTickerInterest { .. }) if self.io.core.frame_fed => {}
                 Event::Command(Command::UnsubscribeOrderBook { symbol }) => {
                     self.shared_books.remove(symbol);
+                    return;
+                }
+                Event::Command(Command::SetTickerReceipts { symbols }) => {
+                    if !symbols.is_empty() {
+                        let mut cx = Cx {
+                            now,
+                            store: &mut self.store,
+                            io: &mut self.io,
+                        };
+                        cx.notice(
+                            Level::Warn,
+                            log_code::TICKER_RECEIPTS_UNSUPPORTED,
+                            "Ticker receipts are not supported on an account without its own price feed",
+                        );
+                    }
                     return;
                 }
                 Event::Command(
@@ -7522,9 +8619,13 @@ impl<V: Venue> Engine<V> {
             Event::Command(Command::RepairSubscription(topic)) => {
                 self.repair_subscription(now, &topic);
             }
+            Event::Command(Command::SetTickerReceipts { symbols }) => {
+                cx.store.set_ticker_receipts(symbols);
+            }
             Event::Command(Command::SetTickerInterest { interest }) => {
                 self.venue.on_ticker_interest(&mut cx, interest)
             }
+            Event::Command(Command::SetBuilderFee { fee }) => self.venue.on_builder_fee(fee),
             // Before the frame-fed refusal: an unimplemented read is Unsupported there too.
             Event::Command(Command::Venue {
                 command,
@@ -7704,9 +8805,9 @@ impl<V: Venue> Engine<V> {
                 || symbols.as_ref().map_or_else(
                     || !self.venue.refreshes_account_orders(),
                     |symbols| {
-                        symbols
+                        !symbols
                             .iter()
-                            .any(|symbol| !self.venue.refreshes_orders_symbol(symbol))
+                            .any(|symbol| self.venue.refreshes_orders_symbol(symbol))
                     },
                 ) =>
             {
@@ -7747,7 +8848,13 @@ impl<V: Venue> Engine<V> {
                 if !cx.io.core.frame_fed && self.venue.refreshes_orders() {
                     let epoch = cx.io.core.order_locks.advance();
                     let symbols = match _action {
-                        VenueAction::RefreshOrdersWithToken { symbols, token } => {
+                        VenueAction::RefreshOrdersWithToken { mut symbols, token } => {
+                            // A symbol this source cannot read never stops the others.
+                            if let Some(symbols) = &mut symbols {
+                                symbols.retain(|symbol| {
+                                    symbol.is_empty() || self.venue.refreshes_orders_symbol(symbol)
+                                });
+                            }
                             if !cx
                                 .store
                                 .set_orders_read_token(epoch, token, symbols.as_deref())
@@ -7788,6 +8895,14 @@ impl<V: Venue> Engine<V> {
                 self.venue.refresh_settings(&mut cx, symbol.as_deref());
                 cx.done(command, "null".into());
             }
+            #[cfg(feature = "command-cover-filled-part")]
+            Event::Command(Command::Venue {
+                command,
+                action: VenueAction::FilledPartsDue,
+            }) if self.venue.capabilities().attached_stop_starts_when_whole => {
+                let due = cx.io.core.cover_due.answer(cx.store, now);
+                cx.done(command, due);
+            }
             Event::Command(Command::Venue { command, action }) => {
                 cx.io.begin_command_entry(Some(command));
                 // A venue action is never a setting; a reused id drops an earlier label.
@@ -7799,6 +8914,16 @@ impl<V: Venue> Engine<V> {
                     action: action.clone(),
                 }
                 .write_intent();
+                #[cfg(feature = "gone-orders")]
+                if action == VenueAction::CancelAccountOrders {
+                    cx.plain_cancel(command, String::new(), None);
+                }
+                #[cfg(feature = "cancel-split")]
+                if action == VenueAction::CancelAccountOrders {
+                    let misses = self.venue.capabilities().symbol_cancel_misses_unseen;
+                    let locks = &cx.io.core.order_locks;
+                    (cx.io.core.cancel_splits).begin_whole(command, "", cx.store, locks, misses);
+                }
                 cx.io.core.request_contexts.dispatch = Some((command, intent));
                 cx.io.core.request_contexts.dispatch_class =
                     crate::request_budget::RequestClass::venue_action(&action);
@@ -7881,6 +9006,14 @@ impl<V: Venue> Engine<V> {
                     });
                 cx.refuse_before_entry(command, crate::protective_amend::refused(reason));
             }
+            // One that can be sent is a plain command by now.
+            Event::Command(
+                command @ (Command::PlaceSizedOrders { .. } | Command::AmendOrderSize { .. }),
+            ) => {
+                if let Some(Err(error)) = sized {
+                    cx.refuse_before_entry(command.completion_id().unwrap_or_default(), error);
+                }
+            }
             Event::Command(command) => {
                 let command = if let Command::CancelVisibleOrder { command, order } = command {
                     // Only opted-in venues: a row decoded from JSON loses Rust-only routing
@@ -7903,15 +9036,143 @@ impl<V: Venue> Engine<V> {
                         command,
                         ids: vec![order.id],
                     }
+                } else if let Command::CancelOrdersWithoutStop { command, ids } = command {
+                    match self.venue.capabilities().attached_stop_starts_when_whole {
+                        true => Command::CancelOrdersWithoutStop { command, ids },
+                        false => Command::CancelOrders { command, ids },
+                    }
                 } else {
                     command
                 };
+                if let Command::CoverFilledPart { command, .. } = &command
+                    && !self.venue.capabilities().attached_stop_starts_when_whole
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new("A partly filled order's own stop already works here")
+                            .kind(ErrorKind::Unsupported)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                #[cfg(feature = "command-cover-filled-part")]
+                if let Command::CoverFilledPart { command, id } = &command {
+                    cx.io.core.cover_due.asked(*command, id);
+                }
+                // TEAL-1285: a pair the venue can't link must never become two separate orders.
+                if let Command::PlaceOrders { command, orders } = &command
+                    && orders.iter().any(PlaceOrderOpts::linked_exit_pair)
+                    && let Some(refusal) = orders.iter().find_map(|order| {
+                        order.linked_exit_refusal(
+                            self.venue.capabilities().linked_sell_exits,
+                            self.venue.capabilities().links_resting_exits,
+                            self.venue.display_name(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(refusal).outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                #[cfg(feature = "cancel-split")]
+                let command = {
+                    let venue = &self.venue;
+                    let group = |order: &crate::model::Order| venue.cancel_group(order);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let fenced = command.completion_id().is_some_and(|id| {
+                        let contexts = &cx.io.core.request_contexts;
+                        contexts.command_authority(id).is_some()
+                    });
+                    #[cfg(target_arch = "wasm32")]
+                    let fenced = false;
+                    use crate::cancel_split::Begun;
+                    let locks = &cx.io.core.order_locks;
+                    let splits = &mut cx.io.core.cancel_splits;
+                    let locked = |command: &Command| {
+                        venue.guard_order_mutations()
+                            || venue.guards_order_mutation(cx.store, command)
+                    };
+                    let misses = venue.capabilities().symbol_cancel_misses_unseen;
+                    let held = locked(&command);
+                    let shape = crate::cancel_split::Shape {
+                        fenced,
+                        halts_unclear: V::unclear_cancel_stops_the_rest(),
+                        halves: V::halves_unsent_cancels(),
+                        parts: V::splits_cancels(),
+                        passes_cancelled: venue.symbol_cancel_passes_cancelled(),
+                        names_accepted: venue.symbol_cancel_names_accepted(),
+                        needs_row: venue.cancel_needs_stored_order(),
+                    };
+                    let all = match &command {
+                        Command::CancelSymbolOrders { command, symbol }
+                            if venue.runs_own_cancel_all() =>
+                        {
+                            splits.begin_whole(*command, symbol, cx.store, locks, misses);
+                            Begun::Whole
+                        }
+                        _ => splits.begin_all(&command, cx.store, locks, held, &shape, misses),
+                    };
+                    let asked = command;
+                    let command = match &all {
+                        Begun::Part(free) => free.clone(),
+                        _ => asked.clone(),
+                    };
+                    let locked = locked(&command);
+                    let busy = |id: &str, symbol: &str| {
+                        locks.busy(id, symbol, cx.store).filter(|_| locked)
+                    };
+                    let family = |id: &str, row: Option<&crate::model::Order>| match row {
+                        Some(order) => venue.cancel_family(order),
+                        None => venue.acknowledged_cancel_family(id),
+                    };
+                    let begun = match all {
+                        Begun::Waits => Begun::Waits,
+                        _ => {
+                            splits.begin(&command, cx.store, shape, busy, group, family, |order| {
+                                venue.cancel_family_has_entry(order)
+                            })
+                        }
+                    };
+                    let shared = command.completion_id().map(|id| splits.shared(id));
+                    // Known to wait for them first: the venue may end one at once.
+                    for running in shared.unwrap_or_default() {
+                        self.venue.cancel_asked_again(&mut cx, running, &asked);
+                    }
+                    match begun {
+                        Begun::Whole => command,
+                        Begun::Part(first) => first,
+                        Begun::Waits => return,
+                    }
+                };
+                #[cfg(feature = "gone-orders")]
+                match &command {
+                    Command::CancelOrders { command, ids } => {
+                        let ids = ids.iter().map(|id| (id.clone(), String::new())).collect();
+                        cx.plain_cancel(*command, String::new(), Some(ids));
+                    }
+                    Command::CancelOrdersWithSymbols {
+                        command, orders, ..
+                    } => {
+                        let ids = orders
+                            .iter()
+                            .map(|order| (order.id.clone(), order.symbol.clone()))
+                            .collect();
+                        cx.plain_cancel(*command, String::new(), Some(ids));
+                    }
+                    Command::CancelSymbolOrders { command, symbol } => {
+                        cx.plain_cancel(*command, symbol.clone(), None);
+                    }
+                    _ => {}
+                }
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
+                // A linked pair has no entry to outlive: its two sides are the order.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::reduce_only_with_attached_legs)
+                    && orders.iter().any(|order| {
+                        order.reduce_only_with_attached_legs() && !order.linked_exit_pair()
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
@@ -7920,90 +9181,170 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                // TEAL-1181: the entry would fill later with no stop, so nothing is sent.
+                // TEAL-1255: Spot has no short, so such a buy would spend cash; nothing is sent.
                 if let Command::PlaceOrders { command, orders } = &command
-                    && self.venue.capabilities().refuses_resting_entry_legs
-                    && orders
-                        .iter()
-                        .any(crate::model::PlaceOrderOpts::resting_entry_with_attached_legs)
+                    && let Some((index, order, reason)) =
+                        orders.iter().enumerate().find_map(|(index, order)| {
+                            let spot = cx.store.market(&order.symbol)?.is_spot == Some(true);
+                            let reason = order.position_only_buy().filter(|_| spot)?;
+                            Some((index, order, reason))
+                        })
+                {
+                    // The whole batch is refused, so say which order caused it.
+                    let message = if orders.len() == 1 {
+                        reason.to_owned()
+                    } else {
+                        format!(
+                            "Order {} of {} ({} buy): {reason}",
+                            index + 1,
+                            orders.len(),
+                            order.symbol
+                        )
+                    };
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(message)
+                            .kind(ErrorKind::InvalidInput)
+                            .outcome(crate::Outcome::NotSent),
+                    );
+                    return;
+                }
+                // TEAL-1181, TEAL-1285: the legs are not tied to the entry's fill, so nothing is sent.
+                let capabilities = self.venue.capabilities();
+                if let Command::PlaceOrders { command, orders } = &command
+                    && capabilities.refuses_resting_entry_legs
+                    && orders.iter().any(|order| {
+                        order.limit_with_untied_legs(capabilities.enforces_reduce_only)
+                    })
                 {
                     cx.refuse_before_entry(
                         *command,
                         VenueError::new(crate::model::resting_entry_legs_refusal(
                             self.venue.display_name(),
+                            capabilities.enforces_reduce_only,
                         ))
                         .outcome(crate::Outcome::NotSent),
                     );
                     return;
                 }
-                let minimum =
-                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
-                let below_minimum = match &command {
-                    Command::PlaceOrders { command, orders } => {
-                        crate::order_minimum::placement_refusal(
-                            cx.store,
-                            orders,
-                            minimum,
-                            self.venue.display_name(),
-                        )
-                        .map(|reason| (*command, reason))
+                let mut command = command;
+                // TEAL-1370: `close` only ever reduces a position, so every venue gets it as
+                // reduce-only. Spot has no position; an unlisted market is not taken for Spot.
+                if let Command::PlaceOrders { orders, .. } = &mut command {
+                    for order in orders.iter_mut().filter(|o| o.close == Some(true)) {
+                        let market = cx.store.market(&order.symbol);
+                        if market.is_none_or(|market| market.is_spot != Some(true)) {
+                            order.reduce_only = Some(true);
+                        }
                     }
-                    Command::AmendOrder {
-                        command,
-                        id,
-                        amount,
-                        ..
-                    } => crate::order_minimum::amend_refusal(
-                        cx.store,
-                        id,
-                        None,
-                        *amount,
-                        minimum,
-                        self.venue.display_name(),
-                    )
-                    .map(|reason| (*command, reason)),
-                    Command::AmendOrderWithSymbol {
-                        command,
-                        id,
-                        symbol,
-                        amount,
-                        ..
-                    } => crate::order_minimum::amend_refusal(
-                        cx.store,
-                        id,
-                        Some(symbol),
-                        *amount,
-                        minimum,
-                        self.venue.display_name(),
-                    )
-                    .map(|reason| (*command, reason)),
-                    _ => None,
-                };
-                if let Some((command, reason)) = below_minimum {
-                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
+                }
+                if let Command::PlaceOrders { command, orders } = &mut command
+                    && let Some(reason) = orders.iter_mut().find_map(|order| {
+                        order.settle_trigger(
+                            self.venue.display_name(),
+                            self.venue.places_stop_limits(),
+                            self.venue.trigger_entries(),
+                        )
+                    })
+                {
+                    cx.refuse_before_entry(
+                        *command,
+                        VenueError::new(reason).outcome(crate::Outcome::NotSent),
+                    );
                     return;
                 }
+                let minimum =
+                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                // One that had to wait comes back as a plain command.
+                let mut settled = sized.and_then(Result::ok);
+                let sized = match &settled {
+                    Some(settled) => settled.sized.clone(),
+                    None => (cx.io.core.untold_sizes.sized(command.completion_id())).to_vec(),
+                };
+                let size_rules = crate::order_minimum::SizeRules {
+                    in_coins: &sized,
+                    ..self.venue.size_rules()
+                };
+                let checked = crate::order_minimum::settle_command(
+                    cx.store,
+                    &mut command,
+                    &minimum,
+                    &size_rules,
+                );
+                let mut held = match checked {
+                    Ok((held, rounded)) => {
+                        if let (Some(held), Some(settled)) = (&held, &mut settled) {
+                            settled.told.retain(|size| !held.holds(size.index));
+                            settled.sized = held.places_left(&settled.sized);
+                        }
+                        let core = &mut cx.io.core;
+                        tell_rounded_sizes(
+                            command.completion_id().unwrap_or_default(),
+                            rounded,
+                            &mut core.actions,
+                            &mut core.health,
+                            core.min_level,
+                        );
+                        held
+                    }
+                    Err(error) => {
+                        cx.refuse_before_entry(command.completion_id().unwrap_or_default(), error);
+                        return;
+                    }
+                };
+                #[cfg(feature = "order-locks")]
+                let admission = crate::order_locks::Admission {
+                    only_closes: enforced_close(&self.venue, cx.store, &command)
+                        || closing_stop_move(
+                            &self.venue,
+                            cx.store,
+                            &cx.io.core.order_locks,
+                            &command,
+                        ),
+                    covers_position: matches!(&command, Command::PlaceOrders { orders, .. }
+                    if orders.iter().any(|order| {
+                        order.has_attached_legs()
+                            && self.venue.entry_stop_covers_position(cx.store, order)
+                    })),
+                };
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
+                // Kept only once this command is known not to repeat a live one's ID.
+                #[cfg(feature = "order-locks")]
+                let unchecked = !guarded;
+                #[cfg(not(feature = "order-locks"))]
+                let unchecked = true;
+                if unchecked {
+                    cx.io.core.held_openings.keep(held.take());
+                    if let Some(settled) = settled.take() {
+                        cx.io.core.untold_sizes.keep(settled);
+                    }
+                }
                 #[cfg(feature = "order-locks")]
                 if guarded {
-                    let id = match &command {
+                    let locked = match &command {
                         Command::PlaceOrders { command, .. }
                         | Command::AmendOrder { command, .. }
                         | Command::AmendOrderWithSymbol { command, .. }
                         | Command::CancelOrders { command, .. }
+                        | Command::CancelOrdersWithoutStop { command, .. }
+                        | Command::CoverFilledPart { command, .. }
                         | Command::CancelOrdersWithSymbols { command, .. }
                         | Command::CancelSymbolOrders { command, .. } => Some(*command),
                         _ => None,
                     };
-                    if id.is_some_and(|id| cx.io.core.order_locks.contains(id)) {
+                    if locked.is_some_and(|id| cx.io.core.order_locks.contains(id)) {
                         cx.notice(
                             Level::Error,
                             log_code::COMMAND_DUPLICATE,
                             "Order command ID is already in flight",
                         );
                         return;
+                    }
+                    cx.io.core.held_openings.keep(held.take());
+                    if let Some(settled) = settled.take() {
+                        cx.io.core.untold_sizes.keep(settled);
                     }
                     if cx
                         .io
@@ -8015,33 +9356,29 @@ impl<V: Venue> Engine<V> {
                     }
                     if (!matches!(command, Command::PlaceOrders { .. })
                         || self.venue.guard_pending_placements())
-                        && let Err(refusal) = cx.io.core.order_locks.acquire_admitting(
-                            &command,
-                            cx.store,
-                            self.venue.fence_uncertain_cancel_all(),
-                            enforced_close(&self.venue, cx.store, &command),
-                        )
+                        && let Err(refusal) = cx
+                            .io
+                            .core
+                            .order_locks
+                            .acquire_admitting(&command, cx.store, admission)
                     {
-                        let error = match (refusal, &command) {
-                            (crate::order_locks::Refusal::Capacity(_), _) => {
+                        let error = match refusal {
+                            crate::order_locks::Refusal::Capacity(_) => {
                                 VenueError::new(crate::order_locks::CAPACITY_REACHED)
                                     .kind(ErrorKind::Internal)
                                     .outcome(crate::Outcome::NotSent)
                             }
-                            (crate::order_locks::Refusal::Uncertain(_), _) => {
-                                fence_refusal(UNCERTAIN_PLACEMENT, cx.io.core.fence_hold.as_deref())
-                            }
-                            (_, Command::CancelSymbolOrders { symbol, .. })
-                                if self.venue.fence_uncertain_cancel_all()
-                                    && cx.io.core.order_locks.uncertain(symbol) =>
-                            {
-                                fence_refusal(
-                                    UNCERTAIN_CANCEL_ALL,
-                                    cx.io.core.fence_hold.as_deref(),
-                                )
-                            }
+                            crate::order_locks::Refusal::Uncertain(_) => fence_refusal(
+                                &uncertain_placement(
+                                    &self.venue,
+                                    cx.store,
+                                    &cx.io.core.order_locks,
+                                    &command,
+                                ),
+                                cx.io.core.fence_hold.as_deref(),
+                            ),
                             // Refused before entry, so nothing went out (EKT).
-                            _ => VenueError::new(
+                            crate::order_locks::Refusal::Conflict(_) => VenueError::new(
                                 "Order amendment or cancellation is already in flight",
                             )
                             .outcome(crate::Outcome::NotSent),
@@ -8053,28 +9390,24 @@ impl<V: Venue> Engine<V> {
                         return;
                     }
                 }
-                // A command no lock scope holds is still fenced (cancel-all as the
-                // venue declares), and a placement or amend is marked so its own
-                // Unknown outcome fences its symbols.
+                // A command no lock scope holds is still fenced, and a placement or amend is
+                // marked so its own Unknown outcome fences its symbols.
                 #[cfg(feature = "order-locks")]
                 if !(guarded
                     && (!matches!(command, Command::PlaceOrders { .. })
                         || self.venue.guard_pending_placements()))
-                    && let Err(id) = cx.io.core.order_locks.admit_unscoped(
-                        &command,
-                        cx.store,
-                        self.venue.fence_uncertain_cancel_all(),
-                        enforced_close(&self.venue, cx.store, &command),
-                    )
+                    && let Err(id) =
+                        (cx.io.core.order_locks).admit_unscoped(&command, cx.store, admission)
                 {
-                    let message = if matches!(command, Command::CancelSymbolOrders { .. }) {
-                        UNCERTAIN_CANCEL_ALL
-                    } else {
-                        UNCERTAIN_PLACEMENT
-                    };
+                    let message = uncertain_placement(
+                        &self.venue,
+                        cx.store,
+                        &cx.io.core.order_locks,
+                        &command,
+                    );
                     cx.refuse_before_entry(
                         id,
-                        fence_refusal(message, cx.io.core.fence_hold.as_deref()),
+                        fence_refusal(&message, cx.io.core.fence_hold.as_deref()),
                     );
                     return;
                 }
@@ -8113,7 +9446,17 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                #[cfg(feature = "cancel-split")]
+                cx.io.core.cancel_splits.admitted(&command, cx.store);
                 cx.io.begin_command_entry(command.completion_id());
+                let core = &mut cx.io.core;
+                tell_sent_sizes(
+                    command.completion_id(),
+                    &mut core.untold_sizes,
+                    &mut core.actions,
+                    &mut core.health,
+                    core.min_level,
+                );
                 // The classifier takes intent from the command, never the venue
                 // (an amend's cancel leg is still an amend).
                 cx.io.core.request_contexts.dispatch = command
@@ -8334,31 +9677,34 @@ impl<V: Venue> Engine<V> {
             self.io.core.command_waits.batch(*receipt);
         }
         #[cfg(feature = "order-locks")]
-        for (command, failed, receipt) in ready {
+        for (command, receipt) in ready {
             let carried = command.completion_id().map(|id| (id, receipt));
             let outer = self.io.core.command_waits.carry(carried);
-            if failed && self.venue.fence_uncertain_cancel_all() {
-                let Command::CancelSymbolOrders { command, .. } = command else {
-                    unreachable!()
-                };
-                let mut cx = Cx {
-                    now,
-                    store: &mut self.store,
-                    io: &mut self.io,
-                };
-                cx.refuse_before_entry(
-                    command,
-                    fence_refusal(UNCERTAIN_CANCEL_ALL, cx.io.core.fence_hold.as_deref()),
-                );
-            } else {
-                if let Some(id) = command.completion_id() {
-                    self.io.core.active_commands.remove(&id);
-                }
-                // Not a new receipt: it keeps the receipt it was deferred with.
-                self.handle_received(now, Event::Command(command));
+            if let Some(id) = command.completion_id() {
+                self.io.core.active_commands.remove(&id);
             }
+            // Not a new receipt: it keeps the receipt it was deferred with.
+            self.handle_received(now, Event::Command(command));
             self.io.core.command_waits.carry(outer);
         }
+        let core = &mut self.io.core;
+        let waits = &core.command_waits;
+        let ready = core.order_pace.ready(|id| waits.stamp(id).is_some());
+        for (_, receipt) in &ready {
+            self.io.core.command_waits.batch(*receipt);
+        }
+        for (command, receipt) in ready {
+            let carried = command.completion_id().map(|id| (id, receipt));
+            let outer = self.io.core.command_waits.carry(carried);
+            #[cfg(feature = "order-locks")]
+            if let Some(id) = command.completion_id() {
+                self.io.core.active_commands.remove(&id);
+            }
+            self.handle_received(now, Event::Command(command));
+            self.io.core.command_waits.carry(outer);
+        }
+        #[cfg(feature = "gone-orders")]
+        self.read_gone_orders(now);
         self.process_socket_work(now);
         self.io.core.http_delivery = delivery;
         self.io.core.command_entry = entry;
@@ -8373,6 +9719,38 @@ impl<V: Venue> Engine<V> {
         #[cfg(feature = "order-locks")]
         self.reconcile_uncertain(now);
         self.restore_shared_tickers(false, now);
+    }
+
+    /// Publish settled cancels, ask the venue for the next gone order's status and re-arm
+    /// the wake-up. Runs with no delivery, command entry or order-read authority.
+    #[cfg(feature = "gone-orders")]
+    #[inline(never)]
+    fn read_gone_orders(&mut self, now: f64) {
+        use crate::gone_order::Step;
+        let next = loop {
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            cx.core().settle_gone_orders();
+            match cx.gone_orders().step(now) {
+                Step::Read(read) => self.venue.read_gone_order(&mut cx, read),
+                Step::Wait(at) => break Some(at),
+                Step::Idle => break None,
+            }
+        };
+        if self.gone_timer.map(|(_, at)| at) == next {
+            return;
+        }
+        if let Some((timer, _)) = self.gone_timer.take() {
+            self.io.core.actions.push(Action::ClearTimer { timer });
+        }
+        if let Some(at_ms) = next {
+            let timer = TimerId(self.io.next());
+            self.io.core.actions.push(Action::SetTimer { timer, at_ms });
+            self.gone_timer = Some((timer, at_ms));
+        }
     }
 
     /// Ask the venue once for each due uncertain-write reconcile read, then
@@ -8397,7 +9775,7 @@ impl<V: Venue> Engine<V> {
                 .last()
                 .is_none_or(|(mark, _)| *mark < token)
             {
-                self.fence_marks.push((token, now));
+                self.mark_fence(token, now);
             }
             self.announce_orders_held(now);
             let next = if self.venue.refreshes_orders() {
@@ -9086,6 +10464,13 @@ impl<V: Venue> Engine<V> {
         self.io.core.dispatch_now
     }
 
+    /// Whether placements wait inside the venue's `order_limit`; an immediate fixture cannot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn space_orders(&mut self, spaced: bool) {
+        self.io.core.order_pace.limit =
+            (self.venue.order_limit()).filter(|limit| spaced || !limit.spaces());
+    }
+
     pub fn prepare_dispatch(&mut self, now: f64) {
         self.assert_live();
         self.expire_independent_writes(now);
@@ -9453,6 +10838,15 @@ impl<V: Venue> Engine<V> {
 
     /// Actions produced since the previous drain, in order.
     pub fn drain_actions(&mut self) -> std::vec::Drain<'_, Action> {
+        self.settle_actions();
+        #[cfg(feature = "cancel-split")]
+        while self.send_next_cancel_part() {
+            self.settle_actions();
+        }
+        self.io.core.actions.drain(..)
+    }
+
+    fn settle_actions(&mut self) {
         self.assert_live();
         // No clock here: the last observed engine time, never a wall clock.
         self.expire_read_roots(self.io.core.dispatch_now);
@@ -9527,7 +10921,6 @@ impl<V: Venue> Engine<V> {
                 }
             }
         }
-        self.io.core.actions.drain(..)
     }
 
     /// Publish each journal-only Unknown its venue did not report, exactly once.
@@ -9544,6 +10937,10 @@ impl<V: Venue> Engine<V> {
     }
 
     pub fn has_actions(&self) -> bool {
+        #[cfg(feature = "cancel-split")]
+        if (self.io.core.cancel_splits).ready(&self.io.core.order_locks) {
+            return true;
+        }
         !self.io.core.actions.is_empty()
             || !self.io.core.signing_admission.is_empty()
             || self.has_socket_work()
@@ -9745,6 +11142,9 @@ impl<V: Venue> Engine<V> {
         }
         if let Some(pending) = &pending {
             self.store.write(pending, &mut w);
+            self.store.write_ticker_receipts(pending, &mut w, |symbol| {
+                self.venue.last_is_trade(&self.store, symbol)
+            });
             if let Some(state) = self.venue.export_venue_state_for(&self.store)
                 && self.venue_state_sent.as_deref() != Some(state.as_slice())
             {
@@ -10062,15 +11462,20 @@ fn orders_held_notice(
     } else {
         crate::frame_fed::UNSYNCED_FENCE_GRACE_MS
     };
-    let mut symbols: Vec<String> = standing.into_iter().map(|(symbol, _)| symbol).collect();
-    symbols.sort();
-    let named = if symbols.iter().any(String::is_empty) {
-        String::new()
-    } else {
-        symbols.join(",")
-    };
+    let (symbols, named) = held_symbols(standing.into_iter().map(|(symbol, _)| symbol).collect())?;
     *held = symbols;
     Some((named, (oldest + grace - now).max(0.)))
+}
+
+/// Held symbols sorted, and as `orders.held` names them; `None` when nothing is held.
+#[cfg(feature = "order-locks")]
+fn held_symbols(mut symbols: Vec<String>) -> Option<(Vec<String>, String)> {
+    symbols.sort();
+    let named = match symbols.first()?.as_str() {
+        "" => String::new(),
+        _ => symbols.join(","),
+    };
+    Some((symbols, named))
 }
 
 /// Live sockets that declared a role, for reconnect and private-traffic counts.
@@ -10089,6 +11494,8 @@ struct SocketRoles {
     orders_stale: bool,
     /// The same of its positions, which only a Private socket carries.
     positions_stale: bool,
+    /// `CoreCx::set_account_stream_refused`.
+    account_refused: bool,
 }
 
 impl SocketRoles {
@@ -10201,6 +11608,103 @@ fn auth_kind(kind: &str) -> Option<ErrorKind> {
     .find(|auth| auth.as_str() == kind)
 }
 
+/// What the sized orders of a command go out as, or why it can't be sent.
+type SettledSizes = Result<crate::order_size::Settled, VenueError>;
+
+/// Turns a sized command into the plain one it means, or says why it can't be sent. What the sizes
+/// go out as is told when the venue gets the command (`UntoldSizes`); a placement's are noted later,
+/// once it is known which of its orders go out. Shared by the venues, as everything below, to keep
+/// each build small.
+#[inline(never)]
+fn settle_size(
+    rules: &crate::order_size::Rules,
+    store: &Store,
+    command: &mut Command,
+    by_symbol: bool,
+    untold: &mut crate::order_size::UntoldSizes,
+) -> Option<SettledSizes> {
+    let sized = match command {
+        Command::PlaceSizedOrders { orders, .. } => (orders.iter().enumerate())
+            .filter(|(_, order)| order.size.is_some())
+            .map(|(index, _)| index)
+            .collect(),
+        _ => vec![0],
+    };
+    let settled = rules.plain(store, command, by_symbol)?;
+    Some(settled.map(|(plain, told)| {
+        *command = plain;
+        let mut settled = crate::order_size::Settled {
+            command: command.completion_id().unwrap_or_default(),
+            sized,
+            told,
+        };
+        if !matches!(command, Command::PlaceOrders { .. }) {
+            // An edit may have to wait before the engine looks at it any further.
+            untold.keep(crate::order_size::Settled {
+                sized: settled.sized.clone(),
+                told: std::mem::take(&mut settled.told),
+                ..settled
+            });
+        }
+        settled
+    }))
+}
+
+/// Tells which sizes were rounded.
+#[inline(never)]
+fn tell_rounded_sizes(
+    id: CommandId,
+    rounded: Vec<crate::order_minimum::RoundedSize>,
+    actions: &mut Vec<Action>,
+    health: &mut Health,
+    min_level: Level,
+) {
+    for size in rounded {
+        let event = LogEvent {
+            level: Level::Info,
+            code: log_code::ORDER_SIZE_ROUNDED,
+            message: size.to_string(),
+            fields: vec![
+                ("command", id.into()),
+                ("index", (size.index as u32).into()),
+                ("symbol", size.symbol.into()),
+                ("entered", size.entered.into()),
+                ("rounded", size.rounded.into()),
+            ],
+        };
+        push_event(actions, health, min_level, event);
+    }
+}
+
+/// Tells what each size of `command` goes out as, now that the venue gets it.
+#[inline(never)]
+fn tell_sent_sizes(
+    command: Option<CommandId>,
+    untold: &mut crate::order_size::UntoldSizes,
+    actions: &mut Vec<Action>,
+    health: &mut Health,
+    min_level: Level,
+) {
+    let id = command.unwrap_or_default();
+    for size in untold.take(command) {
+        let mut fields: Vec<(&'static str, Value)> = vec![
+            ("command", id.into()),
+            ("index", (size.index as u32).into()),
+            ("symbol", size.symbol.into()),
+            ("unit", size.unit.into()),
+            ("sent", size.sent.into()),
+        ];
+        fields.extend(size.entered.map(|entered| ("entered", entered.into())));
+        let event = LogEvent {
+            level: Level::Info,
+            code: log_code::ORDER_SIZE_SENT,
+            message: "Order size in coins or dollars, as sent".into(),
+            fields,
+        };
+        push_event(actions, health, min_level, event);
+    }
+}
+
 fn push_event(
     actions: &mut Vec<Action>,
     health: &mut Health,
@@ -10210,8 +11714,12 @@ fn push_event(
     if event.code != log_code::AUTH_REJECTED {
         health.count(event.code);
     }
-    // History coverage is part of the result contract, even when Warn logs are hidden.
-    if event.level < min_level && event.code != log_code::HISTORY_INCOMPLETE {
+    // Both are part of a command's result contract, even when logs at their level are hidden.
+    let is_result = matches!(
+        event.code,
+        log_code::HISTORY_INCOMPLETE | log_code::ORDER_SIZE_ROUNDED | log_code::ORDER_SIZE_SENT
+    );
+    if event.level < min_level && !is_result {
         return;
     }
     event.message = crate::log::cap(event.message);
@@ -10425,6 +11933,40 @@ mod streaming_tests {
                 error.cause_code.is_some(),
                 outcome == Some(crate::Outcome::Rejected)
             );
+        }
+    }
+
+    #[test]
+    fn a_gone_order_keeps_its_cause_unsent_only_without_effects() {
+        let gone = || VenueError::new("gone").cause_code(crate::ErrorCause::OrderGone);
+        for (error, kept) in [
+            (gone().outcome(crate::Outcome::NotSent), true),
+            (gone().outcome(crate::Outcome::Rejected), true),
+            (gone().outcome(crate::Outcome::Unknown), false),
+            (gone(), false),
+            (
+                gone()
+                    .outcome(crate::Outcome::NotSent)
+                    .partial_ids(&["1".to_owned()]),
+                false,
+            ),
+        ] {
+            let outcome = error.outcome;
+            let mut engine = frame_engine();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            };
+            cx.fail(9, error);
+            let error = engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(error.cause_code.is_some(), kept, "{outcome:?}");
         }
     }
 
@@ -10677,25 +12219,56 @@ mod streaming_tests {
         empty_book: Book,
         book_subscribers: u32,
         symbol_amend: bool,
-        fence_uncertain: bool,
+        moves_in_place: bool,
+        entry_stop_covers: bool,
         enforces_reduce_only: bool,
+        closing_orders_only_close: bool,
         /// Placements and amends hold lock scopes (both guard flags).
         scoped: bool,
+        needs_stored: bool,
+        passes_cancelled: bool,
+        names_accepted: bool,
+        /// It has no room for another request.
+        full: bool,
         commands: Vec<Command>,
     }
 
     impl Venue for StreamVenue {
+        fn fences_command_writes() -> bool {
+            true
+        }
+        fn cancel_needs_stored_order(&self) -> bool {
+            self.needs_stored
+        }
+        fn symbol_cancel_passes_cancelled(&self) -> bool {
+            self.passes_cancelled
+        }
+        fn symbol_cancel_names_accepted(&self) -> bool {
+            self.names_accepted
+        }
         fn answers_cancel_with_symbols(&self) -> bool {
             true
         }
         fn guard_pending_placements(&self) -> bool {
             self.scoped
         }
+        fn entry_stop_covers_position(
+            &self,
+            _store: &Store,
+            _order: &crate::model::PlaceOrderOpts,
+        ) -> bool {
+            self.entry_stop_covers
+        }
         fn guard_order_mutations(&self) -> bool {
             self.scoped
         }
-        fn fence_uncertain_cancel_all(&self) -> bool {
-            self.fence_uncertain
+        fn moves_stop_in_place(
+            &self,
+            _store: &Store,
+            _order: &crate::model::Order,
+            _amount: Option<f64>,
+        ) -> bool {
+            self.moves_in_place
         }
         fn fence_uncertain_placements(&self) -> bool {
             true
@@ -10716,8 +12289,30 @@ mod streaming_tests {
             if let Some(completion) = text.strip_prefix("complete:") {
                 let (id, status) = completion.split_once(':').unwrap();
                 let id = id.parse().unwrap();
+                #[cfg(feature = "gone-orders")]
+                if let Some((end, order)) = status
+                    .split_once(' ')
+                    .filter(|own| matches!(own.0, "gone" | "filled"))
+                {
+                    use crate::gone_order::OrderEnd;
+                    let end = match end {
+                        "filled" => OrderEnd::Filled(None),
+                        _ => OrderEnd::Cancelled,
+                    };
+                    cx.cancel_found_gone(id, order, Some(end));
+                    cx.done(id, "[]".into());
+                    return;
+                }
                 if status == "ok" {
                     cx.done(id, "[]".into());
+                } else if let Some(now) = status.strip_prefix("now ") {
+                    cx.done(id, format!("[\"{now}\"]"));
+                } else if status.starts_with('[') {
+                    cx.done(id, status.into());
+                } else if status == "unsent" {
+                    cx.fail(id, VenueError::new("No").outcome(crate::Outcome::NotSent));
+                } else if status == "refused" {
+                    cx.fail(id, VenueError::new("No").outcome(crate::Outcome::Rejected));
                 } else if status == "unknown" {
                     cx.fail(
                         id,
@@ -10737,6 +12332,10 @@ mod streaming_tests {
                     None,
                     vec![format!("reconcile:{symbol}")],
                 );
+                return;
+            }
+            if let Some(id) = text.strip_prefix("ended:") {
+                cx.order_ended(id);
                 return;
             }
             #[cfg(feature = "order-locks")]
@@ -10791,10 +12390,16 @@ mod streaming_tests {
                 amend_with_symbol: self.symbol_amend,
                 symbol_cancel_misses_unseen: true,
                 enforces_reduce_only: self.enforces_reduce_only,
+                closing_orders_only_close: self.closing_orders_only_close,
                 ..Capabilities::BASE
             }
         }
-        fn on_command(&mut self, _cx: &mut Cx<'_, Self::Pending>, command: Command) {
+        fn on_command(&mut self, cx: &mut Cx<'_, Self::Pending>, command: Command) {
+            if self.full {
+                use crate::request_context::{Error, Operation};
+                let _ = cx.reject_command_entry(Operation::Mutation, Error::Capacity);
+                return;
+            }
             match &command {
                 Command::SubscribeOrderBook { .. } => self.book_subscribers += 1,
                 Command::UnsubscribeOrderBook { .. } => {
@@ -10951,9 +12556,1862 @@ mod streaming_tests {
         );
     }
 
+    /// What reached the venue since the last look: `c3:1,2` cancels by ID, `a4:9` edits and
+    /// `s5:A` cancels a whole symbol.
+    #[cfg(feature = "cancel-split")]
+    fn sent(engine: &mut Engine<StreamVenue>) -> Vec<String> {
+        let _ = engine.has_actions();
+        let sent = std::mem::take(&mut engine.venue.commands);
+        (sent.into_iter())
+            .map(|command| match command {
+                Command::CancelOrders { command, ids } => format!("c{command}:{}", ids.join(",")),
+                Command::AmendOrder { command, id, .. } => format!("a{command}:{id}"),
+                Command::CancelSymbolOrders { command, symbol } => format!("s{command}:{symbol}"),
+                command => format!("{command:?}"),
+            })
+            .collect()
+    }
+
+    /// The commands that ended since the last look, with their outcome.
+    #[cfg(feature = "cancel-split")]
+    fn ended(engine: &mut Engine<StreamVenue>) -> Vec<(CommandId, String)> {
+        let actions: Vec<_> = engine.drain_actions().collect();
+        (actions.into_iter())
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandDone { command, .. }) => {
+                    Some((command, "done".into()))
+                }
+                Action::Notice(Notice::CommandFailed { command, error }) => {
+                    let outcome = error
+                        .outcome
+                        .map_or("partial".into(), |own| format!("{own:?}"));
+                    Some((command, outcome))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn answer(engine: &mut Engine<StreamVenue>, command: CommandId, how: &str) {
+        let text = format!("complete:{command}:{how}");
+        let socket = SocketId(1);
+        engine.handle(
+            1.,
+            Event::WsMessage {
+                socket,
+                text: &text,
+            },
+        );
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn with_orders(ids: &[&str]) -> Engine<StreamVenue> {
+        let mut engine = frame_engine();
+        let row = |id: &&str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "status": "open", "symbol": "A", "type": "limit", "side": "buy",
+                "price": 90, "amount": 1, "filled": 0, "remaining": 1, "reduceOnly": false,
+                "lastUpdate": 0
+            }))
+            .unwrap()
+        };
+        engine.store.set_orders(ids.iter().map(row).collect());
+        engine
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel(engine: &mut Engine<StreamVenue>, command: CommandId, ids: &[&str]) {
+        let ids = ids.iter().map(|id| (*id).to_owned()).collect();
+        engine.handle(0., Event::Command(Command::CancelOrders { command, ids }));
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn cancel_all(engine: &mut Engine<StreamVenue>, command: CommandId) {
+        let symbol = "A".into();
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelSymbolOrders { command, symbol }),
+        );
+    }
+
+    #[cfg(feature = "cancel-split")]
+    fn amend(engine: &mut Engine<StreamVenue>, command: CommandId, id: &str) {
+        let amend = Command::AmendOrder {
+            command,
+            id: id.into(),
+            price: Some(91.),
+            amount: None,
+        };
+        engine.handle(0., Event::Command(amend));
+    }
+
+    /// Places one order on A, given its fields but the size.
+    #[cfg(feature = "cancel-split")]
+    fn place(engine: &mut Engine<StreamVenue>, command: CommandId, fields: &str) {
+        let order = format!(r#"{{"symbol":"A","price":80,"amount":1,{fields}}}"#);
+        let orders = vec![serde_json::from_str(&order).unwrap()];
+        engine.handle(0., Event::Command(Command::PlaceOrders { command, orders }));
+    }
+
+    /// The venue lists this order as cancelled.
+    #[cfg(feature = "cancel-split")]
+    fn end_row(engine: &mut Engine<StreamVenue>, id: &str) {
+        engine.store.update_order(id, |row| {
+            row.status = crate::model::OrderStatus::Canceled;
+        });
+    }
+
+    /// The venue lists an order like `place`'s.
+    #[cfg(feature = "cancel-split")]
+    fn list(engine: &mut Engine<StreamVenue>, id: &str, fields: &str) {
+        let mut row = String::from(
+            r#"{"status":"open","symbol":"A","price":80,"amount":1,"filled":0,"remaining":1,"lastUpdate":0"#,
+        );
+        if !fields.contains("reduceOnly") {
+            row.push_str(r#","reduceOnly":false"#);
+        }
+        row.push_str(&format!(r#","id":"{id}",{fields}}}"#));
+        engine
+            .store
+            .upsert_order(serde_json::from_str(&row).unwrap());
+    }
+
+    /// TEAL-1426: the free orders go out at once, the coin-wide cancel once the busy one has
+    /// answered, and the caller hears one end.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_goes_out_beside_a_cancel_or_an_edit() {
+        // How the other command ends, and then the cancel-all.
+        for (edit, how, end) in [
+            (false, "ok", "done"),
+            (false, "error", "done"),
+            (false, "unknown", "done"),
+            (true, "now 1", "done"),
+            (true, "now 4", "done"),
+            (true, "refused", "done"),
+            (true, "ok", "Unknown"),
+            (true, "unknown", "Unknown"),
+        ] {
+            let case = format!("edit {edit}, {how}");
+            let mut engine = with_orders(&["1", "2", "3"]);
+            if edit {
+                amend(&mut engine, 1, "1");
+            } else {
+                cancel(&mut engine, 1, &["1"]);
+            }
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c2:2,3"], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{case}: it still waits");
+            assert!(sent(&mut engine).is_empty(), "{case}");
+            if how == "now 4" {
+                end_row(&mut engine, "1");
+            }
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine)[0].0, 1, "{case}");
+            // The venue's cancel-all would miss an order whose new ID is not listed yet.
+            let last = if how == "now 4" { "c2:4" } else { "s2:A" };
+            assert_eq!(sent(&mut engine), [last], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
+            // Nothing is left behind: the next one goes straight out.
+            cancel(&mut engine, 3, &["2"]);
+            assert_eq!(sent(&mut engine), ["c3:2"], "{case}");
+        }
+    }
+
+    /// A stop or closing order placed while cancel-all waits stays, and the caller hears it; an
+    /// opening one goes, by its ID.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_leaves_a_stop_placed_while_it_waits() {
+        for before in ["edit", "cancel", "place"] {
+            for (new, end, last) in [
+                (
+                    r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+                    "partial",
+                    "",
+                ),
+                (
+                    r#""type":"limit","side":"sell","reduceOnly":true"#,
+                    "partial",
+                    "",
+                ),
+                (r#""type":"limit","side":"buy""#, "done", "9"),
+            ] {
+                let case = format!("{before}, {new}");
+                let mut engine = with_orders(&["1", "2"]);
+                match before {
+                    "edit" => amend(&mut engine, 1, "1"),
+                    "cancel" => cancel(&mut engine, 1, &["1"]),
+                    _ => engine.handle(0., Event::Command(held_place(1, "A"))),
+                }
+                cancel_all(&mut engine, 2);
+                answer(&mut engine, 2, "ok");
+                place(&mut engine, 3, new);
+                sent(&mut engine);
+                list(&mut engine, "9", new);
+                answer(&mut engine, 3, "now 9");
+                let own = if before == "place" {
+                    "refused"
+                } else {
+                    "now 1"
+                };
+                answer(&mut engine, 1, own);
+                let mut all = ended(&mut engine);
+                // Order 1 was changed, so nobody has cancelled it yet; order 2 is gone.
+                let left: Vec<&str> = [if before == "edit" { "1" } else { "" }, last]
+                    .into_iter()
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                let asked = sent(&mut engine);
+                if left.is_empty() {
+                    assert!(asked.is_empty(), "{case}: {asked:?}");
+                } else {
+                    assert_eq!(asked, [format!("c2:{}", left.join(","))], "{case}");
+                    assert_eq!(all.len(), 2, "{case}");
+                    answer(&mut engine, 2, "ok");
+                    all.extend(ended(&mut engine));
+                }
+                assert_eq!(all.last(), Some(&(2, end.to_owned())), "{case}");
+            }
+        }
+    }
+
+    /// What an answer confirmed isn't asked for again, though its row still says open.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_does_not_ask_again_for_what_it_cancelled() {
+        let mut engine = with_orders(&["1", "2"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        // Something new, so the rest goes by ID.
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        sent(&mut engine);
+        answer(&mut engine, 1, "now 1");
+        ended(&mut engine);
+        assert_eq!(
+            sent(&mut engine),
+            ["c2:1,9"],
+            "9 may still have to be listed"
+        );
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The same for what a placement under way at the start turns out to be, and for a row
+    /// somebody else placed.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_tells_an_opening_order_from_a_stop_that_arrives() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let entry = r#""type":"limit","side":"buy""#;
+        for own in [true, false] {
+            for (new, end) in [(stop, "partial"), (entry, "done")] {
+                let mut engine = with_orders(&["1"]);
+                if own {
+                    place(&mut engine, 1, new);
+                } else {
+                    amend(&mut engine, 1, "1");
+                }
+                cancel_all(&mut engine, 2);
+                if own {
+                    // Order 1 was free.
+                    answer(&mut engine, 2, "ok");
+                }
+                list(&mut engine, "9", new);
+                answer(&mut engine, 1, if own { "now 9" } else { "now 1" });
+                let mut all = ended(&mut engine);
+                let last = sent(&mut engine).pop().unwrap();
+                match (own, end) {
+                    // Nothing else came, and the coin's own cancel takes the entry too.
+                    (true, "done") => assert_eq!(last, "s2:A"),
+                    (_, "done") => assert_eq!(last, "c2:1,9"),
+                    // Order 1 went with the first request, and the stop stays.
+                    (true, _) => assert_eq!(all.len(), 2),
+                    _ => assert_eq!(last, "c2:1"),
+                }
+                if all.len() < 2 {
+                    answer(&mut engine, 2, "ok");
+                    all.extend(ended(&mut engine));
+                }
+                assert_eq!(all[1], (2, end.to_owned()), "own {own}, {new}");
+            }
+        }
+    }
+
+    /// One that starts while cancel-all waits counts too.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_counts_what_starts_while_it_waits() {
+        for (how, end) in [("unknown", "Unknown"), ("now 7", "done")] {
+            let mut engine = with_orders(&["1", "2"]);
+            cancel(&mut engine, 1, &["1", "2"]);
+            cancel_all(&mut engine, 2);
+            // Another order arrives and is changed meanwhile.
+            list(&mut engine, "6", r#""type":"limit","side":"buy""#);
+            amend(&mut engine, 3, "6");
+            answer(&mut engine, 3, how);
+            if how == "now 7" {
+                end_row(&mut engine, "6");
+            }
+            sent(&mut engine);
+            // Refused, so they are still to be cancelled.
+            answer(&mut engine, 1, "refused");
+            ended(&mut engine);
+            let last = sent(&mut engine);
+            let own = if how == "now 7" { "7" } else { "6" };
+            // The one that cancel stopped at goes last.
+            assert_eq!(last, [format!("c2:2,{own},1")], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{how}");
+        }
+        // A placement of its own without an answer may still open an order.
+        let mut engine = with_orders(&["1"]);
+        cancel(&mut engine, 1, &["1"]);
+        cancel_all(&mut engine, 2);
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine)[1], (2, "Unknown".to_owned()));
+        assert_eq!(sent(&mut engine).len(), 2, "order 1 is asked for once");
+    }
+
+    /// Everything at once: a cancelled order, an answered and an unanswered edit, an order being
+    /// placed and a free one.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_everything_ends_once_and_by_the_worst() {
+        for (lost, end) in [("unknown", "Unknown"), ("now 3", "done")] {
+            let mut engine = with_orders(&["1", "2", "3", "4"]);
+            cancel(&mut engine, 1, &["1"]);
+            amend(&mut engine, 2, "2");
+            amend(&mut engine, 3, "3");
+            engine.handle(0., Event::Command(held_place(4, "A")));
+            sent(&mut engine);
+            cancel_all(&mut engine, 5);
+            assert_eq!(sent(&mut engine), ["c5:4"]);
+            end_row(&mut engine, "2");
+            for (command, how) in [(5, "ok"), (1, "ok"), (2, "now 8"), (3, lost)] {
+                answer(&mut engine, command, how);
+                ended(&mut engine);
+                assert!(sent(&mut engine).is_empty(), "{command} is not the last");
+            }
+            answer(&mut engine, 4, "now 9");
+            assert_eq!(ended(&mut engine), [(4, "done".to_owned())]);
+            assert_eq!(sent(&mut engine), ["c5:8,3,9"]);
+            answer(&mut engine, 5, "ok");
+            assert_eq!(ended(&mut engine), [(5, end.to_owned())]);
+        }
+    }
+
+    /// Where a venue does not lock its orders, the cancel-all itself goes first, and what a
+    /// command under way leaves after it goes by ID. Beside a stop still being placed, which it
+    /// could catch, it goes by ID from the start.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn an_unlocked_cancel_all_goes_first_and_then_cancels_what_arrived() {
+        let entry = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (new, how, then, end) in [
+            (entry, "now 9", Some("c2:9"), "done"),
+            (stop, "now 9", None, "partial"),
+            (entry, "refused", None, "done"),
+            (entry, "unknown", None, "Unknown"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, new);
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            let first = if new == stop { "c2:1" } else { "s2:A" };
+            assert_eq!(sent(&mut engine), [first]);
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, how);
+            let mut all = ended(&mut engine);
+            assert_eq!(sent(&mut engine), Vec::from_iter(then), "{new}, {how}");
+            if then.is_some() {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all[1], (2, end.to_owned()), "{new}, {how}");
+        }
+    }
+
+    /// A batch on two coins names its orders, not their coins. A cancel-all of one coin asks only for
+    /// an order whose row shows that coin.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_leaves_an_order_on_another_coin_alone() {
+        let batch = |command| {
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: serde_json::from_value(serde_json::json!([order("A"), order("B")]))
+                    .unwrap(),
+            })
+        };
+        let entry = r#""type":"limit","side":"buy""#;
+        for (before, listed, last, end) in [
+            // This venue's request for the whole coin misses an order without a row.
+            (true, false, Some("s2:A"), "Unknown"),
+            (true, true, Some("s2:A"), "done"),
+            (false, false, None, "Unknown"),
+            (false, true, Some("c2:8"), "done"),
+        ] {
+            let case = format!("before {before}, listed {listed}");
+            let mut engine = with_orders(&["1"]);
+            if before {
+                engine.handle(0., batch(3));
+            } else {
+                amend(&mut engine, 1, "1");
+            }
+            cancel_all(&mut engine, 2);
+            if !before {
+                engine.handle(0., batch(3));
+            }
+            sent(&mut engine);
+            if before {
+                answer(&mut engine, 2, "ok");
+            }
+            if listed {
+                list(&mut engine, "8", entry);
+                let mut other = engine.store.order("8").unwrap().clone();
+                other.id = "9".into();
+                other.symbol = "B".into();
+                engine.store.upsert_order(other);
+            }
+            answer(&mut engine, 3, r#"["8","9"]"#);
+            end_row(&mut engine, "1");
+            if !before {
+                answer(&mut engine, 1, "refused");
+            }
+            let mut ends = ended(&mut engine);
+            let asked = sent(&mut engine);
+            assert_eq!(asked, Vec::from_iter(last.map(str::to_owned)), "{case}");
+            if last.is_some() {
+                answer(&mut engine, 2, "ok");
+                ends.extend(ended(&mut engine));
+            }
+            assert_eq!(ends.last(), Some(&(2, end.into())), "{case}");
+        }
+    }
+
+    /// An order whose row arrives while the last request is out was not in it, so it is cancelled by ID
+    /// before the whole is done.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_asks_for_an_order_whose_row_arrives_during_its_last_request() {
+        for over in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            let order = |symbol: &str| serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy", "price": 80, "amount": 1});
+            let orders = serde_json::json!([order("A"), order("B")]);
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: serde_json::from_value(orders).unwrap(),
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, r#"["8","9"]"#);
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            list(&mut engine, "8", r#""type":"limit","side":"buy""#);
+            let mut other = engine.store.order("8").unwrap().clone();
+            other.id = "9".into();
+            other.symbol = "B".into();
+            engine.store.upsert_order(other);
+            if over {
+                end_row(&mut engine, "8");
+            }
+            answer(&mut engine, 2, "ok");
+            if !over {
+                assert!(ended(&mut engine).is_empty(), "8 may still be open");
+                assert_eq!(sent(&mut engine), ["c2:8"]);
+                answer(&mut engine, 2, "ok");
+            }
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "over {over}");
+            assert!(sent(&mut engine).is_empty());
+        }
+    }
+
+    /// A batch of an entry and a stop names both IDs, not which is which. Only a row tells: the entry is
+    /// cancelled, the stop stays, and until then neither is told as either.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_tells_the_entry_from_the_stop_of_one_batch_by_their_rows() {
+        let entry = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for listed in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            let order = |fields: &str| -> crate::model::PlaceOrderOpts {
+                serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","price":80,"amount":1,{fields}}}"#
+                ))
+                .unwrap()
+            };
+            amend(&mut engine, 1, "1");
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 3,
+                    orders: vec![order(entry), order(stop)],
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 3, r#"["8","9"]"#);
+            if listed {
+                list(&mut engine, "8", entry);
+                list(&mut engine, "9", stop);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "now 1");
+            ended(&mut engine);
+            let last = if listed { "c2:1,8" } else { "c2:1" };
+            assert_eq!(sent(&mut engine), [last]);
+            answer(&mut engine, 2, "ok");
+            let end = if listed { "partial" } else { "Unknown" };
+            assert_eq!(ended(&mut engine).last(), Some(&(2, end.into())));
+        }
+    }
+
+    /// It ends well only once a row, or a complete list, speaks for every order it may reach.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_wants_proof_for_every_order() {
+        let entry = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        // The rows that arrive, a complete list read since, the last request and the end.
+        for (rows, listed, last, end) in [
+            (vec![("9", stop)], false, None, "Unknown"),
+            (vec![("8", entry)], false, Some("c2:8"), "Unknown"),
+            (vec![], false, None, "Unknown"),
+            (
+                vec![("8", entry), ("9", stop)],
+                true,
+                Some("c2:8"),
+                "partial",
+            ),
+            (vec![], true, Some("s2:A"), "done"),
+        ] {
+            let case = format!("{rows:?}, listed {listed}");
+            let mut engine = with_orders(&["1"]);
+            let order = |fields: &str| -> crate::model::PlaceOrderOpts {
+                serde_json::from_str(&format!(
+                    r#"{{"symbol":"A","price":80,"amount":1,{fields}}}"#
+                ))
+                .unwrap()
+            };
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![order(entry), order(stop)],
+                }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            end_row(&mut engine, "1");
+            for (id, fields) in rows {
+                list(&mut engine, id, fields);
+            }
+            if listed {
+                let core = &mut engine.io.core;
+                (core.cancel_splits).accepted(1, || core.order_locks.advance());
+                let after = core.order_locks.token();
+                core.order_locks.reconciled(Some("A"), after);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "ok");
+            let mut all = ended(&mut engine);
+            assert_eq!(
+                sent(&mut engine),
+                Vec::from_iter(last.map(str::to_owned)),
+                "{case}"
+            );
+            if last.is_some() {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, end.to_owned())), "{case}");
+        }
+    }
+
+    /// The answer of an order may come before its row. A cancel-all then cancels it by its ID, beside
+    /// a stop that is still being placed, and ends well only once the exchange said how it stands.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_says_when_an_accepted_order_is_still_being_confirmed() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let limit = r#""type":"limit","side":"buy""#;
+        let market = r#""type":"market","side":"buy""#;
+        let fast = r#""type":"limit","side":"buy","timeInForce":"ImmediateOrCancel""#;
+        // The order, what is known of it when the cancel-all begins, the answer to its cancel, the end.
+        for (order, known, how, end) in [
+            (limit, "nothing", Some("ok"), "partial"),
+            (limit, "nothing", Some("filled 8"), "partial"),
+            (limit, "nothing", Some("unknown"), "Unknown"),
+            (limit, "nothing", Some("unsent"), "Unknown"),
+            (limit, "its end", None, "partial"),
+            (limit, "a later list", None, "partial"),
+            (limit, "an earlier list", Some("ok"), "partial"),
+            (limit, "its cancel", None, "partial"),
+            (limit, "nothing for an hour", Some("ok"), "partial"),
+            (limit, "a row of its stop", Some("ok"), "partial"),
+            (market, "nothing", None, "partial"),
+            (fast, "nothing", None, "partial"),
+        ] {
+            if how == Some("filled 8") && !cfg!(feature = "gone-orders") {
+                continue;
+            }
+            let case = format!("{order}, {known}, {how:?}");
+            let mut engine = with_orders(&["1"]);
+            // Only a venue that locks its orders notes which ones a cancel named.
+            engine.venue.scoped = known == "its cancel";
+            let early = engine.io.core.order_locks.token();
+            place(&mut engine, 1, order);
+            let core = &mut engine.io.core;
+            (core.cancel_splits).accepted(1, || core.order_locks.advance());
+            answer(&mut engine, 1, "now 8");
+            let locks = &mut engine.io.core.order_locks;
+            let later = locks.token();
+            match known {
+                "a later list" => locks.reconciled(Some("A"), later),
+                "an earlier list" => locks.reconciled(Some("A"), early),
+                "its end" => {
+                    list(&mut engine, "8", order);
+                    end_row(&mut engine, "8");
+                }
+                "a row of its stop" => {
+                    list(&mut engine, "7", stop);
+                    engine
+                        .store
+                        .update_order("7", |row| row.parent_id = Some("8".into()));
+                }
+                "its cancel" => {
+                    cancel(&mut engine, 5, &["8"]);
+                    answer(&mut engine, 5, "ok");
+                }
+                _ => {}
+            }
+            place(&mut engine, 2, stop);
+            let at = if known == "nothing for an hour" {
+                3_600_000.
+            } else {
+                2.
+            };
+            let (command, symbol) = (3, "A".into());
+            engine.handle(
+                at,
+                Event::Command(Command::CancelSymbolOrders { command, symbol }),
+            );
+            answer(&mut engine, 3, "ok");
+            answer(&mut engine, 2, "now 9");
+            list(&mut engine, "9", stop);
+            let mut all = ended(&mut engine);
+            let last = sent(&mut engine).pop().unwrap();
+            assert_eq!(last, if how.is_some() { "c3:8" } else { "c3:1" }, "{case}");
+            for _ in 0..2 {
+                if let Some(how) = how.filter(|_| !all.iter().any(|own| own.0 == 3)) {
+                    answer(&mut engine, 3, how);
+                    all.extend(ended(&mut engine));
+                }
+            }
+            assert_eq!(all.last(), Some(&(3, end.to_owned())), "{case}");
+            assert!(engine.store.order("9").is_some());
+        }
+    }
+
+    /// What makes a cancel-all end Unknown is in the list of coins to check, before it and after.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn the_coin_of_an_accepted_order_without_a_row_is_listed_as_unconfirmed() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let coin = |name: &str| Some(vec![(name.to_owned(), None)]);
+        // What the exchange says of the order next, and whether the coin is still listed then.
+        for (known, still) in [
+            ("nothing", true),
+            ("its row", false),
+            ("its fill at once", false),
+            ("an earlier list", true),
+            ("a later list", false),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            assert_eq!(engine.unconfirmed_orders(), Some(vec![]));
+            let early = engine.io.core.order_locks.token();
+            place(&mut engine, 1, limit);
+            let core = &mut engine.io.core;
+            (core.cancel_splits).accepted(1, || core.order_locks.advance());
+            answer(&mut engine, 1, "now 8");
+            ended(&mut engine);
+            assert_eq!(engine.unconfirmed_orders(), coin("A"), "{known}");
+            let locks = &mut engine.io.core.order_locks;
+            let later = locks.token();
+            match known {
+                "its row" => list(&mut engine, "8", limit),
+                "its fill at once" => {
+                    list(&mut engine, "8", limit);
+                    engine.store.update_order("8", |row| {
+                        row.status = crate::model::OrderStatus::Closed;
+                    });
+                }
+                "an earlier list" => locks.reconciled(Some("A"), early),
+                "a later list" => locks.reconciled(Some("A"), later),
+                _ => {}
+            }
+            let listed = if still { coin("A") } else { Some(vec![]) };
+            assert_eq!(engine.unconfirmed_orders(), listed, "{known}");
+        }
+    }
+
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_that_ends_unknown_leaves_its_coin_listed_until_a_newer_list() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let mut engine = with_orders(&["1"]);
+        place(&mut engine, 1, limit);
+        let core = &mut engine.io.core;
+        (core.cancel_splits).accepted(1, || core.order_locks.advance());
+        answer(&mut engine, 1, "now 8");
+        place(
+            &mut engine,
+            2,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        cancel_all(&mut engine, 3);
+        answer(&mut engine, 3, "ok");
+        answer(&mut engine, 2, "refused");
+        let mut all = ended(&mut engine);
+        while !all.iter().any(|own| own.0 == 3) {
+            answer(&mut engine, 3, "unknown");
+            all.extend(ended(&mut engine));
+        }
+        assert_eq!(all.last(), Some(&(3, "Unknown".to_owned())));
+        // Even once the order itself is known to have ended.
+        list(&mut engine, "8", limit);
+        end_row(&mut engine, "8");
+        let coin = Some(vec![("A".to_owned(), None)]);
+        assert_eq!(engine.unconfirmed_orders(), coin);
+        let locks = &mut engine.io.core.order_locks;
+        let newer = locks.token();
+        locks.reconciled(Some("A"), newer - 1);
+        assert_eq!(engine.unconfirmed_orders(), coin, "asked for too early");
+        engine.io.core.order_locks.reconciled(Some("A"), newer);
+        assert_eq!(engine.unconfirmed_orders(), Some(vec![]));
+    }
+
+    /// The same for the ID an edit gave: its old row may still be listed, and is not asked for.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_cancels_an_edited_order_under_its_new_id() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for replaced in [true, false] {
+            let mut engine = with_orders(&["1", "2"]);
+            engine.venue.scoped = false;
+            amend(&mut engine, 1, "1");
+            answer(&mut engine, 1, "now 8");
+            place(&mut engine, 2, stop);
+            cancel_all(&mut engine, 3);
+            assert_eq!(sent(&mut engine).last().unwrap(), "c3:2");
+            answer(&mut engine, 3, "ok");
+            answer(&mut engine, 2, "refused");
+            ended(&mut engine);
+            assert_eq!(sent(&mut engine), ["c3:8"]);
+            if replaced {
+                end_row(&mut engine, "1");
+            }
+            answer(&mut engine, 3, "ok");
+            let end = if replaced { "done" } else { "Unknown" };
+            assert_eq!(ended(&mut engine), [(3, end.into())]);
+        }
+    }
+
+    /// An answer may name a batch's orders in any order, so any of them may be the one that rests.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_asks_for_every_order_of_a_mixed_batch() {
+        for (ids, asked) in [
+            (r#"["8","9"]"#, "c2:8,9"),
+            (r#"["quick","slow"]"#, "c2:slow"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            let orders = serde_json::json!([
+                {"symbol": "A", "type": "limit", "side": "buy", "price": 80, "amount": 1,
+                    "clientOrderId": "slow"},
+                {"symbol": "A", "type": "market", "side": "buy", "amount": 2,
+                    "clientOrderId": "quick"}
+            ]);
+            let orders = serde_json::from_value(orders).unwrap();
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders { command: 1, orders }),
+            );
+            answer(&mut engine, 1, ids);
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            ended(&mut engine);
+            assert_eq!(sent(&mut engine).last().unwrap(), asked);
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// An order that was listed and then filled, or was cancelled elsewhere, is no longer asked for,
+    /// also where the exchange does not report its end. Hosts take the actions after every event.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_that_was_listed_and_ended() {
+        use crate::model::OrderStatus;
+        let limit = r#""type":"limit","side":"buy""#;
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let event = |engine: &mut Engine<StreamVenue>| {
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(1., Event::WsMessage { socket, text });
+            ended(engine);
+        };
+        for end in [Some(OrderStatus::Closed), Some(OrderStatus::Canceled), None] {
+            // Alone, or beside a stop that is still being placed, so by ID.
+            for beside in [false, true] {
+                let case = format!("{end:?}, beside {beside}");
+                let mut engine = with_orders(&["1"]);
+                engine.venue.scoped = false;
+                place(&mut engine, 1, limit);
+                answer(&mut engine, 1, "now 8");
+                event(&mut engine);
+                list(&mut engine, "8", limit);
+                event(&mut engine);
+                match end {
+                    Some(status) => {
+                        engine.store.update_order("8", |row| row.status = status);
+                    }
+                    None => engine.store.remove_orders(&["8"]),
+                }
+                event(&mut engine);
+                engine.store.remove_orders(&["8"]);
+                event(&mut engine);
+                if beside {
+                    place(&mut engine, 3, stop);
+                }
+                sent(&mut engine);
+                cancel_all(&mut engine, 2);
+                let first = if beside { "c2:1" } else { "s2:A" };
+                assert_eq!(sent(&mut engine), [first], "{case}");
+                answer(&mut engine, 2, "ok");
+                if beside {
+                    // Nothing is left to spare, so the coin's own request goes last.
+                    answer(&mut engine, 3, "refused");
+                    ended(&mut engine);
+                    assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+                    answer(&mut engine, 2, "ok");
+                }
+                assert_eq!(ended(&mut engine), [(2, "done".into())], "{case}");
+                assert!(sent(&mut engine).is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// The exchange may say that an order ended before or after it answers for it, or while the
+    /// cancel-all runs. A removed row alone says nothing of the kind.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_does_not_ask_for_an_order_the_exchange_ended() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let say = |engine: &mut Engine<StreamVenue>, text: &str| {
+            let socket = SocketId(1);
+            engine.handle(1., Event::WsMessage { socket, text });
+        };
+        for (told, asked) in [
+            ("before", false),
+            ("after", false),
+            ("meanwhile", false),
+            ("beside", false),
+            ("another", true),
+            ("removed", true),
+            ("a list dropped its row", true),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, limit);
+            match told {
+                "before" => say(&mut engine, "ended:8"),
+                "beside" => {
+                    cancel_all(&mut engine, 2);
+                    say(&mut engine, "ended:8");
+                }
+                _ => {}
+            }
+            answer(&mut engine, 1, "now 8");
+            match told {
+                "after" => say(&mut engine, "ended:8"),
+                "another" => say(&mut engine, "ended:7"),
+                "removed" => {
+                    engine.store.remove_orders(&["8"]);
+                    say(&mut engine, "x");
+                }
+                "a list dropped its row" => {
+                    let rows = engine.store.orders().to_vec();
+                    list(&mut engine, "8", limit);
+                    say(&mut engine, "x");
+                    engine.store.set_orders(rows);
+                    say(&mut engine, "x");
+                }
+                _ => {}
+            }
+            if told != "beside" {
+                cancel_all(&mut engine, 2);
+            }
+            if told == "meanwhile" {
+                say(&mut engine, "ended:8");
+            }
+            answer(&mut engine, 2, "ok");
+            let mut all = ended(&mut engine);
+            let last = sent(&mut engine).pop().unwrap();
+            assert_eq!(last, if asked { "c2:8" } else { "s2:A" }, "{told}");
+            if asked {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, "done".into())), "{told}");
+        }
+    }
+
+    /// The same with nothing else under way, where the exchange builds that request from its rows.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_alone_also_cancels_an_accepted_order_without_a_row() {
+        let limit = r#""type":"limit","side":"buy""#;
+        // Whether part of it filled, and the answer to the order's own cancel.
+        for (filled, how, end) in [
+            (false, "ok", "done"),
+            (false, "filled 8", "done"),
+            (false, "unknown", "Unknown"),
+            (false, "unsent", "Unknown"),
+            // A fill may be in coins, more of them than the order has contracts.
+            (true, "ok", "done"),
+        ] {
+            if how == "filled 8" && !cfg!(feature = "gone-orders") {
+                continue;
+            }
+            for scoped in [true, false] {
+                let case = format!("{filled}, {how}, scoped {scoped}");
+                let mut engine = with_orders(&["1"]);
+                engine.venue.scoped = scoped;
+                let mut own = market("A");
+                own.contract_size = Some(10.);
+                engine.store.set_markets(vec![own]);
+                place(&mut engine, 1, limit);
+                answer(&mut engine, 1, "now 8");
+                if filled {
+                    let mut cx = Cx {
+                        now: 1.,
+                        store: &mut engine.store,
+                        io: &mut engine.io,
+                    };
+                    cx.fill(Fill {
+                        id: None,
+                        order_id: "8".into(),
+                        symbol: "A".into(),
+                        side: OrderSide::Buy,
+                        price: 80.,
+                        amount: 4.,
+                    });
+                }
+                ended(&mut engine);
+                sent(&mut engine);
+                cancel_all(&mut engine, 2);
+                assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+                answer(&mut engine, 2, "ok");
+                assert!(ended(&mut engine).is_empty(), "{case}");
+                assert_eq!(sent(&mut engine), ["c2:8"], "{case}");
+                answer(&mut engine, 2, how);
+                assert_eq!(ended(&mut engine), [(2, end.into())], "{case}");
+                assert!(sent(&mut engine).is_empty(), "{case}");
+            }
+        }
+        // An exchange that names such an order itself needs no second cancel, unless it may take the
+        // row of the order's stop for its own.
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for leg in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.names_accepted = true;
+            place(&mut engine, 1, limit);
+            answer(&mut engine, 1, "now 8");
+            if leg {
+                list(&mut engine, "7", stop);
+                engine
+                    .store
+                    .update_order("7", |row| row.parent_id = Some("8".into()));
+            }
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            ended(&mut engine);
+            let last = if leg { "c2:8" } else { "s2:A" };
+            assert_eq!(sent(&mut engine).last().unwrap(), last);
+        }
+    }
+
+    /// An exchange may answer with our own ID for an order it lists under another one.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_cancels_an_order_named_by_our_own_id() {
+        let limit = r#""type":"limit","side":"buy""#;
+        let mut engine = with_orders(&["1"]);
+        engine.venue.scoped = false;
+        place(&mut engine, 1, limit);
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        list(
+            &mut engine,
+            "9",
+            r#""type":"limit","side":"buy","clientOrderId":"own""#,
+        );
+        sent(&mut engine);
+        answer(&mut engine, 1, "now own");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c2:own"]);
+    }
+
+    /// An order of another coin is never named, and one that may be on either coin leaves it open.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_names_no_accepted_order_of_another_coin() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (ids, last, end) in [
+            // By our own ID; or by the exchange's, which may come in any order.
+            (r#"["other","own"]"#, "c3:own", "done"),
+            (r#"["8","9"]"#, "s3:A", "Unknown"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            let order = |symbol: &str, id: &str| {
+                serde_json::json!({"symbol": symbol, "type": "limit", "side": "buy",
+                    "price": 80, "amount": 1, "clientOrderId": id})
+            };
+            let orders = serde_json::json!([order("A", "own"), order("B", "other")]);
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders {
+                    command: 1,
+                    orders: serde_json::from_value(orders).unwrap(),
+                }),
+            );
+            answer(&mut engine, 1, ids);
+            place(&mut engine, 2, stop);
+            cancel_all(&mut engine, 3);
+            answer(&mut engine, 3, "ok");
+            answer(&mut engine, 2, "refused");
+            let mut all = ended(&mut engine);
+            assert_eq!(sent(&mut engine).last().unwrap(), last);
+            answer(&mut engine, 3, "ok");
+            all.extend(ended(&mut engine));
+            assert_eq!(all.last(), Some(&(3, end.into())), "{ids}");
+        }
+    }
+
+    /// An order that starts while the last cancels by ID are on their way counts, whatever its answer.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_counts_an_order_accepted_beside_its_last_cancels() {
+        let entry = r#""type":"limit","side":"buy""#;
+        for (how, asked, end) in [
+            ("now 9", true, "done"),
+            ("ok", false, "Unknown"),
+            ("refused", false, "done"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(
+                &mut engine,
+                1,
+                r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            place(&mut engine, 5, entry);
+            answer(&mut engine, 5, "refused");
+            list(&mut engine, "2", entry);
+            answer(&mut engine, 1, "refused");
+            ended(&mut engine);
+            assert_eq!(sent(&mut engine).last().unwrap(), "c2:2", "{how}");
+            place(&mut engine, 3, entry);
+            answer(&mut engine, 3, how);
+            answer(&mut engine, 2, "ok");
+            let mut all = ended(&mut engine);
+            assert_eq!(
+                sent(&mut engine).contains(&"c2:9".to_owned()),
+                asked,
+                "{how}"
+            );
+            if asked {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, end.into())), "{how}");
+        }
+    }
+
+    /// Each stop that was accepted without an ID needs a row of its own.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_counts_every_stop_without_a_name() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (listed, over, end) in [
+            (&["8"][..], false, "Unknown"),
+            (&["8"], true, "Unknown"),
+            (&["8", "9"], false, "partial"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            let order: crate::model::PlaceOrderOpts =
+                serde_json::from_str(&format!(r#"{{"symbol":"A","price":80,"amount":1,{stop}}}"#))
+                    .unwrap();
+            let orders = vec![order.clone(), order];
+            engine.handle(
+                0.,
+                Event::Command(Command::PlaceOrders { command: 1, orders }),
+            );
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            end_row(&mut engine, "1");
+            for id in listed {
+                list(&mut engine, id, stop);
+            }
+            answer(&mut engine, 1, "ok");
+            if over {
+                end_row(&mut engine, "8");
+            }
+            let all = ended(&mut engine);
+            assert_eq!(all.last(), Some(&(2, end.to_owned())), "{listed:?}, {over}");
+        }
+    }
+
+    /// A stop that has a name does not stand for another one that was accepted without.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_named_stop_does_not_hide_one_without_a_name() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        place(&mut engine, 3, stop);
+        place(&mut engine, 4, stop);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 4, "ok");
+        answer(&mut engine, 1, "now 1");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "Unknown".into())]);
+    }
+
+    /// Nobody knows the symbol of this order, so a cancel of one symbol under way does not answer for
+    /// it: it gets a cancel of its own after that.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_an_order_on_an_unknown_symbol_goes_out_itself() {
+        let mut engine = with_orders(&["1"]);
+        cancel_all(&mut engine, 1);
+        cancel(&mut engine, 2, &["7"]);
+        assert_eq!(sent(&mut engine), ["s1:A"]);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c2:7"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The same the other way round: each gets the answer to its own request.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_cancel_on_an_unknown_symbol_keeps_its_own_answer() {
+        for (how, own) in [("ok", "done"), ("refused", "Rejected")] {
+            let mut engine = with_orders(&["1"]);
+            cancel(&mut engine, 1, &["7"]);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c1:7", "c2:1"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine), [(1, own.into())], "{how}");
+            assert_eq!(sent(&mut engine), ["s2:A"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "{how}");
+        }
+    }
+
+    /// The last request had no room, but nothing was left for it: the whole is done, and says so once.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_whose_last_request_has_no_room_still_ends() {
+        for left in [false, true] {
+            let mut engine = with_orders(&["1", "2"]);
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            if !left {
+                end_row(&mut engine, "1");
+            }
+            engine.venue.full = true;
+            answer(&mut engine, 1, "now 1");
+            let ends: Vec<_> = (ended(&mut engine).into_iter())
+                .filter(|own| own.0 == 2)
+                .collect();
+            let end = if left { "Unknown" } else { "done" };
+            assert_eq!(ends, [(2, end.into())], "left {left}");
+        }
+    }
+
+    /// A stop beside the cancel-all that never had an answer may be there, so no request for the whole
+    /// symbol goes out.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_stop_without_an_answer_spares_it() {
+        for scoped in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = scoped;
+            place(
+                &mut engine,
+                1,
+                r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+            );
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, "unknown");
+            assert_eq!(ended(&mut engine).last(), Some(&(2, "Unknown".into())));
+            assert!(sent(&mut engine).is_empty(), "scoped {scoped}");
+        }
+    }
+
+    /// A stop placed while the symbol's own cancel-all is on its way may have been taken by it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_stop_placed_beside_a_symbol_wide_request_is_not_told_as_open() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (during, over, end) in [
+            (true, false, "Unknown"),
+            (true, true, "done"),
+            (false, false, "partial"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.scoped = false;
+            place(&mut engine, 1, r#""type":"limit","side":"buy""#);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine).last().unwrap(), "s2:A");
+            if !during {
+                answer(&mut engine, 2, "ok");
+                sent(&mut engine);
+            }
+            place(&mut engine, 3, stop);
+            answer(&mut engine, 3, "now 9");
+            if during {
+                answer(&mut engine, 2, "ok");
+            }
+            list(&mut engine, "9", stop);
+            if over {
+                end_row(&mut engine, "9");
+            }
+            answer(&mut engine, 1, "refused");
+            let ends = ended(&mut engine);
+            assert_eq!(
+                ends.last(),
+                Some(&(2, end.into())),
+                "during {during}, over {over}"
+            );
+        }
+    }
+
+    /// An opening order that arrived beside the last request for the whole symbol may have missed it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn an_order_opened_beside_the_last_symbol_wide_request_is_cancelled_too() {
+        let mut engine = with_orders(&["1"]);
+        engine.venue.scoped = false;
+        place(
+            &mut engine,
+            1,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        cancel_all(&mut engine, 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        answer(&mut engine, 2, "ok");
+        answer(&mut engine, 1, "refused");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["s2:A"]);
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(3, "done".into())]);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:9");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The resting orders do not wait for a placement under way.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_beside_a_placement_cancels_the_resting_orders_at_once() {
+        for (how, end) in [
+            ("refused", "done"),
+            ("now 9", "done"),
+            ("error", "Unknown"),
+            ("unknown", "Unknown"),
+        ] {
+            let case = how;
+            let mut engine = with_orders(&["1", "2"]);
+            engine.handle(0., Event::Command(held_place(1, "A")));
+            sent(&mut engine);
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["c2:1,2"], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert!(ended(&mut engine).is_empty(), "{case}");
+            assert!(
+                sent(&mut engine).is_empty(),
+                "{case}: the order is not there"
+            );
+            answer(&mut engine, 1, how);
+            let mut all = ended(&mut engine);
+            assert_eq!(sent(&mut engine), ["s2:A"], "{case}");
+            answer(&mut engine, 2, "ok");
+            all.extend(ended(&mut engine));
+            assert_eq!(all.len(), 2, "{case}: {all:?}");
+            assert_eq!(all[1], (2, end.to_owned()), "{case}");
+            cancel(&mut engine, 3, &["2"]);
+            assert_eq!(sent(&mut engine), ["c3:2"], "{case}");
+        }
+    }
+
+    /// Where the last request is refused or never sent, the free orders are gone by then: the whole
+    /// says how many are left, or is done when their rows show them ended.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_whose_rest_is_refused_tells_what_is_left() {
+        for how in ["unsent", "refused"] {
+            for over in [true, false] {
+                let mut engine = with_orders(&["1", "2", "3"]);
+                amend(&mut engine, 1, "1");
+                cancel_all(&mut engine, 2);
+                assert_eq!(sent(&mut engine), ["a1:1", "c2:2,3"]);
+                answer(&mut engine, 2, "ok");
+                answer(&mut engine, 1, "now 1");
+                assert_eq!(ended(&mut engine), [(1, "done".into())]);
+                assert_eq!(sent(&mut engine), ["s2:A"]);
+                if over {
+                    end_row(&mut engine, "1");
+                }
+                answer(&mut engine, 2, how);
+                let end = engine.drain_actions().find_map(|action| match action {
+                    Action::Notice(Notice::CommandDone { command: 2, .. }) => Some(Ok(())),
+                    Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(Err(error)),
+                    _ => None,
+                });
+                let case = format!("{how}, over {over}");
+                match end.expect("it ended") {
+                    Ok(()) => assert!(over, "{case}"),
+                    Err(error) => {
+                        assert!(!over, "{case}");
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown), "{case}");
+                        assert_eq!(
+                            error.message,
+                            "We couldn’t confirm the cancel of your A order, so it may still be open. Check your open orders and fills before trying again."
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cancel that began after the cancel-all proves its order cancelled as well.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_hears_a_cancel_that_began_after_it() {
+        let mut engine = with_orders(&["1", "2"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "refused");
+        cancel(&mut engine, 3, &["2"]);
+        answer(&mut engine, 3, "ok");
+        // Something new, so the rest goes by ID.
+        place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 4, "now 9");
+        assert_eq!(sent(&mut engine)[..3], ["a1:1", "c2:2", "c3:2"]);
+        answer(&mut engine, 1, "now 1");
+        assert_eq!(ended(&mut engine).len(), 3);
+        assert_eq!(sent(&mut engine), ["c2:1,9"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// The proof of a gone order ends one request of a cancel-all, never the whole while an order is
+    /// still to be cancelled.
+    #[cfg(all(feature = "cancel-split", feature = "gone-orders"))]
+    #[test]
+    fn a_cancel_all_ends_once_when_an_order_was_already_gone() {
+        for how in ["gone 2", "filled 2"] {
+            let mut engine = with_orders(&["1", "2"]);
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
+            answer(&mut engine, 2, how);
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, "now 1");
+            assert_eq!(ended(&mut engine), [(1, "done".into())], "{how}");
+            assert_eq!(sent(&mut engine), ["s2:A"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())], "{how}");
+        }
+    }
+
+    /// One that a cancel beside it ended counts, when the rest is refused.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_refused_after_a_cancel_beside_it_is_not_told_as_refused() {
+        let mut engine = with_orders(&["1", "2"]);
+        cancel(&mut engine, 1, &["1"]);
+        amend(&mut engine, 2, "2");
+        cancel_all(&mut engine, 3);
+        assert_eq!(sent(&mut engine), ["c1:1", "a2:2"]);
+        answer(&mut engine, 1, "ok");
+        answer(&mut engine, 2, "now 2");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine), ["s3:A"]);
+        answer(&mut engine, 3, "refused");
+        assert_eq!(ended(&mut engine), [(3, "Unknown".into())]);
+    }
+
+    /// A cancel that joined the last request hears what the exchange said of its order, not what
+    /// the cancel-all tells of others.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_beside_the_last_request_hears_its_own_order() {
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        place(
+            &mut engine,
+            3,
+            r#""type":"stop_market","side":"sell","reduceOnly":true"#,
+        );
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 1, "now 1");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1");
+        cancel(&mut engine, 4, &["1"]);
+        answer(&mut engine, 2, "ok");
+        let ends = ended(&mut engine);
+        assert!(ends.contains(&(4, "done".into())), "{ends:?}");
+        assert!(!ends.contains(&(2, "done".into())), "{ends:?}");
+    }
+
+    /// An opening order accepted while the last request by ID runs is cancelled before the whole ends.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_takes_an_order_that_opened_during_its_last_request() {
+        let mut engine = with_orders(&["1", "2"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 2, "ok");
+        place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 3, "now 9");
+        answer(&mut engine, 1, "now 1");
+        assert_eq!(ended(&mut engine).len(), 2);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:1,9");
+        place(&mut engine, 4, r#""type":"limit","side":"buy""#);
+        answer(&mut engine, 4, "now 10");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine).len(), 1);
+        assert_eq!(sent(&mut engine).last().unwrap(), "c2:10");
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// Where the coin's own cancel would name a cancelled order whose row is late, only what is left
+    /// goes, by ID.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_never_names_a_cancelled_order_through_a_late_row() {
+        for passes in [true, false] {
+            let mut engine = with_orders(&["1", "2"]);
+            engine.venue.passes_cancelled = passes;
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["a1:1", "c2:2"]);
+            answer(&mut engine, 2, "ok");
+            answer(&mut engine, 1, "now 1");
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            let last = if passes { "s2:A" } else { "c2:1" };
+            assert_eq!(sent(&mut engine), [last]);
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// Where an earlier order may still arrive, one that never went out says so.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_not_sent_beside_an_unconfirmed_order_is_not_confirmed() {
+        let mut engine = with_orders(&["1"]);
+        amend(&mut engine, 1, "1");
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 1, "unknown");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["a1:1", "s2:A"]);
+        answer(&mut engine, 2, "unsent");
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let error = (actions.iter())
+            .find_map(|action| match action {
+                Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+                _ => None,
+            })
+            .expect("it ended");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+        assert_eq!(error.message, crate::error::UNCERTAIN_AFTER_CANCEL_ALL);
+    }
+
+    /// A cancel without an answer isn't asked for again by ID: only the order's row ends it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_looks_up_an_order_whose_cancel_had_no_answer() {
+        for own in [true, false] {
+            for over in [true, false] {
+                let case = format!("own {own}, over {over}");
+                let mut engine = with_orders(&["1", "2"]);
+                if own {
+                    amend(&mut engine, 1, "1");
+                } else {
+                    cancel(&mut engine, 1, &["1"]);
+                }
+                cancel_all(&mut engine, 2);
+                assert_eq!(sent(&mut engine)[1], "c2:2");
+                // Something new, so the rest goes by ID.
+                place(&mut engine, 3, r#""type":"limit","side":"buy""#);
+                answer(&mut engine, 3, "now 9");
+                sent(&mut engine);
+                answer(&mut engine, 2, if own { "unknown" } else { "ok" });
+                answer(&mut engine, 1, if own { "now 1" } else { "unknown" });
+                ended(&mut engine);
+                let last = if own { "c2:1,9" } else { "c2:9" };
+                assert_eq!(sent(&mut engine), [last], "{case}");
+                if over {
+                    end_row(&mut engine, if own { "2" } else { "1" });
+                }
+                answer(&mut engine, 2, "ok");
+                let end = if over { "done" } else { "Unknown" };
+                assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
+            }
+        }
+    }
+
+    /// An accepted order nobody named: a complete list read since shows whether one is open.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_takes_a_later_order_list_for_an_answer_without_an_id() {
+        let stop = r#""type":"stop_market","side":"sell","reduceOnly":true"#;
+        for (list_read, open, end) in [
+            ("after", false, "done"),
+            ("after", true, "partial"),
+            ("before", false, "Unknown"),
+            ("expired hold", false, "Unknown"),
+            ("none", false, "Unknown"),
+        ] {
+            let case = format!("{list_read}, open {open}");
+            let mut engine = with_orders(&["1"]);
+            place(&mut engine, 1, stop);
+            cancel_all(&mut engine, 2);
+            answer(&mut engine, 2, "ok");
+            end_row(&mut engine, "1");
+            let core = &mut engine.io.core;
+            let before = core.order_locks.token();
+            (core.cancel_splits).accepted(1, || core.order_locks.advance());
+            let after = core.order_locks.token();
+            if open {
+                list(&mut engine, "9", stop);
+            }
+            let locks = &mut engine.io.core.order_locks;
+            match list_read {
+                "after" => locks.reconciled(Some("A"), after),
+                "before" => locks.reconciled(Some("A"), before),
+                "expired hold" => locks.lift(Some("A"), after),
+                _ => {}
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "ok");
+            let mut all = ended(&mut engine);
+            if sent(&mut engine) == ["s2:A"] {
+                answer(&mut engine, 2, "ok");
+                all.extend(ended(&mut engine));
+            }
+            assert_eq!(all.last(), Some(&(2, end.to_owned())), "{case}");
+        }
+    }
+
+    /// The order an edit replaced has to be listed before a venue that needs its row can cancel it.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_waits_for_the_row_of_an_edits_new_id() {
+        for all in [false, true] {
+            let mut engine = with_orders(&["1"]);
+            engine.venue.needs_stored = true;
+            amend(&mut engine, 1, "1");
+            if all {
+                cancel_all(&mut engine, 2);
+            } else {
+                cancel(&mut engine, 2, &["1"]);
+            }
+            sent(&mut engine);
+            answer(&mut engine, 1, "now 4");
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert!(sent(&mut engine).is_empty(), "{all}: its row is not there");
+            let mut row = engine.store.order("1").unwrap().clone();
+            row.id = "4".into();
+            engine.store.set_orders(vec![row]);
+            let (socket, text) = (SocketId(1), "x");
+            engine.handle(2., Event::WsMessage { socket, text });
+            assert!(ended(&mut engine).is_empty(), "{all}");
+            assert_eq!(sent(&mut engine), ["c2:4"], "{all}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// The other command may answer first, and may have every order.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_waits_for_no_answer_it_does_not_need() {
+        let mut engine = with_orders(&["1", "2"]);
+        cancel(&mut engine, 1, &["1"]);
+        cancel_all(&mut engine, 2);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c1:1", "c2:2"]);
+        answer(&mut engine, 2, "error");
+        assert!(ended(&mut engine).is_empty());
+        assert_eq!(
+            sent(&mut engine),
+            ["s2:A"],
+            "it covers the refused one again"
+        );
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+
+        let mut engine = with_orders(&["1"]);
+        cancel_all(&mut engine, 1);
+        cancel_all(&mut engine, 2);
+        assert_eq!(sent(&mut engine), ["s1:A"]);
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        assert_eq!(sent(&mut engine), ["s2:A"]);
+        answer(&mut engine, 2, "ok");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+    }
+
+    /// One order cancelled twice is one request, and both hear how it ended.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_repeated_cancel_ends_as_the_first() {
+        for (how, end) in [("ok", "done"), ("error", "partial"), ("unknown", "Unknown")] {
+            let mut engine = with_orders(&["1", "2"]);
+            cancel(&mut engine, 1, &["1"]);
+            cancel(&mut engine, 2, &["1"]);
+            cancel(&mut engine, 3, &["1"]);
+            assert_eq!(sent(&mut engine), ["c1:1"], "{how}");
+            assert!(ended(&mut engine).is_empty(), "{how}");
+            answer(&mut engine, 1, how);
+            let mut all = ended(&mut engine);
+            all.sort();
+            let same = [1, 2, 3].map(|command| (command, end.to_owned()));
+            assert_eq!(all, same, "{how}");
+            assert!(sent(&mut engine).is_empty(), "{how}");
+            cancel(&mut engine, 2, &["1"]);
+            assert_eq!(sent(&mut engine), ["c2:1"], "{how}: its ID is free again");
+        }
+    }
+
+    /// Only the busy order is taken out of a cancel of several.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_of_several_sends_the_free_ones_in_one_request() {
+        let mut engine = with_orders(&["1", "2", "3", "4"]);
+        cancel(&mut engine, 1, &["1"]);
+        amend(&mut engine, 2, "2");
+        cancel(&mut engine, 3, &["1", "2", "3", "4"]);
+        assert_eq!(sent(&mut engine), ["c1:1", "a2:2", "c3:3,4"]);
+        answer(&mut engine, 3, "ok");
+        answer(&mut engine, 1, "ok");
+        assert_eq!(ended(&mut engine), [(1, "done".into())]);
+        end_row(&mut engine, "2");
+        answer(&mut engine, 2, "now 5");
+        assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        assert_eq!(sent(&mut engine), ["c3:5"], "under its new ID");
+        answer(&mut engine, 3, "ok");
+        assert_eq!(ended(&mut engine), [(3, "done".into())]);
+    }
+
+    /// Done only where the edit named the order it left and the one it replaced is gone.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_after_an_edit_is_done_only_when_the_edit_is_clear() {
+        for (how, old_gone, sends, end) in [
+            ("now 1", false, "c2:1", "done"),
+            ("refused", false, "c2:1", "done"),
+            ("now 5", true, "c2:5", "done"),
+            ("now 5", false, "c2:5", "Unknown"),
+            ("ok", true, "c2:1", "Unknown"),
+            ("ok", false, "c2:1", "Unknown"),
+            ("unknown", false, "c2:1", "Unknown"),
+        ] {
+            let case = format!("{how}, old gone {old_gone}");
+            let mut engine = with_orders(&["1"]);
+            amend(&mut engine, 1, "1");
+            cancel(&mut engine, 2, &["1"]);
+            assert_eq!(sent(&mut engine), ["a1:1"]);
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine).len(), 1, "{case}");
+            assert_eq!(sent(&mut engine), [sends], "{case}");
+            if old_gone {
+                end_row(&mut engine, "1");
+            }
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
+            // Edits keep their lock.
+            amend(&mut engine, 3, "1");
+            amend(&mut engine, 4, "1");
+            assert_eq!(ended(&mut engine).last().unwrap().0, 4);
+        }
+    }
+
+    /// A cancel follows its own order through an edit, never another one of its family.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_follows_its_own_order_when_that_order_is_changed() {
+        let (entry, stop) = ("1", "1__stop_loss");
+        // What is edited, what is cancelled, the edit's answer, and the cancel's order and end.
+        for (edited, own, how, sends, end) in [
+            (stop, entry, "now 1__stop_loss", entry, "done"),
+            (stop, entry, "now 7", entry, "done"),
+            (stop, entry, "ok", entry, "done"),
+            (entry, stop, "now 1", stop, "done"),
+            (entry, stop, "now 7", stop, "Unknown"),
+            (entry, stop, "ok", stop, "Unknown"),
+            (stop, stop, "now 1__stop_loss", stop, "done"),
+            (entry, entry, "now 1", entry, "done"),
+        ] {
+            let case = format!("edit {edited} {how}, cancel {own}");
+            let mut engine = with_orders(&[entry, stop]);
+            amend(&mut engine, 1, edited);
+            cancel(&mut engine, 2, &[own]);
+            assert_eq!(sent(&mut engine), [format!("a1:{edited}")], "{case}");
+            answer(&mut engine, 1, how);
+            assert_eq!(ended(&mut engine).len(), 1, "{case}");
+            assert_eq!(sent(&mut engine), [format!("c2:{sends}")], "{case}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{case}");
+        }
+        // The same for legs with IDs of their own, whose rows name the entry.
+        for (how, end) in [
+            ("now 1", "done"),
+            ("now 7", "Unknown"),
+            ("ok", "Unknown"),
+            ("unknown", "Unknown"),
+            ("refused", "done"),
+        ] {
+            let mut engine = with_orders(&["1"]);
+            let leg = r#""type":"stop_market","side":"sell","reduceOnly":true,"parentId":"1""#;
+            list(&mut engine, "own", leg);
+            amend(&mut engine, 1, "1");
+            cancel(&mut engine, 2, &["own"]);
+            assert_eq!(sent(&mut engine), ["a1:1"], "{how}");
+            answer(&mut engine, 1, how);
+            ended(&mut engine);
+            assert_eq!(sent(&mut engine), ["c2:own"], "{how}");
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, end.to_owned())], "{how}");
+        }
+        // A cancel of the stop alone does not end the entry's, nor name it.
+        let mut engine = with_orders(&[entry, stop]);
+        cancel(&mut engine, 1, &[stop]);
+        cancel(&mut engine, 2, &[entry]);
+        answer(&mut engine, 1, "now 1__stop_loss");
+        ended(&mut engine);
+        assert_eq!(sent(&mut engine), ["c1:1__stop_loss", "c2:1"]);
+    }
+
+    /// Legs with IDs of their own go with their entry, also when it has another ID now: they are
+    /// neither asked for beside it nor told as a stop that stays.
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn a_cancel_all_takes_the_legs_of_a_changed_entry_with_it() {
+        let leg = |parent: &str| {
+            format!(r#""type":"stop_market","side":"sell","reduceOnly":true,"parentId":"{parent}""#)
+        };
+        for old_leg_ends in [true, false] {
+            let mut engine = with_orders(&["1"]);
+            list(&mut engine, "own", &leg("1"));
+            amend(&mut engine, 1, "1");
+            cancel_all(&mut engine, 2);
+            assert_eq!(sent(&mut engine), ["a1:1"]);
+            end_row(&mut engine, "1");
+            if old_leg_ends {
+                end_row(&mut engine, "own");
+            }
+            list(&mut engine, "4", r#""type":"limit","side":"buy""#);
+            list(&mut engine, "new", &leg("4"));
+            answer(&mut engine, 1, "now 4");
+            assert_eq!(ended(&mut engine), [(1, "done".into())]);
+            assert_eq!(sent(&mut engine), ["s2:A"]);
+            answer(&mut engine, 2, "ok");
+            assert_eq!(ended(&mut engine), [(2, "done".into())]);
+        }
+    }
+
+    /// A hosted cancel that waits still needs its host's authority when its turn comes.
+    #[cfg(all(feature = "cancel-split", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_waiting_cancel_asks_for_its_authority_when_its_turn_comes() {
+        for all in [false, true] {
+            for withdrawn in [false, true] {
+                let case = format!("all {all}, withdrawn {withdrawn}");
+                let mut engine = with_orders(&["1"]);
+                amend(&mut engine, 1, "1");
+                let host = crate::test_support::Revocable::default();
+                assert!(engine.set_command_authority(0., 2, host.authority()));
+                if all {
+                    cancel_all(&mut engine, 2);
+                } else {
+                    cancel(&mut engine, 2, &["1"]);
+                }
+                sent(&mut engine);
+                assert!(
+                    engine.has_command_authority(2),
+                    "{case}: kept while it waits"
+                );
+                if withdrawn {
+                    engine.clear_command_authority(2);
+                }
+                answer(&mut engine, 1, "now 1");
+                let last = ended(&mut engine);
+                let expected: &[&str] = match (withdrawn, all) {
+                    (true, _) => &[],
+                    (_, true) => &["s2:A"],
+                    _ => &["c2:1"],
+                };
+                assert_eq!(sent(&mut engine), expected, "{case}");
+                let end = last.iter().find(|(id, _)| *id == 2);
+                let end = end.map(|(_, end)| end.as_str());
+                assert_eq!(end, withdrawn.then_some("NotSent"), "{case}");
+            }
+        }
+    }
+
     /// TEAL-488: a reduce-only order passes the uncertain-placement fence exactly
-    /// where the published `enforces_reduce_only` says the venue enforces it, for
-    /// every order kind, and never on a spot or unknown market.
+    /// where the published record says the venue keeps its shape from opening, for
+    /// every order kind, and never on a spot or unknown market. `closing_orders_only_close`
+    /// covers the plain shapes alone (TEAL-1409).
     #[cfg(feature = "order-locks")]
     #[test]
     fn the_fence_admits_a_reduce_only_order_exactly_where_the_capability_says() {
@@ -10966,12 +14424,13 @@ mod streaming_tests {
             (OrderType::TakeProfit, "take_profit_market"),
             (OrderType::TrailingStopLoss, "trailing_stop_market"),
         ];
-        for enforces in [false, true] {
+        for (enforces, closes) in [(false, false), (true, false), (false, true)] {
             for scoped in [false, true] {
                 for (kind, wire) in kinds {
                     for (symbol, is_spot) in [("A", Some(false)), ("S", Some(true)), ("U", None)] {
                         let mut engine = frame_engine();
                         engine.venue.enforces_reduce_only = enforces;
+                        engine.venue.closing_orders_only_close = closes;
                         engine.venue.scoped = scoped;
                         let mut markets = Vec::new();
                         if let Some(is_spot) = is_spot {
@@ -10998,17 +14457,26 @@ mod streaming_tests {
                         );
                         assert!(engine.io.core.order_locks.uncertain(symbol));
                         engine.drain_actions().for_each(drop);
-                        let close: crate::model::PlaceOrderOpts =
+                        let mut close: crate::model::PlaceOrderOpts =
                             serde_json::from_value(serde_json::json!({
                                 "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
                                 "price": 90, "triggerPrice": 90, "reduceOnly": true
                             }))
                             .unwrap();
+                        // This venue takes no triggered entries: one is refused before the fence.
+                        if matches!(kind, OrderType::Market | OrderType::Limit) {
+                            close.trigger_price = None;
+                        }
                         assert_eq!(close.kind, kind);
                         let published = engine
                             .capabilities()
                             .reduce_only_enforced(&engine.store, &close);
-                        assert_eq!(published, enforces && is_spot == Some(false));
+                        let plain =
+                            !matches!(kind, OrderType::Conditional | OrderType::TrailingStopLoss);
+                        assert_eq!(
+                            published,
+                            (enforces || closes && plain) && is_spot == Some(false)
+                        );
                         engine.handle(
                             0.,
                             Event::Command(Command::PlaceOrders {
@@ -11016,14 +14484,26 @@ mod streaming_tests {
                                 orders: vec![close],
                             }),
                         );
-                        let fenced = engine.drain_actions().any(|a| {
-                            matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error })
-                                if error.outcome == Some(crate::Outcome::NotSent)
-                                    && error.legacy_text().contains("An earlier order hasn’t been confirmed"))
-                        });
-                        assert_eq!(
-                            !fenced, published,
-                            "{kind:?} on {symbol}, enforces {enforces}, scoped {scoped}"
+                        let refusals: Vec<_> = engine
+                            .drain_actions()
+                            .filter_map(|a| match a {
+                                Action::Notice(Notice::CommandFailed { command: 2, error }) => {
+                                    Some((error.outcome, error.legacy_text().to_string()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let case = format!(
+                            "{kind:?} on {symbol}, enforces {enforces}, closes {closes}, scoped {scoped}"
+                        );
+                        // Any other refusal would pass for an admitted order without testing the fence.
+                        assert_eq!(refusals.is_empty(), published, "{case}: {refusals:?}");
+                        assert!(
+                            refusals.iter().all(|(outcome, text)| {
+                                *outcome == Some(crate::Outcome::NotSent)
+                                    && text.contains("An earlier order hasn’t been confirmed")
+                            }),
+                            "{case}: {refusals:?}"
                         );
                     }
                 }
@@ -11082,21 +14562,11 @@ mod streaming_tests {
         engine.handle(0., Event::Command(held_place(2, "A")));
         assert!(refused(&mut engine, 2));
         assert_eq!(engine.venue.commands.len(), admitted);
-        // Cancel-all keeps the venue's declared disposition: refused by default,
-        // admitted when the venue opts out; cancel by ID is always admitted.
-        let cancel_all = |command| Command::CancelSymbolOrders {
-            command,
+        // Neither a cancel by ID nor cancel-all can place an order: both are admitted.
+        let cancel_all = Command::CancelSymbolOrders {
+            command: 12,
             symbol: "A".into(),
         };
-        engine.handle(0., Event::Command(cancel_all(10)));
-        assert!(
-            engine.drain_actions().any(|a| matches!(a,
-                Action::Notice(Notice::CommandFailed { command: 10, error })
-                    if error.outcome == Some(crate::Outcome::NotSent)
-                        && error.legacy_text().contains("before cancelling all orders"))),
-            "a fenced symbol's cancel-all is refused before any I/O"
-        );
-        assert_eq!(engine.venue.commands.len(), admitted);
         engine.handle(
             0.,
             Event::Command(Command::CancelOrders {
@@ -11105,15 +14575,13 @@ mod streaming_tests {
             }),
         );
         assert!(!refused(&mut engine, 11));
-        engine.venue.fence_uncertain = false;
-        engine.handle(0., Event::Command(cancel_all(12)));
+        engine.handle(0., Event::Command(cancel_all));
         assert!(!refused(&mut engine, 12));
         assert_eq!(
             engine.venue.commands.len(),
             admitted + 2,
             "both cancels reach the venue"
         );
-        engine.venue.fence_uncertain = true;
         let admitted = engine.venue.commands.len();
         // Another symbol is admitted; a definitive failure marks nothing.
         engine.handle(0., Event::Command(held_place(3, "B")));
@@ -11182,6 +14650,7 @@ mod streaming_tests {
             "unrelated market may place while cancellation waits"
         );
         complete_held(&mut engine, 1, false);
+        engine.drain_actions().for_each(drop);
         assert_eq!(
             engine.venue.commands.len(),
             3,
@@ -11200,37 +14669,180 @@ mod streaming_tests {
 
     #[cfg(feature = "order-locks")]
     #[test]
-    fn failed_sent_place_blocks_queued_and_later_cancel_all_until_fresh_reconciliation() {
+    fn a_resent_batch_leaves_nothing_behind_of_the_orders_it_would_not_send() {
         let mut engine = frame_engine();
+        let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+            "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
+            "precision": {"amount": 1, "price": 1},
+            "limits": {"amount": {"min": 2, "max": 100}, "leverage": {"min": 1, "max": 10}}
+        }))
+        .unwrap();
+        engine.store.set_markets(vec![market]);
+        let batch = || {
+            let orders = serde_json::json!([
+                {"symbol": "A", "type": "market", "side": "sell", "amount": 5, "reduceOnly": true},
+                {"symbol": "A", "type": "limit", "side": "buy", "amount": 1, "price": 100}
+            ]);
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: serde_json::from_value(orders).unwrap(),
+            })
+        };
+        engine.handle(0., batch());
+        assert_eq!(engine.io.core.held_openings.len(), 1);
+        engine.handle(0., batch());
+        assert_eq!(engine.venue.commands.len(), 1, "the live command goes on");
+        assert_eq!(engine.io.core.held_openings.len(), 1);
+        complete_held(&mut engine, 1, false);
+        assert_eq!(engine.io.core.held_openings.len(), 0);
+    }
+
+    /// The `order.size_sent` events of `engine`, and whether `command` was refused.
+    #[cfg(feature = "order-locks")]
+    fn sizes_told(engine: &mut Engine<StreamVenue>, command: u32) -> (usize, bool) {
+        let actions: Vec<_> = engine.drain_actions().collect();
+        let told = |action: &&Action| {
+            matches!(action, Action::Notice(Notice::Event(event))
+                if event.code == log_code::ORDER_SIZE_SENT)
+        };
+        let refused = actions.iter().any(|action| {
+            matches!(action, Action::Notice(Notice::CommandFailed { command: id, .. }) if *id == command)
+        });
+        (actions.iter().filter(told).count(), refused)
+    }
+
+    /// TEAL-1400: an order or edit the engine refuses has no sent size.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_size_is_told_only_when_the_venue_gets_the_command() {
+        let sized = |command: u32, symbol: &str| {
+            crate::command::decode_command(&format!(
+                r#"{{"op":"placeOrders","command":{command},"orders":[{{"symbol":"{symbol}","type":"limit","side":"buy","price":100,"size":{{"unit":"base","value":5}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let mut engine = frame_engine();
+        let listed = |symbol: &str| -> crate::model::Market {
+            serde_json::from_value(serde_json::json!({
+                "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD", "active": true,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap()
+        };
+        engine.store.set_markets(vec![listed("A"), listed("B")]);
+        engine.handle(0., Event::Command(held_place(1, "A")));
+        engine.io.core.order_locks.note_write();
+        complete_held(&mut engine, 1, true);
+        assert!(engine.io.core.order_locks.uncertain("A"));
+        let _ = engine.drain_actions().count();
+
+        engine.handle(0., Event::Command(sized(2, "A")));
+        assert_eq!(
+            sizes_told(&mut engine, 2),
+            (0, true),
+            "refused by the fence"
+        );
+        engine.handle(0., Event::Command(sized(3, "B")));
+        assert_eq!(sizes_told(&mut engine, 3), (1, false), "the venue has it");
+
+        complete_held(&mut engine, 3, false);
+
+        // A stop is not moved to where the market already is.
+        engine.store.set_tickers(vec![crate::model::Ticker {
+            id: "B".into(),
+            symbol: "B".into(),
+            last: 75.,
+            mark: 75.,
+            index: 75.,
+            ..Default::default()
+        }]);
+        engine.store.upsert_order(crate::model::Order {
+            id: "stop".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "B".into(),
+            kind: crate::model::OrderType::StopLoss,
+            side: crate::model::OrderSide::Sell,
+            price: 70.,
+            amount: 5.,
+            filled: 0.,
+            remaining: 5.,
+            reduce_only: true,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        let amend = r#"{"op":"amendOrderSize","command":4,"id":"stop","symbol":"B","price":80,"size":{"unit":"base","value":3}}"#;
+        engine.handle(
+            0.,
+            Event::Command(crate::command::decode_command(amend).unwrap()),
+        );
+        let actions: Vec<_> = engine.drain_actions().collect();
+        assert!(
+            actions.iter().any(|action| matches!(action,
+                Action::Notice(Notice::CommandFailed { command: 4, error })
+                    if error.cause_code == Some(crate::ErrorCause::ProtectiveAmendRefused))),
+            "{actions:?}"
+        );
+        assert!(
+            !format!("{actions:?}").contains("order.size_sent"),
+            "{actions:?}"
+        );
+        assert!(engine.io.core.untold_sizes.is_empty());
+    }
+
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_after_a_failed_sent_place_goes_out_and_says_what_it_cannot_reach() {
+        let mut engine = frame_engine();
+        let cancel_all = |engine: &mut Engine<StreamVenue>, command| {
+            let symbol = "A".into();
+            let cancel = Command::CancelSymbolOrders { command, symbol };
+            engine.handle(0., Event::Command(cancel));
+        };
+        // Commands that ended "not confirmed" for this reason, and those that ended done.
+        let ended = |engine: &mut Engine<StreamVenue>| {
+            let (mut unconfirmed, mut done) = (Vec::new(), Vec::new());
+            for action in engine.drain_actions() {
+                match action {
+                    Action::Notice(Notice::CommandFailed { command, error })
+                        if error.message == crate::error::UNCERTAIN_AFTER_CANCEL_ALL =>
+                    {
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+                        unconfirmed.push(command);
+                    }
+                    Action::Notice(Notice::CommandDone { command, .. }) => done.push(command),
+                    _ => {}
+                }
+            }
+            (unconfirmed, done)
+        };
         engine.handle(0., Event::Command(held_place(1, "A")));
         engine.io.core.order_locks.note_write();
         let stale_read = engine.io.core.order_locks.token();
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 2,
-                symbol: "A".into(),
-            }),
-        );
+        cancel_all(&mut engine, 2);
+        assert_eq!(engine.venue.commands.len(), 1, "it waits for the placement");
         // A snapshot while the write is still in flight cannot prove absence.
         engine.io.core.order_locks.reconciled(Some("A"), stale_read);
         complete_held(&mut engine, 1, true);
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 3,
-                symbol: "A".into(),
-            }),
+        // The placement's own end.
+        engine.drain_actions().for_each(drop);
+        assert_eq!(engine.venue.commands.len(), 2, "the queued one goes out");
+        complete_held(&mut engine, 2, false);
+        cancel_all(&mut engine, 3);
+        assert_eq!(engine.venue.commands.len(), 3, "and so does a later one");
+        complete_held(&mut engine, 3, false);
+        assert_eq!(ended(&mut engine), (vec![2, 3], vec![]));
+        assert!(
+            engine.io.core.order_locks.uncertain("A"),
+            "a cancel-all proves nothing about the unconfirmed order"
         );
-        assert_eq!(
-            engine.venue.commands.len(),
-            1,
-            "neither cancellation may report false success"
-        );
-        let actions: Vec<_> = engine.drain_actions().collect();
-        for command in [2, 3] {
-            assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: id, error }) if *id == command && error.legacy_text() == "An earlier order hasn’t been confirmed. Check your open orders before cancelling all orders." && error.outcome == Some(crate::Outcome::NotSent))));
-        }
         engine
             .io
             .core
@@ -11242,66 +14854,350 @@ mod streaming_tests {
             engine.io.core.order_locks.uncertain("A"),
             "pre-write snapshot cannot clear uncertainty"
         );
+        // A read that lifts the fence while it runs may show the order open.
+        cancel_all(&mut engine, 6);
         engine
             .io
             .core
             .order_locks
             .reconciled(Some("A"), engine.io.core.order_locks.token());
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 4,
-                symbol: "A".into(),
-            }),
-        );
-        assert_eq!(engine.venue.commands.len(), 2);
+        complete_held(&mut engine, 6, false);
+        assert_eq!(ended(&mut engine), (vec![6], vec![]));
+        cancel_all(&mut engine, 4);
+        complete_held(&mut engine, 4, false);
+        assert_eq!(ended(&mut engine), (vec![], vec![4]), "nothing is left");
         // A preflight failure without a dispatched write does not poison its market.
         engine.handle(0., Event::Command(held_place(5, "B")));
         complete_held(&mut engine, 5, true);
         assert!(!engine.io.core.order_locks.uncertain("B"));
     }
 
+    /// An engine with a reduce-only sell stop `one` of size 2 on perp `A`, `change`d first.
+    #[cfg(feature = "order-locks")]
+    fn engine_with_stop(change: impl Fn(&mut crate::model::Order)) -> Engine<StreamVenue> {
+        engine_with_stop_on(false, change)
+    }
+
+    #[cfg(feature = "order-locks")]
+    fn engine_with_stop_on(
+        spot: bool,
+        change: impl Fn(&mut crate::model::Order),
+    ) -> Engine<StreamVenue> {
+        let mut engine = frame_engine();
+        engine.store.set_markets(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "A", "symbol": "A", "base": "A", "quote": "USD", "active": true,
+                "isSpot": spot,
+                "precision": {"amount": 1, "price": 1},
+                "limits": {"amount": {"min": 1, "max": 100}, "leverage": {"min": 1, "max": 10}}
+            }))
+            .unwrap(),
+        ]);
+        let mut stop = serde_json::from_value(serde_json::json!({
+            "id": "one", "status": "open", "symbol": "A", "type": "stop_market", "side": "sell",
+            "price": 90, "amount": 2, "filled": 0, "remaining": 2, "reduceOnly": true,
+            "lastUpdate": 0
+        }))
+        .expect("stop fixture");
+        change(&mut stop);
+        engine.store.set_orders(vec![stop]);
+        engine
+    }
+
+    /// Place command 1 on `A` and lose its answer.
+    #[cfg(feature = "order-locks")]
+    fn lose(engine: &mut Engine<StreamVenue>, command: Command) {
+        let id = command.completion_id().unwrap();
+        engine.handle(0., Event::Command(command));
+        engine.handle(
+            1.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: &format!("complete:{id}:unknown"),
+            },
+        );
+        assert!(engine.io.core.order_locks.uncertain("A"));
+        engine.drain_actions().for_each(drop);
+    }
+
+    /// Move stop `id` as command 9: `None` when it reached the venue, else its refusal.
+    #[cfg(feature = "order-locks")]
+    fn move_stop(
+        engine: &mut Engine<StreamVenue>,
+        id: &str,
+        amount: Option<f64>,
+    ) -> Option<String> {
+        let sent = engine.venue.commands.len();
+        engine.handle(
+            2.,
+            Event::Command(Command::AmendOrder {
+                command: 9,
+                id: id.into(),
+                price: Some(91.),
+                amount,
+            }),
+        );
+        let refusal = engine.drain_actions().find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 9, error }) => {
+                assert_eq!(error.outcome, Some(crate::Outcome::NotSent));
+                assert_eq!(error.cause_code, Some(crate::ErrorCause::OrderFenced));
+                Some(error.legacy_text().to_string())
+            }
+            _ => None,
+        });
+        assert_eq!(refusal.is_none(), engine.venue.commands.len() > sent);
+        refusal
+    }
+
+    /// TEAL-1409: a stop that only closes moves while another order is unconfirmed; every
+    /// condition it needs is refused on its own.
     #[cfg(feature = "order-locks")]
     #[test]
-    fn opted_out_venue_receives_queued_and_later_cancel_all_after_uncertain_place() {
-        let mut engine = frame_engine();
-        engine.venue.fence_uncertain = false;
-        engine.handle(0., Event::Command(held_place(1, "A")));
-        engine.io.core.order_locks.note_write();
+    fn a_closing_stop_moves_while_another_order_is_unconfirmed() {
+        use crate::model::{Order, OrderType};
+        type Change = fn(&mut Order);
+        let same: Change = |_| {};
+        let whole: Change = |stop| (stop.amount, stop.remaining) = (0., 0.);
+        let part_filled: Change = |stop| (stop.filled, stop.remaining) = (1., 1.);
+        let cases: [(Change, Option<f64>, bool, &str); 11] = [
+            (same, None, true, "a price move"),
+            (
+                |stop| stop.kind = OrderType::TakeProfit,
+                None,
+                true,
+                "a take profit",
+            ),
+            (whole, None, true, "a whole-position stop"),
+            (same, Some(1.), true, "a smaller size"),
+            (same, Some(3.), false, "a larger size"),
+            (whole, Some(1.), false, "a size for a whole stop"),
+            (
+                |stop| stop.reduce_only = false,
+                None,
+                false,
+                "a stop not proven to close",
+            ),
+            (part_filled, None, false, "a stop that has begun filling"),
+            (|stop| stop.kind = OrderType::Limit, None, false, "a limit"),
+            (
+                |stop| stop.kind = OrderType::TrailingStopLoss,
+                None,
+                false,
+                "a trailing stop",
+            ),
+            (
+                |stop| stop.parent_id = Some("entry".into()),
+                None,
+                false,
+                "an attached leg",
+            ),
+        ];
+        for scoped in [false, true] {
+            for (change, amount, moves, what) in &cases {
+                let mut engine = engine_with_stop(change);
+                engine.venue.scoped = scoped;
+                lose(&mut engine, held_place(1, "A"));
+                let refusal = move_stop(&mut engine, "one", *amount);
+                assert_eq!(refusal.is_none(), *moves, "{what}, {scoped}: {refusal:?}");
+            }
+            let mut engine = engine_with_stop_on(true, same);
+            engine.venue.scoped = scoped;
+            lose(&mut engine, held_place(1, "A"));
+            assert!(move_stop(&mut engine, "one", None).is_some(), "a spot stop");
+            let mut engine = engine_with_stop(same);
+            engine.venue.scoped = scoped;
+            engine.venue.moves_in_place = false;
+            lose(&mut engine, held_place(1, "A"));
+            assert!(
+                move_stop(&mut engine, "one", None).is_some(),
+                "the venue cancels first"
+            );
+        }
+    }
+
+    /// Orders that may be the unconfirmed one never move, and a move that loses its own
+    /// answer becomes one of them.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_stop_that_may_be_the_unconfirmed_order_does_not_move() {
+        let stop = |id: &str, engine: &Engine<StreamVenue>| {
+            let mut stop = engine.store.orders()[0].clone();
+            stop.id = id.into();
+            stop
+        };
+        let mut engine = engine_with_stop(|_| {});
+        let other = stop("other", &engine);
+        engine.store.set_orders(vec![stop("one", &engine), other]);
+        let edit = Command::AmendOrder {
+            command: 1,
+            id: "one".into(),
+            price: Some(92.),
+            amount: None,
+        };
+        lose(&mut engine, edit);
+        assert!(move_stop(&mut engine, "one", None).is_some(), "itself");
+        assert_eq!(move_stop(&mut engine, "other", None), None);
+        // Its answer is lost too: now neither can be told apart, and one listed only since
+        // the hold began never could.
+        complete_unknown(&mut engine, 9);
+        engine.drain_actions().for_each(drop);
+        let late = stop("late", &engine);
+        engine
+            .store
+            .set_orders(vec![stop("one", &engine), stop("other", &engine), late]);
+        for id in ["one", "other", "late"] {
+            let refusal = move_stop(&mut engine, id, None).expect(id);
+            assert!(refusal.starts_with("An earlier order"), "{id}: {refusal}");
+        }
+        // A whole-position stop may replace the one already there.
+        let mut engine = engine_with_stop(|stop| (stop.amount, stop.remaining) = (0., 0.));
+        let whole = serde_json::from_value(serde_json::json!({
+            "symbol": "A", "type": "stop_market", "side": "sell", "amount": 0, "price": 80,
+            "reduceOnly": true
+        }));
+        let place = Command::PlaceOrders {
+            command: 1,
+            orders: vec![whole.unwrap()],
+        };
+        lose(&mut engine, place);
+        assert!(move_stop(&mut engine, "one", None).is_some());
+        // Nor beside an entry whose own stop covers the position.
+        for (stop_loss, covers, moves) in [
+            (Some(80.), true, false),
+            (Some(80.), false, true),
+            (None, true, true),
+        ] {
+            let mut engine = engine_with_stop(|_| {});
+            engine.venue.entry_stop_covers = covers;
+            let mut place = held_place(1, "A");
+            let Command::PlaceOrders { orders, .. } = &mut place else {
+                unreachable!()
+            };
+            orders[0].stop_loss = stop_loss;
+            lose(&mut engine, place);
+            let refusal = move_stop(&mut engine, "one", None);
+            assert_eq!(
+                refusal.is_none(),
+                moves,
+                "{stop_loss:?} {covers}: {refusal:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "cancel-split")]
+    #[test]
+    fn cancel_all_reports_when_an_order_is_still_being_confirmed() {
+        use crate::model::OrderStatus;
+        for symbol in ["A", ""] {
+            // `answer`: what the placement hears before the cancel-all ends.
+            // `row`: the status its order has by then.
+            let accepted = Some(r#"["9"]"#);
+            for (answer, row, confirmed) in [
+                // It waits for the placement.
+                (None, None, None),
+                (Some("unknown"), None, Some(false)),
+                (Some("error"), None, Some(false)),
+                (Some("refused"), None, Some(true)),
+                (Some("ok"), None, Some(false)),
+                // Cancelled by its ID.
+                (accepted, None, Some(true)),
+                (accepted, Some(OrderStatus::Open), Some(true)),
+                (accepted, Some(OrderStatus::Canceled), Some(true)),
+                (accepted, Some(OrderStatus::Closed), Some(true)),
+            ] {
+                let mut engine = engine_with_stop(|stop| stop.id = "9".into());
+                let mut rows = engine.store.orders().to_vec();
+                rows.retain_mut(|own| {
+                    row.is_some_and(|status| {
+                        own.status = status;
+                        true
+                    })
+                });
+                engine.store.set_orders(rows);
+                engine.venue.scoped = false;
+                engine.handle(0., Event::Command(held_place(1, "A")));
+                engine.handle(0., Event::Command(held_place(2, "B")));
+                complete_held(&mut engine, 2, false);
+                let cancel = Command::CancelSymbolOrders {
+                    command: 3,
+                    symbol: symbol.into(),
+                };
+                engine.handle(0., Event::Command(cancel));
+                if let Some(answer) = answer {
+                    engine.handle(
+                        1.,
+                        Event::WsMessage {
+                            socket: SocketId(1),
+                            text: &format!("complete:1:{answer}"),
+                        },
+                    );
+                }
+                engine.drain_actions().for_each(drop);
+                complete_held(&mut engine, 3, false);
+                let first = engine.venue.commands.len();
+                let _ = engine.has_actions();
+                let mut out: Vec<_> = engine.drain_actions().collect();
+                if engine.venue.commands.len() > first {
+                    let last = engine.venue.commands.last();
+                    assert!(
+                        matches!(last, Some(Command::CancelOrders { ids, .. }) if ids == &["9"])
+                    );
+                    complete_held(&mut engine, 3, false);
+                    out.extend(engine.drain_actions());
+                }
+                let ended = out.into_iter().find_map(|action| match action {
+                    Action::Notice(Notice::CommandDone { command: 3, .. }) => Some(true),
+                    Action::Notice(Notice::CommandFailed { command: 3, error }) => {
+                        assert_eq!(error.message, crate::error::UNCERTAIN_AFTER_CANCEL_ALL);
+                        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+                        Some(false)
+                    }
+                    _ => None,
+                });
+                assert_eq!(ended, confirmed, "{symbol:?}, {answer:?}, {row:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "order-locks")]
+    fn complete_unknown(engine: &mut Engine<StreamVenue>, command: u32) {
         engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 2,
-                symbol: "A".into(),
-            }),
+            3.,
+            Event::WsMessage {
+                socket: SocketId(1),
+                text: &format!("complete:{command}:unknown"),
+            },
         );
-        assert_eq!(
-            engine.venue.commands.len(),
-            1,
-            "cancel-all still waits for the placement"
-        );
-        complete_held(&mut engine, 1, true);
-        assert!(engine.io.core.order_locks.uncertain("A"));
-        assert_eq!(
-            engine.venue.commands.len(),
-            2,
-            "queued cancel-all is dispatched"
-        );
-        complete_held(&mut engine, 2, false);
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 3,
-                symbol: "A".into(),
-            }),
-        );
-        assert_eq!(
-            engine.venue.commands.len(),
-            3,
-            "later cancel-all is dispatched"
-        );
-        let actions: Vec<_> = engine.drain_actions().collect();
-        assert!(!actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.legacy_text().contains("An earlier order hasn’t been confirmed"))));
+    }
+
+    /// The refusal says the old stop stands, and offers a second one only where the fence
+    /// would let it through.
+    #[cfg(feature = "order-locks")]
+    #[test]
+    fn a_refused_stop_move_says_what_the_trader_still_has() {
+        for (kind, what) in [
+            (crate::model::OrderType::StopLoss, "stop"),
+            (crate::model::OrderType::TakeProfit, "take profit"),
+        ] {
+            for (enforces, closes) in [(false, false), (true, false), (false, true)] {
+                let mut engine = engine_with_stop(|stop| stop.kind = kind);
+                engine.venue.moves_in_place = false;
+                engine.venue.enforces_reduce_only = enforces;
+                engine.venue.closing_orders_only_close = closes;
+                lose(&mut engine, held_place(1, "A"));
+                let add = if enforces || closes {
+                    format!(" You can add a new {what}, then cancel the old one.")
+                } else {
+                    String::new()
+                };
+                assert_eq!(
+                    move_stop(&mut engine, "one", None).unwrap(),
+                    format!(
+                        "Your {what} wasn’t moved, because another order on this coin is still being confirmed. The old {what} is still active.{add}"
+                    )
+                );
+            }
+        }
     }
 
     #[cfg(feature = "order-locks")]
@@ -11343,8 +15239,6 @@ mod streaming_tests {
     #[test]
     fn an_uncertain_placement_fences_later_placements_and_amends_until_reconciled() {
         let mut engine = frame_engine();
-        // Cancels stay admitted on an uncertain symbol unless a venue opts in.
-        engine.venue.fence_uncertain = false;
         let message = |engine: &mut Engine<StreamVenue>, text| {
             engine.handle(
                 0.,
@@ -11482,25 +15376,13 @@ mod streaming_tests {
         };
         respond(&mut engine, stale);
         assert!(engine.io.core.order_locks.uncertain("A"));
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 2,
-                symbol: "A".into(),
-            }),
-        );
+        engine.handle(0., Event::Command(held_place(2, "A")));
         assert_eq!(engine.venue.commands.len(), 1);
         message(&mut engine, "read-orders:A");
         let fresh = request(&mut engine);
         respond(&mut engine, fresh);
         assert!(!engine.io.core.order_locks.uncertain("A"));
-        engine.handle(
-            0.,
-            Event::Command(Command::CancelSymbolOrders {
-                command: 3,
-                symbol: "A".into(),
-            }),
-        );
+        engine.handle(0., Event::Command(held_place(3, "A")));
         assert_eq!(engine.venue.commands.len(), 2);
     }
 
@@ -11566,6 +15448,8 @@ mod streaming_tests {
         );
         complete_held(&mut engine, 1, false);
         complete_held(&mut engine, 3, false);
+        engine.drain_actions().for_each(drop);
+        engine.venue.commands.truncate(2);
         engine.handle(
             0.,
             Event::Command(Command::CancelOrders {
@@ -11639,9 +15523,15 @@ mod streaming_tests {
             empty_book: Book::default(),
             book_subscribers: 0,
             symbol_amend: false,
-            fence_uncertain: true,
+            moves_in_place: true,
+            entry_stop_covers: false,
             enforces_reduce_only: false,
+            closing_orders_only_close: false,
             scoped: true,
+            needs_stored: false,
+            passes_cancelled: true,
+            names_accepted: false,
+            full: false,
             commands: Vec::new(),
         });
         engine.start(0.0);
@@ -11677,9 +15567,15 @@ mod streaming_tests {
             empty_book: Book::default(),
             book_subscribers: 0,
             symbol_amend: false,
-            fence_uncertain: true,
+            moves_in_place: true,
+            entry_stop_covers: false,
             enforces_reduce_only: false,
+            closing_orders_only_close: false,
             scoped: true,
+            needs_stored: false,
+            passes_cancelled: true,
+            names_accepted: false,
+            full: false,
             commands: Vec::new(),
         })
     }
@@ -11703,8 +15599,7 @@ mod streaming_tests {
                         amount: None,
                     },
                     &engine.store,
-                    false,
-                    false,
+                    crate::order_locks::Admission::default(),
                 )
                 .unwrap();
             locks.settle_mark(7, true);
@@ -12854,11 +16749,11 @@ mod signing_tests {
                 ids: vec!["native".into()],
             }),
         );
-        assert!(
-            engine
-                .drain_actions()
-                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })))
-        );
+        // The edit still has the order: its cancel waits, or is refused without splitting.
+        let refused = engine
+            .drain_actions()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, .. })));
+        assert_eq!(refused, cfg!(not(feature = "cancel-split")));
         assert!(engine.io.core.order_locks.contains(1));
         engine.handle(
             3.,
@@ -13813,6 +17708,7 @@ mod placement_ack_tests {
     struct StoredOnly {
         needs_stored: bool,
         sent: Vec<String>,
+        placed: Vec<crate::model::PlaceOrderOpts>,
     }
 
     fn order(id: &str) -> Order {
@@ -13880,7 +17776,10 @@ mod placement_ack_tests {
         }
         fn on_command(&mut self, cx: &mut Cx<'_, ()>, command: Command) {
             match command {
-                Command::PlaceOrders { command, .. } => cx.done(command, r#"["7","8"]"#.into()),
+                Command::PlaceOrders { command, orders } => {
+                    self.placed.extend(orders);
+                    cx.done(command, r#"["7","8"]"#.into());
+                }
                 Command::CancelOrders { command, ids } => {
                     if let Some(id) = ids.iter().find(|id| cx.store.order(id).is_none()) {
                         cx.fail(command, format!("Order {id} not found"));
@@ -13912,6 +17811,7 @@ mod placement_ack_tests {
         let mut engine = crate::test_support::seeded_engine(StoredOnly {
             needs_stored,
             sent: Vec::new(),
+            placed: Vec::new(),
         });
         engine.start(0.);
         engine
@@ -13960,6 +17860,118 @@ mod placement_ack_tests {
                 Action::ClearTimer { .. } => None,
                 _ => armed,
             })
+    }
+
+    /// TEAL-1400: an edit in coins may wait for its order's placement. Its size is told when it goes
+    /// on, and a refusal by then still names coins, not contracts.
+    #[test]
+    fn a_sized_edit_that_waits_stays_one() {
+        let amend = r#"{"op":"amendOrderSize","command":2,"id":"7","symbol":"BTCUSDT","size":{"unit":"base","value":50}}"#;
+        for (least, answer) in [
+            (1, Ok(r#"["7"]"#)),
+            (
+                60,
+                Err("Order size 50 BTC is below the market's minimum of 300 BTC."),
+            ),
+        ] {
+            let listed = |least: u32| {
+                let market: crate::model::Market = serde_json::from_value(serde_json::json!({
+                    "id": "BTC", "symbol": "BTCUSDT", "base": "BTC", "quote": "USDT",
+                    "active": true, "contractSize": 5, "precision": {"amount": 1, "price": 1},
+                    "limits": {"amount": {"min": least, "max": 1000},
+                               "leverage": {"min": 1, "max": 10}}
+                }))
+                .unwrap();
+                vec![market]
+            };
+            let mut engine = engine(true);
+            engine.store_mut().set_markets(listed(1));
+            place(&mut engine, 0.);
+            let _ = results(&mut engine);
+            let edit = crate::command::decode_command(amend).unwrap();
+            engine.handle(1., Event::Command(edit));
+            let waiting: Vec<_> = engine.drain_actions().collect();
+            assert!(!format!("{waiting:?}").contains("order.size_sent"));
+            assert!(engine.venue().sent.is_empty(), "it waits for order 7");
+
+            engine.store_mut().set_markets(listed(least));
+            let socket = SocketId(1);
+            engine.handle(2., Event::WsMessage { socket, text: "7" });
+            let actions: Vec<_> = engine.drain_actions().collect();
+            let told = actions.iter().filter(|action| {
+                matches!(action, Action::Notice(Notice::Event(event))
+                    if event.code == log_code::ORDER_SIZE_SENT)
+            });
+            assert_eq!(told.count(), usize::from(answer.is_ok()));
+            let ended = actions.iter().find_map(|action| match action {
+                Action::Notice(Notice::CommandDone { command: 2, result }) => {
+                    Some(Ok(result.as_str()))
+                }
+                Action::Notice(Notice::CommandFailed { command: 2, error }) => {
+                    Some(Err(error.message.as_str()))
+                }
+                _ => None,
+            });
+            assert_eq!(ended, Some(answer));
+        }
+    }
+
+    /// TEAL-1370: an order marked `close` only ever reduces a position. Spot has none, and
+    /// an order not marked `close` keeps its own flag.
+    #[test]
+    fn a_close_order_reaches_every_venue_as_reduce_only_except_on_spot() {
+        for (symbol, is_spot) in [
+            ("PERP", Some(Some(false))),
+            ("UNSET", Some(None)),
+            ("SPOT", Some(Some(true))),
+            ("UNLISTED", None),
+        ] {
+            for kind in ["limit", "market", "stop_market", "take_profit_market"] {
+                for close in [None, Some(false), Some(true)] {
+                    for reduce_only in [None, Some(false), Some(true)] {
+                        let mut engine = engine(false);
+                        let markets = is_spot.map(|is_spot| {
+                            let mut market: crate::model::Market =
+                                serde_json::from_value(serde_json::json!({
+                                    "id": symbol, "symbol": symbol, "base": symbol, "quote": "USD",
+                                    "active": true,
+                                    "precision": {"amount": 1, "price": 1},
+                                    "limits": {"amount": {"min": 1, "max": 100},
+                                               "leverage": {"min": 1, "max": 10}}
+                                }))
+                                .unwrap();
+                            market.is_spot = is_spot;
+                            market
+                        });
+                        engine
+                            .store_mut()
+                            .set_markets(markets.into_iter().collect());
+                        let sent: crate::model::PlaceOrderOpts =
+                            serde_json::from_value(serde_json::json!({
+                                "symbol": symbol, "type": kind, "side": "sell", "amount": 2,
+                                "price": 90, "close": close, "reduceOnly": reduce_only
+                            }))
+                            .unwrap();
+                        engine.handle(
+                            0.,
+                            Event::Command(Command::PlaceOrders {
+                                command: 1,
+                                orders: vec![sent.clone()],
+                            }),
+                        );
+                        let mut expected = sent;
+                        if close == Some(true) && is_spot != Some(Some(true)) {
+                            expected.reduce_only = Some(true);
+                        }
+                        assert_eq!(
+                            serde_json::to_value(&engine.venue.placed).unwrap(),
+                            serde_json::to_value([expected]).unwrap(),
+                            "{symbol} {kind} close {close:?} reduce-only {reduce_only:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // AGT-120: an order that can only reduce never carries legs, on any venue; the whole

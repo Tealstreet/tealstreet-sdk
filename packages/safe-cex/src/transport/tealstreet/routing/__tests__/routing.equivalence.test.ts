@@ -56,6 +56,8 @@ const REST_BASE_URLS: Record<ExchangeName, string> = {
   mode: 'https://api-evm.orderly.org',
   okx: 'https://www.okx.com',
   okxdemo: 'https://openapi.okx.com',
+  okxspot: 'https://www.okx.com',
+  okxdemospot: 'https://openapi.okx.com',
   okxeu: 'https://eea.okx.com',
   okxeudemo: 'https://eea.okx.com',
   paradex: 'https://api.prod.paradex.trade/v1',

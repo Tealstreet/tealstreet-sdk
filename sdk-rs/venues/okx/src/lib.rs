@@ -4,9 +4,11 @@ mod closed;
 /// Opaque canonical recipes signed by the injected dispatch provider.
 #[path = "sign/dispatch.rs"]
 pub mod dispatch_signing;
+mod gone_order;
 mod history;
 mod sign;
 mod socket_codec;
+mod spot;
 mod trading;
 mod unknown_telemetry;
 mod wire;
@@ -52,12 +54,14 @@ pub struct Options {
 pub enum InstrumentType {
     Swap,
     Futures,
+    Spot,
 }
 impl InstrumentType {
     fn as_str(self) -> &'static str {
         match self {
             Self::Swap => "SWAP",
             Self::Futures => "FUTURES",
+            Self::Spot => "SPOT",
         }
     }
 }
@@ -99,6 +103,7 @@ pub enum Pending {
     History(Box<history::Request>),
     Closed(Box<closed::Request>),
     Trade(trading::Request),
+    GoneOrder(gone_order::Request),
     Markets {
         /// This physical discovery read's Background Context, once admitted.
         context: Option<Context>,
@@ -120,6 +125,8 @@ pub enum Pending {
         scope_start: usize,
         incomplete: bool,
         invalid: bool,
+        /// A row for a market the account does not list: OKX answers with every market of the kind.
+        unlisted: bool,
         seeded: u32,
     },
     /// One physical candle read (`leg`) under the command's admitted `root`.
@@ -144,6 +151,7 @@ pub struct CandleRead {
 
 pub struct Okx {
     options: Options,
+    spot: Option<spot::SpotBalances>,
     credentials: Option<Identity>,
     account: account::AccountState,
     trading: trading::TradingState,
@@ -268,6 +276,7 @@ impl Okx {
         let login = credentials.is_some();
         Self {
             options,
+            spot: None,
             credentials,
             account: account::AccountState::default(),
             trading: trading::TradingState::default(),
@@ -299,7 +308,9 @@ impl Okx {
     }
 
     pub(crate) fn instrument_types(&self) -> &'static [InstrumentType] {
-        if self.options.eea {
+        if self.is_spot() {
+            &[InstrumentType::Spot]
+        } else if self.options.eea {
             &[InstrumentType::Swap, InstrumentType::Futures]
         } else {
             &[InstrumentType::Swap]
@@ -307,7 +318,9 @@ impl Okx {
     }
 
     pub(crate) fn instrument_type(&self, id: &str) -> &'static str {
-        self.products.get(id).map_or("SWAP", |p| p.kind.as_str())
+        self.products
+            .get(id)
+            .map_or(self.instrument_types()[0].as_str(), |p| p.kind.as_str())
     }
 
     fn ticker_seed(&mut self, cx: &mut Cx<'_, Pending>, catalogue_changed: bool) {
@@ -317,7 +330,7 @@ impl Okx {
         }
         self.ticker_reading = true;
         self.live_tickers.begin();
-        self.load_tickers(cx, InstrumentType::Swap, Vec::new(), false, 0);
+        self.load_tickers(cx, self.instrument_types()[0], Vec::new(), false, 0);
     }
 
     fn next_instrument_type(&self, kind: InstrumentType) -> Option<InstrumentType> {
@@ -540,7 +553,7 @@ impl Okx {
         let generation = self.catalogue_generation;
         self.load_markets(
             cx,
-            InstrumentType::Swap,
+            self.instrument_types()[0],
             Vec::new(),
             HashMap::new(),
             false,
@@ -568,6 +581,7 @@ impl Okx {
                 incomplete,
                 rows,
                 invalid: false,
+                unlisted: false,
                 seeded,
             },
         );
@@ -733,7 +747,12 @@ impl Okx {
                 }
             }
         }
-        let [last, open24h, bid, ask, volume, quote_volume] = parsed;
+        let spot = self.is_spot();
+        if spot {
+            parsed.swap(4, 5);
+        }
+        // The last field is Spot's quote volume, and a derivative's contract count.
+        let [last, open24h, bid, ask, volume, traded] = parsed;
         let mut update = |id: &str| {
             let Some(index) = self.price_tickers.get(id).copied() else {
                 return;
@@ -748,40 +767,70 @@ impl Okx {
             let Some(index) = index else {
                 return;
             };
-            cx.store.update_ticker_at(index, |t| match channel {
-                PriceChannel::Tickers => {
-                    t.bid = bid;
-                    t.ask = ask;
-                    if !p.last.is_empty() {
-                        t.last = last;
-                    }
-                    if !p.last.is_empty() && !p.open24h.is_empty() {
-                        t.percentage = change(last, open24h);
-                    }
-                    t.volume = volume;
-                    t.quote_volume = quote_volume;
-                }
-                // A blank or null live value keeps the last good one.
-                PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
-                PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
-                PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
-                    t.open_interest = num::parse(p.oi_ccy)
-                }
-                PriceChannel::Funding => {
-                    if !p.funding_rate.is_empty() {
-                        t.funding_rate = num::parse(p.funding_rate);
-                    }
-                    if !p.funding_time.is_empty() {
-                        t.funding_time = num::parse(p.funding_time);
+            // The price a message carries was seen now even when it did not change.
+            let seen = match channel {
+                PriceChannel::Tickers if last > 0.0 => {
+                    if spot {
+                        7 << 2
+                    } else {
+                        1 << 2
                     }
                 }
-                _ => {}
-            });
+                PriceChannel::Mark if num::parse(p.mark_px) > 0.0 => 1 << 3,
+                PriceChannel::Index if num::parse(p.idx_px) > 0.0 => 1 << 4,
+                _ => 0,
+            };
+            let contract = (channel == PriceChannel::Tickers && !spot)
+                .then(|| cx.store.market_by_id(id).map(ContractValue::of))
+                .flatten();
+            cx.store
+                .update_ticker_at_observed(index, seen, |t| match channel {
+                    PriceChannel::Tickers => {
+                        t.bid = bid;
+                        t.ask = ask;
+                        if !p.last.is_empty() {
+                            t.last = last;
+                            if spot {
+                                t.mark = last;
+                                t.index = last;
+                            }
+                        }
+                        if !p.last.is_empty() && !p.open24h.is_empty() {
+                            t.percentage = change(last, open24h);
+                        }
+                        t.volume = volume;
+                        t.quote_volume = match contract {
+                            Some(contract) => contract.quote_volume(traded, t.last),
+                            None => traded,
+                        };
+                    }
+                    // A blank or null live value keeps the last good one.
+                    PriceChannel::Mark if !p.mark_px.is_empty() => t.mark = num::parse(p.mark_px),
+                    PriceChannel::Index if !p.idx_px.is_empty() => t.index = num::parse(p.idx_px),
+                    PriceChannel::OpenInterest if !p.oi_ccy.is_empty() => {
+                        t.open_interest = num::parse(p.oi_ccy)
+                    }
+                    PriceChannel::Funding => {
+                        if !p.funding_rate.is_empty() {
+                            t.funding_rate = num::parse(p.funding_rate);
+                        }
+                        if !p.funding_time.is_empty() {
+                            t.funding_time = num::parse(p.funding_time);
+                        }
+                    }
+                    _ => {}
+                });
             let mask = match channel {
                 PriceChannel::Tickers => {
                     3 | (1 << 9)
                         | (1 << 10)
-                        | if !p.last.is_empty() { 1 << 2 } else { 0 }
+                        | if p.last.is_empty() {
+                            0
+                        } else if spot {
+                            7 << 2
+                        } else {
+                            1 << 2
+                        }
                         | if !p.last.is_empty() && !p.open24h.is_empty() {
                             1 << 5
                         } else {
@@ -819,8 +868,6 @@ impl Okx {
                 return;
             };
             let symbol = m.symbol.clone();
-            // The TS book contract scales by lotSz, unlike orders/fills (ctVal).
-            let step = m.precision.amount;
             let Some(state) = self.books.get_mut(&symbol) else {
                 return;
             };
@@ -859,11 +906,9 @@ impl Okx {
                     }
                     for (side, rows) in [(BookSide::Bids, d.bids), (BookSide::Asks, d.asks)] {
                         for row in rows {
-                            state.book.apply(
-                                side,
-                                num::parse(row[0]),
-                                scaled(num::parse(row[1]), step),
-                            );
+                            state
+                                .book
+                                .apply(side, num::parse(row[0]), num::parse(row[1]));
                         }
                     }
                     cx.book_changed(&symbol);
@@ -916,6 +961,8 @@ impl Okx {
             let error =
                 safe_cex_engine::VenueError::new(error).kind(safe_cex_engine::ErrorKind::Network);
             self.account_failed(cx, request, error);
+        } else if let Pending::GoneOrder(request) = pending {
+            Self::gone_order_response(cx, request, None);
         } else if let Pending::Trade(request) = pending {
             self.trade_lost(cx, request, error);
         } else if let Pending::History(request) = pending {
@@ -949,10 +996,38 @@ impl Venue for Okx {
         true
     }
 
+    fn splits_cancels() -> bool {
+        true
+    }
+    fn cancel_group(
+        &self,
+        _order: &safe_cex_engine::model::Order,
+    ) -> safe_cex_engine::cancel_split::CancelGroup {
+        trading::SHARED_CANCEL
+    }
+    fn cancel_family(&self, order: &safe_cex_engine::model::Order) -> Option<String> {
+        self.bracket_stem(order)
+    }
+    fn acknowledged_cancel_family(&self, id: &str) -> Option<String> {
+        self.acknowledged_stem(id)
+    }
+
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
 
+    fn places_stop_limits(&self) -> bool {
+        true
+    }
+
+    // Hedge mode holds a reduce-only trigger; `order_payload` refuses it in one-way mode (TEAL-1232).
+    // Spot holds no position: it refuses such a buy itself and sends the sell without the flag.
+    fn trigger_entries(&self) -> safe_cex_engine::model::TriggerEntries {
+        safe_cex_engine::model::TriggerEntries::Conditional {
+            reduce_only: true,
+            time_in_force: false,
+        }
+    }
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }
@@ -970,7 +1045,7 @@ impl Venue for Okx {
         pending: &Pending,
         release: &safe_cex_engine::request_context::HttpRelease,
     ) -> Result<(), safe_cex_engine::VenueError> {
-        self.trailing_release_veto(store, pending, release)
+        self.swap_release_veto(store, pending, release)
     }
     fn managed_sockets() -> bool {
         true
@@ -1035,6 +1110,23 @@ impl Venue for Okx {
     fn fence_uncertain_placements(&self) -> bool {
         true
     }
+    /// `amend-algos` keeps the algo and its flags. Hedge mode ignores `reduceOnly`: only the
+    /// row's own `posSide` says what it closes (TEAL-487).
+    fn moves_stop_in_place(
+        &self,
+        store: &safe_cex_engine::Store,
+        order: &safe_cex_engine::model::Order,
+        _amount: Option<f64>,
+    ) -> bool {
+        use safe_cex_engine::model::{OrderSide, PositionSide};
+        let closes = order.extra.as_ref().and_then(|extra| extra.position_side);
+        match (closes, order.side) {
+            (Some(PositionSide::Long), OrderSide::Sell)
+            | (Some(PositionSide::Short), OrderSide::Buy) => true,
+            (None, _) => !store.hedged(),
+            _ => false,
+        }
+    }
 
     fn capture_http_reconciliation(
         &self,
@@ -1073,27 +1165,59 @@ impl Venue for Okx {
         self.account_after_uncertain_write(cx);
     }
 
-    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread. The page needs the level to
-    /// refuse a hedge switch a spot-mode account cannot take.
+    /// VENUE_STATE v1: `[1, acctLv]`, 0 while unread, then the `SecondPosition` rows as JSON if there
+    /// are any; older readers skip them. The page needs the level to refuse a hedge switch a spot-mode
+    /// account cannot take.
     fn export_venue_state(&self) -> Option<Vec<u8>> {
-        Some(vec![1, self.account.account_level])
+        let mut state = vec![1, self.account.account_level];
+        let second = self.account.second_rows();
+        if !second.is_empty() {
+            state.extend(serde_json::to_vec(&second).unwrap_or_default());
+        }
+        Some(state)
+    }
+    /// An empty list says "none", so it goes out only while the position list is whole and current.
+    /// Otherwise nothing follows the level, as from an older server: the page can't tell.
+    fn export_venue_state_for(&self, store: &safe_cex_engine::Store) -> Option<Vec<u8>> {
+        let mut state = self.export_venue_state()?;
+        if state.len() == 2 && self.account.lists_every_position(store) {
+            state.extend_from_slice(b"[]");
+        }
+        Some(state)
     }
     fn apply_venue_state(&mut self, cx: &mut Cx<'_, Pending>, state: &[u8]) {
-        match state {
-            [1, 0, ..] => {}
-            [1, level, ..] => self.account.account_level = *level,
-            _ => cx.venue_state_unreadable("Unreadable OKX venue state from the data source"),
+        let [1, level, second @ ..] = state else {
+            return cx.venue_state_unreadable("Unreadable OKX venue state from the data source");
+        };
+        if *level != 0 {
+            self.account.account_level = *level;
+        }
+        let second = if second.is_empty() {
+            Ok(Vec::new())
+        } else {
+            serde_json::from_slice(second)
+        };
+        match second {
+            Ok(second) => cx.store.set_second_positions(second),
+            Err(_) => cx.venue_state_unreadable("Unreadable OKX venue state from the data source"),
         }
     }
 
     // Frame-fed: the data source reads the config before its orders and
     // positions, so once both have arrived the hedged flag is the account's.
     fn refresh_settings(&mut self, cx: &mut Cx<'_, Pending>, symbol: Option<&str>) {
-        self.account_refresh_settings(cx, symbol);
+        if !self.is_spot() {
+            self.account_refresh_settings(cx, symbol);
+        }
     }
     fn on_frame_ingested(&mut self, cx: &mut Cx<'_, Pending>) {
         let loaded = cx.store.loaded();
-        self.account.ready = loaded.orders && loaded.positions;
+        self.account.ready = loaded.orders
+            && if self.is_spot() {
+                loaded.balance
+            } else {
+                loaded.positions
+            };
         // An acknowledged placement the store now holds cancels through the store.
         let stored: std::collections::HashSet<&str> = cx
             .store
@@ -1124,7 +1248,23 @@ impl Venue for Okx {
         }
     }
 
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
+        if self.is_spot() {
+            return safe_cex_engine::Capabilities {
+                income_history: false,
+                cancel_all: safe_cex_engine::CancelAll::EachPlacedSymbol,
+                client_order_lookup: true,
+                symbol_cancel_misses_unseen: true,
+                order_read_covers: true,
+                linked_sell_exits: true,
+                links_resting_exits: true,
+                ..safe_cex_engine::Capabilities::BASE
+            };
+        }
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
             position_history: safe_cex_engine::PositionHistory::Okx,
@@ -1137,10 +1277,21 @@ impl Venue for Okx {
             fresh_positions: true,
             symbol_cancel_misses_unseen: true,
             order_read_covers: true,
+            // Hedge-mode closes name their side, one-way ones carry `reduceOnly`, which OKX promises for
+            // futures and multi-currency accounts only (API v5, Place order): unread and portfolio are out.
+            closing_orders_only_close: matches!(self.account.account_level, 2 | 3),
             ..safe_cex_engine::Capabilities::BASE
         }
     }
     // Every census commits its cover (`commit_orders_read_from`).
+    fn read_gone_order(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: safe_cex_engine::gone_order::GoneRead,
+    ) {
+        self.gone_order_get(cx, read);
+    }
+
     fn refreshes_orders(&self) -> bool {
         true
     }
@@ -1207,7 +1358,7 @@ impl Venue for Okx {
         struct PositionChannel<'a> {
             channel: &'a str,
         }
-        if self.connections[channel]
+        let positions_push = self.connections[channel]
             .feed
             .is_some_and(|feed| cx.socket_authenticated(feed))
             && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|message| {
@@ -1218,12 +1369,16 @@ impl Venue for Okx {
                             r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
                         )
                     })
-            })
-        {
-            cx.store.invalidate_positions();
+            });
+        if positions_push {
             self.account.revision += 1;
+            self.account.positions_heard += 1;
         }
-        let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
+        let message = serde_json::from_str::<wire::Message<'_>>(text);
+        if positions_push && !message.as_ref().is_ok_and(|m| m.data.is_some()) {
+            self.positions_unproven(cx);
+        }
+        let Ok(message) = message else {
             return;
         };
         if message.event == "channel-conn-count-error"
@@ -1305,7 +1460,7 @@ impl Venue for Okx {
         match pending {
             Pending::SocketRefresh { .. } => (),
             Pending::Account(request) => self.account_item(cx, request, item),
-            Pending::Trade(_) => {}
+            Pending::Trade(_) | Pending::GoneOrder(_) => {}
             Pending::History(request) => self.history_item(cx, request, item),
             Pending::Closed(request) => Self::closed_item(cx, request, item),
             Pending::Markets {
@@ -1319,6 +1474,37 @@ impl Venue for Okx {
                     if m.inst_id.is_empty() {
                         *invalid = true;
                         safe_cex_engine::startup::skipped_row(cx);
+                        return;
+                    }
+                    if *kind == InstrumentType::Spot {
+                        if m.state == "preopen"
+                            && [
+                                m.base_ccy,
+                                m.quote_ccy,
+                                m.lot_sz,
+                                m.tick_sz,
+                                m.min_sz,
+                                m.max_lmt_sz,
+                            ]
+                            .iter()
+                            .all(|field| field.is_empty())
+                        {
+                            return;
+                        }
+                        if !m.inst_type.is_empty() && m.inst_type != kind.as_str() {
+                            return;
+                        }
+                        if m.inst_type == kind.as_str()
+                            && !products.contains_key(m.inst_id)
+                            && let Some((market, product)) = spot::market(&m)
+                        {
+                            products.insert(market.id.clone(), product);
+                            rows.push(market);
+                        } else {
+                            *invalid = true;
+                            self.skipping_instruments.insert(m.inst_id.into());
+                            safe_cex_engine::startup::skipped_row(cx);
+                        }
                         return;
                     }
                     if (!m.ct_type.is_empty() && !matches!(m.ct_type, "linear" | "inverse"))
@@ -1498,6 +1684,7 @@ impl Venue for Okx {
                 kind,
                 rows,
                 invalid,
+                unlisted,
                 seeded,
                 ..
             } => match serde_json::from_str::<wire::Prices<'_>>(item) {
@@ -1533,13 +1720,23 @@ impl Venue for Okx {
                             mark: last,
                             index: last,
                             percentage: percentage(p.last, p.open24h),
-                            volume: num::parse(p.vol_ccy24h),
-                            quote_volume: num::parse(p.vol24h),
+                            volume: num::parse(if self.is_spot() {
+                                p.vol24h
+                            } else {
+                                p.vol_ccy24h
+                            }),
+                            quote_volume: if self.is_spot() {
+                                num::parse(p.vol_ccy24h)
+                            } else {
+                                ContractValue::of(m).quote_volume(num::parse(p.vol24h), last)
+                            },
                             ..Ticker::default()
                         });
-                    } else {
+                    } else if p.inst_id.is_empty() {
                         *invalid = true;
                         safe_cex_engine::startup::skipped_row(cx);
+                    } else {
+                        *unlisted = true;
                     }
                 }
                 Err(_) => {
@@ -1573,6 +1770,9 @@ impl Venue for Okx {
             && !read.valid_delivery(cx)
         {
             return;
+        }
+        if let Pending::GoneOrder(request) = pending {
+            return Self::gone_order_response(cx, request, Some(response));
         }
         if let Pending::History(read) = &pending
             && !read.valid_delivery(cx)
@@ -1706,6 +1906,9 @@ impl Venue for Okx {
                     };
                     self.account_failed(cx, request, error);
                 }
+                Pending::History(request) => {
+                    self.history_refused(cx, *request, &response, error);
+                }
                 pending => self.request_failed(cx, pending, &error),
             }
             return;
@@ -1718,6 +1921,7 @@ impl Venue for Okx {
                 self.account_read_again(cx);
             }
             Pending::Trade(request) => self.trade_response(cx, request, response),
+            Pending::GoneOrder(request) => Self::gone_order_response(cx, request, Some(response)),
             Pending::History(request) => self.history_response(cx, *request, response),
             Pending::Closed(request) => self.closed_response(cx, *request),
             Pending::Markets {
@@ -1802,6 +2006,10 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A position on a market listed only now has no row yet.
+                if cx.store.positions_outlisted() {
+                    self.reread_positions(cx);
+                }
                 // A dropped market's last quote leaves with it.
                 if cx
                     .store
@@ -1919,12 +2127,22 @@ impl Venue for Okx {
                 kind,
                 rows,
                 invalid,
+                unlisted,
                 scope_start,
                 incomplete,
                 seeded,
                 ..
             } => 'settle: {
-                let incomplete = incomplete || (invalid && rows.len() == scope_start);
+                // No row matched. That is a whole answer when the account lists no such market, as
+                // an EU account with only X-Perps, asked for perpetual swaps.
+                let unmatched = unlisted
+                    && cx
+                        .store
+                        .markets()
+                        .iter()
+                        .any(|market| self.instrument_type(&market.id) == kind.as_str());
+                let incomplete =
+                    incomplete || ((invalid || unmatched) && rows.len() == scope_start);
                 if let Some(next) = self.next_instrument_type(kind) {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
@@ -1958,6 +2176,17 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 let mut rows = rows;
+                // The read has no mark or index, only its last price in their place.
+                for row in &mut rows {
+                    if let Some(old) = cx.store.ticker(&row.symbol) {
+                        if self.marks.contains(&row.id) && old.mark > 0.0 {
+                            row.mark = old.mark;
+                        }
+                        if self.indexes.contains(&row.id) && old.index > 0.0 {
+                            row.index = old.index;
+                        }
+                    }
+                }
                 if incomplete || self.catalogue_incomplete || refresh {
                     for old in cx.store.tickers() {
                         if !rows.iter().any(|row| row.id == old.id) {
@@ -2028,6 +2257,8 @@ impl Venue for Okx {
                 matches!(pending, Pending::Markets { .. }),
                 safe_cex_engine::startup::public_response_error(status, None, None),
             );
+        } else if let Pending::History(read) = pending {
+            self.history_unanswered(cx, *read, history::unusable(status));
         } else {
             self.on_request_failed(cx, pending, error);
         }
@@ -2121,6 +2352,13 @@ impl Venue for Okx {
         error: safe_cex_engine::VenueError,
     ) {
         match pending {
+            // A lost connection is tried once more; a read that used its 20 s, or never left, is not.
+            Pending::History(read)
+                if error.kind == Some(safe_cex_engine::ErrorKind::Network)
+                    && error.outcome != Some(safe_cex_engine::Outcome::NotSent) =>
+            {
+                self.history_unanswered(cx, *read, error);
+            }
             Pending::History(read) => self.history_failed(cx, *read, error),
             Pending::Closed(read) => Self::closed_http_failed(cx, *read, error),
             Pending::Account(account::Request::Leverage { context, .. }) => {
@@ -2180,6 +2418,10 @@ impl Venue for Okx {
         command: CommandId,
         action: safe_cex_engine::VenueAction,
     ) {
+        if self.is_spot() {
+            safe_cex_engine::unsupported_venue_action(cx, command);
+            return;
+        }
         match action {
             safe_cex_engine::VenueAction::ReadPositions => self.read_positions(cx),
             safe_cex_engine::VenueAction::FetchClosedPnl {
@@ -2348,6 +2590,19 @@ fn candle_policy() -> Policy {
     }
 }
 
+impl Okx {
+    /// Whether the ticker row holds `source`'s own price. The REST seed fills mark and index
+    /// with the last price until their channels deliver.
+    fn price_delivered(&self, id: &str, source: safe_cex_engine::model::StopTriggerType) -> bool {
+        use safe_cex_engine::model::StopTriggerType;
+        match source {
+            StopTriggerType::MarkPrice => self.marks.contains(id),
+            StopTriggerType::IndexPrice => self.indexes.contains(id),
+            StopTriggerType::LastPrice => true,
+        }
+    }
+}
+
 fn price_ticker_indexes(store: &safe_cex_engine::Store) -> HashMap<String, Option<u32>> {
     // Match Store's last duplicate symbol lookup, independently of either table's order.
     let symbols: HashMap<&str, u32> = store
@@ -2422,6 +2677,26 @@ fn change(last: f64, open: f64) -> f64 {
         usd((last - open) / open * 100.0)
     } else {
         0.0
+    }
+}
+/// What one derivative contract is worth: coins when linear, quote currency when inverse.
+#[derive(Clone, Copy)]
+struct ContractValue {
+    size: f64,
+    inverse: bool,
+}
+impl ContractValue {
+    fn of(market: &Market) -> Self {
+        Self {
+            size: market.contract_size.unwrap_or(1.0),
+            inverse: market.is_inverse == Some(true),
+        }
+    }
+    /// OKX sends no quote volume for derivatives. Its coin volume (`volCcy24h`) loses the
+    /// fractions of a coin on X-Perps, so the value comes from the contract count.
+    fn quote_volume(self, contracts: f64, last: f64) -> f64 {
+        let value = contracts * self.size;
+        if self.inverse { value } else { value * last }
     }
 }
 /// What `str::parse::<f64>` accepts as finite, valued exactly as `num::parse`.
@@ -2579,6 +2854,8 @@ extern crate self as safe_cex_venue_okx;
 mod freshness_test_support;
 #[cfg(test)]
 mod order_freshness_tests;
+#[cfg(test)]
+mod swap_refusal_tests;
 
 #[cfg(test)]
 mod price_index_tests {

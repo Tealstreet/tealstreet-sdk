@@ -243,6 +243,32 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
     assert!(order_status_read(&actions).is_none(), "{actions:?}");
 }
 
+/// TEAL-1325: the distance refusal is documented like the others, and keeps HL's own number.
+#[test]
+fn a_modify_whose_new_order_was_too_far_away_is_a_known_loss() {
+    let (mut e, request) = boot_and_modify();
+    let refusal = "Error placing new order during modify: Order price cannot be more than 80% away from the reference price asset=0";
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": refusal }])),
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("reported");
+    assert_eq!(error.outcome, None, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("Your BTC-PERP order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("more than 80% away"), "{error:?}");
+    assert!(!format!("{error:?}").contains("95%"), "{error:?}");
+    assert!(!unknown_event(&actions), "{actions:?}");
+    assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+}
+
 /// TEALSTREET-NEXT-F23: HL rests a modified order as ALO even when it was GTC, so a book
 /// that crossed in flight refuses the new order after the cancel. HL's words prove both
 /// halves, so it is a known partial like a declined cancel-replace, never Unknown or fenced.
@@ -670,7 +696,11 @@ fn a_gtc_limit_moved_to_where_it_may_execute_keeps_cancel_then_replace() {
         resting(&mut e, socket, limit(side, from, "1", "1", "Gtc"));
         amend(&mut e, to, None);
         let request = write(&mut e);
-        assert_eq!(body(&request)["action"]["type"], "cancel", "{side} {to}");
+        assert_eq!(
+            body(&request)["action"]["type"],
+            "cancelByCloid",
+            "{side} {to}"
+        );
     }
 }
 
@@ -682,7 +712,7 @@ fn stop_and_take_profit_amends_keep_guarded_cancel_then_replace() {
     resting(&mut e, socket, row);
     amend(&mut e, 75.0, None);
     let request = write(&mut e);
-    assert_eq!(body(&request)["action"]["type"], "cancel");
+    assert_eq!(body(&request)["action"]["type"], "cancelByCloid");
 }
 
 #[test]
@@ -826,7 +856,7 @@ fn a_second_amend_through_the_mid_after_a_modify_still_cancels_and_replaces_as_g
     let cancel = write(&mut e);
     assert_eq!(
         body(&cancel)["action"]["type"],
-        "cancel",
+        "cancelByCloid",
         "never an ALO modify that crosses"
     );
     reply(
@@ -1227,7 +1257,7 @@ fn fresh_reduce_only_while_inspecting_is_retained(price: f64) {
             "fresh WS/REST reduce-only must replace the command's older false flag: {action}"
         );
     } else {
-        assert_eq!(action["type"], "cancel");
+        assert_eq!(action["type"], "cancelByCloid");
         reply(
             &mut e,
             &mutation,
@@ -1349,7 +1379,7 @@ fn reduce_only_changed_after_binding_refuses_before_the_first_write() {
             if price < 100.0 {
                 "batchModify"
             } else {
-                "cancel"
+                "cancelByCloid"
             }
         );
         let mut updated = initial;
@@ -1552,7 +1582,7 @@ fn linkage_after_a_sent_cancel_never_vetoes_its_replacement_and_reports_unknown_
         resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
         amend(&mut e, 105.0, None);
         let cancel = write(&mut e);
-        assert_eq!(body(&cancel)["action"]["type"], "cancel");
+        assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
         let late = json!({"channel":"orderUpdates","data":[{"order":{
             "coin":"BTC","oid":9,"side":"B","limitPx":"90","origSz":"1","sz":"1","reduceOnly":false,"orderType":"Limit","children":[{"oid":10}]
         },"status":"open"}]}).to_string();
@@ -1692,7 +1722,7 @@ fn late_linkage_warning_survives_a_definite_replacement_refusal() {
     resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
     amend(&mut e, 105.0, None);
     let cancel = write(&mut e);
-    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
     let mut parent = limit("B", "90", "1", "1", "Gtc");
     parent["children"] = json!([{"oid":10}]);
     message(
@@ -1764,7 +1794,7 @@ fn late_linkage_warning_survives_unknown_replacement_results() {
             resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
             amend(&mut e, 105.0, None);
             let cancel = write(&mut e);
-            assert_eq!(body(&cancel)["action"]["type"], "cancel");
+            assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
             reply(
                 &mut e,
                 &cancel,
@@ -1831,7 +1861,7 @@ fn late_linkage_with_a_lost_cancel_reply_never_releases_a_replacement() {
     resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
     amend(&mut e, 105.0, None);
     let cancel = write(&mut e);
-    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
     let mut parent = limit("B", "90", "1", "1", "Gtc");
     parent["children"] = json!([{"oid":10}]);
     let at = safe_cex_engine::test_support::dispatch_now(&e) + 1.0;
@@ -1875,7 +1905,7 @@ fn late_rest_linkage_on_a_suppressed_source_warns_after_an_unknown_replacement()
     resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
     amend(&mut e, 105.0, None);
     let cancel = write(&mut e);
-    assert_eq!(body(&cancel)["action"]["type"], "cancel");
+    assert_eq!(body(&cancel)["action"]["type"], "cancelByCloid");
     reply(
         &mut e,
         &cancel,

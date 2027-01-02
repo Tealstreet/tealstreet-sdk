@@ -28,7 +28,11 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
   const noHistory = is('hyperliquidspot', 'krakenspot', 'binancespot', 'binanceinverse');
   const noOrdersOrIncome = noHistory || is('apexomni', 'bitrue', 'kucoinspot');
   const record: EngineCapabilities = {
-    refusesRestingEntryLegs: is('paradex'),
+    refusesRestingEntryLegs: is('paradex', 'binancespot', 'krakenspot'),
+    attachedStopStartsWhenWhole: is('apexomni', 'bitunix', 'blofin', 'hyperliquid'),
+    linkedSellExits: is('okxspot', 'okxdemospot'),
+    linksRestingExits: is('okxspot', 'okxdemospot'),
+    closingOrdersOnlyClose: is('asterdex', 'backpack', 'binancepm', 'kucoin'),
     reduceOnlyMarket: is(
       'bingx',
       'weex',
@@ -88,7 +92,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
       ? 'onReadAndMetadata'
       : is('asterdex', 'blofin', 'bitrue', 'grvt', 'paradex', 'txflow', 'coinbase', 'coinbasespot', 'polymarket', ...OKX, ...ORDERLY)
         ? 'onRead'
-        : is('mexc', 'woo', 'kraken', 'hyperliquid')
+        : is('mexc', 'woo', 'kraken', 'hyperliquid', 'bitunix')
           ? 'onMetadata'
           : 'settings',
     maxLeverage: is('bitrue') ? 'query' : is('polymarket') ? 'rails' : 'market',
@@ -134,7 +138,7 @@ export const engineCapabilities = (venue: string, overrides: Partial<EngineCapab
     freshPositions: is(
       'bybit', 'bybitinverse', 'bybitdemo', 'hyrotrader', 'bitget', 'bitgetinverse', 'bitgetusdc',
       'binance', 'binancepm', 'binanceinverse', ...OKX, 'hyperliquid', 'kraken', 'lighter', 'paradex',
-      'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex',
+      'bitunix', 'phemex', 'bingx', 'apexomni', 'blofin', 'cryptocom', 'asterdex', 'coinbase',
     ),
     inverseClosedPositions: is('bybitinverse'),
     nukeAccountCancel: is('krakenspot', 'bitget', 'bitgetinverse', 'bitgetusdc', 'phemex'),

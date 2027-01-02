@@ -32,7 +32,7 @@ are easy to break:
 - After a partial-stop edit has cancelled the old stop, only a streamed price may veto the
   replacement, never one read over REST, for display or for an algo: that would leave the
   position without a stop.
-- An algo prices from the host's copy of the store, so it asks first: `stale_tickers` names
+- An algo prices from the host's copy of the store, so it asks first: `ticker_stale` names
   rows nothing streams whose last price is over 5 s old, and `VenueAction::ReadTicker` reads
   one into the store and streams it for 30 s (`AlgoCx::fresh_price`). Any new algo code that
   prices or sizes from a ticker must await it and refuse on its error.
@@ -41,6 +41,9 @@ are easy to break:
   old. That check sizes nothing, and every slice still reads before it is sent.
   A slice waiting for that read stays in the schedule: once taken out it is saved as in
   flight, which a restore must treat as possibly sent.
+- A frame-fed page takes what is live from its worker: `VENUE_STATE` ends with the streamed
+  symbols once a host narrowed the tickers, and `Store::set_source_streams` keeps every other
+  row from counting as seen. A new venue that narrows tickers must export the same list.
 - A symbol wanted again while its unsubscribe is still queued is resubscribed: without a
   new snapshot its unchanged prices could never count as fresh.
 - Hyro keeps its own capped set and ignores the interest.
@@ -82,3 +85,7 @@ protective-ID support is surveyed in packages/safe-cex/CLIENT_ORDER_IDS.md; this
 
 A partial position-mode switch holds the new mode only on symbols that moved, and its command
 error names the kept ones. See [`README.md`](README.md#partial-position-mode-switch).
+
+**A partly filled entry's attached stop already works (TEAL-1292, live on linear).** Bybit lists a stop for exactly
+the filled part in the same millisecond, and keeps it when the rest is cancelled. So `attached_stop_starts_when_whole`
+stays false here, and `CoverFilledPart` is refused: it would add a second stop. Pin: `partial_stops/part_filled_entry.rs`.

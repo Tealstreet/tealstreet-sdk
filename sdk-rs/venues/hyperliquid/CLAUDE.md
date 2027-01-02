@@ -4,6 +4,10 @@ Perp accounts use one `openOrders` subscription (`ALL_DEXS`) for native trailing
 triggers. `orderUpdates` still owns terminal events and `frontendOpenOrders`
 still owns the REST order census. See the README's order stream guidance.
 
+Whether an engine has an account is decided by its signer, never by `key`: a hosted engine is built
+without `key` (TEAL-1553). With neither `key` nor main wallet named, the signer's owner is looked up
+first. Until it is known the lists stay not loaded, and a failed lookup is an error, never an empty account.
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -25,6 +29,11 @@ Hyperliquid plain placement commands already queued behind a placement's write j
 that `na` action as row-attributed execution observers; each is sealed with only its
 own declared rows, and nothing waits for later arrivals. See
 `sdk-rs/venues/hyperliquid/README.md` "Separate commands in one action" (AGT-145).
+
+**More than one trade can be under way (TEAL-1370, `trading/beside.rs`).** Protection passes a write
+without an answer, so `trading.active` is not the only sent job. A callback brings its own job to the
+active place first; ask `jobs()`, `under_way()` or `sent_job` about the others, never `active` alone.
+What may pass, and the limit of four, is in the README under "A write without an answer".
 
 Native modify also requires a fresh opposing BBO or depth quote (at most five seconds
 old, with at most one second of future skew in calibrated venue time) for the rounded
@@ -69,10 +78,41 @@ modify or cancel and cuts the new order for any fill in between. README "Native 
 In tests `support::reply` answers both reads; opt out with `answer_listing_by_hand` and
 `answer_final_by_hand`.
 
+**A partly filled entry's attached stop does not work, and dies with the entry (TEAL-1267).** A cancel
+first places a separate reduce-only stop for the filled part and is sent only once a list shows it
+(`trading/cover.rs`); anything else holds the cancel with `CANCEL_HELD`. Never cancel an entry on a
+stop's accepted answer alone, and never resend an unconfirmed one. `CoverFilledPart` places it while the
+entry rests and never puts one back. README "Cancelling a partly filled entry".
+
+A plain cancel answered "never placed, already canceled, or filled" reads the order's final
+`orderStatus` before it ends (TEAL-1262): cancelled resolves, `filled` rejects `ORDER_GONE`
+with a `notSent` row, `triggered` or unread is Unknown. Never turn that answer back into success.
+README "A plain cancel never reports". In tests answer it with `support::answer_final`.
+A cancel goes by client ID wherever the order has one of its own (TEAL-1596): an edit changes the order ID, and the
+old one then reads `canceled` though the order rests. README "A cancel names the client ID". Tests name
+the cancelled orders with `support::cancelled_oids`.
+
+**Hold an account's writes only on proof that its signer is not the main wallet's (TEAL-1487).** Before the first clear
+answer, an unclear one blocks nothing; after a confirmed mismatch, an unclear one unblocks nothing. README "Every engine
+checks that". A test's stand-in exchange must answer `userRole` (`{"role":"missing"}` is neutral): one that panics on it
+in a spawned task leaves the test waiting forever.
+
+**Never fill in the other half of a leverage or margin change from the store (TEAL-1470).** HL's action carries
+both, and only the account's own answer is current. `trading/setting_read.rs` reads it first and refuses when it cannot. In tests answer
+that read with `support::unchanged_setting`. README "A leverage or margin change first reads".
+
 **Reads an order waits on are critical (TEAL-797).** The client-ID lookup that settles a
 lost placement, and an opening amend's approval read, are critical and slot-free. Under many
 accounts' reconciliation debt a normal or bulk read is never admitted. Do not move them back to
 normal or bulk. See the README beside background issuance.
+A whole-stop move's cancel carries no amend sizing deadline and its listing read is a fence read;
+an unsent cancel says the old stop was not cancelled (keeping "may still be open" for NX). README "A whole-position stop moves by placing
+the new one first".
+
+**A chase's fills read is `Settlement` (TEAL-1311):** ahead of routine re-reads, never ahead of the
+critical ones above, and it fails rather than answer from a cut-off list. A fill re-reads only its
+own exchange's orders and owes a full re-read within 60 s; do not drop that one, nothing else
+re-reads the other builder exchanges' orders on a healthy socket. See the README, same place.
 
 A perp position TP/SL (`amount: 0`, `positionTpsl`) always sends `r: true`, even when
 reduce-only is not requested (TEAL-486). See `sdk-rs/venues/hyperliquid/README.md`.
@@ -141,6 +181,16 @@ warning. Its fields (`orderId`, `symbol`, `side`, `amount`, `filled`) reach apps
 An attached bracket keeps its legs at the full size after a partial entry (live 2026-12-22).
 The cap is measured from mid (spot) or mark (perps), so a book whose best price is further away
 refuses a market order. `isMarket` triggers carry no `tif` to set.
+
+**A partial stop must still be worth $10 when it fires (TEAL-1424).** Hyperliquid tests it at the market price of that
+moment, so one that fires as price falls needs $11.12 at its trigger and any other $10.10; one that closes the whole position has no
+minimum. `trading/small_stop.rs` is the one check and `trading/small_stop_watch.rs` tells the trader when a position
+outgrows a resting stop; neither changes the trader's order. Table and rules: README "Small stops and take profits".
+
+**A setting nothing can be signed with is named, never corrected (TEAL-1452).** `setup_problem.rs` judges the vault
+and the private key exactly as signing does, so an account that signs is never named. Change both together, and
+`invalidAccountField` in safe-cex with them. No message may carry any part of the key. README "A saved setting
+nothing can be signed with".
 
 **Referral code (`ensureReferrer`, capability `referrer`, perps only, Rust engine only: the
 legacy TS venue never set it).** It is a signed write no user asked for, so `trading/referrer.rs`

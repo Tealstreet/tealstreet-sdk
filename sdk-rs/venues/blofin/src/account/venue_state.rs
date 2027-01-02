@@ -4,15 +4,17 @@
 //! conditional and attached legs need each order's `Source`; and cancel and
 //! amend verify fills against the native fill progress.
 //!
-//! Version 1, little-endian: a version byte; a flags byte (mode loaded, margin
+//! Version 2, little-endian: a version byte; a flags byte (mode loaded, margin
 //! known, margin isolated); the sources, sorted by order id; the fill progress
 //! in its eviction order. Strings are a u32 length and UTF-8 bytes; an absent
-//! value is NaN.
+//! value is NaN. Version 1, still read, lacks each source's reduce-only byte:
+//! without it, no one-way stop counts as one that only closes.
 use super::{Account, ExecutionPrefix, Source};
+use safe_cex_engine::execution::Cursor;
 use safe_cex_engine::model::MarginType;
 use std::collections::{HashMap, VecDeque};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MODE_LOADED: u8 = 1;
 const MARGIN_KNOWN: u8 = 1 << 1;
 const MARGIN_ISOLATED: u8 = 1 << 2;
@@ -98,6 +100,7 @@ impl Account {
             ] {
                 put_f64(&mut out, value);
             }
+            out.push(source.reduce_only.into());
         }
         // Only ids with recorded progress: an evicted id has nothing to verify.
         let fills: Vec<_> = self
@@ -106,10 +109,10 @@ impl Account {
             .filter_map(|id| Some((id, self.fills.get(id)?.baseline?)))
             .collect();
         out.extend_from_slice(&(fills.len() as u32).to_le_bytes());
-        for (id, (qty, value)) in fills {
+        for (id, progress) in fills {
             put_str(&mut out, id);
-            put_f64(&mut out, qty);
-            put_f64(&mut out, value.unwrap_or(f64::NAN));
+            put_f64(&mut out, progress.quantity());
+            put_f64(&mut out, progress.value().unwrap_or(f64::NAN));
         }
         out
     }
@@ -125,7 +128,14 @@ impl Account {
         self.sources = sources;
         self.fills = HashMap::new();
         self.fill_order = VecDeque::new();
-        for (id, progress) in fills {
+        for (id, (qty, value)) in fills {
+            // The bytes do not say whether a missing value was refused, so a repeat of it is not trusted.
+            let Ok(progress) = (match value {
+                Some(_) => Cursor::seed(qty, value),
+                None => Ok(Cursor::default().unpriced_at(qty, true)),
+            }) else {
+                continue;
+            };
             // Frame-fed writers need quantities, not authority to report live
             // executions. A source replacement cannot inherit local provenance.
             if self
@@ -155,7 +165,8 @@ type Decoded = (
 
 fn decode(bytes: &[u8]) -> Option<Decoded> {
     let mut reader = Reader(bytes);
-    if reader.u8()? != VERSION {
+    let version = reader.u8()?;
+    if !matches!(version, 1 | VERSION) {
         return None;
     }
     let flags = reader.u8()?;
@@ -186,6 +197,7 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
         source.tp_order_price = reader.f64()?;
         source.sl_order_price = reader.f64()?;
         source.execution_baseline = (reader.f64()?, optional(reader.f64()?));
+        source.reduce_only = version == VERSION && reader.u8()? == 1;
         sources.insert(id, source);
     }
     let mut fills = Vec::new();
@@ -218,19 +230,20 @@ mod tests {
                 algo_id: "algo-1".into(),
                 trigger_price_type: "mark".into(),
                 order_price: -1.,
+                reduce_only: true,
                 tp: 70_000.,
                 sl: f64::NAN,
                 execution_baseline: (0.5, Some(30_000.)),
                 ..Source::default()
             },
         );
-        account.store_execution_prefix("order-1", 2., None);
+        account.store_execution_prefix("order-1", Cursor::seed(2., None).unwrap());
         account.fills.get_mut("order-1").unwrap().live = true;
         account.observe_live_order("unknown-prefix");
         let bytes = account.export_venue_state();
 
         let mut copy = Account::new();
-        copy.store_execution_prefix("order-1", 1., Some(60_000.));
+        copy.store_execution_prefix("order-1", Cursor::seed(1., Some(60_000.)).unwrap());
         copy.fills.get_mut("order-1").unwrap().live = true;
         assert!(copy.apply_venue_state(&bytes));
         assert!(copy.mode_loaded);
@@ -245,7 +258,12 @@ mod tests {
             (70_000., (0.5, Some(30_000.)))
         );
         assert!(source.sl.is_nan());
-        assert_eq!(copy.fills["order-1"].baseline, Some((2., None)));
+        assert!(source.reduce_only);
+        assert_eq!(
+            copy.fills["order-1"].baseline,
+            Some(Cursor::default().unpriced_at(2., true)),
+            "a value the state does not carry comes back as refused"
+        );
         assert!(!copy.execution_is_live("order-1"));
         assert!(!copy.fills.contains_key("unknown-prefix"));
         assert_eq!(
@@ -255,12 +273,35 @@ mod tests {
         );
 
         let mut other = bytes.clone();
-        other[0] = 2;
+        other[0] = 3;
         assert!(!copy.apply_venue_state(&other));
         let mut trailing = bytes.clone();
         trailing.push(0);
         assert!(!copy.apply_venue_state(&trailing));
         assert!(!copy.apply_venue_state(&bytes[..bytes.len() - 1]));
         assert!(copy.mode_loaded, "a refused state leaves the applied one");
+    }
+
+    #[test]
+    fn a_version_1_state_is_read_and_calls_no_order_reduce_only() {
+        let mut account = Account::new();
+        account.mode_loaded = true;
+        account.sources.insert(
+            "stop".into(),
+            Source {
+                tpsl_id: "stop".into(),
+                reduce_only: true,
+                ..Source::default()
+            },
+        );
+        let mut bytes = account.export_venue_state();
+        bytes[0] = 1;
+        // The one source's reduce-only byte sits before the empty fill list.
+        bytes.remove(bytes.len() - 5);
+
+        let mut copy = Account::new();
+        assert!(copy.apply_venue_state(&bytes));
+        assert_eq!(copy.sources["stop"].tpsl_id, "stop");
+        assert!(!copy.sources["stop"].reduce_only);
     }
 }

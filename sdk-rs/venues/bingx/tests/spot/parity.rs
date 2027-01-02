@@ -211,14 +211,28 @@ fn below_minimum_and_notional_rows_follow_the_prefix_and_refusal_continues() {
 // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bingx-spot | quantity-normalization
 #[test]
 fn rounded_quantity_is_sent_without_a_conservation_gate() {
-    // KNOWN-ISSUE: legacy TS under-allocates (sum 0.002 of requested 0.002004);
-    // kept for exact TS parity per Sam's decision.
     partial_row(
         batch_order(0.002004, 41000., "rounded"),
         0.002,
         Some(41000.),
     );
-    partial_row(batch_order(0.000006, 41000., "tiny"), 0.00001, Some(41000.));
+}
+
+// TEAL-1400: under one step nothing is left of an opening order, and its batch is not sent.
+#[test]
+fn a_row_of_which_nothing_is_left_refuses_the_batch_unsent() {
+    let (mut e, _) = seed(true);
+    let rows = vec![
+        batch_order(0.002, 41000., "first"),
+        batch_order(0.000006, 41000., "tiny"),
+    ];
+    let actions = submit_batch(&mut e, rows);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Http(_))),
+        "{actions:?}"
+    );
 }
 
 // TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1491-1492,1854-1889.
@@ -241,38 +255,23 @@ fn market_sell_does_not_need_a_notional_reference() {
     );
 }
 
-// TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1544-1564,1854-1889.
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bingx-spot | max-quantity-lots-and-tail
+// TEAL-1400: a remainder under the native minimum joins the other lots, which add up to the order.
 #[test]
-fn lot_tail_below_native_minimum_is_sent_and_the_next_input_follows_its_refusal() {
+fn lot_tail_below_native_minimum_joins_the_lots_and_the_next_input_follows() {
     let (mut e, _) = seed(true);
     let split = json!({"symbol":"BTCUSDT","type":"limit","side":"buy",
         "amount":18.26639,"price":1});
     let mut actions = submit_batch(&mut e, vec![split, batch_order(0.002, 41000., "later")]);
     let mut clients = std::collections::HashSet::new();
-    for (index, quantity) in [9.13319, 9.13319].into_iter().enumerate() {
+    for (index, quantity) in [9.1332, 9.13319].into_iter().enumerate() {
         let (body, next) = ack(&mut e, &actions, &format!("100{index}"));
         assert_eq!(body["quantity"], quantity);
         assert!(clients.insert(body["newClientOrderId"].as_str().unwrap().to_owned()));
         actions = next;
     }
-    let tail = writes(&actions);
-    assert_eq!(tail.len(), 1);
-    let body: Value = serde_json::from_str(tail[0].body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["quantity"], 0.00001);
-    assert!(clients.insert(body["newClientOrderId"].as_str().unwrap().to_owned()));
-    reply(
-        &mut e,
-        &tail[0],
-        200,
-        r#"{"code":100440,"msg":"tail too small"}"#,
-    );
-    let actions = collect(&mut e);
-    let (_, actions) = ack(&mut e, &actions, "1003");
-    assert_eq!(
-        failure(&actions).partial.as_ref().unwrap().order_ids,
-        ["1000", "1001", "1003"]
-    );
+    let (body, actions) = ack(&mut e, &actions, "1003");
+    assert_eq!(body["quantity"], 0.002);
+    assert_eq!(done(&actions, 70), json!(["1000", "1001", "1003"]));
 }
 
 // TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1447-1452,1461-1464.
@@ -746,6 +745,7 @@ fn read_failures_do_not_emit_order_unknown_diagnostics() {
 // packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:940-962.
 #[test]
 fn venue_decoded_unknown_cancel_emits_a_diagnostic_and_journal() {
+    // An unclear answer about one order is never sent again and stops no other (TEAL-1306).
     cancellation_unknown(&[2, 3]);
 }
 
@@ -774,9 +774,30 @@ fn cancellation_unknown(modes: &[u8]) {
                 },
             );
         }
-        let actions = collect(&mut e);
-        assert!(writes(&actions).is_empty());
-        unknown_outcome_and_journal(&actions, &[]);
+        let mut actions = collect(&mut e);
+        let next = writes(&actions);
+        assert_eq!(next.len(), usize::from(mode >= 2));
+        if let [second] = next.as_slice() {
+            let body: Value = serde_json::from_str(second.body.as_deref().unwrap()).unwrap();
+            assert_eq!(body["orderId"], "1002");
+            reply(
+                &mut e,
+                second,
+                200,
+                r#"{"code":0,"data":{"orderId":"1002","symbol":"BTC-USDT","status":"CANCELED"}}"#,
+            );
+            actions.extend(collect(&mut e));
+            assert_eq!(writes(&actions).len(), 1);
+        }
+        let error = failure(&actions);
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert!(
+            error.message.starts_with(
+                "We couldn’t confirm the cancel of your BTCUSDT order, so it may still be open."
+            ),
+            "{}",
+            error.message
+        );
         if mode >= 2 {
             unknown_telemetry(&actions, "cancel");
         } else {
@@ -796,7 +817,7 @@ fn all_accepted_split_control_returns_every_native_id_once() {
         vec![json!({"symbol":"BTCUSDT","type":"limit",
         "side":"buy","amount":20.,"price":41000})],
     );
-    for (index, quantity) in [9.13319, 9.13319, 1.73362].into_iter().enumerate() {
+    for (index, quantity) in [9.13319, 9.13318, 1.73363].into_iter().enumerate() {
         let (body, next) = ack(&mut e, &actions, &format!("200{index}"));
         assert_eq!(body["quantity"], quantity);
         assert_eq!(body["price"], 41000.);
@@ -872,7 +893,7 @@ fn market_buy_keeps_native_quote_conversion_and_defers_notional_limits() {
         vec![json!({"symbol":"BTCUSDT","type":"market",
         "side":"buy","amount":20.,"price":41000})],
     );
-    for (index, quote) in [374460.79, 374460.79, 71078.42].into_iter().enumerate() {
+    for (index, quote) in [374460.79, 374460.38, 71078.83].into_iter().enumerate() {
         let (body, next) = ack(&mut e, &actions, &format!("300{index}"));
         assert!(body.get("quantity").is_none());
         assert!(body.get("price").is_none());

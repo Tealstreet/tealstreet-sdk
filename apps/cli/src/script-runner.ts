@@ -30,12 +30,15 @@ import {
   type RunContext,
   type RunScriptResult,
   type ScriptRecord,
+  type WriteMethodName,
 } from '@tealstreet/script-api-core';
 
 import { ownerChangedDuringRun, type CoreAdapter } from '@tealstreet/script-api-core';
 import type { CLIPlatformAdapter, CLISession } from '@tealstreet/cli-core';
 import type { ExchangeManager } from './exchange-manager';
-import { createStandaloneCoreAdapter } from './script-adapter';
+import { callOutcome, combineOutcomes } from '../../../packages/cli-core/src/order/orderOutcome';
+import { serializeCommandError, type CommandOutcome } from '../../../packages/safe-cex/src/commandOutcome';
+import { createStandaloneCoreAdapter, type HostCommandResult } from './script-adapter';
 
 /**
  * Optional retry context the chain layer hands in when the step is
@@ -100,9 +103,66 @@ const CLI_RUNTIME_DESCRIPTOR: RunContext['runtime'] = {
 export const runScriptFromHost = async (
   deps: RunScriptFromHostDeps,
   options: RunScriptFromHostOptions,
-): Promise<RunScriptResult> => {
+): Promise<HostScriptResult> => {
   const adapter: CoreAdapter = createStandaloneCoreAdapter(deps.exchangeManager, deps.session, deps.platformAdapter);
   return runScriptFromHostWithAdapter({ adapter, transpile: deps.transpile }, options);
+};
+
+/** `outcome` is what all of a failed run's writes prove together, even those the script caught. */
+export type HostScriptResult = RunScriptResult & { readonly outcome?: CommandOutcome };
+
+const WRITES: Record<WriteMethodName, true> = {
+  placeOrder: true,
+  placeOrders: true,
+  cancelOrder: true,
+  cancelOrders: true,
+  updateOrder: true,
+  amendEntryStop: true,
+  closePosition: true,
+  setLeverage: true,
+  setPositionMode: true,
+  setMarginType: true,
+  runCommand: true,
+};
+
+type PartResult = { readonly outcome: string };
+type WriteResult = {
+  readonly parts?: readonly PartResult[];
+  readonly results?: readonly { readonly parts: readonly PartResult[] }[];
+};
+
+/** A write that returned was sent, though some of its parts may have gone unanswered. */
+const returnedOutcome = (method: WriteMethodName, value: unknown): CommandOutcome => {
+  if (method === 'runCommand') {
+    const { ok, outcome } = value as HostCommandResult;
+    return ok ? 'rejected' : (outcome ?? 'unknown');
+  }
+  const { parts = [], results = [] } = (value ?? {}) as WriteResult;
+  return [...parts, ...results.flatMap((row) => row.parts)].some((part) => part.outcome === 'unknown')
+    ? 'unknown'
+    : 'rejected';
+};
+
+const trackWrites = (adapter: CoreAdapter): { adapter: CoreAdapter; outcome: () => CommandOutcome } => {
+  const outcomes: CommandOutcome[] = [];
+  const tracked = Object.fromEntries(
+    (Object.keys(WRITES) as WriteMethodName[]).map((method) => [
+      method,
+      async (...args: unknown[]) => {
+        // Unknown until it answers: a script may end without waiting for it.
+        const index = outcomes.push('unknown') - 1;
+        try {
+          const value = await (adapter[method] as (...args: unknown[]) => unknown)(...args);
+          outcomes[index] = returnedOutcome(method, value);
+          return value;
+        } catch (error) {
+          outcomes[index] = callOutcome(serializeCommandError(error));
+          throw error;
+        }
+      },
+    ]),
+  );
+  return { adapter: { ...adapter, ...tracked }, outcome: () => combineOutcomes(outcomes) };
 };
 
 export interface RunScriptFromHostInnerDeps {
@@ -119,7 +179,7 @@ export interface RunScriptFromHostInnerDeps {
 export const runScriptFromHostWithAdapter = async (
   inner: RunScriptFromHostInnerDeps,
   options: RunScriptFromHostOptions,
-): Promise<RunScriptResult> => {
+): Promise<HostScriptResult> => {
   const ownerSession = captureStorageSession();
   const { record, rawArgs, invokedFrom, loopSymbol, retry, capture } = options;
 
@@ -135,14 +195,16 @@ export const runScriptFromHostWithAdapter = async (
         ok: false,
         output: [],
         error: err instanceof Error ? err.message : String(err),
+        outcome: 'notSent',
       };
     }
   }
 
   const selectedOwners = new Map<string, () => void>();
+  const writes = trackWrites(inner.adapter);
   const ctx: RunContext = {
     adapter: {
-      ...inner.adapter,
+      ...writes.adapter,
       captureAccountOwners: () => {
         const checkAccountOwner = inner.adapter.captureAccountOwners();
         return (account) => {
@@ -157,14 +219,16 @@ export const runScriptFromHostWithAdapter = async (
     loopSymbol,
   };
 
-  const result = await runScript(record, rawArgs, ctx);
+  const run = await runScript(record, rawArgs, ctx);
+  const outcome = writes.outcome();
+  const result: HostScriptResult = run.ok ? run : { ...run, outcome };
   ownerSession.assertCurrent();
   // A failed run already skips capture-writeback and keeps its own error.
   for (const [account, checkOwner] of result.ok ? selectedOwners : []) {
     try {
       checkOwner();
     } catch {
-      return { ok: false, output: [], error: ownerChangedDuringRun(account).message };
+      return { ok: false, output: [], error: ownerChangedDuringRun(account).message, outcome };
     }
   }
 

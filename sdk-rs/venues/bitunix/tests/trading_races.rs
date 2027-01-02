@@ -329,3 +329,29 @@ fn queued_cancel_does_not_mark_an_already_filled_order_canceling() {
     assert_eq!(sl.status, OrderStatus::Open);
     assert_eq!(done(&mut e, 7).unwrap(), "[]");
 }
+
+/// Recorded live 2027-01-01: a one-way full close that ends resting reduce-only orders is accepted with no IDs.
+#[test]
+fn a_full_close_accepted_without_ids_answers_with_our_client_id() {
+    let (mut e, _) = startup();
+    let close: PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSDT","type":"market","side":"buy","amount":0.002,"reduceOnly":true,"clientOrderId":"plain-caller"}"#,
+    )
+    .unwrap();
+    e.handle(
+        1.0,
+        Event::Command(Command::PlaceOrders {
+            command: 3,
+            orders: vec![close],
+        }),
+    );
+    let writes = prepared_writes(&mut e);
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].url.ends_with("/trade/place_order"));
+    reply(
+        &mut e,
+        writes[0].id,
+        r#"{"code":0,"data":{"orderId":null,"clientId":null},"msg":"Success"}"#,
+    );
+    assert_eq!(done(&mut e, 3).unwrap(), r#"["plain-caller"]"#);
+}

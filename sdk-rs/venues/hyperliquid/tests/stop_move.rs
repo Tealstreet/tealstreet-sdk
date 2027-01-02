@@ -194,10 +194,7 @@ fn the_old_stop_is_cancelled_only_once_a_list_shows_the_new_one() {
         let actions = m.until(5000.);
         let sent = writes(&actions);
         assert_eq!(sent.len(), 1, "{actions:?}");
-        assert_eq!(
-            action(sent[0]),
-            json!({"type":"cancel","cancels":[{"a":0,"o":9}]})
-        );
+        assert_eq!(cancelled_oids(&action(sent[0])), [9]);
         let cancel = sent[0].clone();
         let actions = m.answer(&cancel, CANCELLED);
         assert!(done(&actions), "{actions:?}");
@@ -233,6 +230,29 @@ fn a_refused_new_stop_leaves_the_old_one_untouched() {
     assert_eq!(
         error.message,
         "Invalid TP/SL price; Your BTC-PERP stop was not moved, and the old stop at 80 is still in place"
+    );
+    m.clock.0.extend(actions);
+    assert!(
+        writes(&m.until(20_000.)).is_empty(),
+        "no cancel and no put-back"
+    );
+    assert_eq!(m.e.store().order("9"), Some(&before));
+}
+
+#[test]
+fn a_new_stop_refused_for_its_distance_leaves_the_old_one_untouched() {
+    let mut m = moving(&json!(TAGGED));
+    let before = m.e.store().order("9").unwrap().clone();
+    let place = m.place.clone();
+    let actions = m.answer(
+        &place,
+        r#"{"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order price cannot be more than 80% away from the reference price"}]}}}"#,
+    );
+    let error = failure(&actions).expect("told");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        "Order price cannot be more than 80% away from the reference price; Your BTC-PERP stop was not moved, and the old stop at 80 is still in place"
     );
     m.clock.0.extend(actions);
     assert!(
@@ -340,16 +360,21 @@ fn a_closed_position_is_cleaned_up_only_on_a_fresh_read() {
                 _ => None,
             })
             .expect("a fresh position read");
+        // TEAL-797: the move waits on it, so background reads cannot hold it back.
+        assert_eq!(
+            m.e.http_read_class(read.id),
+            safe_cex_engine::HttpReadClass::Critical
+        );
         let body = state(3100., still_open).to_string();
         let actions = m.answer(&read, &body);
         m.clock.0.extend(actions);
         let actions = m.until(4000.);
         let cancel = writes(&actions)[0].clone();
-        let mut oids = vec![json!({"a":0,"o":9})];
+        let mut oids = vec![9];
         if !still_open {
-            oids.push(json!({"a":0,"o":12}));
+            oids.push(12);
         }
-        assert_eq!(action(&cancel), json!({"type":"cancel","cancels":oids}));
+        assert_eq!(cancelled_oids(&action(&cancel)), oids);
         let two = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success","success"]}}}"#;
         let actions = m.answer(&cancel, if still_open { CANCELLED } else { two });
         assert_eq!(done(&actions), still_open);
@@ -397,10 +422,79 @@ fn other_orders_go_out_while_a_new_stop_is_awaited() {
     m.show();
     let actions = m.until(5000.);
     let cancel = writes(&actions)[0].clone();
-    assert_eq!(action(&cancel)["cancels"][0]["o"], 9);
+    assert_eq!(cancelled_oids(&action(&cancel)), [9]);
     // Already gone when the cancel lands: the move still ends cleanly.
     let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
-    assert!(done(&m.answer(&cancel, gone)));
+    let actions = m.answer(&cancel, gone);
+    assert!(done(&old_stop_is(&mut m, &actions, "canceled", &[])));
+}
+/// The client ID a status read names, if it names one.
+fn asked_by(read: &HttpRequest) -> Value {
+    let body: Value = serde_json::from_str(read.body.as_deref().unwrap()).unwrap();
+    Some(body["oid"].clone())
+        .filter(Value::is_string)
+        .unwrap_or_default()
+}
+/// Answers what the old stop's own status says, and then the open orders.
+fn old_stop_is(m: &mut Moving, actions: &[Action], status: &str, open: &[Value]) -> Vec<Action> {
+    let read = actions.iter().find_map(|a| match a {
+        Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+        _ => None,
+    });
+    let mut old = stop(9, "80", "0", &Value::Null);
+    old["cloid"] = asked_by(read.as_ref().expect("its final status is read"));
+    let body = json!({"status":"order","order":{"order":old,"status":status}});
+    reply(&mut m.e, &read.unwrap(), 200, &body.to_string());
+    let mut actions = prepared_now(&mut m.e);
+    actions.extend(answer_open_orders(&mut m.e, &actions, open));
+    actions
+}
+
+/// An edit elsewhere may rest the old stop under a new order ID, without its client ID (TEAL-1596).
+#[test]
+fn an_old_stop_the_cancel_could_not_find_is_looked_for() {
+    let gone = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#;
+    let mut edited = stop(1_013, "79", "0", &Value::Null);
+    edited["timestamp"] = 0.into();
+    // (what its status reads, or nothing; whether an edited one is listed; whether the move is done)
+    for (status, listed, moved) in [
+        (Some("canceled"), true, false),
+        (Some("canceled"), false, true),
+        (Some("filled"), false, true),
+        (Some("triggered"), false, true),
+        (None, false, false),
+    ] {
+        for cloid in [json!(TRADERS), Value::Null] {
+            let mut m = moving(&cloid);
+            m.accept();
+            m.show();
+            let actions = m.until(5000.);
+            let cancel = writes(&actions)[0].clone();
+            assert_eq!(cancelled_oids(&action(&cancel)), [9]);
+            let actions = m.answer(&cancel, gone);
+            let case = format!("{status:?} {listed} {cloid}");
+            let actions = match status {
+                Some(status) => {
+                    let open = if listed { vec![edited.clone()] } else { vec![] };
+                    old_stop_is(&mut m, &actions, status, &open)
+                }
+                None => {
+                    m.clock.0.extend(actions);
+                    m.until(20_000.)
+                }
+            };
+            if moved {
+                assert!(done(&actions), "{case}: {actions:?}");
+                continue;
+            }
+            let error = failure(&actions).unwrap_or_else(|| panic!("{case}: {actions:?}"));
+            assert!(
+                error.message.contains("may still be open"),
+                "{case}: {}",
+                error.message
+            );
+        }
+    }
 }
 
 #[test]
@@ -448,12 +542,210 @@ fn a_sized_stop_still_cancels_first_and_keeps_its_tag() {
         reply(&mut e, read, 200, &text);
         let actions = prepared_now(&mut e);
         let cancel = writes(&actions)[0].clone();
-        assert_eq!(action(&cancel)["type"], "cancel");
+        assert_eq!(cancelled_oids(&action(&cancel)), [9]);
         reply(&mut e, &cancel, 200, CANCELLED);
         let actions = prepared_now(&mut e);
         let actions = advance_packet_timers(&mut e, actions, 2334.);
         let new = action(writes(&actions)[0])["orders"][0]["c"].clone();
         assert_eq!(new.as_str().unwrap().starts_with("0x74736173"), tagged);
         assert_ne!(new, cloid);
+    }
+}
+
+// TEAL-797, live 2026-12-27: a history backfill slowed the order list, so the new stop showed
+// about six seconds after the amend was sized. The cancel then inherited the amend's 5 s sizing
+// bound and was never released ("HTTP request was not released"), leaving both stops open.
+#[test]
+fn a_new_stop_listed_after_the_amend_bound_still_cancels_the_old_one() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    assert!(writes(&m.until(8000.)).is_empty());
+    m.show();
+    let actions = m.until(9000.);
+    assert!(failure(&actions).is_none(), "{actions:?}");
+    let sent = writes(&actions);
+    assert_eq!(
+        sent.len(),
+        1,
+        "the old stop's cancel is released: {actions:?}"
+    );
+    assert_eq!(cancelled_oids(&action(sent[0])), [9]);
+    let cancel = sent[0].clone();
+    assert!(done(&m.answer(&cancel, CANCELLED)));
+    assert!(m.e.store().order("9").is_none());
+}
+
+// TEAL-797: the order list the move waits on is a fence read, critical and unstaged, so a
+// history backfill or background reads holding the shared budget cannot hold it back.
+#[test]
+fn the_list_a_move_waits_on_is_a_critical_read() {
+    let mut m = moving(&json!(TRADERS));
+    let place = m.place.clone();
+    let mut actions = m.answer(&place, WAITING);
+    m.clock.0.extend(
+        actions
+            .iter()
+            .filter(|a| matches!(a, Action::SetTimer { .. }))
+            .cloned(),
+    );
+    actions.extend(m.until(5000.));
+    let reads: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert!(!reads.is_empty(), "the move asks for a list: {actions:?}");
+    for read in reads {
+        assert_eq!(
+            m.e.http_read_class(read.id),
+            safe_cex_engine::HttpReadClass::Critical
+        );
+    }
+}
+
+/// Fires the timers due by `until`, refusing the next `refuse` cancels at their release, as the
+/// live "HTTP request was not released" was: prepared and bound, never sent.
+fn refusing_cancels(m: &mut Moving, until: f64, mut refuse: usize) -> Vec<Action> {
+    use safe_cex_engine::request_context::{Claim, Error, HttpAction, Prepared};
+    let mut seen = Vec::new();
+    loop {
+        let due = m
+            .clock
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms <= until => Some((i, *timer, *at_ms)),
+                _ => None,
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2));
+        let Some((index, timer, at)) = due else {
+            return seen;
+        };
+        m.clock.0.remove(index);
+        let now = at.max(safe_cex_engine::test_support::dispatch_now(&m.e));
+        m.e.handle(now, Event::TimerFired { timer });
+        m.e.prepare_dispatch(now);
+        let mut queue: std::collections::VecDeque<_> = m.e.drain_actions().collect();
+        while let Some(next) = queue.pop_front() {
+            match next {
+                Action::ManagedHttp(http) => match *http {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if m.e.http_preparation_pending(preparation) => m.e.http_prepared(
+                        now,
+                        preparation,
+                        Prepared {
+                            id: request.id.0,
+                            expires_at: None,
+                        },
+                    ),
+                    HttpAction::Bind {
+                        preparation,
+                        request,
+                        ..
+                    } if refuse > 0 && request.url.ends_with("/exchange") => {
+                        refuse -= 1;
+                        m.e.http_preparation_failed(
+                            now,
+                            preparation,
+                            Error::TimedOut,
+                            VenueError::new("HTTP request was not released"),
+                        );
+                    }
+                    HttpAction::Bind {
+                        permit, request, ..
+                    } => {
+                        if let Ok(Claim::Released(_)) = m.e.claim_http(now, permit) {
+                            seen.push(Action::Http(request));
+                        }
+                    }
+                    _ => {}
+                },
+                Action::SetTimer { .. } => m.clock.0.push(next),
+                other => seen.push(other),
+            }
+            queue.extend(m.e.drain_actions());
+        }
+    }
+}
+
+// TEAL-797: a cancel refused before it was sent was not cancelled: say so plainly. It is
+// not tried again: the engine seals a command with a failed write as failed.
+#[test]
+fn a_cancel_that_never_leaves_says_the_old_stop_is_still_open() {
+    let mut m = moving(&json!(TRADERS));
+    m.accept();
+    m.show();
+    let actions = refusing_cancels(&mut m, 5000., 1);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+    let error = failure(&actions).expect("told");
+    // "may still be open" keeps NX's order-risk toast on screen.
+    let told = "The new BTC-PERP stop at 75 is open, and the old one at 80 was not cancelled, so it may still be open too";
+    assert!(error.message.contains(told), "{}", show_error(error));
+    assert_eq!(m.e.store().order("9").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn one_check_decides_whether_a_stop_can_be_moved_in_place() {
+    for held in [false, true] {
+        let mut row = stop(9, "80", "0", &json!(TRADERS));
+        let (mut e, s) = ready("disabled");
+        stream(&mut e, s, &row, "open");
+        if held {
+            let entry =
+                json!({"symbol":"BTC-PERP","type":"limit","side":"buy","amount":1,"price":50});
+            let orders = vec![serde_json::from_value(entry).unwrap()];
+            e.handle(
+                1900.,
+                Event::Command(Command::PlaceOrders {
+                    command: 80,
+                    orders,
+                }),
+            );
+            let actions = prepared_now(&mut e);
+            let request = writes(&actions)[0].id;
+            e.handle(
+                1901.,
+                Event::HttpFailed {
+                    request,
+                    error: "reply lost",
+                },
+            );
+            prepared_now(&mut e);
+        }
+        let amend = Command::AmendOrder {
+            command: 90,
+            id: "9".into(),
+            price: Some(75.),
+            amount: None,
+        };
+        e.handle(2000., Event::Command(amend));
+        let actions = prepared_now(&mut e);
+        assert!(failure(&actions).is_none(), "admitted: {actions:?}");
+        let read = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Http(r) if kind(r) == "orderStatus" => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        row["isPositionTpsl"] = json!(false);
+        let text = json!({"status":"order","order":{"order":row,"status":"open"}}).to_string();
+        reply(&mut e, read, 200, &text);
+        let actions = prepared_now(&mut e);
+        if held {
+            assert!(writes(&actions).is_empty(), "nothing is cancelled");
+            let error = failure(&actions).unwrap();
+            assert_eq!(error.outcome, Some(Outcome::NotSent));
+            assert!(error.message.contains("The old stop is still active."));
+            assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+        } else {
+            assert_eq!(cancelled_oids(&action(writes(&actions)[0])), [9]);
+        }
     }
 }

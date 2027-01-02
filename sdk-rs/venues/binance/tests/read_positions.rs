@@ -46,7 +46,7 @@ fn usdm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -79,7 +79,7 @@ fn pm() -> Harness {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
     }
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -113,7 +113,7 @@ fn coinm() -> Harness {
     h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
     let private = h.socket("/ws/coin-key").unwrap();
     h.event(Event::WsOpened { socket: private });
-    h.answer_open_position_read();
+    h.answer_open_reads();
     h
 }
 
@@ -312,6 +312,10 @@ fn an_owned_row_outside_the_coinm_catalogue_is_named_and_a_flat_one_is_not() {
         h.result(70),
         Some(&Ok(r#"{"skipped":["ETHUSD_250926"],"open":[]}"#.to_owned()))
     );
+    assert_eq!(
+        h.engine.store().positions_complete_except().join(","),
+        "ETHUSD_250926"
+    );
 
     let flat = unlisted
         .replace("\"positionAmt\":\"5\"", "\"positionAmt\":\"0\"")
@@ -331,7 +335,7 @@ fn usdm_and_pm_commit_a_row_on_an_unknown_market_rather_than_dropping_it() {
         assert_eq!(
             h.result(72),
             Some(&Ok(
-                r#"{"skipped":[],"open":[{"symbol":"DOGEUSDT","side":"long","contracts":0.01}]}"#
+                r#"{"skipped":[],"open":[{"symbol":"DOGEUSDT","side":"long","contracts":0.01,"marginType":"cross"}]}"#
                     .to_owned()
             )),
             "{name}"

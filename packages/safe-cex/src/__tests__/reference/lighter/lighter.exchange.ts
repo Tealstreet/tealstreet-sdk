@@ -85,6 +85,7 @@ import { adjust, subtract } from '../../../utils/safe-math';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { orderSize, splitLots } from '../orderSizes';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -1271,8 +1272,18 @@ export class LighterExchange extends BaseExchange {
     return undefined;
   };
 
-  private marginModeToMarginType = (marginMode: 0 | 1 | undefined): MarginType => {
+  private marginModeToMarginType = (marginMode: 0 | 1 | undefined): MarginType | undefined => {
+    if (marginMode === undefined) return undefined;
     return marginMode === 1 ? MarginType.Isolated : MarginType.Cross;
+  };
+
+  // What is known without a mode in the account's answer. Lighter lists every coin whose setting was ever
+  // changed, so one it leaves out is on the default, cross; a listed one without a mode is unknown.
+  private knownMarginMode = (market: Market, listed: boolean): 0 | 1 | undefined => {
+    const cached = this.marginModeBySymbol.get(market.symbol);
+    if (cached !== undefined) return cached;
+    if (this.getMarketConfiguredMarginMode(market) === 1) return 1;
+    return listed ? undefined : 0;
   };
 
   private marginTypeToMarginMode = (marginType: MarginType | undefined): 0 | 1 => {
@@ -1376,9 +1387,7 @@ export class LighterExchange extends BaseExchange {
 
     // Create one-way placeholder positions for all markets.
     const fakePositions: Position[] = this.store.markets.reduce((acc: Position[], m) => {
-      const positionMarginType = this.marginModeToMarginType(
-        marginModeBySymbol[m.symbol] ?? this.marginModeBySymbol.get(m.symbol) ?? this.getMarketConfiguredMarginMode(m),
-      );
+      const positionMarginType = this.marginModeToMarginType(this.knownMarginMode(m, m.symbol in leverageBySymbol));
       acc.push({
         id: createPositionId(m.symbol, PositionSide.Long, PositionMode.OneWay),
         symbol: m.symbol,
@@ -2514,7 +2523,7 @@ export class LighterExchange extends BaseExchange {
     const priceDecimals = getLighterPriceDecimals(market);
     const { minBaseAmount, minQuoteAmount } = getLighterOrderMinimums(market);
 
-    const amount = adjust(opts.amount, pAmount);
+    const amount = orderSize(opts, pAmount);
     const price = opts.price ? adjust(opts.price, pPrice) : null;
     const isConditionalOrderType = opts.type === OrderType.StopLoss || opts.type === OrderType.TakeProfit;
     const isMarketOrderType = opts.type === OrderType.Market || opts.type === OrderType.TrailingStopLoss;
@@ -2589,24 +2598,9 @@ export class LighterExchange extends BaseExchange {
       LogSeverity.Info,
     );
 
-    const lots = amount > maxSize ? Math.ceil(amount / maxSize) : 1;
-    const rest = amount > maxSize ? adjust(amount % maxSize, pAmount) : 0;
-    const lotSize = adjust((amount - rest) / lots, pAmount);
-
-    const lotAmounts = Array.from({ length: lots }, () => lotSize);
-    if (rest > 0) {
-      lotAmounts.push(rest);
-    }
+    const { lots, rest } = splitLots(amount, maxSize, isMarketOrderType ? 0 : minBaseAmount, pAmount);
+    const lotAmounts = rest > 0 ? [...lots, rest] : lots;
     if (!isMarketOrderType) {
-      // Avoid sending a tiny trailing lot that exchange would reject.
-      if (lotAmounts.length > 1 && minBaseAmount > 0) {
-        const lastAmount = lotAmounts[lotAmounts.length - 1];
-        if (lastAmount < minBaseAmount) {
-          lotAmounts[lotAmounts.length - 2] = adjust(lotAmounts[lotAmounts.length - 2] + lastAmount, pAmount);
-          lotAmounts.pop();
-        }
-      }
-
       for (const lotAmount of lotAmounts) {
         const reasons = this.getOrderMinimumViolationReasons(lotAmount, executionPrice, minBaseAmount, minQuoteAmount);
         if (reasons) {
@@ -3336,7 +3330,7 @@ export class LighterExchange extends BaseExchange {
       contracts,
       liquidationPrice: nativeLiquidationPrice(liquidationPrice),
       positionMode: PositionMode.OneWay,
-      marginType: this.marginModeToMarginType(marginMode),
+      marginType: this.marginModeToMarginType(this.knownMarginMode(market, true)),
       info: p,
       lastUpdate: virtualClock.getCurrentTimeMs(),
     };

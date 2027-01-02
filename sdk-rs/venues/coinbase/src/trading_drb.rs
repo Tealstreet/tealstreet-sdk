@@ -370,7 +370,13 @@ impl Coinbase {
                     )?,
                     m.precision.price
                 ))?);
-                p["trigger"] = json!(trigger(o.trigger_type));
+                // hosts name a standalone stop's source as its leg's, as on every other venue (TEAL-755)
+                let source = if o.kind == OrderType::StopLoss {
+                    o.sl_trigger_type
+                } else {
+                    o.tp_trigger_type
+                };
+                p["trigger"] = json!(trigger(source.or(o.trigger_type)));
             }
             _ => {
                 return Err(invalid(
@@ -385,8 +391,9 @@ impl Coinbase {
                 "drb ordinary entry cannot carry a standalone trigger",
             ));
         }
-        if o.tp_trigger_type.is_some() && o.take_profit.is_none()
-            || o.sl_trigger_type.is_some() && o.stop_loss.is_none()
+        if matches!(o.kind, OrderType::Market | OrderType::Limit)
+            && (o.tp_trigger_type.is_some() && o.take_profit.is_none()
+                || o.sl_trigger_type.is_some() && o.stop_loss.is_none())
         {
             return Err(invalid("drb bracket trigger type requires its exit price"));
         }
@@ -501,7 +508,10 @@ impl Coinbase {
         let mut collect = false;
         match command {
             Command::PlaceOrders { orders, .. } => {
-                if orders.is_empty() || orders.len() > 100 { return Err(invalid("drb placement batch requires 1..100 orders")); }
+                if orders.is_empty() { return Err(invalid("There are no orders to place")); }
+                if let Some(reason) = safe_cex_engine::too_many_orders("Coinbase", 100, orders.len()) {
+                    return Err(invalid(reason));
+                }
                 let mut labels = HashSet::new();
                 for o in orders {
                     let call = self.drb_place(cx, &o)?;

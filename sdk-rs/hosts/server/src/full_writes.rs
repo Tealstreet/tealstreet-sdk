@@ -4,6 +4,7 @@ use crate::methods::{Plan, Refused, Reply};
 use safe_cex_engine::{Capabilities, Store};
 use serde_json::{Value, json};
 
+mod grid;
 pub(crate) mod unique_json;
 
 pub(crate) fn text(v: &str) -> bool {
@@ -265,7 +266,7 @@ pub(crate) fn algo(op: &str, data: &Value) -> Result<(), &'static str> {
             data.as_str().is_some_and(text)
         }
         "chaser:terminateAll" => data.as_object().is_some_and(|v| v.is_empty()),
-        _ => false,
+        op => grid::valid(op, data),
     };
     if valid {
         Ok(())

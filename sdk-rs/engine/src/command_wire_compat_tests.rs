@@ -40,11 +40,18 @@ mod legacy {
         SetTickerSymbols {
             symbols: Vec<String>,
         },
+        SetTickerReceipts {
+            symbols: Vec<String>,
+        },
         #[cfg(feature = "command-ticker-interest")]
         SetTickerInterest {
             symbols: Option<Vec<String>>,
             #[serde(default)]
             all: bool,
+        },
+        #[cfg(feature = "command-builder-fee")]
+        SetBuilderFee {
+            bps: crate::builder_fee::BuilderFee,
         },
         SubscribeOrderBook {
             symbol: String,
@@ -70,6 +77,17 @@ mod legacy {
         CancelOrders {
             command: u32,
             ids: Vec<String>,
+            #[serde(default, rename = "withoutStop")]
+            without_stop: bool,
+        },
+        #[cfg(feature = "command-cover-filled-part")]
+        CoverFilledPart {
+            command: u32,
+            id: String,
+        },
+        #[cfg(feature = "command-cover-filled-part")]
+        FilledPartsDue {
+            command: u32,
         },
         CancelVisibleOrder {
             command: u32,
@@ -87,6 +105,14 @@ mod legacy {
             price: Option<f64>,
             #[serde(default)]
             amount: Option<f64>,
+        },
+        AmendOrderSize {
+            command: u32,
+            id: String,
+            symbol: String,
+            size: crate::order_size::OrderSize,
+            #[serde(default)]
+            price: Option<f64>,
         },
         #[cfg(feature = "command-kucoinspot")]
         AmendOrderWithSymbol {
@@ -178,6 +204,11 @@ mod legacy {
         },
         ReadPositions {
             command: u32,
+        },
+        #[cfg(feature = "command-ticker-interest")]
+        ReadTicker {
+            command: u32,
+            symbol: String,
         },
         CancelAccountOrders {
             command: u32,
@@ -298,6 +329,7 @@ mod legacy {
                     },
                 },
                 CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+                CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
                 #[cfg(feature = "command-ticker-interest")]
                 CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
                     interest: match symbols {
@@ -309,6 +341,8 @@ mod legacy {
                         }
                     },
                 },
+                #[cfg(feature = "command-builder-fee")]
+                CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
                 CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
                 CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
                 CommandIn::SubscribeCandles { symbol, interval } => {
@@ -319,7 +353,21 @@ mod legacy {
                 }
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-                CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelOrders {
+                    command,
+                    ids,
+                    without_stop,
+                } => match without_stop {
+                    true => Self::CancelOrdersWithoutStop { command, ids },
+                    false => Self::CancelOrders { command, ids },
+                },
+                #[cfg(feature = "command-cover-filled-part")]
+                CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+                #[cfg(feature = "command-cover-filled-part")]
+                CommandIn::FilledPartsDue { command } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::FilledPartsDue,
+                },
                 CommandIn::CancelVisibleOrder { command, order } => {
                     Self::CancelVisibleOrder { command, order }
                 }
@@ -341,6 +389,19 @@ mod legacy {
                     id,
                     price,
                     amount,
+                },
+                CommandIn::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
+                } => Self::AmendOrderSize {
+                    command,
+                    id,
+                    symbol,
+                    size,
+                    price,
                 },
                 #[cfg(feature = "command-kucoinspot")]
                 CommandIn::AmendOrderWithSymbol {
@@ -431,6 +492,11 @@ mod legacy {
                 CommandIn::ReadPositions { command } => Self::Venue {
                     command,
                     action: crate::VenueAction::ReadPositions,
+                },
+                #[cfg(feature = "command-ticker-interest")]
+                CommandIn::ReadTicker { command, symbol } => Self::Venue {
+                    command,
+                    action: crate::VenueAction::ReadTicker { symbol },
                 },
                 CommandIn::CancelAccountOrders { command } => Self::Venue {
                     command,
@@ -729,6 +795,10 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("clientOrderId", r#""c""#),
         ],
         vec![
+            ("op", r#""setTickerReceipts""#),
+            ("symbols", r#"["BTCUSDT"]"#),
+        ],
+        vec![
             ("op", r#""fetchPublicTrades""#),
             ("command", "20"),
             ("symbol", r#""BTCUSDT""#),
@@ -756,6 +826,16 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("symbols", r#"["BTCUSDT"]"#),
             ("all", "true"),
         ],
+        vec![
+            ("op", r#""readTicker""#),
+            ("command", "25"),
+            ("symbol", r#""BTCUSDT""#),
+        ],
+    ]);
+    #[cfg(feature = "command-builder-fee")]
+    all.extend([
+        vec![("op", r#""setBuilderFee""#), ("bps", "null")],
+        vec![("op", r#""setBuilderFee""#), ("bps", "1.5")],
     ]);
     #[cfg(feature = "command-options")]
     all.extend([
@@ -794,6 +874,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
         ("symbol", r#""BTCUSDT""#),
         ("limit", "50"),
     ]);
+    #[cfg(feature = "command-cover-filled-part")]
+    all.push(vec![
+        ("op", r#""coverFilledPart""#),
+        ("command", "31"),
+        ("id", r#""a""#),
+    ]);
+    #[cfg(feature = "command-cover-filled-part")]
+    all.push(vec![("op", r#""filledPartsDue""#), ("command", "32")]);
     #[cfg(feature = "command-referrer")]
     all.push(vec![("op", r#""ensureReferrer""#), ("command", "12")]);
     #[cfg(feature = "command-schedule-cancel")]

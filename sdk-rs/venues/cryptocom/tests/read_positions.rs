@@ -223,6 +223,10 @@ fn an_owned_row_outside_the_catalogue_is_named_and_a_flat_one_is_not() {
         "{:?}",
         done(&h, 72)
     );
+    assert_eq!(
+        h.engine.store().positions_complete_except().join(","),
+        "DOGEUSD-PERP"
+    );
 
     let mut h = started();
     read(&mut h, 71);

@@ -39,6 +39,7 @@ family_args() {
   case "$1" in
     asterdex|binance|bitunix|kucoin|kucoinspot|bybit|hyperliquid|txflow|derive|grvt|okx|cryptocom|weex|bingx|mexc|blofin|backpack|bitget|bitrue|phemex|woo|lighter|apexomni|kraken|paradex|polymarket|coinbase|orderly) family=$1 ;;
     bitgetusdc) family=bitget ;;
+    okxspot|okxdemospot) family=okx ;;
     lighter-robinhood) family=lighter ;;
     hyperliquidspot) family=hyperliquid ;;
     krakenspot) family=kraken ;;
@@ -46,8 +47,9 @@ family_args() {
     kodiakfi|mode|what|woofi) family=orderly ;;
     *) echo "Unsupported venue: $1 (expected $venues)" >&2; exit 2 ;;
   esac
-  # Every family links the Rust algos (chaser, TWAP, exec) for the LOCAL worker.
-  build_args=(--locked --release -p safe-cex-wasm --target wasm32-unknown-unknown --no-default-features --features "$family,algos-exec")
+  # Every family links the Rust algos (chaser, TWAP, exec) for the LOCAL worker and
+  # the spike rule engine for the page.
+  build_args=(--locked --release -p safe-cex-wasm --target wasm32-unknown-unknown --no-default-features --features "$family,algos-exec,spike-triggers")
   if [[ $mutation_barriers == true ]]; then
     build_args+=(--features http-mutation-barriers)
   fi

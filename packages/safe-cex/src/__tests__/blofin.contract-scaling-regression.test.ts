@@ -186,10 +186,8 @@ describe('Blofin contract scaling regression', () => {
       },
     });
 
-    expect(callback).toHaveBeenLastCalledWith({
-      bids: [{ price: 76701.1, amount: 143, total: 143 }],
-      asks: [{ price: 76701.4, amount: 183, total: 183 }],
-    });
+    // Only `books` writes the book (TEAL-1384).
+    expect(callback).toHaveBeenCalledTimes(2);
 
     unsubscribe();
   });
@@ -1006,6 +1004,18 @@ describe('Blofin contract scaling regression', () => {
     expect(fills.map((fill) => [fill.amount, fill.price])).toEqual([
       [0.001, 82240.2],
       [0.0002, 82244.2],
+    ]);
+
+    // Announced even when nothing prices it: no average, then one below what filled before, which its repeat keeps.
+    fills.length = 0;
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '2', ''));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '3', '100'));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '3', '100'));
+    exchange.privateWebsocket.handleOrderTopic(frame('partially_filled', '4', '82300'));
+    expect(fills.map((fill) => [fill.amount, fill.price])).toEqual([
+      [0.0008, 0],
+      [0.001, 0],
+      [0.001, 82300],
     ]);
 
     vi.clearAllTimers();

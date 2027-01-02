@@ -125,7 +125,8 @@ describe('createCoreAdapter enforced risk admission', () => {
       throw new Error('ledger write failed');
     });
     const f = fixture((_account, orders) => ({ orders, reserve: () => settle }));
-    await expect(f.adapter.placeOrder(limit(2), 'main')).rejects.toThrow('ledger write failed');
+    // It used to reject here. The order was accepted, so the call now returns it, and the observer gets the error (TEAL-1400).
+    await expect(f.adapter.placeOrder(limit(2), 'main')).resolves.toMatchObject({ orderIds: ['id-1'] });
     expect(settle).toHaveBeenCalledTimes(1);
     expect(f.sent).toHaveLength(1);
   });

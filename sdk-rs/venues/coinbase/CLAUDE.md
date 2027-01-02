@@ -79,6 +79,8 @@ Definite NotSent releases only the reservation acquired by that attempt; it
 must neither clear nor restart reconciliation for an older Unknown placement.
 DRB mutations also reserve their logical recovery key until native read-back;
 a second pending or uncertain mutation cannot replace that reservation.
+A standalone DRB stop or take-profit takes `sl_trigger_type`/`tp_trigger_type`, then
+`trigger_type`, then last. The Advanced Trade path (US futures, spot) refuses a named leg source.
 Protective ACKs and recovery reads must match the requested trigger and basis.
 Bracket ACKs and recovery must also echo the requested fill condition. Missing,
 malformed or different conditions retain Unknown and its instrument fence;
@@ -139,8 +141,13 @@ does not count (known TEAL-955 trade-off).
 **A replacement names the stop it replaces (`replacesOrderId`, TEAL-1122).** `reduction_capacity` counts every resting
 stop, so a full-size stop beside the old one was always refused and a US futures stop could never move. The named order is
 left out when it is an `Open` stop of the same symbol and side; every other name, and a size over the position, gets the
-normal refusal. The caller cancels the old stop once the new one is accepted: until then either one can open a reverse
-position. A batch may name only one stop: no cancel fits between two placements, so the second would be refused halfway.
+normal refusal. The web cancels the old stop once the new one is accepted, the resident once an order list shows it: until
+then either one can open a reverse position. **A stored row does not show that an order rests:** `apply_trade_response`
+stores one as its placement is accepted. `Store::account_orders_listed_at` is when the last list was asked for whose rows are
+all Coinbase's own, and `refresh_uncovered_orders` reads one now (futures and spot accounts; perpetuals have their own path).
+It is not a read cover and grants a client nothing. **A row the engine cannot map, such as the trader's own bracket, does not
+stop a list from counting**: while it rests it is in every list, and Auto SL would never let a stop go. One the store holds
+stays there; one that may be ours (`may_be_ours`) and is not held does stop it, as does a row with no ID. A batch may name only one stop: no cancel fits between two placements, so the second would be refused halfway.
 This check is only ours: create has no reduce-only field, and Coinbase's docs name no limit on resting stops. Whether a second stop needs more margin is untested live.
 Auto SL stops placed before TEAL-955 keep plain IDs, still read as attached,
 and are neither recognised nor consolidated; cancel them by hand.
@@ -150,6 +157,19 @@ parent still marks it protective. Coinbase cannot edit a stop: an amend is refus
 NotSent, so Auto SL moves one by placing the new stop and cancelling the old. DRB rows report native reduce-only
 and take a parent only from `primary_order_id`/`trigger_order_id` (OTO and
 triggered children), so a lone DRB stop has none; not yet checked live.
+
+## Fresh positions read (TEAL-1180)
+
+`readPositions` (`src/fresh_read.rs`) answers only from a list requested after the command: `GET /cfm/positions` for US
+futures, drb `private/get_positions` for perpetuals (`/intx/positions` was retired on 2026-10-01). A list an order change
+overtook is asked again. Coinbase's docs do not say how fresh `/cfm/positions` is after a fill; not yet checked live.
+`fresh_positions` is declared at construction, before the portfolio is known, because hosts read capabilities once; only
+`spotOnly` has none. US futures take no reduce-only order (`reduce_only_market` false), so a close or `nuke` from an
+out-of-date list reads first and is not sent when the read fails. Stops do not wait for it.
+An `/cfm/positions` read with a row that did not map shows the rows that did, but never calls
+`reconcile_positions`, so the list stays out of date and the next close reads again. A read an account
+change overtook is dropped whole. A position on no listed market does not hold the list back, unless the
+store still has an old row for it.
 
 ## Order units (TEAL-1113)
 

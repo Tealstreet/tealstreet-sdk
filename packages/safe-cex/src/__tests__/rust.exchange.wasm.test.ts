@@ -715,8 +715,8 @@ describe('RustEngineExchange', () => {
     publicSocket('{"e":"depthUpdate","E":1,"T":1,"s":"BTCUSDT","U":106,"u":107,"pu":105,"b":[["98.7","2"]],"a":[]}');
     await until(() => books.length > 0);
     const book = books[books.length - 1];
-    expect(book.bids[0]).toEqual({ price: 99, amount: 5, total: 5 });
-    expect(book.asks[0]).toEqual({ price: 101, amount: 5, total: 5 });
+    expect(book.bids[0]).toEqual({ price: 99, amount: 5, total: 5, amountBase: 5, amountQuote: 495 });
+    expect(book.asks[0]).toEqual({ price: 101, amount: 5, total: 5, amountBase: 5, amountQuote: 505 });
 
     publicSocket('{"e":"bookTicker","s":"BTCUSDT","b":"99.5","a":"99.6"}');
     await until(() => store.tickersBySymbol.BTCUSDT.bid === 99.5);
@@ -1622,8 +1622,8 @@ describe('RustEngineExchange', () => {
     const { symbol, orderbook } = mainBooks[0] as { symbol: string; orderbook: { bids: unknown[] } };
     expect(symbol).toBe('BTCUSDT');
     expect(orderbook.bids).toEqual([
-      { price: 99, amount: 5, total: 5 },
-      { price: 98.5, amount: 1, total: 6 },
+      { price: 99, amount: 5, total: 5, amountBase: 5, amountQuote: 495 },
+      { price: 98.5, amount: 1, total: 6, amountBase: 1, amountQuote: 98.5 },
     ]);
     expect(workerBooks).toEqual([]);
     main.dispose();

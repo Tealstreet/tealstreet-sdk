@@ -1,4 +1,6 @@
 //! The shared JSON command boundary for engine hosts.
+#[cfg(feature = "command-builder-fee")]
+use crate::builder_fee::BuilderFee;
 #[cfg(any(
     feature = "command-asterdex",
     feature = "command-kucoinspot",
@@ -8,6 +10,7 @@ use crate::model::CancelOrderRef;
 #[cfg(feature = "command-asterdex")]
 use crate::model::StpMode;
 use crate::model::{Interval, PlaceOrderOpts, PositionSide};
+use crate::order_size::{OrderSize, SizedOrder};
 #[cfg(feature = "command-ticker-interest")]
 use crate::ticker_interest::TickerInterest;
 use crate::{Command, Query, SubscriptionTopic};
@@ -34,12 +37,21 @@ enum CommandIn {
     SetTickerSymbols {
         symbols: Vec<String>,
     },
+    /// Counts ticker deliveries for these symbols alone (`section::TICKER_RECEIPTS`).
+    SetTickerReceipts {
+        symbols: Vec<String>,
+    },
     #[cfg(feature = "command-ticker-interest")]
     /// `null` streams every ticker; a list, even an empty one, streams only what it names.
     /// `all` beside a list also says a list of every market is open.
     SetTickerInterest {
         symbols: Option<Vec<String>>,
         all: bool,
+    },
+    /// The trader's builder rate in bps; `null` while it is unknown.
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee {
+        bps: BuilderFee,
     },
     SubscribeOrderBook {
         symbol: String,
@@ -62,9 +74,23 @@ enum CommandIn {
         command: u32,
         orders: Vec<PlaceOrderOpts>,
     },
+    PlaceSizedOrders {
+        command: u32,
+        orders: Vec<SizedOrder>,
+    },
     CancelOrders {
         command: u32,
         ids: Vec<String>,
+        without_stop: bool,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart {
+        command: u32,
+        id: String,
+    },
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue {
+        command: u32,
     },
     CancelVisibleOrder {
         command: u32,
@@ -80,6 +106,13 @@ enum CommandIn {
         id: String,
         price: Option<f64>,
         amount: Option<f64>,
+    },
+    AmendOrderSize {
+        command: u32,
+        id: String,
+        symbol: String,
+        size: OrderSize,
+        price: Option<f64>,
     },
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol {
@@ -163,6 +196,11 @@ enum CommandIn {
     ReadPositions {
         command: u32,
     },
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker {
+        command: u32,
+        symbol: String,
+    },
     CancelAccountOrders {
         command: u32,
     },
@@ -243,8 +281,11 @@ enum Op {
     #[cfg(feature = "command-options")]
     FetchAccountGreeks,
     SetTickerSymbols,
+    SetTickerReceipts,
     #[cfg(feature = "command-ticker-interest")]
     SetTickerInterest,
+    #[cfg(feature = "command-builder-fee")]
+    SetBuilderFee,
     SubscribeOrderBook,
     UnsubscribeOrderBook,
     SubscribeCandles,
@@ -252,10 +293,15 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    #[cfg(feature = "command-cover-filled-part")]
+    CoverFilledPart,
+    #[cfg(feature = "command-cover-filled-part")]
+    FilledPartsDue,
     CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
+    AmendOrderSize,
     #[cfg(feature = "command-kucoinspot")]
     AmendOrderWithSymbol,
     CancelSymbolOrders,
@@ -282,6 +328,8 @@ enum Op {
     #[cfg(feature = "command-bitget")]
     RegisterCancelChecks,
     ReadPositions,
+    #[cfg(feature = "command-ticker-interest")]
+    ReadTicker,
     CancelAccountOrders,
     FetchClosedPositions,
     FetchClosedPnl,
@@ -329,6 +377,12 @@ struct SetTickerSymbolsIn {
     symbols: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetTickerReceipts with 1 element")]
+struct SetTickerReceiptsIn {
+    symbols: Vec<String>,
+}
+
 #[cfg(feature = "command-ticker-interest")]
 #[derive(Deserialize)]
 #[serde(expecting = "struct variant CommandIn::SetTickerInterest with 2 elements")]
@@ -336,6 +390,13 @@ struct SetTickerInterestIn {
     symbols: Option<Vec<String>>,
     #[serde(default)]
     all: bool,
+}
+
+#[cfg(feature = "command-builder-fee")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::SetBuilderFee with 1 element")]
+struct SetBuilderFeeIn {
+    bps: BuilderFee,
 }
 
 #[derive(Deserialize)]
@@ -378,10 +439,28 @@ struct PlaceOrdersIn {
 }
 
 #[derive(Deserialize)]
-#[serde(expecting = "struct variant CommandIn::CancelOrders with 2 elements")]
+#[serde(expecting = "struct variant CommandIn::CancelOrders with 3 elements")]
 struct CancelOrdersIn {
     command: u32,
     ids: Vec<String>,
+    /// Absent from every caller but the trader's own "cancel anyway" (TEAL-1267).
+    #[serde(default, rename = "withoutStop")]
+    without_stop: bool,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CoverFilledPart with 2 elements")]
+struct CoverFilledPartIn {
+    command: u32,
+    id: String,
+}
+
+#[cfg(feature = "command-cover-filled-part")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::FilledPartsDue with 1 element")]
+struct FilledPartsDueIn {
+    command: u32,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +487,24 @@ struct AmendOrderIn {
     price: Option<f64>,
     #[serde(default)]
     amount: Option<f64>,
+}
+
+/// A command of its own: `amendOrder` ignores a field it does not know, so an older engine
+/// would change the price and leave the size as it was.
+#[derive(Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    expecting = "struct variant CommandIn::AmendOrderSize with 5 elements"
+)]
+struct AmendOrderSizeIn {
+    #[serde(rename = "op")]
+    _op: serde::de::IgnoredAny,
+    command: u32,
+    id: String,
+    symbol: String,
+    size: OrderSize,
+    #[serde(default)]
+    price: Option<f64>,
 }
 
 #[cfg(feature = "command-kucoinspot")]
@@ -565,6 +662,14 @@ struct RegisterCancelChecksIn {
 #[serde(expecting = "struct variant CommandIn::ReadPositions with 1 element")]
 struct ReadPositionsIn {
     command: u32,
+}
+
+#[cfg(feature = "command-ticker-interest")]
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::ReadTicker with 2 elements")]
+struct ReadTickerIn {
+    command: u32,
+    symbol: String,
 }
 
 #[derive(Deserialize)]
@@ -727,10 +832,19 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let SetTickerSymbolsIn { symbols } = payload(json)?;
             CommandIn::SetTickerSymbols { symbols }
         }
+        Op::SetTickerReceipts => {
+            let SetTickerReceiptsIn { symbols } = payload(json)?;
+            CommandIn::SetTickerReceipts { symbols }
+        }
         #[cfg(feature = "command-ticker-interest")]
         Op::SetTickerInterest => {
             let SetTickerInterestIn { symbols, all } = payload(json)?;
             CommandIn::SetTickerInterest { symbols, all }
+        }
+        #[cfg(feature = "command-builder-fee")]
+        Op::SetBuilderFee => {
+            let SetBuilderFeeIn { bps } = payload(json)?;
+            CommandIn::SetBuilderFee { bps }
         }
         Op::SubscribeOrderBook => {
             let SubscribeOrderBookIn { symbol } = payload(json)?;
@@ -752,13 +866,35 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
             let RepairSubscriptionIn { topic } = payload(json)?;
             CommandIn::RepairSubscription { topic }
         }
+        Op::PlaceOrders if json.contains("\"size\"") => {
+            let (command, orders) = crate::order_size::decode_orders(json)?;
+            CommandIn::PlaceSizedOrders { command, orders }
+        }
         Op::PlaceOrders => {
             let PlaceOrdersIn { command, orders } = payload(json)?;
             CommandIn::PlaceOrders { command, orders }
         }
         Op::CancelOrders => {
-            let CancelOrdersIn { command, ids } = payload(json)?;
-            CommandIn::CancelOrders { command, ids }
+            let CancelOrdersIn {
+                command,
+                ids,
+                without_stop,
+            } = payload(json)?;
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop,
+            }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::CoverFilledPart => {
+            let CoverFilledPartIn { command, id } = payload(json)?;
+            CommandIn::CoverFilledPart { command, id }
+        }
+        #[cfg(feature = "command-cover-filled-part")]
+        Op::FilledPartsDue => {
+            let FilledPartsDueIn { command } = payload(json)?;
+            CommandIn::FilledPartsDue { command }
         }
         Op::CancelVisibleOrder => {
             let CancelVisibleOrderIn { command, order } = payload(json)?;
@@ -781,6 +917,23 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
                 id,
                 price,
                 amount,
+            }
+        }
+        Op::AmendOrderSize => {
+            let AmendOrderSizeIn {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+                ..
+            } = payload(json)?;
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
             }
         }
         #[cfg(feature = "command-kucoinspot")]
@@ -923,6 +1076,11 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::ReadPositions => {
             let ReadPositionsIn { command } = payload(json)?;
             CommandIn::ReadPositions { command }
+        }
+        #[cfg(feature = "command-ticker-interest")]
+        Op::ReadTicker => {
+            let ReadTickerIn { command, symbol } = payload(json)?;
+            CommandIn::ReadTicker { command, symbol }
         }
         Op::CancelAccountOrders => {
             let CancelAccountOrdersIn { command } = payload(json)?;
@@ -1087,6 +1245,7 @@ impl From<CommandIn> for Command {
                 },
             },
             CommandIn::SetTickerSymbols { symbols } => Self::SetTickerSymbols { symbols },
+            CommandIn::SetTickerReceipts { symbols } => Self::SetTickerReceipts { symbols },
             #[cfg(feature = "command-ticker-interest")]
             CommandIn::SetTickerInterest { symbols, all } => Self::SetTickerInterest {
                 interest: match symbols {
@@ -1094,6 +1253,8 @@ impl From<CommandIn> for Command {
                     symbols => TickerInterest::All(symbols.unwrap_or_default()),
                 },
             },
+            #[cfg(feature = "command-builder-fee")]
+            CommandIn::SetBuilderFee { bps } => Self::SetBuilderFee { fee: bps },
             CommandIn::SubscribeOrderBook { symbol } => Self::SubscribeOrderBook { symbol },
             CommandIn::UnsubscribeOrderBook { symbol } => Self::UnsubscribeOrderBook { symbol },
             CommandIn::SubscribeCandles { symbol, interval } => {
@@ -1104,7 +1265,37 @@ impl From<CommandIn> for Command {
             }
             CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
             CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
-            CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+            CommandIn::PlaceSizedOrders { command, orders } => {
+                Self::PlaceSizedOrders { command, orders }
+            }
+            CommandIn::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            } => Self::AmendOrderSize {
+                command,
+                id,
+                symbol,
+                size,
+                price,
+            },
+            CommandIn::CancelOrders {
+                command,
+                ids,
+                without_stop: false,
+            } => Self::CancelOrders { command, ids },
+            CommandIn::CancelOrders { command, ids, .. } => {
+                Self::CancelOrdersWithoutStop { command, ids }
+            }
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::CoverFilledPart { command, id } => Self::CoverFilledPart { command, id },
+            #[cfg(feature = "command-cover-filled-part")]
+            CommandIn::FilledPartsDue { command } => Self::Venue {
+                command,
+                action: crate::VenueAction::FilledPartsDue,
+            },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
                 Self::CancelOrdersWithSymbols {
@@ -1220,6 +1411,11 @@ impl From<CommandIn> for Command {
             CommandIn::ReadPositions { command } => Self::Venue {
                 command,
                 action: crate::VenueAction::ReadPositions,
+            },
+            #[cfg(feature = "command-ticker-interest")]
+            CommandIn::ReadTicker { command, symbol } => Self::Venue {
+                command,
+                action: crate::VenueAction::ReadTicker { symbol },
             },
             CommandIn::CancelAccountOrders { command } => Self::Venue {
                 command,

@@ -2,6 +2,7 @@ import type { EngineBridgeConstruction } from '@tealstreet/safe-cex-wasm/host';
 
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { BETA_VENUES } from '../../exchanges/rust/betaVenues';
 import * as construction from '../../exchanges/rust/construction';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -39,6 +40,10 @@ it('uses construction policy before startup instead of inferring identity or rea
   expect(exchange.engineCapabilities).toBeUndefined();
   expect(exchange.options).toEqual({ key: options.key, secret: options.secret });
   expect(options.secondary_key).toBe('fixture-read');
+});
+
+it.each(BETA_VENUES.filter((name) => name.endsWith('spot')))('declares %s as a spot venue', (name) => {
+  expect(construction.deriveBridgeConstruction(name, { key: '', secret: '' }).spot).toBe(true);
 });
 
 it('applies the declared API-index guard before loading or starting an engine', async () => {

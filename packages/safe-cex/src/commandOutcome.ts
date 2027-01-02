@@ -9,6 +9,7 @@ import type {
   VenueErrorDetail,
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ErrorCategory } from './health/errorPatterns';
+import type { SentSize } from './sentSizes';
 
 import {
   amendTargetOf,
@@ -20,6 +21,7 @@ import {
   writeCommandOf,
   writePlanElementsOf,
 } from '@tealstreet/safe-cex-wasm/host';
+import { sentSizesOfError } from './sentSizes';
 
 // Engine reply commands that only read. A read's failure, a 120 s timeout included, names
 // which one through `readCommand` / `error_read_command` (TEALSTREET-NEXT-F3T); `command`
@@ -28,8 +30,8 @@ const READ_COMMANDS: ReadonlySet<string> = new Set([
   'fetchAccount', 'fetchAccountGreeks', 'fetchAccountTier', 'fetchBalanceInfo', 'fetchCandles',
   'fetchClosedPnl', 'fetchClosedPositions', 'fetchFills', 'fetchIncome', 'fetchLeverage', 'fetchMarkets',
   'fetchMaxLeverage', 'fetchOptionChain', 'fetchOptionChains', 'fetchOrderBook', 'fetchOrderHistory',
-  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'findOrderByClientOrderId', 'readPositions',
-  'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
+  'fetchOrders', 'fetchPublicTrades', 'fetchStpMode', 'filledPartsDue', 'findOrderByClientOrderId', 'readPositions',
+  'readTicker', 'refreshMarkets', 'refreshOrders', 'refreshSettings', 'registerCancelChecks',
 ]);
 const readCommandOf = (value: unknown): string | undefined =>
   typeof value === 'string' && READ_COMMANDS.has(value) ? value : undefined;
@@ -135,6 +137,9 @@ export type SerializedCommandError = {
   failedOrderIndex?: number;
   /** Complete validated logical outcomes, including the untouched suffix. */
   elements?: VenueErrorDetail['elements'];
+  /** Sizes in coins or dollars, by the order's place in the command. On an answer, these are the orders that went out. On
+   *  an error, as here, they are the sizes prepared for sending, and none when nothing was sent (`sentSizesOfError`). */
+  sentSizes?: SentSize[];
   errorReported?: boolean;
 };
 
@@ -164,6 +169,8 @@ export const serializeCommandError = (value: unknown): SerializedCommandError =>
   if (amendTarget) result.amendTarget = amendTarget;
   const elements = writePlanElementsOf(source.elements);
   if (elements) result.elements = elements;
+  const sentSizes = sentSizesOfError(source);
+  if (sentSizes.length > 0) result.sentSizes = sentSizes;
   const errorReported = isErrorReported(value) ? true : source.errorReported;
   if (typeof errorReported === 'boolean') result.errorReported = errorReported;
   for (const key of ['name', 'stack', 'command', 'clientOrderId', 'receiptKey', 'venueCode', 'venueMessage'] as const) {
@@ -261,9 +268,16 @@ const authRefusalOf = (value: unknown): AuthRefusal | undefined => {
   return AUTH_REFUSALS.find((refusal) => refusal === authRefusal);
 };
 
+/**
+ * Set by a host's own engine loader when it stops trying: the download failed, or a release replaced the page's files.
+ * A worker's error must carry it to the page, which would otherwise take a lost download for a refused key.
+ */
+const ENGINE_LOAD_CAUSES = ['ENGINE_LOAD_FAILED', 'ENGINE_LOAD_OUTDATED'] as const;
+type EngineLoadCause = (typeof ENGINE_LOAD_CAUSES)[number];
+
 /** The classified fields of an engine error, for the `'error'` event payload. */
 export type ClassifiedError = {
-  causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE' | 'PROTECTIVE_AMEND_REFUSED';
+  causeCode?: OrderRefusalCause | 'UNSUPPORTED_VENUE_ROUTE' | 'PROTECTIVE_AMEND_REFUSED' | EngineLoadCause;
   kind?: ExchangeErrorKind;
   outcome?: CommandOutcome;
   venueCode?: string;
@@ -290,6 +304,8 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
     causeCode === 'UNSUPPORTED_VENUE_ROUTE'
   )
     result.causeCode = causeCode;
+  const engineLoad = ENGINE_LOAD_CAUSES.find((cause) => cause === causeCode);
+  if (engineLoad) result.causeCode = engineLoad;
   const operation = writeCommandOf(command);
   if (operation) result.command = operation;
   const read = readCommandOf(command) ?? readCommandOf((value as { readCommand?: unknown }).readCommand);
@@ -343,6 +359,8 @@ const ERROR_CAUSES: readonly string[] = [
   'ORDER_GONE',
   'STALE_NONCE',
   'ORDER_FENCED',
+  'PROXY_AUTHORIZATION',
+  'ACCOUNT_SETUP',
   'PROTECTIVE_AMEND_REFUSED',
   'REDUCE_ONLY_NO_POSITION',
   'POST_ONLY_WOULD_TAKE',
@@ -358,6 +376,8 @@ const ERROR_CAUSES: readonly string[] = [
   'HISTORY_WINDOW_MISMATCH',
   'HISTORY_NETWORK',
   'HISTORY_TIMEOUT',
+  'DEVICE_CLOCK',
+  'SIGNING_KEY_UNREADABLE',
 ];
 
 /** Detached, closed cause and history evidence for diagnostics; never copies a row or request. */

@@ -341,7 +341,8 @@ impl Woo {
                 Kind::Bbos => changed(row.bid, t.bid) || changed(row.ask, t.ask),
                 Kind::Marks => changed(row.price, t.mark),
             };
-            if !dirty {
+            // After a reconnect an unchanged price is news too (TEAL-1578).
+            if !dirty && !cx.store.awaits_quote(&t.symbol) {
                 continue;
             }
             cx.store.update_ticker_at(index, |t| match kind {
@@ -650,13 +651,16 @@ impl Venue for Woo {
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
+    /// Its cancel of a symbol is the exchange's own request.
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
+        true
+    }
 
     fn guard_order_mutations(&self) -> bool {
         true
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Trade(request) => Some(request.command()),

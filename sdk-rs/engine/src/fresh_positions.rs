@@ -2,7 +2,7 @@
 //! numbers its reads; a waiter holds, per read key (a product), the first read
 //! number that may answer it, so an in-flight read can never settle it.
 use crate::engine::Cx;
-use crate::model::PositionSide;
+use crate::model::{MarginType, PositionSide};
 use crate::request_context::{CommandEntryError, Context, Operation, Owner};
 use crate::{ErrorKind, Outcome, VenueError};
 use serde::Serialize;
@@ -26,6 +26,9 @@ struct OpenRow<'a> {
     symbol: &'a str,
     side: PositionSide,
     contracts: f64,
+    /// Tells two positions on one side apart (OKX); absent where the venue's row names none.
+    #[serde(rename = "marginType", skip_serializing_if = "Option::is_none")]
+    margin_type: Option<MarginType>,
 }
 
 #[derive(Default)]
@@ -127,6 +130,7 @@ impl FreshPositions {
                     symbol: &position.symbol,
                     side: position.side,
                     contracts: position.contracts,
+                    margin_type: position.margin_type,
                 })
                 .collect();
             let body = serde_json::to_string(&FreshAnswer {
@@ -144,6 +148,18 @@ impl FreshPositions {
     /// Read `generation` failed, or could not speak for every row.
     pub fn failed<P>(&mut self, cx: &mut Cx<'_, P>, key: u8, generation: u32, error: &VenueError) {
         cx.store.invalidate_positions();
+        self.unmapped(cx, key, generation, error);
+    }
+
+    /// Read `generation` landed without every row, and its list already says which it misses
+    /// (`Store::reconcile_positions_except`): the command fails, what the list proves stays.
+    pub fn unmapped<P>(
+        &mut self,
+        cx: &mut Cx<'_, P>,
+        key: u8,
+        generation: u32,
+        error: &VenueError,
+    ) {
         self.waiters.retain(|waiter| {
             if !waiter
                 .legs

@@ -4,7 +4,7 @@
 use super::{
     ACCOUNT_TARGET, NUKE_CLOSE_RETRY_MS, NUKE_FLAT_SETTLE_MS, OpenRow, named, open_positions,
 };
-use crate::native::{Adapter, CancelAllScope};
+use crate::native::Adapter;
 use crate::{Host, placement, rows};
 use safe_cex_engine::command::decode_command;
 use serde_json::{Value, json};
@@ -101,10 +101,7 @@ impl Adapter {
     /// Every option symbol that may hold a resting order: the store's live orders,
     /// the option positions and the host's attempted placements, positionless or not.
     fn option_order_symbols(&self, positions: &[Value]) -> Vec<String> {
-        let placed = match self.cancel_all.as_ref().map(|scopes| scopes()) {
-            Some(CancelAllScope::Symbols(placed)) => placed,
-            _ => Vec::new(),
-        };
+        let placed = (self.cancel_all.as_ref()).map_or_else(Vec::new, |scopes| scopes().placed());
         let snapshot = self.snapshot();
         let store = self.cx.port.store();
         let mut symbols: Vec<String> = rows(&snapshot, "orders")

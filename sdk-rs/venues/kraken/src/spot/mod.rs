@@ -468,6 +468,11 @@ impl KrakenSpot {
     }
 }
 impl Venue for KrakenSpot {
+    /// The lowest tier's counter, as the tier is not readable here: 60 orders, less one a second.
+    /// https://docs.kraken.com/exchange/guides/general/ratelimits
+    fn order_limit(&self) -> Option<safe_cex_engine::OrderLimit> {
+        Some(safe_cex_engine::OrderLimit::counter(60, 1.))
+    }
     fn display_name(&self) -> Option<&str> {
         Some("Kraken")
     }
@@ -482,6 +487,10 @@ impl Venue for KrakenSpot {
         true
     }
     fn fence_uncertain_placements(&self) -> bool {
+        true
+    }
+    /// Its list goes on past an order Kraken says is gone (`sweep_goes_on`).
+    fn symbol_cancel_passes_cancelled(&self) -> bool {
         true
     }
     fn guard_order_mutations(&self) -> bool {
@@ -502,7 +511,6 @@ impl Venue for KrakenSpot {
     }
 
     type Pending = Pending;
-    #[cfg(not(target_arch = "wasm32"))]
     fn http_write_command(&self, pending: &Pending) -> Option<safe_cex_engine::CommandId> {
         match pending {
             Pending::Private(request) if request.kind.is_trade() => self.trading.command(),
@@ -524,10 +532,16 @@ impl Venue for KrakenSpot {
         }
     }
 
+    /// It also cancels the accepted orders it has no row of.
+    fn symbol_cancel_names_accepted(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             nuke_account_cancel: true,
             symbol_cancel_misses_unseen: true,
+            // The legs are orders of their own, sent without waiting for the fill (TEAL-1285).
+            refuses_resting_entry_legs: true,
             ..safe_cex_engine::Capabilities::NO_HISTORY
         }
     }
@@ -971,7 +985,7 @@ impl Venue for KrakenSpot {
             }
             return;
         }
-        if self.private_timer(cx, timer) {
+        if self.private_timer(cx, timer) || self.trade_timer(cx, timer) {
             return;
         }
         if self.poll == Some(timer) {

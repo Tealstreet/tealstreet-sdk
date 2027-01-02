@@ -9,16 +9,17 @@ use safe_cex_num::{js_number_string, math_max, math_min};
 
 use super::walk_trade::walk_trade;
 use super::{
-    BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, TradeModel, WalkItem,
-    WalkRole, js_comparator_order,
+    BeyondCause, EPSILON, Lot, MAX_TIE_GROUP, ModelOptions, SidePosition, StopOverride, TradeModel,
+    WalkItem, WalkRole, js_comparator_order,
 };
+use crate::attached_legs::{follows_its_entry, is_waiting_entry_leg};
 use crate::currency::{
     RiskCurrencyContext, is_quanto, native_position_size, quote_to_risk_currency,
 };
 use crate::settings::{EnforcedPolicy, MaxLoss};
 use crate::types::{
     self, Book, Candidate, ClassifyOptions, Exposure, Leg, Market, Order, OrderHook, OrderSide,
-    OrderStatus, OrderType, Position, PositionMode, PositionSide, PtrKey, StopState,
+    OrderStatus, OrderType, Position, PositionMode, PositionSide, PtrKey, StopSize, StopState,
     UnknownBracketEntry,
 };
 use crate::walk::{
@@ -145,6 +146,117 @@ pub(crate) fn farther_of(side: PositionSide, a: Option<f64>, b: Option<f64>) -> 
             math_max(a, b)
         }),
     }
+}
+
+/// TS: waitingEntryStops. The stop rows of entries still waiting on the book: each says where its own entry's stop rests.
+pub(crate) fn waiting_entry_stops(book: &Book) -> Vec<Rc<Order>> {
+    book.orders
+        .iter()
+        .filter(|order| {
+            order.order_type == OrderType::StopLoss
+                && WORKING_STOP.contains(&order.status)
+                && valid_price(Some(order.price))
+                && is_waiting_entry_leg(order, &book.orders)
+        })
+        .cloned()
+        .collect()
+}
+
+/// TS: listedStopOf. The farthest of `stops` that is `entry`'s own, at its limit where that exits worse; one being
+/// edited counts at both its prices.
+pub(crate) fn listed_stop_of(
+    side: PositionSide,
+    entry: &Rc<Order>,
+    stops: &[Rc<Order>],
+    edited: Option<&StopOverride>,
+) -> Option<f64> {
+    stops
+        .iter()
+        .filter(|stop| is_waiting_entry_leg(stop, std::slice::from_ref(entry)))
+        .fold(None, |far, stop| {
+            let to = edited
+                .filter(|edited| edited.order_id == stop.id)
+                .and_then(|edited| valid_or_undefined(Some(edited.price)));
+            let limit = stop
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.conditional_order_price);
+            let exit = farther_of(side, Some(stop.price), valid_or_undefined(limit));
+            farther_of(side, far, farther_of(side, exit, to))
+        })
+}
+
+/// TS: entryOfStop. The working entry `stop` is attached to.
+pub(crate) fn entry_of_stop<'a>(
+    book: &'a Book,
+    entry_side: OrderSide,
+    stop: &Rc<Order>,
+) -> Option<&'a Rc<Order>> {
+    book.orders.iter().find(|row| {
+        is_working_opening_order(row, entry_side, book.leg_of.as_ref())
+            && is_waiting_entry_leg(stop, std::slice::from_ref(*row))
+    })
+}
+
+/// TS: listedSizeOf. The size `entry`'s own `stops` close, each its own; everything for a whole one and for one that is
+/// part of the entry. `None` where none is listed.
+pub(crate) fn listed_size_of(
+    book: &Book,
+    entry: &Rc<Order>,
+    stops: &[Rc<Order>],
+    edited: Option<&StopOverride>,
+) -> Option<f64> {
+    stops
+        .iter()
+        .filter(|stop| is_waiting_entry_leg(stop, std::slice::from_ref(entry)))
+        .fold(None, |total, stop| {
+            let to = edited
+                .filter(|edited| edited.order_id == stop.id)
+                .and_then(|edited| edited.native_size);
+            let size = match to {
+                _ if follows_its_entry(stop, entry) => f64::INFINITY,
+                Some(StopSize::Whole) => f64::INFINITY,
+                Some(StopSize::Native(size)) => size,
+                None if stop.close == Some(true) || stop.amount == 0.0 => f64::INFINITY,
+                None => (book.native_remaining)(stop),
+            };
+            Some(total.unwrap_or(0.0) + size)
+        })
+}
+
+/// TS: isPartlyStopped. Whether an entry lists stops of its own that close less than all of `native_size`.
+pub(crate) fn is_partly_stopped(listed_size: Option<f64>, native_size: f64) -> bool {
+    listed_size.is_some_and(|size| size.is_nan() || size < native_size - EPSILON)
+}
+
+/// TS: pricesEntryStop. Whether an edit of `stop`, one of a waiting entry's `stops`, is priced through that entry, so
+/// it is counted once. Not moved farther past its own limit, where it would never fill.
+pub(crate) fn prices_entry_stop(
+    book: &Book,
+    entry_side: OrderSide,
+    stops: &[Rc<Order>],
+    stop: &Rc<Order>,
+    to: &StopOverride,
+) -> bool {
+    if !stops.iter().any(|row| Rc::ptr_eq(row, stop)) {
+        return false;
+    }
+    let past = |a: f64, b: f64| {
+        if entry_side == OrderSide::Buy {
+            a < b
+        } else {
+            a > b
+        }
+    };
+    let limit = stop
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.conditional_order_price)
+        .filter(|limit| valid_price(Some(*limit)));
+    if past(to.price, stop.price) && limit.is_some_and(|limit| past(to.price, limit)) {
+        return false;
+    }
+    entry_of_stop(book, entry_side, stop).is_some()
 }
 
 /// TS: entrySideOf.

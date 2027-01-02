@@ -11,11 +11,6 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
   return retainedRustPolicy(await importOriginal<typeof import('../../exchanges/rust/betaVenues')>());
 });
 
-vi.hoisted(() => {
-  // HyroTrader builds Bybit REST clients during construction, before the test ever starts I/O.
-  process.env.NEXT_PUBLIC_HYROTRADER_PROD_REST_URL ??= 'https://hyrotrader-prod.test';
-});
-
 const liveInstances: BaseExchange[] = [];
 /**
  * This test dynamically imports and constructs EVERY registered exchange, so its

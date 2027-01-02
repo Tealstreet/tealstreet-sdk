@@ -31,6 +31,9 @@ function isStop(o: Order): boolean {
  *   - range:    from <p1> to <p2> (price-range; limits only)
  *   - id:       a trailing ID match (3+ chars of [A-Za-z0-9_-])
  *
+ * A final `anyway` also cancels an order kept because its filled part could not get a stop of its
+ * own (Hyperliquid, TEAL-1267).
+ *
  * An optional trailing market must be a complete name. Unsupported argument
  * order and leftover tokens refuse before cancellation.
  */
@@ -58,6 +61,7 @@ export class CancelCommand extends TradingBaseCommand {
     'cancel last 1',
     'cancel from 49000 to 50000',
     'cancel 1234abcd',
+    'cancel 1234abcd anyway',
   ];
   readonly requiresConnection = true;
 
@@ -68,7 +72,11 @@ export class CancelCommand extends TradingBaseCommand {
       return this.error('Not connected to exchange');
     }
 
-    const args = this.getRawArgs(ctx);
+    const raw = this.getRawArgs(ctx);
+    const anyway = raw.length > 2 && raw[raw.length - 1].toLowerCase() === 'anyway';
+    const args = anyway ? raw.slice(0, -1) : raw;
+    const cancel = (picked: Order[]) =>
+      anyway ? exchange.cancelOrders!(picked, null, { withoutStop: true }) : exchange.cancelOrders!(picked);
     const assignment = this.refuseOrderAssignments(ctx);
     if (assignment) return assignment;
     const orders = exchange.store?.orders ?? [];
@@ -140,7 +148,7 @@ export class CancelCommand extends TradingBaseCommand {
           picked = [...limitOrders].sort((a, b) => b.lastUpdate - a.lastUpdate).slice(0, n);
           break;
       }
-      await exchange.cancelOrders(picked);
+      await cancel(picked);
       this.printSuccess(ctx, `Cancelling ${picked.length} ${head} ${targetSymbol} order(s)`);
       return this.success();
     }
@@ -170,7 +178,7 @@ export class CancelCommand extends TradingBaseCommand {
         this.printInfo(ctx, `No ${targetSymbol} limit orders in [${lo}, ${hi}]`);
         return this.success();
       }
-      await exchange.cancelOrders(inRange);
+      await cancel(inRange);
       this.printSuccess(
         ctx,
         `Cancelling ${inRange.length} ${targetSymbol} order(s) in [${lo}, ${hi}]`,
@@ -190,7 +198,7 @@ export class CancelCommand extends TradingBaseCommand {
           o.type === OrderType.Limit &&
           (wantRO ? o.reduceOnly : !o.reduceOnly),
       );
-      await exchange.cancelOrders(filtered);
+      await cancel(filtered);
       this.printSuccess(
         ctx,
         `Cancelling ${filtered.length} ${targetSymbol} ${wantRO ? 'reduce-only' : 'non-reduce-only'} order(s)`,
@@ -205,7 +213,7 @@ export class CancelCommand extends TradingBaseCommand {
         return this.error('Exchange does not support canceling specific orders');
       }
       const lims = orders.filter((o) => o.symbol === targetSymbol && isLimit(o));
-      await exchange.cancelOrders(lims);
+      await cancel(lims);
       this.printSuccess(ctx, `Cancelling ${lims.length} ${targetSymbol} limit order(s)`);
       return this.success();
     }
@@ -215,7 +223,7 @@ export class CancelCommand extends TradingBaseCommand {
         await exchange.cancelSymbolOrders(targetSymbol);
       } else if (exchange.cancelOrders) {
         const symbolOrders = orders.filter((o) => o.symbol === targetSymbol);
-        await exchange.cancelOrders(symbolOrders);
+        await cancel(symbolOrders);
       } else {
         return this.error('Exchange does not support canceling orders');
       }
@@ -250,13 +258,13 @@ export class CancelCommand extends TradingBaseCommand {
           picked = candidates;
           label = head;
         }
-        await exchange.cancelOrders(picked);
+        await cancel(picked);
         this.printSuccess(ctx, `Cancelling ${picked.length} ${targetSymbol} ${label} order(s)`);
         return this.success();
       }
       case 'stops': {
         const stops = orders.filter((o) => o.symbol === targetSymbol && isStop(o));
-        await exchange.cancelOrders(stops);
+        await cancel(stops);
         this.printSuccess(ctx, `Cancelling all ${targetSymbol} stops`);
         return this.success();
       }
@@ -267,7 +275,7 @@ export class CancelCommand extends TradingBaseCommand {
           const sideStops = orders.filter(
             (o) => o.symbol === targetSymbol && o.side === wantSide && isStop(o),
           );
-          await exchange.cancelOrders(sideStops);
+          await cancel(sideStops);
           this.printSuccess(ctx, `Cancelling all ${targetSymbol} ${head} stops`);
           return this.success();
         }
@@ -290,7 +298,7 @@ export class CancelCommand extends TradingBaseCommand {
             this.printError(ctx, `No open order matching ${label}`);
             return this.error('Order not found');
           }
-          await exchange.cancelOrders(matches);
+          await cancel(matches);
           this.printSuccess(
             ctx,
             pieces.length === 1

@@ -8,6 +8,8 @@ import type { CliAutoStopAdmitRequest, CliAutoStopHost } from '@tealstreet/cli-c
 import { getProxyTokenFromConfig } from '../auth';
 import {
   enforcedRiskSettingsBehindPush,
+  confirmEnforcedRiskSettings,
+  enforcedRiskSettingsConfirmed,
   enforcedRiskSettingsCurrent,
   enforcedRiskSettingsProblem,
   noteEnforcedRiskRevisionPushed,
@@ -38,9 +40,12 @@ import { createOneShotAutoStop } from './one-shot';
 export interface AutoStopSessionOptions {
   readonly accounts: () => MaintainedAccount[];
   readonly warn: (text: string) => void;
+  readonly info?: (text: string) => void;
   readonly createSocket?: (url: string) => RelaySocket;
   /** The REPL's persisted simulation mode: while it is on, Auto SL stands down and sends nothing to the venue. */
   readonly simulating?: () => boolean;
+  /** Runs what shares this session's socket (the spike rules); the answer stops it, before the socket closes. */
+  readonly onGateway?: (gateway: GatewaySocket, deviceId: string) => () => void;
 }
 
 interface Session {
@@ -106,6 +111,8 @@ const build = (opts: AutoStopSessionOptions): Session => {
     accounts: opts.accounts,
     readSettings: readEnforcedRiskSnapshot,
     settingsCurrent: () => enforcedRiskSettingsCurrent(),
+    settingsConfirmed: () => enforcedRiskSettingsConfirmed(),
+    confirmSettings: confirmEnforcedRiskSettings,
     settingsBehindPush: enforcedRiskSettingsBehindPush,
     settingsProblem: enforcedRiskSettingsProblem,
     settingsReadSeq: enforcedRiskSettingsReadSeq,
@@ -118,6 +125,7 @@ const build = (opts: AutoStopSessionOptions): Session => {
     lifetime: () => epoch,
     sessionCurrent: () => isStorageSessionCurrent(epoch),
     warn: opts.warn,
+    info: opts.info,
   });
   // as web's critical settings link: every (re)subscription, resync or interruption needs a fresh read before a write,
   // and while the link is down a read is current for less (`ENFORCED_RISK_LINK_DOWN_CURRENT_MS`)
@@ -154,11 +162,13 @@ const build = (opts: AutoStopSessionOptions): Session => {
   const offSettings = onEnforcedRiskSettingsChanged(() => driver.sync());
   gateway.start();
   driver.start();
+  const stopSharing = opts.onGateway?.(gateway, deviceId);
   return {
     gateway,
     leases,
     driver,
     dispose: () => {
+      stopSharing?.();
       // releases go out on the socket before it closes, so another device takes over at once
       driver.stop();
       leases.leaveAll();

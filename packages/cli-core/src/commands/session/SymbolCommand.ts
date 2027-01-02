@@ -1,4 +1,4 @@
-import { marketRefusal, resolveSymbolIfListed } from '../../utils/resolveMarketSymbol';
+import { resolveSymbolIfListed, symbolRefusal } from '../../utils/resolveMarketSymbol';
 import { BaseCommand } from '../BaseCommand';
 import { CommandCategory, type CommandContext, type CommandResult } from '../Command';
 
@@ -30,18 +30,20 @@ export class SymbolCommand extends BaseCommand {
     // market-data outage rather than a symbol that was never real.
     //
     // No connection yet (requiresConnection is false) means no markets to
-    // resolve against — keep the old behaviour rather than rejecting input the
-    // user cannot yet validate.
+    // resolve against — keep the text as typed. The REPL picks its market once
+    // the account's markets are listed (`pickTypedSymbol`).
     const resolved = resolveSymbolIfListed(ctx.exchange, rawSymbol);
     if (!resolved) {
-      return this.error(
-        marketRefusal(ctx.exchange, rawSymbol) ??
-          `Unknown symbol "${newSymbol}" on ${ctx.exchange?.name ?? 'this exchange'}.`,
-      );
+      return this.error(symbolRefusal(ctx.exchange, rawSymbol));
     }
 
     ctx.adapter.setDefaultSymbol(resolved);
-    this.printInfo(ctx, `Symbol set to ${resolved}`);
+    this.printInfo(
+      ctx,
+      ctx.exchange?.store?.markets?.length
+        ? `Symbol set to ${resolved}`
+        : `Symbol set to ${resolved}. Its market is looked up once an account has connected.`,
+    );
 
     return {
       success: true,

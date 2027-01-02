@@ -139,13 +139,17 @@ const socketStats = () => ({
 /** Commands the engine takes without an id, so it can never answer them: waiting for one only times out.
  * `the_host_waits_only_for_commands_the_engine_can_answer` (engine) compares this with every command. */
 const UNANSWERED_OPS = new Set([
-  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'subscribeOrderBook',
-  'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+  'publicFeedUpdate', 'setPollScale', 'networkRestored', 'setTickerSymbols', 'setTickerInterest', 'setTickerReceipts',
+  'subscribeOrderBook', 'unsubscribeOrderBook', 'subscribeCandles', 'unsubscribeCandles', 'repairSubscription',
+  'setBuilderFee',
 ]);
 
 const CHUNK_BYTES = 16 * 1024;
 const MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+/** Reads that Kraken Spot, KuCoin and GRVT take as a POST. Any other older-style POST counts as a write. */
+const POSTED_READ = new RegExp('^https://[^/]+(?:/0/private/(?:Balance|OpenOrders|GetWebSocketsToken)|/api/v1/bullet-(?:private|public)'
+  + '|/(?:full|lite)/v1/(?:positions|order|open_orders|[a-z_]+_(?:history|summary)|get_[a-z_]+|all_instruments|book|mini|kline))$');
 const COMMAND_WAIT_ORDERS = 32;
 const COMMAND_WAIT_PER_ORDER_MS = 2_000;
 const MAX_COMMAND_WAIT_MS = 2_147_483_647;
@@ -158,7 +162,7 @@ const commandTimeout = (value) => {
   }
   return value;
 };
-const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
+const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'coverFilledPart', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode', 'setStpMode',
   'setAccountTier', 'scheduleCancel']);
 export const writeCommandOf = (value) => typeof value === 'string' && WRITE_COMMANDS.has(value) ? value : undefined;
@@ -522,6 +526,9 @@ const engineUnusable = (error) => !(error instanceof Error)
 /** By number, as `safe_cex_engine::restart_state::Refusal`. */
 const RESTART_REFUSALS = [undefined, 'account', 'version', 'malformed', 'tooLarge', 'lostEvidence'];
 
+/** Events that only say something about their command's orders, and the property of the answer that carries them. */
+const ANSWER_ROWS = { 'order.size_rounded': 'roundedSizes', 'order.size_sent': 'sentSizes' };
+
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
     this.commandTimeoutMs = commandTimeout(options.commandTimeoutMs === undefined ? DEFAULT_COMMAND_TIMEOUT_MS : options.commandTimeoutMs);
@@ -572,6 +579,8 @@ export class EngineHost {
     this.timers = new Map();
     this.commands = new Map();
     this.commandAdmissions = new Map();
+    // By command: { check, wrote, refusal }, asked only before a request goes out.
+    this.commandSendChecks = new Map();
     // Timed commands owning a sign attempt, HTTP request or managed preparation.
     this.stageCauses = new Map();
     this.stageCause = undefined;
@@ -658,7 +667,7 @@ export class EngineHost {
   }
 
   // Preserve native argument counts without per-message closures or rest arrays.
-  invoke(fn, a, b, c, d) {
+  invoke(fn, a, b, c, d, e) {
     this.assertHttpHandoffIdle();
     if (!this.checkAlgoOwner()) return;
     try {
@@ -689,7 +698,8 @@ export class EngineHost {
         case 2: result = fn.call(this.engine, a); break;
         case 3: result = fn.call(this.engine, a, b); break;
         case 4: result = fn.call(this.engine, a, b, c); break;
-        default: result = fn.call(this.engine, a, b, c, d); break;
+        case 5: result = fn.call(this.engine, a, b, c, d); break;
+        default: result = fn.call(this.engine, a, b, c, d, e); break;
       }
       if (this.engine.failed?.()) {
         this.failEngine(new Error('Engine resource identities exhausted'));
@@ -712,6 +722,7 @@ export class EngineHost {
     let onEvent;
     let onStage;
     let assertCurrent;
+    let beforeSend;
     try {
       if (command.op === 'scheduleCancel' && command.time != null
           && (!Number.isSafeInteger(command.time) || command.time < 0)) {
@@ -726,12 +737,14 @@ export class EngineHost {
       onStage = options?.onStage;
       if (onStage !== undefined && typeof onStage !== 'function') throw new TypeError('Command stage observer must be a function');
       assertCurrent = options?.assertCurrent;
-      if (assertCurrent !== undefined) {
-        if (typeof assertCurrent !== 'function') throw new TypeError('Command owner check must be a function');
+      if (assertCurrent !== undefined && typeof assertCurrent !== 'function') throw new TypeError('Command owner check must be a function');
+      beforeSend = options?.beforeSend;
+      if (beforeSend !== undefined && typeof beforeSend !== 'function') throw new TypeError('Command send check must be a function');
+      if (assertCurrent !== undefined || beforeSend !== undefined) {
         if (typeof this.engine.httpCommandOwner !== 'function') {
           throw new ExchangeError('Engine predates command ownership checks; update the SDK/WASM', { kind: 'unsupported', outcome: 'notSent' });
         }
-        if (assertCurrent() !== undefined) {
+        if (assertCurrent?.() !== undefined) {
           throw new ExchangeError('Command owner check must complete synchronously', { kind: 'invalidInput', outcome: 'notSent' });
         }
       }
@@ -748,6 +761,11 @@ export class EngineHost {
         receiptKey: `${this.receiptSession ??= receiptSession(this.entropy)}:${reply}`, commandId: reply, orderIdentities: [] };
     } catch (error) { return Promise.reject(error); }
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
+    const timed = this.transport.awaitAnswer && WRITE_COMMANDS.has(command.op) && typeof this.engine.httpCommandOwner === 'function';
+    if (reply !== undefined && (beforeSend || timed)) {
+      this.commandSendChecks.set(reply, { check: beforeSend, wrote: false,
+        ...(timed ? { wall: Date.now(), startedAt: this.transport.now() } : {}) });
+    }
     const promise = reply === undefined
       ? Promise.resolve()
       : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
@@ -771,10 +789,12 @@ export class EngineHost {
             ? this.transport : globalThis;
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
+            const early = this.sleptBefore(startedAt + timeoutMs);
+            if (early && this.commands.has(reply)) { timer = clock.setTimeout(notify, early); return; }
             const current = this.commands.get(reply);
             if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
-          const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
+          let timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
           // Also tolerate synchronous timer adapters and disposal during scheduling.
           if (this.commands.get(reply) !== pending) {
@@ -831,6 +851,22 @@ export class EngineHost {
     }
   }
 
+  /** How long a timer that just fired still has to run, when the engine's time left something out. */
+  sleptBefore(at) {
+    if (!this.transport.awaitAnswer) return 0;
+    const early = at - this.transport.now();
+    // A browser's own timer may run a fraction of a millisecond early.
+    return early > 1 ? early : 0;
+  }
+
+  /**
+   * What the engine's time left out since `send`'s command began. An order still unsent does not get it:
+   * the engine cannot tell, so it would let the order go out that much late.
+   */
+  leftOut(send) {
+    return Math.max(0, Date.now() - send.wall - (this.transport.now() - send.startedAt));
+  }
+
   /** A response arrived for a request `owner` owns. */
   noteResponse(owner) {
     const evidence = owner === undefined ? undefined : this.commands.get(owner)?.evidence;
@@ -858,6 +894,8 @@ export class EngineHost {
     this.commands.delete(id);
     for (const [key, cause] of this.stageCauses) if (cause === id) this.stageCauses.delete(key);
     try { pending.clearDeadline?.(); } catch { /* A timer adapter cannot strand the caller. */ }
+    const sentSizes = pending.answerRows?.sentSizes;
+    if (rejected && sentSizes && value instanceof Error && Object.isExtensible(value)) value.sentSizes = sentSizes;
     if (rejected) pending.reject(value);
     else pending.resolve(value);
   }
@@ -912,6 +950,62 @@ export class EngineHost {
     this.invoke(this.engine.setSourceClockOffset, Number.isFinite(offsetMs) ? offsetMs : undefined);
   }
 
+  /** Whether the stored price of `symbol` may be old because nothing streams it. */
+  tickerStale(symbol) {
+    if (this.disposed || typeof this.engine.tickerStale !== 'function') return false;
+    return this.invoke(this.engine.tickerStale, symbol, this.transport.now());
+  }
+
+  /** The symbols a frame-fed engine still holds for an uncertain write, comma-joined as `orders.held`
+   * names them (`''`: the account); `undefined` when none, disposed, or on an older build. */
+  heldOrders() {
+    if (this.disposed || typeof this.engine.heldOrders !== 'function') return undefined;
+    return this.invoke(this.engine.heldOrders) ?? undefined;
+  }
+
+  /** What the engine replacing a frame-fed one must hold: every symbol with an order in flight or without
+   * an answer, named as `heldOrders` does; `undefined` when none, disposed, or on an older build. */
+  unansweredOrders() {
+    if (this.disposed || typeof this.engine.unansweredOrders !== 'function') return undefined;
+    return this.invoke(this.engine.unansweredOrders) ?? undefined;
+  }
+
+  /** Which coins have an order that is not confirmed, in flight included: safe-cex's `UnconfirmedOrders`.
+   * An engine that is disposed, older or on an exchange without that record cannot tell. */
+  unconfirmedOrders() {
+    const cannotTell = { kind: 'cannotTell' };
+    if (this.disposed || typeof this.engine.unconfirmedOrders !== 'function') return cannotTell;
+    const named = this.invoke(this.engine.unconfirmedOrders);
+    if (typeof named !== 'string') return cannotTell;
+    const coins = named.split(',').filter(Boolean).map((entry) => {
+      const side = { '+': 'buy', '-': 'sell' }[entry[0]];
+      return { symbol: entry.slice(1), ...(side && { side }) };
+    });
+    return coins.some(({ symbol }) => !symbol) ? { kind: 'account' } : { kind: 'coins', coins };
+  }
+
+  /** The stops and take profits on one of those symbols that are none of its unanswered orders;
+   * empty when it cannot tell, disposed, or on an older build. */
+  stopsApart(symbol) {
+    if (this.disposed || typeof this.engine.stopsApart !== 'function') return [];
+    return this.invoke(this.engine.stopsApart, symbol).split(',').filter(Boolean);
+  }
+
+  /** Whether a group of requests is being handed off: until that returns, most calls throw. */
+  get handingOffHttp() { return Boolean(this.managedHttp?.groupHandoff); }
+
+  /** Hold one symbol an earlier engine's `unansweredOrders` named, whose order may still land for
+   * `landsInMs`, until the data source sends orders read after both that and this call, or until
+   * `endsInMs`. Of its stops only those in `apart`, that engine's `stopsApart`, may move meanwhile.
+   * `false`, holding nothing, on an older build or a disposed engine. */
+  holdOrders(symbol, landsInMs, endsInMs, apart = []) {
+    this.assertHttpHandoffIdle();
+    if (this.disposed || typeof this.engine.holdOrders !== 'function') return false;
+    const now = this.transport.now();
+    this.run(this.invoke(this.engine.holdOrders, symbol, now + landsInMs, now + endsInMs, now, apart.join(',')));
+    return true;
+  }
+
   /** Venue state to keep for `scope` (the host's account key) across an engine
    * restart, as bytes; `undefined` when the venue keeps none or the engine is gone. */
   exportRestartState(scope) {
@@ -928,7 +1022,7 @@ export class EngineHost {
     return rules ? { step: rules[0], minimum: rules[1], contracts: rules[2] === 1 } : undefined;
   }
 
-  /** Restore what an earlier engine for the same `scope` exported. `false`, applying
+  /** Merge in what another engine for the same `scope` exported. `false`, applying
    * nothing, for another account's record, an unreadable one, or an older build. */
   restoreRestartState(scope, record) {
     this.assertHttpHandoffIdle();
@@ -940,13 +1034,18 @@ export class EngineHost {
     return refused === 0 || refused === true;
   }
 
-  /** Diagnostics only: how many restart links the engine holds now, and why it refused the
-   * last record given to it, if it did. `undefined` without restart state or an engine. */
+  /** Diagnostics only: how many restart links the engine holds now, how many brackets it dropped
+   * for room while maybe still open, and why it refused the last record given to it, if it did. `undefined` without restart state or an engine. */
   restartLinks() {
     if (this.disposed || typeof this.engine.restartLinkCount !== 'function') return undefined;
     const held = this.invoke(this.engine.restartLinkCount);
     if (held === undefined) return undefined;
-    return { held, ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}) };
+    const droppedOpen = this.engine.restartLinksDropped ? this.invoke(this.engine.restartLinksDropped) : undefined;
+    return {
+      held,
+      ...(droppedOpen === undefined ? {} : { droppedOpen }),
+      ...(this.restartRefusal ? { refusal: this.restartRefusal } : {}),
+    };
   }
 
   /** The whole current state as one frame (an ArrayBuffer), for a consumer
@@ -1219,6 +1318,7 @@ export class EngineHost {
     for (const [id, pending] of this.commands) this.settleCommand(id, this.deadError
       ? new EngineDeadError(this.deadError.cause, pending.identity) : new EngineDisposedError(pending.identity, true), true);
     this.commandAdmissions.clear();
+    this.commandSendChecks.clear();
     for (const id of this.socketFailures.keys()) attempt(() => this.clearSocketFailure(id));
     for (const controller of this.requests.values()) attempt(() => controller.abort());
     this.requests.clear();
@@ -1292,6 +1392,7 @@ export class EngineHost {
     const id = action.request;
     const controller = new AbortController();
     this.requests.set(id, controller);
+    let answered;
     let prepared;
     let bound;
     try {
@@ -1305,6 +1406,8 @@ export class EngineHost {
         signal: controller.signal,
       };
       let response;
+      if (packet.method !== 'GET' && POSTED_READ.test(packet.url)) packet.requestClass = 'read';
+      else if (packet.method !== 'GET') answered = this.transport.awaitAnswer?.();
       if (action.deadlineMs === undefined) {
         response = await this.transport.request(packet);
       } else {
@@ -1340,6 +1443,7 @@ export class EngineHost {
         if (!this.disposed) this.run(this.invoke(this.engine.httpFailed, id, message, this.transport.now()));
       }
     } finally {
+      answered?.();
       bound?.cancel?.();
       prepared?.cancel?.();
       this.requests.delete(id);
@@ -1821,6 +1925,8 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
+        // No venue sends orders here. One that did would need its own `transport.awaitAnswer` handling:
+        // only HTTP writes keep their answer when the device sleeps (TEAL-1280).
         try {
           const socket = this.sockets.get(action.socket);
           if (socket) {
@@ -1856,6 +1962,12 @@ export class EngineHost {
         const notify = () => {
           if (this.deferHttpNotification(notify)) return;
           if (fired || this.disposed || (armed && this.timers.get(id) !== handle)) return;
+          const early = this.sleptBefore(action.at);
+          if (early) {
+            handle = transport.setTimeout(notify, early);
+            this.timers.set(id, handle);
+            return;
+          }
           fired = true;
           this.timers.delete(id);
           this.run(this.invoke(engine.timer, id, transport.now()));
@@ -1939,13 +2051,22 @@ export class EngineHost {
             operation: fields.historyOperation, kind: fields.historyFailureKind, venueCode: fields.historyVenueCode,
           }) : undefined;
         }
+        // TEAL-1400: the answer to a placement or an amend says which sizes were cut to the venue's step.
+        // The event's own text is the engine's, in English, so it goes to the log and to no listener.
+        // And what an order sized in coins or dollars went out as.
+        const key = Object.hasOwn(ANSWER_ROWS, code) ? ANSWER_ROWS[code] : undefined;
+        const logged = key !== undefined;
+        if (logged && pending) {
+          const { command: _command, ...row } = fields;
+          ((pending.answerRows ??= {})[key] ??= []).push(row);
+        }
         const event = { level, code, message, fields };
         let callbackFailure;
-        try { pending?.onEvent?.(event); }
+        try { if (!logged) pending?.onEvent?.(event); }
         catch (cause) { callbackFailure = new CommandDiagnosticCallbackError(cause); }
-        const handler = this.handlers.onEvent ? 'onEvent' : 'onLog';
+        const handler = this.handlers.onEvent && !logged ? 'onEvent' : 'onLog';
         try {
-          if (this.handlers.onEvent) this.handlers.onEvent(event);
+          if (handler === 'onEvent') this.handlers.onEvent(event);
           else if (level !== 'debug') this.handlers.onLog?.(level === 'warn' ? 'warning' : level, message);
         } catch (cause) { callbackFailure ??= new HostObserverCallbackError(cause, handler, code); }
         // A broken observer cannot skip a later native completion.
@@ -1982,6 +2103,8 @@ export class EngineHost {
       }
       case 'done': {
         this.commandAdmissions.delete(action.command);
+        const refusal = this.commandSendChecks.get(action.command)?.refusal;
+        this.commandSendChecks.delete(action.command);
         this.stage(action.command, 'reply');
         const pending = this.commands.get(action.command);
         if (!pending) {
@@ -1993,7 +2116,10 @@ export class EngineHost {
           break;
         }
         if (action.error !== undefined && action.detail && typeof action.detail.message === 'string') {
-          const error = new ExchangeError(action.detail.message, action.detail);
+          // The engine knows only that a request was not prepared; the check knows why.
+          const detail = refusal && action.detail.outcome === 'notSent'
+            ? { ...action.detail, message: refusal.message, kind: refusal.kind ?? action.detail.kind } : action.detail;
+          const error = new ExchangeError(detail.message, detail);
           classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
@@ -2025,6 +2151,9 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
+          const ids = Array.isArray(result) ? result : result?.orderIds;
+          for (const [key, value] of Object.entries(pending.answerRows ?? {}))
+            if (Array.isArray(ids)) Object.defineProperty(ids, key, { value, writable: true, configurable: true });
           // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {
             const kind = transientReadKind(pending.firstCommandError);

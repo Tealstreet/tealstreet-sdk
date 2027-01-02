@@ -105,7 +105,7 @@ pub(super) fn paradex_projection(
 
 /// Lighter keeps its label identity: its registered-key admission owns that read.
 pub(crate) fn enabled(init: &InitPayload) -> bool {
-    crate::delegated::enabled(&init.exchange_name)
+    crate::delegated::hosted(&init.exchange_name)
         && !matches!(init.exchange_name.as_str(), "lighter" | "lighter-robinhood")
         && init.public_only != Some(true)
         && !init.account_name.starts_with("__pub_")
@@ -156,6 +156,15 @@ pub(super) fn prefixed(text: &str) -> String {
     } else {
         format!("0x{text}")
     }
+}
+
+/// The account whose streams Hyperliquid counts: the vault, else the main account, else
+/// `key`. `key` is always a public address, never a secret: admission (`key_id`) refused
+/// any other before this, so it may be kept in memory and compared as it is.
+pub(super) fn hyperliquid_stream_account(init: &InitPayload) -> String {
+    let named = [init.vault.as_deref(), init.application_id.as_deref()];
+    let account = (named.into_iter().flatten()).find(|address| !address.is_empty());
+    prefixed(account.unwrap_or(&init.key))
 }
 
 fn stark_address(text: Option<&str>) -> Result<String, String> {
@@ -266,7 +275,7 @@ fn family(venue: &str) -> &str {
     match venue {
         "bybitinverse" | "bybitspot" | "bybitdemo" | "hyrotrader" => "bybit",
         "binancepm" | "binanceinverse" | "binancespot" | "binanceoptions" => "binance",
-        "okxeu" | "okxdemo" | "okxeudemo" => "okx",
+        "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot" => "okx",
         "bitgetinverse" | "bitgetusdc" => "bitget",
         "kucoinspot" => "kucoin",
         "hyperliquidspot" => "hyperliquid",
@@ -281,8 +290,13 @@ fn scope(init: &InitPayload) -> String {
     let family = family(venue);
     let testnet = init.testnet == Some(true);
     let network = match venue {
-        "okx" | "okxeu" | "okxdemo" | "okxeudemo" if testnet || venue.ends_with("demo") => "demo",
+        "okx" | "okxeu" | "okxdemo" | "okxeudemo" | "okxspot" | "okxdemospot"
+            if testnet || venue.contains("demo") =>
+        {
+            "demo"
+        }
         "bybitdemo" if !testnet => "demo",
+        _ if init.is_hyrotrader_demo() => "demo",
         "binancespot" if testnet => "spot-testnet",
         _ if testnet => "testnet",
         _ => "mainnet",
@@ -322,6 +336,7 @@ pub(super) fn actor_digest(user: &str, init: &InitPayload) -> Result<Option<Stri
     let product = match (init.exchange_name.as_str(), init.testnet == Some(true)) {
         ("okxdemo", _) => "okx",
         ("okxeudemo", _) => "okxeu",
+        ("okxdemospot", _) => "okxspot",
         // Bybit demo with `testnet` routes to ordinary Bybit testnet.
         ("bybitdemo", true) => "bybit",
         (venue, _) => venue,

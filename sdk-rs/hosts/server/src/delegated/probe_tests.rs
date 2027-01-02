@@ -189,7 +189,7 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
         return;
     }
     if venue == "hyrotrader" {
-        let origin = "https://sim-tealstreet.hyro.site";
+        let origin = "https://sim-bybit.hyro.trade";
         assert!(
             seen.urls
                 .iter()
@@ -200,17 +200,17 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
         assert!(
             seen.sockets
                 .iter()
-                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/public/linear")
+                .any(|url| url == "wss://sim-bybit.hyro.trade/v5/public/linear")
         );
         assert!(
             seen.sockets
                 .iter()
-                .any(|url| url == "wss://sim-tealstreet.hyro.site/v5/private")
+                .any(|url| url == "wss://sim-bybit.hyro.trade/v5/private")
         );
         assert!(
             seen.sockets
                 .iter()
-                .all(|url| url.starts_with("wss://sim-tealstreet.hyro.site/"))
+                .all(|url| url.starts_with("wss://sim-bybit.hyro.trade/"))
         );
     }
     if venue == "paper" {
@@ -239,7 +239,7 @@ pub(crate) fn assert_variant_startup(venue: &str, seen: &Seen) {
             "category=linear",
         ),
         "hyrotrader" => (
-            "https://sim-tealstreet.hyro.site",
+            "https://sim-bybit.hyro.trade",
             "/v5/account/wallet-balance",
             "category=linear",
         ),
@@ -1782,8 +1782,9 @@ fn generated_readiness_matches_every_per_venue_record() {
         );
         count += 1;
     }
-    // 43 since paper.json joined the catalog.
-    assert_eq!(count, 43);
+    // 45 since paper.json joined, with okxspot.json and okxdemospot.json
+    // (excluded until a funded Hosted proof).
+    assert_eq!(count, 45);
     assert!(!cosigned_ready(&crate::envelope::InitPayload {
         exchange_name: "future-unproved-venue".into(),
         ..Default::default()

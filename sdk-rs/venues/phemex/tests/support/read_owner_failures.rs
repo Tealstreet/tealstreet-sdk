@@ -585,9 +585,6 @@ impl Venue for Pressure {
     fn guard_order_mutations(&self) -> bool {
         self.venue.guard_order_mutations()
     }
-    fn fence_uncertain_cancel_all(&self) -> bool {
-        self.venue.fence_uncertain_cancel_all()
-    }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         if let Command::SetTickerSymbols { symbols } = &command {
             if let Some(count) = symbols

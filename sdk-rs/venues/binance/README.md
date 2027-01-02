@@ -63,17 +63,17 @@ Native lot rebalancing, whole-plan filter refusals and new fail-stop rules are
 outside this parity change. Engine-owned transport classification remains in
 place. Binance does not adopt `WritePlan` as a dispatch gate.
 
-Maximum-size splitting copies the reference allocator exactly: it emits
-`ceil(amount / max)` equal rounded lots followed by a separately rounded remainder.
-It does not correct rounding loss or a remainder below the native minimum.
-`legacy_lot_allocation` records all four profiles' wire quantities for 26/5/1
-(`4,4,4,4,4,4,1`), 22/10/2 (`6,6,6,2`), and a below-minimum remainder
-12/5/1 (`3,3,3,2`), where the inputs are amount/maximum/step.
+An order above the maximum is split by the shared `num::split_lots` (TEAL-1400), so its lots add up to exactly the
+order. `legacy_lot_allocation` records all four profiles' wire quantities for 26/5/1 (`5,4,4,4,4,4,1`), 22/10/2
+(`8,6,6,2`), and 12/5/1 (`4,3,3,2`), where the inputs are amount/maximum/step. A remainder below the native minimum
+is still sent as its own lot.
 
 Attached Spot and COIN-M SL/TP children each keep the whole adjusted intent
-quantity. For amount 11/max 5/step 1, the primary entry is `[3,3,3,1]` (sum 10),
-while SL and TP are each `[11]`. The kept entry under-allocation does not change
-attached protection quantities; standalone stops retain the primary split policy.
+quantity. For amount 11/max 5/step 1, the primary entry is `[4,3,3,1]`, while SL and TP are each `[11]`; standalone stops retain the primary split policy.
+
+A Spot limit order, IOC and FOK included, refuses attached SL/TP before anything is sent
+(`refusesRestingEntryLegs`, TEAL-1285): the children are orders of their own, sent without
+waiting for the fill, so one could fill although the entry never did. Market orders keep them.
 
 After a definite native batch item refusal in a successful HTTP response, USD-M
 and COIN-M continue later chunks and attached children, matching the reference's
@@ -98,7 +98,17 @@ put-backs retain master's protection reporting and no-resend rules.
 | Split lots / chunks: USD-M, COIN-M definite native batch row refusal | Continue later writes | `binance.exchange.ts:1997`, `binanceinverse.exchange.ts:937` |
 | Split lots / chunks: HTTP failure, including Spot and PM serial placement | Stop | `binance.exchange.ts:2012`, `binancespot.exchange.ts:586`, `binancepm.exchange.ts:1035` |
 | Attached TP/SL: HTTP failure | Stop later children | `binance.exchange.ts:2029`, `binancepm.exchange.ts:1068` |
+| Whole-position stop or take profit placed over an open one (USD-M, COIN-M): new one definitely refused after the old one's cancel landed | Put the old one back once, with its own price, trigger source and hedge side; never after Unknown, or when the cancel found it already gone | TS cancels, then places, with no put-back; Rust only (TEAL-1346) |
 | Cancel-replace: replacement definitely refused after a proven protective cancel | Preserve master Rust's one exact original-stop put-back; no put-back after Unknown | TS cancel/place: `binance.exchange.ts:1617`, `binanceinverse.exchange.ts:808`, `binancespot.exchange.ts:459`, `binancepm.exchange.ts:834`; retained Rust: master `6890877e6`, `trading.rs:1388-1438` |
+
+Binance allows one closePosition stop and one closePosition take profit per direction
+and answers a second one with -4130, keeping the first; it never replaces. So on USD-M
+and COIN-M **we** cancel the old one, right before its own replacement, never earlier in
+the command. A price that would fire at once is refused before that cancel. -4130 is
+checked before -2021, so sending the new one first can't test it. PM never cancels: the
+refusal names the stop still open. -4509 (no open position) and -4130 end the put-back
+only when the old stop gets them too. The put-back has no journal row; the refused
+stop's row carries the final words.
 
 Placement failures include the reporting-only `WritePlan` journal. Its indexes
 follow prepared step order, with one row per native batch element; a conflicting
@@ -162,7 +172,7 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    cancel. Its held row ends as a confirmed cancel would end it, only when bound to
    that leg's Binance ID: `FINISHED` as closed, the others as cancelled. A leg
    Binance no longer finds carries no ID, so its held row is left to the orders
-   snapshot. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
+   snapshot, which that answer asks for. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
@@ -183,6 +193,17 @@ and cancel them if still there. PM retains its separate targeted read-back requi
 If the one allowed signature resend is refused before submission, its in-flight
 leg is named as possibly open alongside queued legs. A successful resend leaves
 no warning about that leg.
+
+**A gone entry whose stop the same command names** (TEAL-1361). `-2011` on an entry
+says it is not open, never that nothing of it filled. Its read-back then goes out
+before any stop is cancelled, and its named legs are cancelled only when the row shows
+it cancelled with `executedQty` 0. With a fill from any source, another status or no
+answer they are kept, and each one's result is "not sent". The entry's own result
+follows its row. A USD-M or COIN-M stop's row lacks its client ID, so `algo_clients`
+keeps it from the open-algo list and `ALGO_UPDATE`; where neither gave one (a frame-fed
+engine), a stop of the same symbol on the opposite side counts as the entry's.
+The same goes for an entry whose own cancel Binance refuses: it is still open, so its named
+stops, and those that count as its own, are kept.
 
 **A possible fill always wins** (TEAL-178). Every source that can report an
 order's fill calls one intake (`report_execution`) before its own acceptance
@@ -310,6 +331,28 @@ the Tealstreet proxy):
 USD-M and COIN-M were not live-checked: the team has no key for those accounts
 yet.
 
+
+## Reading the order list
+
+The open orders are read at startup and again as soon as the account stream opens, the first
+time as after a reconnect: an order placed before the stream opens is pushed to no one. A
+startup list still in flight is followed by that second one. A normal start therefore makes
+two reads (`openOrders` and the open stop orders each time; Spot reads `openOrders` alone),
+as before; the second used to wait 10 s.
+
+Each order event also asks for a read 10 s after the last event of a burst. Events less than
+10 s apart postpone it to at most 30 s after the first, so they cause at most two reads a
+minute. Events further apart than that each get their own read. One that falls due while
+another read is out goes out when that one ends. A cascade's leg that Binance no longer finds
+also asks for a read, so its row does not stay open on a quiet account.
+
+## User data stream outages
+
+A failed listenKey create retries from 5 s up to every 60 s, a failed keepalive every 60 s. Each failure
+is a `stream.unavailable` warning. The fourth in one outage is the only error, and from there the text
+says how long the outage has lasted; only an open stream (or an accepted keepalive) ends it. A refusal,
+such as a bad key or an inactive account, is an error at once, because no retry ends it.
+
 ## Limit amends
 
 A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
@@ -409,6 +452,29 @@ PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
 order, which the modify endpoint does not accept.
 
+### Linked Spot orders (TEAL-1285)
+
+Orders placed as a Binance order list (OCO, OTO, OTOCO, OPO, OPOCO), for example on
+Binance's own site, share an `orderListId`. Binance: "Canceling an individual order from an order
+list will cancel the entire order list" (`DELETE /api/v3/orderList` notes). A Spot amend cancels
+first, so it would lose the other side with nothing placed for it. An amend, of price or
+size, of any order in a list is therefore refused NotSent, and both orders keep resting.
+Membership comes from `orderListId` in `openOrders` and `g` in `executionReport`; -1 or an
+absent field means no list. The last order left of an OTO is still refused, because the row
+does not say whether its partner has finished.
+
+A frame-fed engine learns the membership from `VENUE_STATE` (the kind byte of the Spot rows,
+TEAL-1561). When a source does not say, an edit first reads the order (`GET /api/v3/order`,
+2 s at most, beside the price band's read) and is refused NotSent if that fails. Every other
+Spot edit sends what it always did. Orders with our own client-ID prefix need no read: we place no lists.
+
+A cancel that names one linked order but not its open partner is refused NotSent and names the
+partner. Both named together, and Cancel all, go out as before. With the membership unknown the
+cancel goes out at once. The answer is either that order, whose `orderListId` is then read
+(`GET /api/v3/orderList`) for the partners our store still shows open, or the whole list with
+its `orderReports`. Either way the trader is warned of every other order that ended. That read
+only names them: the cancel's own result never depends on it.
+
 ### Price band before a cancel-replace
 
 A PM or Spot LIMIT amend checks the replacement's price against the symbol's
@@ -454,6 +520,35 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
 
+## A close beside resting closing limits
+
+In one-way mode Binance refuses a reduce-only order with `-4118` when it and an open order on the
+same side would together be larger than the position ([USD-M error
+codes](https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code): it
+"would create an opposite-side position and lead to insufficient margin").
+
+Measured on Portfolio Margin USD-M on 2027-01-01, each resting order for the whole size: only a
+resting limit causes the refusal, for a close of all or half of the position. Beside a stop alone
+or a take profit alone the close fills, and that order stays open. With all three resting, the
+close fills once the limit alone is cancelled. In hedge mode the close is not refused. Plain
+USD-M and COIN-M take the same code path but are not measured.
+
+- **A market close of the whole position** (sent alone, as every close button, hotkey, script,
+  CLI `close` and nuke does): the closing limits of the same symbol and side are cancelled,
+  never a stop or take profit, and the close is sent once more with the same client order ID.
+  The refusal is classified `RefusedResend`, so the engine's journal permits that one resend
+  and no other. An `orders.replaced` notice says how many limits went.
+- A cancel that is refused or unanswered ends the command: the close is not sent again and the
+  error says that the position is still open (on a 5xx the engine's `UNKNOWN_AFTER_REFUSAL`
+  stands, and the caller reads the position). So does a second refusal. An unanswered close,
+  first or second, is never repeated; after the second the error says that the position may
+  still be open. A limit that is already gone does not hold the close.
+- **A limit on that side that is not reduce-only** may be there to open the other way. It is
+  never cancelled; the error names it.
+- **Any other reduce-only order** is refused, never cut, and the error names the limits.
+- Without a limit on that side in the store, and for a close split over the market's maximum size or
+  sent in a batch, Binance's own refusal stands.
+
 ## Bounded fill and order history
 
 Bounded userTrades and allOrders reads treat limit as a physical page size.
@@ -471,6 +566,19 @@ All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
 
+## Hedge leg on order rows (TEAL-487)
+
+A hedge-mode order closes through its position side, and Binance reports it with
+`reduceOnly: false`. Every USD-M, COIN-M and Portfolio Margin order row, from REST
+lists and private streams, ordinary, conditional and algo alike, therefore keeps the
+venue's own `positionSide` / `ps`: `LONG` or `SHORT` becomes `Order.positionSide`,
+and `BOTH`, a missing or an unknown value leaves it unset. `reduceOnly` still says only
+what Binance said. Spot and Options have no leg.
+
+In the engine it is `OrderExtra::position_side`. It crosses hosts in bits 20-21 of the
+ORDERS trigger word (`order_trigger_word`), which older readers mask off and older
+writers leave zero, so either side of a mixed release reads "no leg", as before.
+
 ## Lost-row cancels
 
 `CancelOrdersWithSymbols` plans from the store's row or kept lost copy
@@ -487,11 +595,16 @@ holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
 placement whose row has not arrived goes at once, planned as the row would plan it.
 
 A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
-order is open, filled or cancelled. It is answered as it is for a listed row, and no
+order is open, filled or cancelled. It is answered as it is for a listed row (below), and no
 store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
 -2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
 the id counts as gone until later snapshots keep listing it); Spot and PM record
 none. The chaser then reads the venue's fills.
+
+**Already gone.** A plain cancel answered `-2011` (or `-2013` on an algo order) ends as the order's own
+row says (TEAL-1262, `src/gone_order.rs`): the variant's order read by native id, or by client id where
+it has none, and the algo read for a conditional. The entry read a linked bracket already makes serves as
+that row. An accepted cancel whose own row says `FILLED` is "already filled" with no read. See "A cancel that finds its order already gone" in `sdk-rs/README.md`.
 
 ## PM algo cancel read-back
 

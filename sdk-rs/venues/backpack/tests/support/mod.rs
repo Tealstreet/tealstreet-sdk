@@ -204,7 +204,20 @@ fn ready_snapshot(
 }
 
 /// Install the actual deterministic credentials used by direct account fixtures.
-pub fn configured_account(mut options: Options) -> Driver {
+pub fn configured_account(options: Options) -> Driver {
+    account(options, true)
+}
+/// An account as the registry builds it: the signer's identity, and no raw key or secret.
+pub fn registry_account() -> Driver {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let options = Options {
+        key: Some("test-public-key".into()),
+        secret: Some(STANDARD.encode([7u8; 32])),
+        ..Default::default()
+    };
+    account(options, false)
+}
+fn account(mut options: Options, keep_raw: bool) -> Driver {
     use safe_cex_crypto::signer::{LocalIdentity, LocalSetup, LocalSigner, Secret};
     use safe_cex_engine::signing::{
         Algorithm, CredentialSetupPolicy, IdentitySetupPolicy, KeyEncoding,
@@ -239,6 +252,10 @@ pub fn configured_account(mut options: Options) -> Driver {
     .unwrap();
     options.identity = identities.primary.clone();
     options.read_identity = identities.secondary.clone();
+    if !keep_raw {
+        options.key = None;
+        options.secret = None;
+    }
     let mut engine = safe_cex_engine::test_support::seeded_engine(Backpack::new(options));
     engine
         .set_signer(Some(std::sync::Arc::new(hosted_parity::Parity {
