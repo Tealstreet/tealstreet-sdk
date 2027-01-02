@@ -6333,6 +6333,11 @@ pub trait Venue {
     fn http_write_command(&self, _pending: &Self::Pending) -> Option<CommandId> {
         None
     }
+    /// A write the engine sends by itself, for no command: a host that guards a command lets it pass (TEAL-1617).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, _pending: &Self::Pending) -> bool {
+        false
+    }
     /// Observe typed final authentication evidence without changing retry or state.
     /// Unknown, malformed, stale and intermediate retry responses return `None`.
     fn account_auth_outcome(

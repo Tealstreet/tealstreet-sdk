@@ -1044,6 +1044,11 @@ impl Venue for Kucoin {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn http_write_unprompted(&self, pending: &Pending) -> bool {
+        matches!(pending, Pending::SideStop(_))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn http_budget_write_owned(&self, pending: &Pending) -> Option<bool> {
         match pending {
             Pending::Read(request) => self.http_budget_write_owned(&request.pending),
