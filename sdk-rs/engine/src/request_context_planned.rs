@@ -1261,6 +1261,28 @@ impl<P> Cx<'_, P> {
         )
     }
 
+    /// The same for a venue that holds the kept order as a position setting, whose answer names
+    /// no order (Bybit, TEAL-1550): a reduce-only stop or take profit, set again before the
+    /// cancel that would end it.
+    pub fn plan_cancel_cover_setting_leg_context(
+        &mut self,
+        plan: &Plan,
+        slot: &Slot,
+        order: &crate::model::Order,
+    ) -> Result<Context, Error> {
+        use crate::model::OrderType::{StopLoss, TakeProfit};
+        if !order.reduce_only || !matches!(order.kind, StopLoss | TakeProfit) {
+            return Err(Error::Invalid);
+        }
+        self.core().make_plan_leg_context(
+            plan,
+            slot,
+            Some(crate::classify::Intent::Setting),
+            Declared::CancelCover,
+            false,
+        )
+    }
+
     #[inline]
     fn plan_issue_custody(&self, plan: &Plan, body: &Body) -> bool {
         self.core_ref().plan_issue_custody(plan, body)

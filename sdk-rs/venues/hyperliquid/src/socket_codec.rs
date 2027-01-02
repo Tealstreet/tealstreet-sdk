@@ -28,7 +28,11 @@ const PUBLIC_STREAMS: &[&str] = &[
 ];
 /// Refusals named per socket; a capped IP refuses every later subscription.
 const REFUSAL_NOTICES: u8 = 3;
-const ACCOUNT_REFUSED: &str = "No live updates from Hyperliquid right now. Auto SL and algos may not react in time; you can still close and set stops yourself.";
+/// Shorter gaps heal by themselves and are not told; the account is marked out of date from the first.
+const TOLD_AFTER_MS: f64 = 30_000.;
+/// A timer this late means the machine slept: the account gets its time to reconnect first.
+const SLEPT_MS: f64 = 5_000.;
+const UPDATES_MISSING: &str = "No live updates from Hyperliquid right now. Auto SL and algos may not react in time; you can still close and set stops yourself.";
 
 /// Only public market data proves the public streams alive; account frames
 /// sharing the socket and subscription replies are delivered without counting.
@@ -122,6 +126,14 @@ pub(super) enum AccountOutage {
     Refused,
     /// The socket opened and brought no account state.
     Silent,
+}
+
+/// A time without the account's stream, whatever ended it, until its state streams again.
+pub(super) struct MissingUpdates {
+    since: f64,
+    due: f64,
+    timer: Option<TimerId>,
+    told: bool,
 }
 
 #[derive(Default)]
@@ -294,28 +306,80 @@ impl Hyperliquid {
         let before = (self.connection.account_outage).replace(AccountOutage::Refused);
         if before != Some(AccountOutage::Refused) {
             cx.set_account_stream_refused(true);
-            cx.notice(
-                safe_cex_engine::Level::Warn,
-                code::SUBSCRIPTION_REJECTED,
-                ACCOUNT_REFUSED,
+        }
+        self.updates_missing(cx);
+    }
+
+    fn updates_missing(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.options.public_data_only
+            || self.user().is_none()
+            || self.connection.missing_updates.is_some()
+            || !cx.now.is_finite()
+        {
+            return;
+        }
+        self.connection.missing_updates = Some(MissingUpdates {
+            since: cx.now,
+            due: cx.now + TOLD_AFTER_MS,
+            timer: Some(cx.set_timer(TOLD_AFTER_MS)),
+            told: false,
+        });
+    }
+
+    pub(super) fn missing_updates_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        let Some(missing) = (self.connection.missing_updates.as_mut())
+            .filter(|missing| missing.timer == Some(timer))
+        else {
+            return;
+        };
+        if cx.now > missing.due + SLEPT_MS {
+            missing.due = cx.now + TOLD_AFTER_MS;
+            missing.timer = Some(cx.set_timer(TOLD_AFTER_MS));
+            return;
+        }
+        missing.timer = None;
+        missing.told = true;
+        cx.event(
+            safe_cex_engine::Level::Warn,
+            code::ACCOUNT_UPDATES_MISSING,
+            UPDATES_MISSING,
+            vec![("since", missing.since.into())],
+        );
+    }
+
+    fn updates_back(&mut self, cx: &mut Cx<'_, Pending>) {
+        let Some(missing) = self.connection.missing_updates.take() else {
+            return;
+        };
+        if let Some(timer) = missing.timer {
+            cx.clear_timer(timer);
+        }
+        if missing.told {
+            cx.event(
+                safe_cex_engine::Level::Info,
+                code::ACCOUNT_UPDATES_BACK,
+                "Live updates from Hyperliquid are back.",
+                vec![("since", missing.since.into())],
             );
         }
     }
 
     /// Ends a refusal once the account's state streams and no topic of it waits for an answer.
     pub(super) fn account_stream_accepted(&mut self, cx: &mut Cx<'_, Pending>) {
-        let Some(outage) = self.connection.account_outage else {
-            return;
-        };
-        if self.connection.private_bootstrap.refused
+        let outage = self.connection.account_outage;
+        if outage.is_none() && self.connection.missing_updates.is_none()
+            || self.connection.private_bootstrap.refused
             || !self.connection.private_bootstrap.delivered
-            || outage == AccountOutage::Refused
+            || outage == Some(AccountOutage::Refused)
                 && (self.connection.unanswered.borrow().iter())
                     .any(|frame| frame.subscribe && carries_account(&frame.key))
         {
             return;
         }
-        self.connection.account_outage = None;
+        self.updates_back(cx);
+        if self.connection.account_outage.take().is_none() {
+            return;
+        }
         self.connection.private_bootstrap_misses = 0;
         cx.set_account_stream_refused(false);
         // What was read while it was refused proves nothing about what came after.
@@ -363,6 +427,7 @@ impl Hyperliquid {
                 // Spot is read again every 10 s, so it stays current without a stream.
                 if !self.spot {
                     cx.set_account_stream_refused(true);
+                    self.updates_missing(cx);
                 }
                 cx.notice(
                     safe_cex_engine::Level::Warn,
@@ -946,6 +1011,10 @@ impl Hyperliquid {
                 }
                 if close_code == Some(safe_cex_engine::socket::ADDRESSES_FULL) {
                     self.begin_account_refusal(cx);
+                }
+                // Spot is read again every 10 s, so it stays current without a stream.
+                if !self.spot {
+                    self.updates_missing(cx);
                 }
                 self.clear_private_snapshot_watch(cx);
                 self.connection.open = false;

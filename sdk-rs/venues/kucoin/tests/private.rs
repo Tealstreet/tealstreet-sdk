@@ -2376,3 +2376,85 @@ fn an_unreadable_row_is_named_only_on_an_unlisted_market() {
         assert_eq!(store.positions_complete_except().join(","), missing);
     }
 }
+
+/// KuCoin's row of 2027-01-01 for a stop that rests for the whole position, with synthetic IDs.
+const WHOLE_STOP: &str = r#"{"id":"whole-stop","symbol":"XBTUSDTM","type":"market","side":"sell","price":"0","size":0,"value":"0","dealValue":"0","dealSize":0,"stp":null,"stop":"down","stopPriceType":"TP","stopTriggered":false,"stopPrice":"80","timeInForce":"GTC","postOnly":false,"hidden":false,"iceberg":false,"leverage":"3","forceHold":false,"closeOrder":true,"visibleSize":0,"clientOid":"own","remark":null,"tags":"","isActive":false,"cancelExist":false,"createdAt":1610000000000,"updatedAt":1610000000000,"endAt":null,"orderTime":1610000000000000000,"settleCurrency":"USDT","marginMode":"CROSS","avgDealPrice":null,"positionSide":"BOTH","filledValue":"0","filledSize":0,"status":"done","reduceOnly":true}"#;
+
+fn whole_stop_event(event: &str) -> String {
+    format!(
+        r#"{{"createdAt":1610000000000,"marginMode":"CROSS","orderId":"whole-stop","orderType":"stop","side":"sell","stop":"down","stopPrice":"80","stopPriceType":"TP","symbol":"XBTUSDTM","ts":1610000001000000000,"type":"{event}"}}"#
+    )
+}
+
+fn read_orders(h: &mut Harness, orders: &str, stops: &str) {
+    h.poll();
+    h.reply("/stopOrders?", stops);
+    h.reply("/orders?", orders);
+    h.reply(
+        "/positions",
+        &format!(r#"{{"code":"200000","data":[{POSITION}]}}"#),
+    );
+}
+
+fn with_whole_stop() -> Harness {
+    let mut h = Harness::new();
+    h.ready();
+    read_orders(&mut h, EMPTY, &Harness::page(WHOLE_STOP, 1));
+    assert_whole_stop_rests(&h);
+    h
+}
+
+fn assert_whole_stop_rests(h: &Harness) {
+    let stop = h.engine.store().order("whole-stop").expect("still listed");
+    assert_eq!(stop.status, safe_cex_engine::model::OrderStatus::Open);
+    assert_eq!(stop.kind, OrderType::StopLoss);
+    assert_eq!((stop.price, stop.amount), (80.0, 0.0));
+    assert_eq!((stop.reduce_only, stop.close), (true, Some(true)));
+}
+
+/// TEAL-1543: KuCoin lists such a stop as `done` while it rests.
+#[test]
+fn a_resting_whole_position_stop_stays_in_the_open_orders() {
+    let mut h = Harness::new();
+    h.ready();
+    h.ws("/contractMarket/advancedOrders", &whole_stop_event("open"));
+    assert!(h.engine.store().order("whole-stop").is_some());
+    for _ in 0..2 {
+        read_orders(&mut h, EMPTY, &Harness::page(WHOLE_STOP, 1));
+        assert_whole_stop_rests(&h);
+    }
+    let socket = h.socket;
+    h.event(Event::WsClosed { socket, code: 1006 });
+    read_orders(&mut h, EMPTY, &Harness::page(WHOLE_STOP, 1));
+    assert_whole_stop_rests(&h);
+}
+
+#[test]
+fn a_whole_position_stop_that_ended_leaves_the_open_orders() {
+    for (from, to) in [
+        (r#""cancelExist":false"#, r#""cancelExist":true"#),
+        (r#""stopTriggered":false"#, r#""stopTriggered":true"#),
+    ] {
+        let ended = WHOLE_STOP.replace(from, to);
+        assert_ne!(ended, WHOLE_STOP);
+        let mut h = with_whole_stop();
+        read_orders(&mut h, EMPTY, &Harness::page(&ended, 1));
+        assert!(h.engine.store().order("whole-stop").is_none(), "{to}");
+    }
+    // The same row among the plain orders is one that ended.
+    let mut plain = with_whole_stop();
+    read_orders(&mut plain, &Harness::page(WHOLE_STOP, 1), EMPTY);
+    assert!(plain.engine.store().order("whole-stop").is_none());
+
+    // So is one the live stream reports as done or cancelled, also if a late list still has it.
+    for event in [
+        WHOLE_STOP.replace(r#""id""#, r#""orderId""#),
+        whole_stop_event("cancel"),
+    ] {
+        let mut h = with_whole_stop();
+        h.ws("/contractMarket/advancedOrders", &event);
+        assert!(h.engine.store().order("whole-stop").is_none(), "{event}");
+        read_orders(&mut h, EMPTY, &Harness::page(WHOLE_STOP, 1));
+        assert!(h.engine.store().order("whole-stop").is_none(), "{event}");
+    }
+}

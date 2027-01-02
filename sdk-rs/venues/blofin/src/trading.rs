@@ -2347,9 +2347,13 @@ impl Blofin {
         let replaced = |(old, ..): &(String, _, _)| old.as_str() == native;
         let source = self.account.sources.get(&order.id);
         let inline = source.is_none_or(|s| s.tpsl_id.is_empty());
+        // One half of a pair leaves by an edit of its order, which only a part of its own sends: in a
+        // shared request the whole order went, and the position had no stop until it was placed again.
+        let pair = source.is_some_and(|s| !inline && s.tp > 0.0 && s.sl > 0.0);
         // A leg attached to its entry goes by that entry's cancel, and a replaced order
         // cancels its successors: calls and results of that order alone.
         if native != order.id && inline
+            || pair
             || matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
             || self.trading.restored.iter().any(replaced)
         {

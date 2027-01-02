@@ -459,10 +459,23 @@ pub fn resizes_resting_stops(exchange_name: &str) -> bool {
     matches!(exchange_name, "bitget" | "bitgetusdc" | "bitgetinverse")
 }
 
-/// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order with one
-/// size (`<order>__stop_loss` beside `<order>__take_profit`), as an entry on Bitget can bring them. The
-/// take profit is the trader's, and a new size for the stop is its too, while a cancel of the stop
-/// removes both (TEAL-1535, proven 2027-01-01).
+/// TS: pairsShareOneSize. Where a stop and a take profit placed together are one order with one size:
+/// Bitget (TEAL-1535) and BloFin (TEAL-1571), each proven 2027-01-01.
+pub fn pairs_share_one_size(exchange_name: &str) -> bool {
+    resizes_resting_stops(exchange_name) || exchange_name == "blofin"
+}
+
+/// TS: mayLeaveStopsAfterClose. Where nothing proves that the exchange removes our stops with the position
+/// in every mode: BloFin does in hedge mode, and one-way mode is not tried (TEAL-1571). Bitget removes them
+/// on a close and a flip (tried 2027-01-01).
+pub fn may_leave_stops_after_close(exchange_name: &str) -> bool {
+    exchange_name == "blofin"
+}
+
+/// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order
+/// (`<order>__stop_loss` beside `<order>__take_profit`), as an entry can bring them where
+/// `pairs_share_one_size`. The take profit is the trader's, and a new size for the stop is its too
+/// (TEAL-1535).
 pub fn shares_size_with_target(stop: &Order, orders: &[Rc<Order>]) -> bool {
     let Some(native) = stop.id.strip_suffix("__stop_loss") else {
         return false;
@@ -542,6 +555,18 @@ fn recorded_ids_of(id: &str) -> Vec<String> {
         Some(order) => vec![id.to_owned(), order.to_owned()],
         None => vec![id.to_owned()],
     }
+}
+
+/// TS: knownIdsOf. The names a stop may have been recorded under. Bitget lists one sharing its order
+/// with a take profit as `<order>__stop_loss`, and as `<order>` once that one is gone (TEAL-1540).
+fn known_ids_of(id: &str) -> Vec<String> {
+    let mut names = recorded_ids_of(id);
+    match id.strip_suffix("__stop_loss") {
+        Some(order) if !order.is_empty() => names.push(order.to_owned()),
+        None if !id.contains("__") => names.push(format!("{id}__stop_loss")),
+        _ => {}
+    }
+    names
 }
 
 /// Where a whole stop may be put back by the venue's engine (`may_be_placed_again`): a host notes
@@ -1113,7 +1138,7 @@ impl AutoStopState {
                 &order.id,
                 &order.symbol,
                 stop_guards_side(order),
-            )) || recorded_ids_of(&order.id)
+            )) || known_ids_of(&order.id)
                 .iter()
                 .any(|name| recorded_at(&self.stored, OwnedMap::Ids, account, name).is_some()))
     }
@@ -1278,9 +1303,9 @@ impl AutoStopState {
                 .is_some_and(|reconciled| names.iter().any(|name| reconciled.contains(name)))
     }
 
-    /// The latest time `map` records `id` at, under either of a Bitunix stop's names (TEAL-959).
+    /// The latest time `map` records `id` at, under any of its names (TEAL-959, TEAL-1540).
     fn newest_recorded(&self, map: OwnedMap, account: &str, id: &str) -> Option<f64> {
-        recorded_ids_of(id)
+        known_ids_of(id)
             .iter()
             .filter_map(|name| recorded_at(&self.owned, map, account, name))
             .reduce(math_max)
@@ -1329,7 +1354,7 @@ impl AutoStopState {
         };
         let recorded: Vec<String> = stops
             .iter()
-            .flat_map(|o| recorded_ids_of(&o.id))
+            .flat_map(|o| known_ids_of(&o.id))
             .filter(|id| times.contains_key(id))
             .collect();
         if recorded.is_empty() {

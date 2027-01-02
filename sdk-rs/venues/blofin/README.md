@@ -199,6 +199,9 @@ remainder. For amount 11/12 with maximum 5 and step 1, the payload sizes are
 overshoot: amount 6 with those bounds yields `[3,3,1]`.
 
 `WritePlan` reports per-element outcomes without selecting execution policy.
+Legs of several pairs cancelled together each go as a part of their own (`shared_cancel`), so each is
+removed by its own amend (TEAL-1547). In one shared request the orders were cancelled whole and the kept
+legs placed again, and the position had no stop for 0.7 s and more (live 2027-01-01, XRP-USDT).
 The existing native amendment fast path retains its cancel/re-place fallback
 for a surviving TP/SL sibling after a definite refusal, or a read-back that answers
 without the kept leg. Accepting a leg removal does not prove it (TEAL-868): only a

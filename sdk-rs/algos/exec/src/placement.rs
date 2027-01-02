@@ -424,7 +424,6 @@ fn clamp(
         && crate::capabilities::full_close_ignores_resting(
             store["venue"].as_str().unwrap_or(""),
             store["unifiedAccount"] == true,
-            position["positionMode"] == "hedged",
         );
     // They are in no order list yet (TEAL-1534). Beside them no order closes the whole position.
     let batch: Vec<f64> = earlier
