@@ -1331,6 +1331,9 @@ impl AccountPort for Port {
     fn command(&self, command: Command) -> CommandFuture {
         self.dispatch_command(command, false, None, None)
     }
+    fn fences_commands(&self) -> bool {
+        self.handle.fences_command_writes()
+    }
     fn command_with_authority(
         &self,
         command: Command,
