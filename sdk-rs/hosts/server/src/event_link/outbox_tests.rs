@@ -531,3 +531,61 @@ fn the_other_accounts_epoch_is_its_own() {
         .unwrap();
     assert_ne!(mine, theirs);
 }
+
+// TEAL-1080: a hub older than these reasons refuses them, and the trader must still hear.
+#[test]
+fn a_past_max_loss_reason_the_hub_refuses_goes_again_once_in_words_it_knows() {
+    use tealstreet_events::v1::{
+        AUTO_STOP_PAST_MAX_LOSS_REASONS, AUTO_STOP_UNCONFIRMED, PositionSide, RiskAutoStopFailedT0,
+    };
+    let refuse = |outbox: &Outbox, reason: &str| {
+        let refusal = LinkRefusal {
+            id: outbox.queued()[0].meta.id.clone(),
+            reason: reason.into(),
+        };
+        outbox.ack(&[], &[refusal]);
+    };
+    for reason in AUTO_STOP_PAST_MAX_LOSS_REASONS {
+        let queued = || {
+            let outbox = outbox();
+            let epoch = resident(&outbox, &identity(), 1, Vec::new());
+            let mut failed = event(
+                "risk",
+                AccountBody::RiskAutoStopFailed {
+                    t0: RiskAutoStopFailedT0 {
+                        symbol: "BTCUSDT".into(),
+                        side: PositionSide::Long,
+                        reason: reason.into(),
+                        still_open: true,
+                        position: Some("0123456789abcdef".into()),
+                    },
+                    t1: T1::Absent,
+                },
+            );
+            failed.meta.client_present = None;
+            outbox.push(failed, Some(&epoch));
+            outbox
+        };
+        let outbox = queued();
+        let sent = outbox.queued()[0].clone();
+        refuse(&outbox, "invalid");
+        let again = outbox.queued();
+        assert_eq!(again.len(), 1, "{reason}");
+        assert_ne!(again[0].meta.id, sent.meta.id, "its own event");
+        assert_eq!(again[0].meta.stream, sent.meta.stream);
+        assert_eq!(again[0].validate(), Ok(()));
+        match &again[0].body {
+            AccountBody::RiskAutoStopFailed { t0, .. } => {
+                assert_eq!(t0.reason, AUTO_STOP_UNCONFIRMED);
+                assert!(!t0.still_open && t0.position.is_none());
+            }
+            _ => panic!("the same kind"),
+        }
+        refuse(&outbox, "invalid");
+        assert!(outbox.queued().is_empty(), "{reason}: once");
+
+        let foreign = queued();
+        refuse(&foreign, "notOwner");
+        assert!(foreign.queued().is_empty(), "{reason}: another refusal");
+    }
+}

@@ -1495,6 +1495,8 @@ fn auto_stop_failed() -> AccountBody {
             symbol: "BTCUSDT".into(),
             side: PositionSide::Long,
             reason: "venueRejected".into(),
+            still_open: false,
+            position: None,
         },
         t1: T1::Present(RiskAutoStopFailedT1 {
             stop_price: Some(59_000.0),

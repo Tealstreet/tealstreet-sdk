@@ -160,14 +160,13 @@ fn both_rest_key(key: &str) -> String {
 
 /// The maintainer's warnings a trader must hear with the app closed, where reduce-only is not enforced: a stop
 /// they speak of can open a position, or part of the position has none.
-const TOLD_WARNINGS: [&str; 7] = [
+const TOLD_WARNINGS: [&str; 6] = [
     "trade.enforced-risk-runtime-auto-place-refused",
     "trade.enforced-risk-runtime-auto-move-failed",
     "trade.enforced-risk-runtime-auto-part-uncovered",
     "trade.enforced-risk-runtime-auto-stop-too-large",
     "trade.enforced-risk-runtime-auto-leftover-stop",
     "trade.enforced-risk-runtime-auto-leftover-stop-manual",
-    "trade.enforced-risk-runtime-auto-stop-past",
 ];
 
 /// The account's policy as a client delivers it (§14), under the router's revision. Each member is
@@ -395,6 +394,8 @@ pub type Holds = Arc<std::sync::Mutex<HeldSides>>;
 
 #[path = "resident_held_record.rs"]
 mod held_record;
+#[path = "resident_past_loss.rs"]
+mod past_loss;
 pub use held_record::HeldSides;
 
 /// Admits one write, running its `enqueue` (see `Gate::admit`).
@@ -1076,6 +1077,8 @@ pub(crate) struct Resident {
     replacing: BTreeMap<String, Replacing>,
     /// Sides whose maintainer warned where reduce-only is not enforced, not told yet, with the stop's price.
     warned_sides: BTreeMap<String, (String, engine::OrderSide)>,
+    /// The sides whose stop cannot keep the max loss, or has not moved to it (TEAL-1080).
+    past_loss: past_loss::PastLoss,
     /// The account's private connection.
     connection: Box<dyn Fn() -> Connection>,
     /// Clients' whole orders heard of and not noted yet, and those noted and not answered yet.
@@ -1872,6 +1875,7 @@ impl Resident {
             failed: Alerted::new(),
             replacing: BTreeMap::new(),
             warned_sides: BTreeMap::new(),
+            past_loss: past_loss::PastLoss::default(),
             connection,
             whole_orders: BTreeMap::new(),
             landed: LandedFills::default(),
@@ -1985,6 +1989,7 @@ impl Resident {
             .is_some_and(|policy| !policy.state.auto_stop_setting_on(&self.account))
         {
             self.end_pauses_silently("Auto SL is off");
+            self.held().end_all_past_loss();
         }
         self.drain_events(executor::now_ms());
     }
@@ -2814,6 +2819,7 @@ impl Resident {
             ));
         }
         self.tell_warned(&policy.state);
+        self.tell_past_loss(&policy.state);
         self.keep_confirmed(&policy.state);
         self.publish_holds();
         // a client took over mid-round: a pass that finished after it opened no window of ours
@@ -3394,11 +3400,13 @@ impl Resident {
                 if TOLD_WARNINGS.contains(&message.key) {
                     self.note_warned(&m, true);
                 }
+                self.past_loss.warned(&m, &message, now);
                 let told = self.warnings.get(&m).is_some_and(|(_, told)| *told);
                 self.warnings.insert(m, (message, told));
             }
             Event::ClearWarning { m } => {
                 self.warnings.remove(&m);
+                self.past_loss.cleared(&m);
                 self.note_warned(&m, false);
             }
             Event::JudgedPending { symbol, side, past } => {
@@ -3811,6 +3819,7 @@ impl Resident {
                 t0: RiskAutoStopResumedT0 {
                     symbol,
                     side: position_side(stop),
+                    reason: None,
                 },
             });
         }
@@ -4686,6 +4695,8 @@ impl Resident {
                 symbol: symbol.to_owned(),
                 side,
                 reason: reason.to_owned(),
+                still_open: false,
+                position: None,
             },
             t1: T1::Present(RiskAutoStopFailedT1 {
                 stop_price: price.and_then(positive),

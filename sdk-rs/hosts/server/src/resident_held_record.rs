@@ -62,6 +62,9 @@ pub struct HeldSides {
     kept_at: f64,
     /// How many placements of a side in a row were taken and never listed, by `side_key`.
     unlisted: BTreeMap<String, usize>,
+    /// What the trader was told of each side's stop and not yet that it is over, by `side_key` (TEAL-1080).
+    /// Memory only: after a restart or a move, news-gateway knows what was told (`still_open`).
+    past_loss: BTreeMap<String, BTreeSet<&'static str>>,
 }
 
 /// How long an entry with confirmed stops or open trades and nothing held is kept with no account using it: a
@@ -246,6 +249,29 @@ impl HeldSides {
             self.set_paused(symbol, *stop, false, now);
         }
         paused
+    }
+
+    /// Notes that `reason` was told of `side`; false when it was already, by a predecessor too.
+    pub(super) fn tell_past_loss(&mut self, side: &str, reason: &'static str) -> bool {
+        self.past_loss
+            .entry(side.to_owned())
+            .or_default()
+            .insert(reason)
+    }
+
+    /// Ends what was told of `side`; false when there was nothing.
+    pub(super) fn end_past_loss(&mut self, side: &str) -> bool {
+        self.past_loss.remove(side).is_some()
+    }
+
+    /// Ends what was told of every side.
+    pub(super) fn end_all_past_loss(&mut self) {
+        self.past_loss.clear();
+    }
+
+    /// The sides, by `side_key`, something was told of that is not over yet.
+    pub(super) fn past_loss_sides(&self) -> impl Iterator<Item = &String> {
+        self.past_loss.keys()
     }
 
     /// Drops the oldest released sides over the cap. A held side, or one told a pause, is never
@@ -493,6 +519,7 @@ impl HeldSides {
         self.sides.is_empty()
             // a told pause keeps the entry, or a same-box rebuild would lose its all-clear
             && !self.record.values().any(|entry| entry.paused)
+            && self.past_loss.is_empty()
             && (self.confirmed.is_empty() && self.trades.is_empty()
                 || now - self.kept_at > CONFIRMED_FOR_MS)
     }

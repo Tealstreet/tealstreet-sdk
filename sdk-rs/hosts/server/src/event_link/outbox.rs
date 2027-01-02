@@ -11,8 +11,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tealstreet_events::v1::{
-    AccountBody, AccountEventV1, AccountKind, AccountRef, BoxFrame, EpochEnd, EpochJob, Interest,
-    InterestTarget, LinkEpoch, LinkRefusal, MAX_EVENTS_PER_FRAME, PositionVerb, Stream, T1,
+    AUTO_STOP_PAST_MAX_LOSS_REASONS, AUTO_STOP_UNCONFIRMED, AccountBody, AccountEventV1,
+    AccountKind, AccountRef, BoxFrame, EpochEnd, EpochJob, Interest, InterestTarget, LinkEpoch,
+    LinkRefusal, MAX_EVENTS_PER_FRAME, PositionVerb, Stream, T1, event_id,
 };
 use tokio::time::Instant;
 
@@ -90,6 +91,33 @@ struct Queued {
     rank: u8,
     event: AccountEventV1,
     sent: bool,
+}
+
+/// A hub older than the three reasons of TEAL-1080 refuses them: the trader still hears, under the reason
+/// every hub knows. Its stream `seq` stays, since the hub recorded nothing under it. False for any
+/// other event, this one's second refusal included.
+fn in_known_words(event: &mut AccountEventV1) -> bool {
+    let AccountBody::RiskAutoStopFailed { t0, .. } = &mut event.body else {
+        return false;
+    };
+    if !AUTO_STOP_PAST_MAX_LOSS_REASONS.contains(&t0.reason.as_str()) {
+        return false;
+    }
+    t0.reason = AUTO_STOP_UNCONFIRMED.to_owned();
+    t0.still_open = false;
+    t0.position = None;
+    let digest = event
+        .meta
+        .account
+        .as_ref()
+        .map_or("", |a| a.digest.as_str());
+    event.meta.id = event_id(
+        &event.owner,
+        digest,
+        AccountKind::RiskAutoStopFailed,
+        &event.meta.id,
+    );
+    true
 }
 
 #[derive(Default)]
@@ -597,11 +625,21 @@ impl Outbox {
             ));
         }
         let retired: HashSet<&String> = ids.iter().chain(refused.iter().map(|r| &r.id)).collect();
+        let invalid: HashSet<&String> = refused
+            .iter()
+            .filter(|refusal| refusal.reason == "invalid")
+            .map(|refusal| &refusal.id)
+            .collect();
         let mut state = self.state.lock().unwrap();
-        state
-            .queue
-            .items
-            .retain(|queued| !retired.contains(&queued.event.meta.id));
+        let mut reworded = false;
+        state.queue.items.retain_mut(|queued| {
+            if invalid.contains(&queued.event.meta.id) && in_known_words(&mut queued.event) {
+                queued.sent = false;
+                reworded = true;
+                return true;
+            }
+            !retired.contains(&queued.event.meta.id)
+        });
         for current in state.epochs.values_mut() {
             current
                 .frames
@@ -612,6 +650,9 @@ impl Outbox {
             .retain(|_, current| !(current.ended && current.frames.is_empty()));
         state.gaps.ack(retired.iter().copied());
         drop(state);
+        if reworded {
+            self.wake.notify_one();
+        }
         self.settled.notify_waiters();
     }
 

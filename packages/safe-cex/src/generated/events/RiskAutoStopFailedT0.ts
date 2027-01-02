@@ -3,7 +3,15 @@ import type { PositionSide } from "./PositionSide";
 
 export type RiskAutoStopFailedT0 = { symbol: string, side: PositionSide, 
 /**
- * Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other): `notSent`, `venueRejected`
- * or `unconfirmed`.
+ * Closed (`AUTO_STOP_FAILED_REASONS`, `validate` refuses any other).
  */
-reason: string, };
+reason: string, 
+/**
+ * The server found the side so when it started on it: another may have told this already (TEAL-1080).
+ */
+stillOpen?: true, 
+/**
+ * Names the position a past-max-loss reason is about, opaquely: another size or entry price is
+ * another mark, so a `stillOpen` on a new position is never taken for a repeat.
+ */
+position?: string, };
