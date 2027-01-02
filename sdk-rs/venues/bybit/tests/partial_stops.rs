@@ -525,6 +525,10 @@ fn partial_replacement_closes_the_original_side_in_hedge_mode_even_without_reduc
 fn partial_replacement_uses_total_native_amount_and_zero_converts_to_full() {
     for profile in PROFILES {
         for amount in [None, Some(9.234), Some(0.0)] {
+            // Linear changes a size in place and never replaces the stop for it (TEAL-1562).
+            if amount == Some(9.234) && !profile.inverse() && !profile.variant.is_hyro() {
+                continue;
+            }
             let mut h = ready(profile);
             seed(
                 &mut h,
@@ -584,7 +588,7 @@ fn a_replacement_quantity_rounding_to_zero_is_refused_not_turned_into_full() {
 }
 
 #[test]
-fn partial_amount_only_replaces_shared_family_but_inverse_refuses() {
+fn partial_amount_only_changes_in_place_on_linear_and_inverse_refuses_or_replaces() {
     for profile in PROFILES {
         let mut h = ready(profile);
         seed(
@@ -601,6 +605,14 @@ fn partial_amount_only_replaces_shared_family_but_inverse_refuses() {
         if profile.variant == Variant::Inverse {
             assert!(!h.has_request("/v5/position/trading-stop"));
             assert!(h.result(91).unwrap().is_err());
+            continue;
+        }
+        // Linear asked Bybit to change it in place; `amend` refuses that, and nothing is cancelled.
+        if !profile.inverse() && !profile.variant.is_hyro() {
+            assert!(h.result(91).unwrap().is_err(), "{profile:?}");
+            assert!(!h.has_request(profile.cancel_path()), "{profile:?}");
+            assert!(!h.has_request("/v5/position/trading-stop"), "{profile:?}");
+            assert_eq!(h.engine.store().order("partial").unwrap().amount, 7.0);
             continue;
         }
         let request = replacement(&mut h, profile);
@@ -1748,6 +1760,9 @@ fn set_reference_prices(h: &mut Harness, mark: f64, last: f64) {
     observe_reference_prices(h, tickers);
 }
 
+/// The first write is the cancel only where Bybit is not asked for the change in place first.
+const CANCELS_FIRST: Profile = PROFILES[4];
+
 fn defer_partial_cancel(h: &mut Harness) -> safe_cex_engine::request_context::Preparation {
     h.engine
         .handle_command(
@@ -1756,7 +1771,7 @@ fn defer_partial_cancel(h: &mut Harness) -> safe_cex_engine::request_context::Pr
                 command: 91,
                 id: "partial".into(),
                 price: Some(95.0),
-                amount: Some(7.0),
+                amount: None,
             },
             None,
         )
@@ -1881,7 +1896,7 @@ fn partial_stop_refuses_stale_reference_before_cancelling() {
 #[test]
 fn partial_stop_rechecks_moved_reference_at_physical_release_and_unwinds_for_next_amend() {
     use safe_cex_engine::request_context::Prepared;
-    let profile = PROFILES[0];
+    let profile = CANCELS_FIRST;
     let mut h = ready(profile);
     seed(
         &mut h,
@@ -1927,10 +1942,10 @@ fn partial_stop_rechecks_moved_reference_at_physical_release_and_unwinds_for_nex
 #[test]
 fn partial_stop_rechecks_reference_age_after_delayed_signing_preparation() {
     use safe_cex_engine::request_context::Prepared;
-    let mut h = ready(PROFILES[0]);
+    let mut h = ready(CANCELS_FIRST);
     seed(
         &mut h,
-        PROFILES[0],
+        CANCELS_FIRST,
         "Sell",
         "StopLoss",
         "MarkPrice",
@@ -1983,9 +1998,19 @@ fn partial_stop_fresh_reference_boundary_is_inclusive_for_every_profile() {
                 true,
             );
             h.now += age;
-            amend(&mut h, Some(95.0), Some(7.0));
+            h.command(Command::AmendOrder {
+                command: 91,
+                id: "partial".into(),
+                price: Some(95.0),
+                amount: None,
+            });
             if age == 5000.0 {
-                assert!(h.has_request(profile.cancel_path()), "{profile:?}");
+                let first = if profile.inverse() || profile.variant.is_hyro() {
+                    profile.cancel_path()
+                } else {
+                    "/v5/order/amend"
+                };
+                assert!(h.has_request(first), "{profile:?}");
                 assert!(h.result(91).is_none());
             } else {
                 assert_guard_refused(&h, "fresh mark");
@@ -2663,7 +2688,7 @@ fn partial_initial_cancel_prearms_open_orders_words_for_engine_owned_failures() 
 
 #[test]
 fn partial_initial_cancel_keeps_a_known_unsent_preparation_refusal() {
-    let profile = PROFILES[0];
+    let profile = CANCELS_FIRST;
     let mut h = ready(profile);
     seed(
         &mut h,
@@ -2708,7 +2733,7 @@ fn partial_initial_cancel_keeps_a_known_unsent_preparation_refusal() {
 
 #[test]
 fn partial_initial_cancel_preparation_timeout_does_not_claim_an_unknown_write() {
-    let profile = PROFILES[0];
+    let profile = CANCELS_FIRST;
     let mut h = ready(profile);
     seed(
         &mut h,
@@ -2977,7 +3002,7 @@ fn applied_batch_cancel_partial_stop_does_not_report_a_created_order_on_unknown_
 fn partial_final_cancel_veto_rechecks_fill_identity_and_protected_position() {
     use safe_cex_engine::request_context::Prepared;
     for change in ["fill", "price", "amount", "position"] {
-        let profile = PROFILES[0];
+        let profile = CANCELS_FIRST;
         let mut h = ready(profile);
         seed(
             &mut h,

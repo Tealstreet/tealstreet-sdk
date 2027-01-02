@@ -160,6 +160,11 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   own with a new ID, and is sent only after Bybit accepts that (`src/trading/pair.rs`). Refused or unanswered, nothing is
   cancelled. An unknown creation time counts as a pair. A size change of a paired half is refused, and a price change uses
   Amend Order alone. The cancel answer names every order Bybit ended: a half missing from our list of kept ones is told.
+- **The size of a stop or take profit that is not bound to another changes in place on linear (TEAL-1562, live
+  2027-01-02)**, alone or together with the price: Amend Order with `qty` keeps the order and its ID, and Bybit cuts a size
+  above the position to the position. Cancelling it and adding a new one left the position without a stop for 0.67 s. A
+  refused size change is told and nothing is cancelled. A stop with a limit price changes only its size this way. Inverse
+  and HyroTrader were not measured and still replace the order, as does size `0`, which turns it into a whole-position stop.
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop

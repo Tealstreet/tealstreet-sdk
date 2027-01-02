@@ -1430,7 +1430,12 @@ impl BybitLinear {
                 "Only an open Partial position stop can be amended".into(),
             )));
         }
-        let native_price_only = price.is_some() && amount.is_none();
+        // A size sent along unchanged is no size change.
+        let amount = amount.filter(|size| price.is_none() || *size != order.amount);
+        let resizes = amount.is_some_and(|size| size > 0.0);
+        // Size 0 turns it into a whole-position stop, which no edit in place can do.
+        let in_place = resizes || amount.is_none() && price.is_some();
+        let size_only = price.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || amount.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
@@ -1566,10 +1571,12 @@ impl BybitLinear {
             });
             // TEAL-312 proved linear Market stops retain protection on native refusal.
             // A trigger-only Limit edit could leave its execution price beyond the trigger.
-            if native_price_only
+            // A size changes in place too, alone or with the price: the order keeps its ID and
+            // is never gone (TEAL-1562, live 2027-01-02).
+            if in_place
                 && !self.variant.is_hyro()
                 && self.category_for(&order.symbol) == Category::Linear
-                && limit.is_none()
+                && (limit.is_none() || size_only)
                 && kind == order.kind
             {
                 let native_price = num::adjust(price, market.precision.price);
@@ -1584,8 +1591,15 @@ impl BybitLinear {
                     .str("symbol", &order.symbol)
                     .str("orderId", &order.id)
                     .str("triggerPrice", &number(native_price))
+                    .opt_str("qty", resizes.then(|| number(amount)).as_deref())
                     .finish();
-                if paired {
+                if paired && resizes {
+                    return Err(safe_cex_engine::protective_amend::refused(Some(
+                        self.paired_edit_refusal(order),
+                    )));
+                }
+                // No cancel follows a refused size: the order stays as it is.
+                if paired || resizes {
                     return Ok(single("/v5/order/amend", native, Call::Amend));
                 }
                 job.steps.push_front(Step {
