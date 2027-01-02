@@ -534,7 +534,10 @@ sliced install with **no dependency hoisting and no leaked DOM lib** (see
    data:** the order book, positions, open orders, fills, 24h volume and order placing. The markets tested must
    include one where a contract is not one coin, and an inverse market, where the exchange lists them. For order
    placing, compare the request sent with the size asked for.
-4. **Not there yet** (the change that fixes one of these updates this list):
+4. **Candle volume is in coins or dollars too, and past and live candles of one market use the same unit.** Check both
+   against the exchange's own numbers: it may send contracts, or order the fields differently in history and live. When
+   an exchange's unit changes, its saved candles need a new key: see `-coins` at `getCandleCacheKey`.
+5. **Not there yet** (the change that fixes one of these updates this list):
    - The web order book, DOM, depth chart and chart heatmaps, and the phone's DOM, still convert book sizes
      themselves.
    - Scripts, modules and CLI recordings read `amount` through `toScriptBook` (`src/utils/scriptBook.ts`): coins on

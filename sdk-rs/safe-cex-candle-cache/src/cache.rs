@@ -45,12 +45,18 @@ pub fn clean_candles(candles: Vec<Candle>) -> Vec<Candle> {
     }
     unique
 }
+/// Exchanges whose saved candle volume was in contracts or dollars before it moved to coins.
+/// Same list in TS `VOLUME_NOW_IN_COINS` and the candle server's `calendar::cache_key`.
+fn volume_now_in_coins(exchange: &str) -> bool {
+    matches!(exchange, "mexc" | "kucoin" | "bitunix" | "binanceinverse")
+}
 /// Testnet is a per-account flag, not a different exchange name: omitting it
 /// mixes live and testnet history. `None` and `Some(false)` retain historical
 /// live keys; `Some(true)` isolates every venue's testnet series.
 /// Calendar `1w`/`1M` keys retain `-cal` to exclude old boundaries/slot widths
 /// and formerly cached forming candles. Shared rationale: TS `getCandleCacheKey`
 /// in `packages/safe-cex/src/candleCache/CandleCache.ts`.
+/// `-coins` keeps candles saved with their volume in another unit from being read.
 pub fn get_candle_cache_key(
     exchange: &ExchangeName,
     symbol: &str,
@@ -64,13 +70,18 @@ pub fn get_candle_cache_key(
         .expect("ExchangeName serializes to its TS wire name");
     let interval_name = name(interval);
     format!(
-        "{exchange}{}-{symbol}-{interval_name}{}",
+        "{exchange}{}-{symbol}-{interval_name}{}{}",
         if testnet == Some(true) {
             "-testnet"
         } else {
             ""
         },
-        if calendar(interval) { "-cal" } else { "" }
+        if calendar(interval) { "-cal" } else { "" },
+        if volume_now_in_coins(exchange) {
+            "-coins"
+        } else {
+            ""
+        }
     )
 }
 // ts-bug: slotSecondsFor("1W") reads a missing duration; the typed union rejects this alias.
