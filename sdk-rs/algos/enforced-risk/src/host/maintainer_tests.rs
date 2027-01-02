@@ -864,7 +864,7 @@ fn waits_out_an_unrecorded_whole_stop_then_gives_up() {
     world.state.set_auto_stop_owned_reader(true);
     world.state.mark_auto_stop_ownership_fresh();
     world.positions = vec![long(0.002)];
-    world.set_orders(vec![untagged(stop("unknown", 57_000.0))]);
+    world.set_orders(vec![untagged(stop("unknown", 58_500.0))]);
     world.pass();
     world.advance(12_000.0);
     world.pass();
@@ -889,7 +889,7 @@ fn waits_out_the_give_up_with_no_reader() {
     world.exchange = "mexc".into();
     world.state.mark_auto_stop_ownership_fresh();
     world.positions = vec![long(0.002)];
-    world.set_orders(vec![untagged(stop("unknown", 57_000.0))]);
+    world.set_orders(vec![untagged(stop("unknown", 58_500.0))]);
     world.pass();
     world.advance(25_000.0);
     world.pass();
@@ -897,6 +897,88 @@ fn waits_out_the_give_up_with_no_reader() {
     world.advance(6_000.0);
     world.pass();
     assert_eq!(world.placed().len(), 1);
+}
+
+// TS: "places the nearer stop at once beside an unknown one past the max loss" (TEAL-1643). A few bps farther is what
+// another device may send for the same target, and where the side holds one whole stop a second could replace the trader's.
+#[test]
+fn an_unknown_stop_past_the_max_loss_is_not_waited_for() {
+    for (exchange, side, at, waits) in [
+        ("kucoin", PositionSide::Long, 57_000.0, false),
+        ("mexc", PositionSide::Long, 57_000.0, false),
+        ("mexc", PositionSide::Short, 59_000.0, false),
+        ("mexc", PositionSide::Long, 57_975.0, true),
+        ("mexc", PositionSide::Long, 58_500.0, true),
+        ("bybit", PositionSide::Long, 57_000.0, true),
+        ("okx", PositionSide::Long, 57_000.0, true),
+        ("blofin", PositionSide::Long, 57_000.0, true),
+        ("woo", PositionSide::Long, 57_000.0, true),
+        ("bitunix", PositionSide::Long, 57_000.0, true),
+    ] {
+        let mut world = World::new();
+        world.exchange = exchange.into();
+        world.state.mark_auto_stop_ownership_fresh();
+        let mut position = long(0.002);
+        position.position.side = side;
+        world.positions = vec![position];
+        let mut unknown = untagged(if exchange == "bybit" {
+            full("unknown", at)
+        } else {
+            stop("unknown", at)
+        });
+        if side == PositionSide::Short {
+            unknown.side = OrderSide::Buy;
+        }
+        world.set_orders(vec![unknown]);
+        let of_side = |key: &str| match side {
+            PositionSide::Long => key.to_owned(),
+            PositionSide::Short => key.replace("long", "short"),
+        };
+        world.pass_on(side, &of_side(K), &of_side(M));
+        assert_eq!(world.placed().is_empty(), waits, "{exchange} {side:?} {at}");
+        assert!(world.cancelled().is_empty() && world.amends().is_empty());
+    }
+}
+
+// TS: "never touches the unknown stop it placed beside, unless the record says it is its own" (TEAL-1643)
+#[test]
+fn only_the_record_lets_the_unknown_stop_it_placed_beside_go() {
+    for own in [false, true] {
+        let mut world = World::new();
+        world.exchange = "kucoin".into();
+        world.state.mark_auto_stop_ownership_fresh();
+        world.positions = vec![long(0.002)];
+        let mut listing = listing_venue();
+        world.venue = Box::new(move |action, orders| {
+            if let Action::Cancel { orders: gone } = action {
+                orders.retain(|row| !gone.iter().any(|order| order.id == row.id));
+            }
+            listing(action, orders)
+        });
+        world.set_orders(vec![untagged(stop("unknown", 57_000.0))]);
+        world.pass();
+        assert_eq!(world.placed(), vec![(58_000.0, 0.0)]);
+        if own {
+            // another device's record of its own stop arrives
+            let now = world.now;
+            world.state.remember_own_auto_stop("unknown", ACCOUNT, now);
+        }
+        for _ in 0..12 {
+            world.advance(5_000.0);
+            world.pass();
+        }
+        let left: Vec<_> = (world.orders.iter())
+            .map(|o| (o.id.as_str(), o.price))
+            .collect();
+        if own {
+            assert_eq!(left.len(), 1, "one of its own two goes: {left:?}");
+            assert_eq!(left[0].1, 58_000.0);
+        } else {
+            assert_eq!(left, [("unknown", 57_000.0), ("stop", 58_000.0)]);
+            assert!(world.cancelled().is_empty() && world.amends().is_empty());
+        }
+        assert_eq!(world.placed().len(), 1);
+    }
 }
 
 // TS: "keeps its whole stop as the side stop even where the row does not read as Full: no placement loop"

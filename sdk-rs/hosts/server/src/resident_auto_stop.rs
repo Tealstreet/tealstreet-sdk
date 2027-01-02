@@ -4870,7 +4870,7 @@ impl Resident {
     }
 
     /// Asks for the lists that settle a failed move, never more often than every `FAILED_MOVE_READS_MS`, and tells the trader once
-    /// as soon as they show that the position has no stop (TEAL-1617).
+    /// as soon as they show that the position has no stop, or after 15 s without a list up to date (TEAL-1617).
     fn follow_failed_moves(&mut self, state: &AutoStopState) {
         if self.writer != Writer::Resident {
             return;
@@ -4884,7 +4884,10 @@ impl Resident {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (key, hold) in held.iter_mut() {
-                let none = !hold.told && hold.shows_none(&store);
+                let none = hold.shows_none(&store);
+                let current = OrderCoverage::Current;
+                let unread = !current.covers_symbol(&store, &hold.symbol)
+                    || open_on(&store, &hold.symbol, guarded(hold.side), current).is_none();
                 let Some(failed) = &mut hold.failed_move else {
                     continue;
                 };
@@ -4896,8 +4899,9 @@ impl Resident {
                     asks.push((key.clone(), hold.symbol.clone()));
                 }
                 self.rechecks.insert(unlisted_key(key), failed.ask_at);
-                if none {
-                    hold.told = true;
+                // a list that stays out of date shows nothing, and the trader hears that too
+                let late = unread && now - failed.ended >= MOVE_DEADLINE_MS;
+                if (none || late) && !std::mem::replace(&mut hold.told, true) {
                     let price = match hold.write {
                         Pending::Amend { price, .. } => price.unwrap_or(f64::NAN),
                         _ => f64::NAN,

@@ -5574,6 +5574,40 @@ async fn a_failed_move_gets_no_stop_without_two_clean_lists() {
     }
 }
 
+// A list that stays out of date never counts as one without a stop, but the trader hears within 20 s, and once, that
+// the position may have none.
+#[tokio::test]
+async fn a_failed_move_nobody_can_read_is_told_before_the_asking_slows_down() {
+    for orders in [true, false] {
+        let (clock, mut world) = failed_move(ReadAnswer::Unsupported).await;
+        set_loaded(&world, |loaded| match orders {
+            true => loaded.orders_stale = true,
+            false => loaded.positions_stale = true,
+        });
+        let alerts = |world: &World| {
+            let told = world.risk.borrow();
+            let failed =
+                |body: &&AccountBody| matches!(body, AccountBody::RiskAutoStopFailed { .. });
+            told.iter().filter(failed).count()
+        };
+        let mut told_at = None;
+        for second in 1..=60 {
+            let now = 1_200_000.0 + 1_000.0 * f64::from(second);
+            clock.set(now);
+            world.round(true).await;
+            if told_at.is_none() && alerts(&world) > 0 {
+                told_at = Some(now);
+            }
+        }
+        assert!(
+            told_at.is_some_and(|at| (1_214_000.0..=1_220_000.0).contains(&at)),
+            "told at {told_at:?}"
+        );
+        assert_eq!(alerts(&world), 1);
+        assert_eq!(world.writes(), ["place", "amend"]);
+    }
+}
+
 // The lists are asked for at most every 2 s, and less often once 30 s have not settled it.
 #[tokio::test]
 async fn a_failed_move_asks_for_lists_at_a_bounded_rate() {
@@ -5605,6 +5639,38 @@ async fn a_failed_move_asks_for_lists_at_a_bounded_rate() {
     let slow = asked(&world) - before - fast;
     assert!((3..=7).contains(&slow), "{slow} in the next 120 s");
     assert_eq!(world.writes(), ["place", "amend"]);
+}
+
+// TEAL-1643, live on KuCoin: another device replaced the resident's stop by one past the max loss. The resident has no
+// record to ask whose it is, and waited 30 s beside it. It places the nearer one at once and leaves the other alone.
+#[tokio::test]
+async fn an_unknown_stop_past_the_max_loss_gets_a_nearer_one_at_once() {
+    for (venue, off, at_once) in [
+        ("kucoin", 2_000.0, true),
+        ("kucoin", -200.0, false),
+        ("bybit", 2_000.0, false),
+    ] {
+        let clock = ClockGuard::at(1_200_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("auto-1", trigger)];
+        world.settle_shown();
+        clock.set(1_215_000.0);
+        world.round(true).await;
+        world.venue.store.borrow_mut().orders = vec![full_stop_at("foreign", trigger - off)];
+        for at in [1_216_000.0, 1_218_000.0, 1_221_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            if world.writes().len() > 1 {
+                break;
+            }
+        }
+        let expected: &[&str] = if at_once {
+            &["place", "place"]
+        } else {
+            &["place"]
+        };
+        assert_eq!(world.writes(), expected, "{venue} {off}");
+    }
 }
 
 fn unknown_but_placements(command: &Command) -> Result<String, VenueError> {
