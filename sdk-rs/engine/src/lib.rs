@@ -9,6 +9,8 @@ pub mod candle_output;
 pub mod capabilities;
 pub mod classify;
 pub mod client_order_id;
+#[cfg(feature = "order-locks")]
+mod close_read;
 pub mod command;
 mod control_frame;
 pub mod cover;

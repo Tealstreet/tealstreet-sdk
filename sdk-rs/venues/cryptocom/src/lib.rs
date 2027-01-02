@@ -603,6 +603,10 @@ impl Venue for Cryptocom {
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
+    /// Crypto.com: "You can use Cross and Isolated at the same time for one instrument".
+    fn holds_both_margin_modes(&self) -> bool {
+        true
+    }
     // reconcile_uncertain starts a fresh Orders+AdvancedOrders read at once.
     fn fence_uncertain_placements(&self) -> bool {
         true

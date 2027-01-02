@@ -122,9 +122,14 @@ so; each `true` cites both beside it. Unknown, older or unverified records read 
 (`enforcesReduceOnly()` in safe-cex). The narrower `closingOrdersOnlyClose` (TEAL-1409, extension word
 bit 5) says it only of a plain market, limit, stop-loss or take-profit order, in every position mode the
 account can use; trailing stops, `conditional` orders and attached legs still need `enforcesReduceOnly`.
-`closingOrdersOnlyClose()` in safe-cex reads true for either flag. The uncertain-placement fence admits a
-reduce-only order only on `Capabilities::reduce_only_enforced`, these two flags on a known non-spot market,
-so the fence and what hosts read cannot disagree (TEAL-488). Venues have no separate fence hook; widen the
+`closingOrdersOnlyClose()` in safe-cex reads true for either flag. Narrower still is `closingStopsOnlyClose`
+(bit 8; #5181 and #5186 take 6 and 7): a plain stop-loss or take-profit only, where a market or limit close is not proven;
+`closingStopsOnlyClose()` reads true for any of the three. `closingSizedStopsOnlyClose` (bit 9) says it of such
+an order only when it names its size: one of amount 0, for the whole position, stays out; its helper reads true
+for any of the four. The uncertain-placement fence admits a
+reduce-only order only on `Capabilities::reduce_only_enforced`, these four flags on a known non-spot market,
+so the fence and what hosts read cannot disagree (TEAL-488). A stop admitted on bit 8 or 9 alone waits for one
+position read first, which cuts it to what is open; it goes out as asked when that read fails or cannot tell. Venues have no separate fence hook; widen the
 fence only by proving a capability.
 
 A split bracket's own entry and legs, never another order's rows, carry an optional

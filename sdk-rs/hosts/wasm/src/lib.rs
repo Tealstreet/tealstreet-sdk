@@ -227,6 +227,16 @@ trait AnyEngine {
         _apart: &str,
     ) {
     }
+    /// `Engine::positions_read`: a position read a held close is sized from.
+    fn positions_read(&mut self, _asked_at: f64, _body: &str) -> bool {
+        false
+    }
+    /// `Engine::spot_sells_own_coins`.
+    fn spot_sells_own_coins(&self) -> bool {
+        false
+    }
+    /// `Engine::closes_anyway`, for the one `command`.
+    fn closes_anyway(&mut self, _command: CommandId) {}
     /// `Engine::export_restart_state`: venue state kept across a restart.
     fn export_restart_state(&mut self, _scope: &str) -> Option<Vec<u8>> {
         None
@@ -485,6 +495,15 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn hold_orders(&mut self, now: f64, symbol: &str, lands_by: f64, ends_at: f64, apart: &str) {
         Engine::hold_orders(self, now, symbol, lands_by, ends_at, apart);
+    }
+    fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        Engine::positions_read(self, asked_at, body)
+    }
+    fn spot_sells_own_coins(&self) -> bool {
+        Engine::spot_sells_own_coins(self)
+    }
+    fn closes_anyway(&mut self, command: CommandId) {
+        Engine::closes_anyway(self, command);
     }
     fn export_restart_state(&mut self, scope: &str) -> Option<Vec<u8>> {
         Engine::export_restart_state(self, scope)
@@ -1678,6 +1697,27 @@ impl WasmEngine {
     #[wasm_bindgen(js_name = stopsApart)]
     pub fn stops_apart(&self, symbol: &str) -> String {
         self.inner.stops_apart(symbol)
+    }
+
+    /// A `readPositions` answer as JSON, asked for at `askedAt` on the host clock: for a moment it
+    /// lets a close or a stop out that an unconfirmed order holds back. False when unusable.
+    #[wasm_bindgen(js_name = positionsRead)]
+    pub fn positions_read(&mut self, asked_at: f64, body: &str) -> bool {
+        self.inner.positions_read(asked_at, body)
+    }
+
+    /// Whether a Spot sell can only sell coins the account has, so one an unconfirmed order holds
+    /// back may be sent anyway.
+    #[wasm_bindgen(js_name = spotSellsOwnCoins)]
+    pub fn spot_sells_own_coins(&self) -> bool {
+        self.inner.spot_sells_own_coins()
+    }
+
+    /// The close that comes as `command` goes out with the size listed then, though an unconfirmed
+    /// order holds it back. No other one does.
+    #[wasm_bindgen(js_name = closesAnyway)]
+    pub fn closes_anyway(&mut self, command: u32) {
+        self.inner.closes_anyway(command);
     }
 
     /// Venue state the host keeps for `scope` (its account) across an engine
@@ -3169,6 +3209,8 @@ mod tests {
                 // TEAL-1409: docs or a live check, cited at each. OKX says so once it has read the
                 // account's level, AsterDEX on a V3 connection.
                 closing_orders_only_close: any(&["backpack", "binancepm", "kucoin"], venue),
+                closing_stops_only_close: any(&["apexomni", "phemex"], venue),
+                closing_sized_stops_only_close: any(&["bitunix"], venue),
                 reduce_only_market: any(
                     &[
                         "bingx",
@@ -3304,6 +3346,10 @@ mod tests {
         ];
         /// Plain reduce-only orders only (TEAL-1409).
         const CLOSING: [&str; 3] = ["backpack", "binancepm", "kucoin"];
+        /// Plain reduce-only stops and take profits only (TEAL-1409).
+        const STOPS: [&str; 2] = ["apexomni", "phemex"];
+        /// The same, but only with a size: amount 0 covers the whole position (TEAL-1409).
+        const SIZED_STOPS: [&str; 1] = ["bitunix"];
         let venues = [
             "coinbase",
             "coinbasespot",
@@ -3395,11 +3441,24 @@ mod tests {
                 CLOSING.contains(&venue),
                 "{venue}"
             );
+            assert_eq!(
+                capabilities.closing_stops_only_close,
+                STOPS.contains(&venue),
+                "{venue}"
+            );
+            assert_eq!(
+                capabilities.closing_sized_stops_only_close,
+                SIZED_STOPS.contains(&venue),
+                "{venue}"
+            );
             for (kind, wire) in kinds {
                 for symbol in ["PERP", "SPOT", "UNLISTED"] {
-                    for reduce_only in [None, Some(false), Some(true)] {
+                    for (reduce_only, amount) in [None, Some(false), Some(true)]
+                        .into_iter()
+                        .flat_map(|reduce_only| [(reduce_only, 0), (reduce_only, 1)])
+                    {
                         let order: PlaceOrderOpts = serde_json::from_value(serde_json::json!({
-                            "symbol": symbol, "type": wire, "side": "sell", "amount": 1,
+                            "symbol": symbol, "type": wire, "side": "sell", "amount": amount,
                             "price": 90, "triggerPrice": 90, "reduceOnly": reduce_only
                         }))
                         .unwrap();
@@ -3411,10 +3470,13 @@ mod tests {
                                     && !matches!(
                                         kind,
                                         OrderType::Conditional | OrderType::TrailingStopLoss
-                                    ))
+                                    )
+                                || (capabilities.closing_stops_only_close
+                                    || capabilities.closing_sized_stops_only_close && amount > 0)
+                                    && matches!(kind, OrderType::StopLoss | OrderType::TakeProfit))
                                 && symbol == "PERP"
                                 && reduce_only == Some(true),
-                            "{venue} {kind:?} {symbol} {reduce_only:?}"
+                            "{venue} {kind:?} {symbol} {reduce_only:?} {amount}"
                         );
                     }
                 }

@@ -20,3 +20,7 @@ orders, since each reserves one resend, so scaled orders need no spacing (TEAL-1
 ApeX answers `PENDING`; the next status decides the order. A cancel is announced in a socket's first
 5 seconds only for an order created since it opened, so older ones it replays stay quiet. See
 `sdk-rs/README.md` "Orders decided after the placement answer" (TEAL-1184).
+
+ApeX declares `closing_stops_only_close` (TEAL-1409): it cancels a reduce-only stop that fires with nothing left to
+close. Market and limit closes are not declared. Beside an unconfirmed order the engine first reads the position and cuts
+the stop to it.

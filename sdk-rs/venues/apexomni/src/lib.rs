@@ -378,6 +378,9 @@ impl Venue for ApexOmni {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             reduce_only_market: true,
+            // A plain stop or take profit carries `reduceOnly=true`. Live, 2027-01-01: of two
+            // full-size reduce-only stops the second ended `REDUCE_ONLY_CANCELED`, account flat.
+            closing_stops_only_close: true,
             fill_history_time: safe_cex_engine::FillHistoryTime::SecondsOrMilliseconds,
             account: safe_cex_engine::AccountLookup::Query,
             order_history: false,

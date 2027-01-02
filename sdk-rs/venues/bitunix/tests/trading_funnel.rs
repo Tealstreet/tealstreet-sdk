@@ -634,6 +634,71 @@ fn a_lost_fallback_replacement_fences_cancel_all() {
     );
 }
 
+/// TEAL-1409: a sized stop or take profit names its position, so it goes out beside an
+/// unconfirmed order. One for the whole position, one that may open and a close stay held.
+#[test]
+fn a_sized_closing_stop_goes_out_beside_an_unconfirmed_order() {
+    for (kind, amount, reduce_only, sent) in [
+        ("stop_market", 0.005, true, true),
+        ("take_profit_market", 0.005, true, true),
+        ("stop_market", 0.0, true, false),
+        ("take_profit_market", 0.0, true, false),
+        ("stop_market", 0.005, false, false),
+        ("limit", 0.005, true, false),
+    ] {
+        let (mut e, _) = startup();
+        let place = |command: u32, order: serde_json::Value| {
+            Event::Command(Command::PlaceOrders {
+                command,
+                orders: vec![serde_json::from_value(order).unwrap()],
+            })
+        };
+        let lost = serde_json::json!({
+            "symbol": "BTCUSDT", "type": "limit", "side": "buy", "price": 90500, "amount": 0.002
+        });
+        e.handle(1.0, place(211, lost));
+        let write = post(&http(&prepared(&mut e, 1.0)), "place_order").expect("the placement");
+        e.handle(
+            2.0,
+            Event::HttpFailed {
+                request: write.id,
+                error: "lost placement ACK",
+            },
+        );
+        prepared(&mut e, 2.0);
+
+        let price = if kind == "stop_market" { 105000 } else { 85000 };
+        let close = serde_json::json!({
+            "symbol": "BTCUSDT", "type": kind, "side": "buy", "price": price,
+            "amount": amount, "reduceOnly": reduce_only
+        });
+        let case = format!("{kind} {amount} {reduce_only}");
+        e.handle(3.0, place(212, close.clone()));
+        let first = prepared(&mut e, 3.0);
+        assert_eq!(writes_of(&first, "place_order"), 0, "{case}");
+        assert!(failure(&first, 212).is_some(), "{case}");
+        // The host's position read gave no answer, so the next attempt goes out as asked.
+        e.positions_read(3.0, "");
+        e.handle(3.0, place(213, close));
+        let actions = prepared(&mut e, 3.0);
+        assert_eq!(
+            writes_of(&actions, "place_order"),
+            usize::from(sent),
+            "{case}"
+        );
+        if sent {
+            let write = post(&http(&actions), "/tpsl/place_order").expect("the sized endpoint");
+            let body = write.body.as_deref().unwrap();
+            assert!(body.contains(r#""positionId":"position-1""#), "{body}");
+            assert!(body.contains(r#"Qty":"0.005""#), "{body}");
+        } else {
+            let held = failure(&actions, 213).expect("a refusal");
+            assert_eq!(held.outcome, Some(Outcome::NotSent), "{case}");
+            assert!(held.legacy_text().contains("confirmed"), "{case}");
+        }
+    }
+}
+
 /// P1 money path (#2279): an Unknown placement fences its symbol. A retry is
 /// refused NotSent, a reconcile read started before the seal does not release
 /// it, and the fresh read `reconcile_uncertain` starts does.
