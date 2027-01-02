@@ -94,6 +94,7 @@ Images do not contain credentials and the workflows do not deploy hosts.
 | `TEALSTREET_HOST_NOTIFY_URL`, `TEALSTREET_HOST_NOTIFY_TOKEN`                    | unset          | AGT-37 host notification lane to the gateway; unset URL is off. The token is required with the URL, and `TEALSTREET_BOX` (else `TEALSTREET_ROUTER_BOX_ID`) names the box. See `DELEGATED_RETENTION.md`                                                                  |
 | `TEALSTREET_DELEGATED_ORDER_FRAMES`                                             | `0`            | Startup opt-in for hosted venues' `order.*` frames: `0` disables, `1` enables only with compiled protocol support and hosted signing/origin support; other nonempty values refuse startup                                                                               |
 | `TEALSTREET_RESIDENT_AUTO_STOP`                                                 | `1`            | Startup switch for the DELEGATED resident's Auto SL maintainer (TEAL-835, "Resident Auto SL" below): on by default, `0` off; other nonempty values refuse startup. Writes only once a client reports its whole risk policy                                              |
+| `TEALSTREET_RISK_POLICY_URL`                                                    | unset          | The web app's risk policy route, https; `TEALSTREET_HOST_NOTIFY_TOKEN` is its bearer. Unset, the server learns a policy from clients alone; set and invalid refuses startup ("The server reads the policy itself")                                                      |
 | `TEALSTREET_GRID_STARTS`                                                        | unset          | Startup switch for starting, resuming and restoring grids: only `1` allows them, until traders can start grids, when the default goes back to on; other nonempty values refuse startup. A running grid is left alone: a drain pauses those |
 | `EXCHANGE_ALERT_SLACK_WEBHOOK_URL`, `EXCHANGE_ALERT_CRITICAL_SLACK_WEBHOOK_URL` | unset          | Deferred past cutover. Accepted and ignored                                                                                                                                                                                                                             |
 
@@ -1917,6 +1918,37 @@ supplies no order authority; a COSIGNED one is ignored.
   authority passes while one is out.
 - **A max loss the resident froze** survives a delivery that never carried that trade's record, since
   only a page can save one. A page's own record wins, and Auto SL off ends it.
+
+### The server reads the policy itself
+
+With `TEALSTREET_RISK_POLICY_URL` (https, and `TEALSTREET_HOST_NOTIFY_TOKEN` as its bearer) the server asks the web app
+for a user's policy and hands each DELEGATED account its own, so a change reaches an account no client is connected to
+(`src/risk_policy_read.rs`). Unset, clients alone report it, as above.
+
+- **The web route:** `POST {userId, accounts: [label]}` answers `{revision, accounts: {label: {mode, records?,
+  unsendable?}}}`, all from one stored row. Each entry is what a page reports for that account, by the same function, so
+  the rules exist once. An account the trader's settings do not hold is left out, and keeps what it has.
+- **Why it reads.** Never on a clock. A read follows `POST /proof/risk-policy` from the router, an account that starts, a
+  client that joins one, and a client whose report differs from the last read. One read at a time per user; a reason that
+  comes up during one starts another after it.
+- **`POST /proof/risk-policy {userId, revision?}`**, Access-checked like every `/proof/*` route. With a `revision` the
+  router has just given it out, before the save: the server reads again after 0.25, 0.5, 1, 2 … 10 s until the stored
+  revision is at least that, and never takes an older one for it. Without one, something changed that raises none
+  (an exclusion, a planned stop, the ownership record), after its save. The answer
+  `{applied, revision, accounts}` comes after at most 3 s. `applied` is true once every DELEGATED account of the user
+  here has taken what was read, or there is none; the router asks again until it is. 404: this server does not read.
+- **`X-Tealstreet-Risk-Revision: <n>`** on an upgrade, believed only beside a valid Access JWT, names the newest revision
+  given out. A user who moves here while a save is on its way is then read until it shows, though the word went to the
+  server they left.
+- **A client's report is taken as before, and the stored row decides.** Where the two differ at one revision the next read
+  follows at once.
+- **Reads that fail for a minute:** the account keeps its last policy and the resident is told (`Input::PolicyUnread`). It
+  moves, resizes and cancels no stop, places one only for a side without any, and says so to the trader once. Auto SL on
+  with records that cannot be read counts as a failed read, since it could place a stop on a side the trader excluded.
+  Off needs no records.
+- **Reads that work and never show the revision for a minute:** the save never landed. The stored policy stays, nobody is
+  alarmed, `applied` is true, and one more read follows after five minutes.
+- Nothing of a user is logged.
 
 ### Resident Auto SL (TEAL-835)
 
