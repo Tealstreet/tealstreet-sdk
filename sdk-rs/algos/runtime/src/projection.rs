@@ -647,16 +647,17 @@ mod tests {
             ..snapshot(false, false)
         };
         apply(&mut store, read, Vec::new(), false);
-        let since = |since| Up { since };
         for (link, old) in [
             (Down, ["QUIET", "EMPTY", "UNKNOWN"].as_slice()),
-            (since(f64::NEG_INFINITY), &["EMPTY", "UNKNOWN"]),
-            // Back after a drop: a symbol waits for its own price, not for any message.
-            (since(now - 1_000.0), &["QUIET", "EMPTY", "UNKNOWN"]),
+            (Up, &["EMPTY", "UNKNOWN"]),
         ] {
             *state.lock().unwrap() = link;
             for symbol in ["MOVES", "QUIET", "EMPTY", "UNKNOWN"] {
-                assert_eq!(store.price_is_old(symbol), old.contains(&symbol), "{symbol} {link:?}");
+                assert_eq!(
+                    store.price_is_old(symbol),
+                    old.contains(&symbol),
+                    "{symbol} {link:?}"
+                );
             }
         }
     }

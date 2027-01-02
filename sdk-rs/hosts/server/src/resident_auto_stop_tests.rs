@@ -1952,15 +1952,28 @@ fn with_two_own_stops(world: &World) {
     }
 }
 
-/// The fixture's price is from a minute ago; the connection that brings prices is down.
-fn price_link(world: &World) -> std::sync::Arc<std::sync::Mutex<safe_cex_algos::PriceState>> {
-    let state = safe_cex_algos::PriceState::Down;
-    let state = std::sync::Arc::new(std::sync::Mutex::new(state));
-    let link = state.clone();
-    let mut store = world.venue.store.borrow_mut();
-    store.price_link = safe_cex_algos::PriceLink::new(move || *link.lock().unwrap());
-    store.quoted_at.insert(SYMBOL.into(), 940_000.0);
-    state
+/// Whether the symbol has a current price. It was quoted a minute ago, and is once `set(true)`.
+struct PriceIs(Rc<Venue>);
+
+impl PriceIs {
+    fn old(world: &World) -> Self {
+        let mut store = world.venue.store.borrow_mut();
+        store.price_link = safe_cex_algos::PriceLink::new(|| safe_cex_algos::PriceState::Up);
+        drop(store);
+        let price = Self(world.venue.clone());
+        price.set(false);
+        price
+    }
+
+    fn set(&self, current: bool) {
+        let at = if current {
+            940_000.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut store = self.0.store.borrow_mut();
+        store.quoted_at.insert(SYMBOL.into(), at);
+    }
 }
 
 // TEAL-1577: a side without a stop asks for its price once, then gets its stop whatever came back
@@ -1969,7 +1982,7 @@ async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
     let clock = ClockGuard::at(1_000_000.0);
     for answered in [true, false] {
         let mut world = world();
-        let _link = price_link(&world);
+        let _price = PriceIs::old(&world);
         if !answered {
             *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
                 Command::Venue { .. } => Err(refusal(Some(Outcome::NotSent), &[])),
@@ -2000,24 +2013,80 @@ async fn a_first_stop_on_an_old_price_goes_after_one_try_to_read_it() {
     }
 }
 
-// TEAL-1577: a resting stop stays where it is until the price is current
+// TEAL-1577: a resting stop stays where it is until the price is current, however long, and the trader is told once
 #[tokio::test]
 async fn a_resting_stop_moves_only_on_a_current_price() {
     let clock = ClockGuard::at(1_000_000.0);
     let mut world = world();
     with_two_own_stops(&world);
-    let link = price_link(&world);
+    let price = PriceIs::old(&world);
     world.resident.deliver(&delivery(1, true));
-    world.round(true).await;
-    assert!(!world.writes().contains(&"amend"), "{:?}", world.writes());
-    assert_eq!(
-        world.resident.rechecks.get(PRICE_RECHECK),
-        Some(&1_001_000.0)
-    );
-    *link.lock().unwrap() = safe_cex_algos::PriceState::Up { since: 900_000.0 };
-    clock.set(1_001_000.0);
+    for second in 0..600 {
+        let now = 1_000_000.0 + 1_000.0 * f64::from(second);
+        clock.set(now);
+        world.round(true).await;
+        assert_eq!(world.writes(), [""; 0]);
+        let next = world.resident.rechecks.values().copied();
+        assert!(
+            next.fold(f64::MAX, f64::min) <= now + 1_100.0,
+            "it looks again"
+        );
+    }
+    let told = world.venue.warned.borrow().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("can't move your stop"), "{told:?}");
+    price.set(true);
     world.round(true).await;
     assert!(world.writes().contains(&"amend"), "{:?}", world.writes());
+}
+
+// TEAL-1577: where a stop is moved by placing the new one first, that one waits too
+#[tokio::test]
+async fn a_move_that_places_first_waits_for_a_current_price_and_then_cancels_the_old_stop() {
+    let clock = ClockGuard::at(1_000_000.0);
+    for venue in ["hyperliquid", "bitrue"] {
+        clock.set(1_000_000.0);
+        let (mut world, trigger) = placed_auto_1(venue).await;
+        let row = |id: &str, at: f64| {
+            let mut row = if venue == "bitrue" {
+                resting_stop(id)
+            } else {
+                full_stop_at(id, at)
+            };
+            row.price = at;
+            row
+        };
+        world.venue.store.borrow_mut().orders = vec![row("auto-1", trigger)];
+        world.settle_shown();
+        let first = world.placed()[0].clone();
+        world.venue.store.borrow_mut().positions[0].entry_price = 59_500.0;
+        *world.venue.answer.borrow_mut() = Some(Box::new(|command| match command {
+            Command::PlaceOrders { .. } => Ok(r#"["auto-2"]"#.to_owned()),
+            _ => Ok("null".to_owned()),
+        }));
+        let price = PriceIs::old(&world);
+        for at in [1_200_000.0, 1_201_000.0, 1_400_000.0] {
+            clock.set(at);
+            world.round(true).await;
+            assert_eq!(world.writes(), ["place"], "{venue}: it stays where it is");
+        }
+        price.set(true);
+        clock.set(1_401_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place"], "{venue}");
+        let moved = world.placed()[1].clone();
+        assert!(
+            moved.trigger_price.unwrap() < trigger,
+            "{venue}: for the new entry price"
+        );
+        assert_eq!(moved.amount, first.amount, "{venue}");
+        let mut shown = row("auto-2", moved.trigger_price.unwrap());
+        shown.client_order_id = moved.client_order_id.clone();
+        world.venue.store.borrow_mut().orders.push(shown);
+        clock.set(1_601_000.0);
+        world.round(true).await;
+        assert_eq!(world.writes(), ["place", "place", "cancel"], "{venue}");
+    }
 }
 
 // TEAL-1049: a refused move is due again on its own, and a retry already due stays when it was

@@ -61,6 +61,8 @@ pub const MOVING_STOP_WAIT_MS: f64 = 5_000.0;
 pub const FIRST_STOP_MAX_BACKOFF_MS: f64 = 180_000.0;
 /// TS: CONSOLIDATE_RETRY_MS.
 pub const CONSOLIDATE_RETRY_MS: f64 = 10_000.0;
+/// How often a side whose stop waits for a current price is looked at again.
+const OLD_PRICE_LOOK_MS: f64 = 1_000.0;
 /// TS: CONSOLIDATE_SETTLE_MS.
 pub const CONSOLIDATE_SETTLE_MS: f64 = 3_000.0;
 /// TS: PUT_BACK_MS. How long a side waits, once its stop is gone, for the venue's engine to place
@@ -164,6 +166,9 @@ pub struct StoreView<'a> {
     pub remaining_native: &'a dyn Fn(&Order) -> Option<f64>,
     /// TS countMayBeLow: the live book may leave out an order the exchange holds on the side being judged.
     pub count_may_be_low: bool,
+    /// The symbol's price is not current (TEAL-1577): a resting stop stays where it is, by whatever write the
+    /// venue moves one, and only its size follows the position. Never true in the browser.
+    pub price_is_old: bool,
 }
 
 impl StoreView<'_> {
@@ -200,6 +205,8 @@ pub enum Event {
     CheckPastLossAfter { k: String, delay_ms: f64 },
     /// That check of `k` is no longer wanted.
     CancelPastLossCheck { k: String },
+    /// A stop should move and stays where it is for now (`StoreView::price_is_old`). Said on every pass.
+    MoveWaitsForPrice { symbol: String, side: PositionSide },
     /// Plan the side again as soon as this pass ends (TS `rerun`).
     PassAgain { k: String },
     /// TS requestOrdersRead: ask the venue for `symbol`'s orders by a read sent after this, whose
@@ -6097,6 +6104,15 @@ impl SidePass {
         }
     }
 
+    /// The side's own resting stops cover its whole position, also where the venue wants one stop.
+    fn held_where_it_rests(&self, ctx: &PassContext<'_, '_>, plan: &SidePlan) -> bool {
+        let positions = ctx.view.positions.iter().map(|row| &row.position);
+        let size = positions
+            .filter(|p| p.symbol == self.symbol && p.side == self.side)
+            .find_map(|position| native_position_size(position, &plan.market));
+        size.is_some_and(|size| self.own_parts(ctx, plan).covered >= size * (1.0 - 1e-9))
+    }
+
     /// TS backOffReplacement.
     fn back_off_replacement(&self, ctx: &mut PassContext<'_, '_>, message: Param) {
         ctx.maintainer.replace_backoff(
@@ -6324,6 +6340,17 @@ impl SidePass {
         true
     }
 
+    /// Openings count on the side's stops where they rest until they can move.
+    fn wait_for_price(&mut self, ctx: &mut PassContext<'_, '_>) {
+        self.landed = false;
+        ctx.maintainer.failed_moves.insert(self.k.clone());
+        ctx.maintainer.recheck_after(&self.k, OLD_PRICE_LOOK_MS);
+        ctx.maintainer.events.push(Event::MoveWaitsForPrice {
+            symbol: self.symbol.clone(),
+            side: self.side,
+        });
+    }
+
     /// Each move just refused is held for its own growing wait, so an entry's stop never stretches the
     /// wait of the position's own. A pass that failed at anything else waits as the side does.
     fn hold_refused_moves(&mut self, ctx: &mut PassContext<'_, '_>, open: Option<bool>) {
@@ -6492,6 +6519,11 @@ impl SidePass {
                 .unwrap_or(now);
             ctx.maintainer
                 .recheck_after(&k, math_max(until - now, hold_left));
+            return Ok(None);
+        }
+        if ctx.view.price_is_old {
+            self.wait_for_price(ctx);
+            self.own_move_held |= !of_entry;
             return Ok(None);
         }
         if cannot_amend_stops(ctx.view.exchange_name) {
@@ -6722,6 +6754,12 @@ impl SidePass {
             .replaced_pending_cancel
             .contains(&pending_key)
         {
+            // a replacement that never showed is not sent again at an old price either
+            if view.price_is_old && !resize {
+                self.wait_for_price(ctx);
+                self.replaced.insert(stop.id.clone());
+                return self.continue_after(after);
+            }
             // a replacement may already be on its way to a frame: wait for it
             if self.pending_before_pass
                 && !self.goes_beside_farther(ctx, &stop, &plan.market, price)
@@ -7842,6 +7880,11 @@ impl SidePass {
                 ctx.maintainer.recheck_after(&k, CONSOLIDATE_RETRY_MS);
                 return self.done(ctx);
             }
+            // one stop for stops that hold the whole position only moves them
+            if view.price_is_old && self.held_where_it_rests(ctx, &plan) {
+                self.wait_for_price(ctx);
+                return self.done(ctx);
+            }
             let beside_farther = self.only_farther_on_the_way(ctx, &plan.market, price);
             return self.place_or_leave(ctx, price, sized, beside_farther);
         };
@@ -7893,6 +7936,10 @@ impl SidePass {
                 if cannot_amend_stops(view.exchange_name) {
                     parts_plan =
                         shrink_by_replacing(&view, &plan.market, group, side, price, sized);
+                    if parts_plan.shrink.is_some() && view.price_is_old {
+                        self.wait_for_price(ctx);
+                        return self.done(ctx);
+                    }
                     if parts_plan.shrink.is_some() && ctx.maintainer.replacement_held(&k, &m, now) {
                         return self.done(ctx);
                     }
@@ -7931,6 +7978,9 @@ impl SidePass {
                     return self.done(ctx);
                 }
                 if places_before_cancel(view.exchange_name) {
+                    // only the size follows while the price is old
+                    let rests = stop_trigger_of(&kept).filter(|_| view.price_is_old);
+                    let price = rests.unwrap_or(price);
                     return self.replace(ctx, kept, price, &plan, Some(sized), After::Done);
                 }
                 // a size change: a refusal of it says nothing about the stop's price

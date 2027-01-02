@@ -698,7 +698,7 @@ impl AccountHandle {
         self.price_sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .state(crate::now_ms() as u64)
+            .state()
     }
 
     /// `client` must be unique among this account's live clients.
@@ -1193,6 +1193,8 @@ struct Account<V: Venue, T: Transport> {
     unheard_since: Option<tokio::time::Instant>,
     /// The algos' markets the price streams are narrowed to; `None` while all stream.
     streamed_for: Option<std::collections::BTreeSet<String>>,
+    /// `Store::quote_news` at the last flush.
+    quote_news: u64,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
     /// The store's order revision `observe_legs` last looked at.
@@ -1226,6 +1228,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             store_frames: Default::default(),
             unheard_since: None,
             streamed_for: None,
+            quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
         }
@@ -2057,6 +2060,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.startup_failure = None;
         }
+        self.host.end_silent_prices();
         let frame = self.host.turn(|host| {
             let now = (host.clock)();
             host.engine
@@ -2066,8 +2070,19 @@ impl<V: Venue, T: Transport> Account<V, T> {
         });
         if let Some(frame) = frame {
             let frame = self.decorate_store_frame(frame, false);
+            let news = self.host.engine.store().quote_news();
+            let news = std::mem::replace(&mut self.quote_news, news) != news;
             if frame.len() > 16 {
                 self.broadcast(Outgoing::Frame(Arc::from(frame)));
+            } else if news {
+                // Nothing for a page, but an algo may wait for this price or price an order by it.
+                let listeners = self.peers.keys().copied();
+                let own: Vec<_> = listeners
+                    .filter(|client| self.hearing_of(*client) == Hearing::Never)
+                    .collect();
+                for client in own {
+                    self.send(client, Outgoing::Frame(Arc::from(frame.as_slice())));
+                }
             }
         }
     }

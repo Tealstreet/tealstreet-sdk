@@ -37,6 +37,9 @@ const NO_MARKET_DATA_MS: u64 = 30_000;
 /// How long live updates may be missing before a chase that opens says it waits (TEAL-1517).
 #[cfg(not(target_arch = "wasm32"))]
 const NO_ACCOUNT_UPDATES_S: u32 = 30;
+/// A venue drops a post-only order this soon after it lands. What goes later, somebody cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+const DROPPED_ON_LANDING_MS: u128 = 3_000;
 /// How often a chase with no order out asks whether the price is current again.
 #[cfg(not(target_arch = "wasm32"))]
 const PRICE_POLL_MS: u64 = 250;
@@ -1244,6 +1247,16 @@ impl ChaserBook {
             && (self.store()).opens_on_old_price(&chase.options.symbol, sells)
     }
 
+    /// Nothing may be placed now; the chase is looked at again once it may.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn holds_back(&self, chase: &Chase) -> bool {
+        let holds = chase.waits_for_updates.get() || self.waits_for_price(chase);
+        if holds {
+            chase.held_back.set(true);
+        }
+        holds
+    }
+
     /// Nobody would hear of a fill while the account's live updates are missing, so a chase that
     /// opens stops moving its order until they are back. An old price stops it at once
     /// (`waits_for_price`), and is told here too.
@@ -1258,6 +1271,7 @@ impl ChaserBook {
             let symbol = &watched.options.symbol;
             let sells = watched.options.side == OrderSide::Sell;
             let mut missing = 0;
+            let mut back = "";
             loop {
                 book.cx.sleep_ms(1_000).await;
                 if watched.is_stopped() {
@@ -1268,18 +1282,32 @@ impl ChaserBook {
                     missing += 1;
                     if missing == NO_ACCOUNT_UPDATES_S {
                         watched.waits_for_updates.set(true);
+                        let (lacks, once) = if missing_account {
+                            back = "live updates are back";
+                            ("no live updates from the exchange", "they are back")
+                        } else {
+                            back = "its price is current again";
+                            ("no current price from the exchange", "there is one")
+                        };
+                        let resting = if watched.current().is_empty() {
+                            ""
+                        } else {
+                            " Its order may still be open and can fill."
+                        };
                         book.warn(&format!(
-                            "Chase on {symbol} is paused: no live updates from the exchange for {NO_ACCOUNT_UPDATES_S} seconds. Its order may still be open and can fill. The chase goes on by itself once they are back."
+                            "Chase on {symbol} is paused: {lacks} for {NO_ACCOUNT_UPDATES_S} seconds.{resting} The chase goes on by itself once {once}."
                         ));
                     }
                     continue;
                 }
                 missing = 0;
                 if watched.waits_for_updates.replace(false) {
-                    book.warn(&format!(
-                        "Chase on {symbol} goes on: live updates are back."
-                    ));
+                    book.warn(&format!("Chase on {symbol} goes on: {back}."));
                     watched.verify_fills.set(true);
+                    watched.held_back.set(true);
+                }
+                // The price may come back unchanged, and then no ticker change wakes it.
+                if watched.held_back.replace(false) {
                     watched.mark_dirty(Dirty {
                         orders: true,
                         positions: true,
@@ -1433,6 +1461,15 @@ impl ChaserBook {
         let all_canceled = orders
             .iter()
             .all(|order| order.status == OrderStatus::Canceled);
+        // An order the venue dropped as it landed is replaced, now or once a price is back. During
+        // the wait nothing else looks at an order, so one cancelled later would still pass for new.
+        #[cfg(not(target_arch = "wasm32"))]
+        if all_canceled && !done && chase.has_fresh_order() && self.holds_back(chase) {
+            if chase.dropped_on_landing(DROPPED_ON_LANDING_MS) {
+                return Ok(());
+            }
+            chase.set_fresh_order(false);
+        }
         if chase.take_fresh_order() {
             if all_canceled {
                 chase.bump_tick_distance();
@@ -1479,7 +1516,7 @@ impl ChaserBook {
             return Ok(());
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if chase.waits_for_updates.get() || self.waits_for_price(chase) {
+        if self.holds_back(chase) {
             return Ok(());
         }
         chase.increment_attempts();
@@ -1847,17 +1884,20 @@ impl ChaserBook {
     /// What landed, even after a STOP: the caller makes it current for cleanup to cancel.
     async fn try_place_orders(&self, chase: &Rc<Chase>) -> Vec<String> {
         chase.set_placing(true);
-        let amount = chase.remaining();
-        let ids = self.place_until_resting(chase).await;
+        // As it was sent: a fill can land while the placement waits for a price.
+        let sent = Cell::new(0.0);
+        let ids = self.place_until_resting(chase, &sent).await;
         // A split order's parts are not known apart.
         if let [id] = ids.as_slice() {
-            chase.note_placed(id, amount);
+            chase.note_placed(id, sent.get());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        chase.landed.set(Some((Instant::now(), false)));
         chase.set_placing(false);
         ids
     }
 
-    async fn place_until_resting(&self, chase: &Rc<Chase>) -> Vec<String> {
+    async fn place_until_resting(&self, chase: &Rc<Chase>, sent: &Cell<f64>) -> Vec<String> {
         let max_tries = if self.store().venue == "binance" {
             20
         } else {
@@ -1919,6 +1959,7 @@ impl ChaserBook {
                     return Vec::new();
                 }
             };
+            sent.set(order.amount);
             let placed = self.place(order).await;
             // An accepted placement whose ids cannot be read may be live:
             // treat it as an unknown outcome, never as a refusal to retry.

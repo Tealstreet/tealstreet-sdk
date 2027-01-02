@@ -1,74 +1,76 @@
 //! Whether the exchange sockets that bring an account's prices are up. An algo asks before it
 //! prices an order: a price that stopped moving looks the same in the store on a quiet coin and
-//! on a dead connection (TEAL-1577).
+//! on a dead connection (TEAL-1577). Which prices an ended socket takes with it is the engine's:
+//! `Store::quotes_ended`.
 use safe_cex_engine::SocketId;
 use safe_cex_engine::price_state::PriceState;
 use std::collections::HashMap;
 
-/// Exchanges send a heartbeat or a price well within this.
-const SILENT_MS: u64 = 30_000;
-/// A lost socket nobody tries to replace for this long was let go on purpose: reconnects are at
-/// most two minutes apart.
-const LET_GO_MS: u64 = 180_000;
+/// Longer than any exchange lets pass between two heartbeats of a connection with nothing to
+/// bring: the slowest, Derive and Crypto.com, take 30 s. Most adapters end a silent one sooner.
+const SILENT_MS: u64 = 45_000;
+/// Prices an account starts with are read beside its first connect; past this they are not.
+const LATE_START_MS: u64 = 30_000;
+
+#[derive(Debug, Default)]
+struct Heard {
+    /// When it last brought anything.
+    at: Option<u64>,
+    /// Its silence was told (`gone_silent`), and it has brought nothing since.
+    silent: bool,
+}
 
 #[derive(Debug, Default)]
 pub struct PriceSockets {
-    /// Each socket, with when it last brought anything.
-    sockets: HashMap<SocketId, Option<u64>>,
-    /// Sockets that worked, ended, and have no working replacement yet.
-    lost: usize,
-    last_try: u64,
+    sockets: HashMap<SocketId, Heard>,
     first_try: Option<u64>,
     any_heard: bool,
-    /// Prices from before this are not trusted.
-    gap: Option<u64>,
 }
 
 impl PriceSockets {
     pub(crate) fn connecting(&mut self, socket: SocketId, now: u64) {
-        self.sockets.insert(socket, None);
-        self.last_try = now;
+        self.sockets.insert(socket, Heard::default());
         self.first_try.get_or_insert(now);
     }
 
-    pub(crate) fn received(&mut self, socket: SocketId, now: u64) {
+    /// True when prices read before this are too old: the first connection took long.
+    pub(crate) fn received(&mut self, socket: SocketId, now: u64) -> bool {
         let Some(heard) = self.sockets.get_mut(&socket) else {
-            return;
+            return false;
         };
-        if heard.replace(now).is_some() {
-            return;
-        }
-        self.lost = self.lost.saturating_sub(1);
-        // The prices an account starts with are read beside its first connect, not long before.
-        if !std::mem::replace(&mut self.any_heard, true)
-            && (self.first_try).is_some_and(|at| now.saturating_sub(at) >= SILENT_MS)
-        {
-            self.gap = Some(now);
-        }
+        *heard = Heard {
+            at: Some(now),
+            silent: false,
+        };
+        !std::mem::replace(&mut self.any_heard, true)
+            && (self.first_try).is_some_and(|at| now.saturating_sub(at) >= LATE_START_MS)
     }
 
-    pub(crate) fn closed(&mut self, socket: SocketId, now: u64) {
-        if let Some(heard) = self.sockets.remove(&socket) {
-            self.last_try = now;
-            if heard.is_some() {
-                self.lost += 1;
-                // A price of this same millisecond came before the end.
-                self.gap = Some(now + 1);
-            }
-        }
+    /// True when the socket had brought something, so its prices end with it.
+    pub(crate) fn closed(&mut self, socket: SocketId) -> bool {
+        (self.sockets.remove(&socket)).is_some_and(|heard| heard.at.is_some())
     }
 
-    pub fn state(&self, now: u64) -> PriceState {
-        let let_go = now.saturating_sub(self.last_try) >= LET_GO_MS;
-        let silent = (self.sockets.values().flatten())
-            .any(|heard| now.saturating_sub(*heard) >= SILENT_MS);
-        let unheard = !self.any_heard && !self.sockets.is_empty();
-        if silent || unheard || self.lost > 0 && !let_go {
-            return PriceState::Down;
-        }
-        let gap = self.gap.filter(|_| self.lost == 0);
-        PriceState::Up {
-            since: gap.map_or(f64::NEG_INFINITY, |at| at as f64),
+    /// The sockets that fell silent since the last call, each told once per silence. Only their own
+    /// coins are affected: one on a connection that still brings something is a quiet market.
+    pub(crate) fn gone_silent(&mut self, now: u64) -> Vec<SocketId> {
+        let over = |heard: &Heard| {
+            !heard.silent && (heard.at).is_some_and(|at| now.saturating_sub(at) >= SILENT_MS)
+        };
+        (self.sockets.iter_mut())
+            .filter(|(_, heard)| over(heard))
+            .map(|(socket, heard)| {
+                heard.silent = true;
+                *socket
+            })
+            .collect()
+    }
+
+    pub fn state(&self) -> PriceState {
+        if !self.any_heard && !self.sockets.is_empty() {
+            PriceState::Down
+        } else {
+            PriceState::Up
         }
     }
 }
@@ -78,67 +80,53 @@ mod tests {
     use super::*;
     const A: SocketId = SocketId(1);
     const B: SocketId = SocketId(2);
-    const C: SocketId = SocketId(3);
-    const UP: PriceState = PriceState::Up {
-        since: f64::NEG_INFINITY,
-    };
-    const DOWN: PriceState = PriceState::Down;
-
-    fn two_heard() -> PriceSockets {
-        let mut sockets = PriceSockets::default();
-        for socket in [A, B] {
-            sockets.connecting(socket, 0);
-            sockets.received(socket, 0);
-        }
-        sockets
-    }
+    use PriceState::{Down, Up};
 
     #[test]
-    fn a_replacement_brings_back_only_the_prices_it_carries() {
+    fn only_a_socket_that_was_heard_takes_prices_with_it() {
         let mut sockets = PriceSockets::default();
-        assert_eq!(sockets.state(0), UP, "prices read without a socket");
+        assert_eq!(sockets.state(), Up, "prices read without a socket");
         sockets.connecting(A, 0);
-        assert_eq!(sockets.state(1), DOWN, "nothing has come yet");
-        sockets.received(A, 10);
-        assert_eq!(sockets.state(20), UP);
-        sockets.closed(A, 30);
-        assert_eq!(sockets.state(30), DOWN);
-        // A try that fails, then one that opens and is heard.
+        assert_eq!(sockets.state(), Down, "nothing has come yet");
+        assert!(!sockets.closed(A), "a try that failed");
         sockets.connecting(B, 2_000);
-        sockets.closed(B, 12_000);
-        sockets.connecting(C, 20_000);
-        assert_eq!(sockets.state(20_500), DOWN);
-        sockets.received(C, 21_000);
-        assert_eq!(sockets.state(21_000), PriceState::Up { since: 31.0 });
+        assert!(!sockets.received(B, 3_000));
+        assert_eq!(sockets.state(), Up);
+        assert!(sockets.closed(B));
+        assert!(!sockets.closed(B), "once");
     }
 
     #[test]
     fn a_first_connection_that_took_long_trusts_no_earlier_price() {
         let mut sockets = PriceSockets::default();
         sockets.connecting(A, 1_000);
-        sockets.closed(A, 11_000);
+        sockets.closed(A);
         sockets.connecting(B, 40_000);
-        sockets.received(B, 41_000);
-        assert_eq!(sockets.state(41_000), PriceState::Up { since: 41_000.0 });
+        assert!(sockets.received(B, 41_000));
+        assert!(!sockets.received(B, 90_000), "only the first");
     }
 
     #[test]
-    fn a_healthy_socket_does_not_hide_a_lost_or_silent_one() {
-        let mut sockets = two_heard();
-        sockets.received(A, SILENT_MS);
-        assert_eq!(sockets.state(SILENT_MS), DOWN, "B is silent");
-        sockets.received(B, SILENT_MS);
-        assert_eq!(sockets.state(SILENT_MS), UP, "the same connection goes on");
-        sockets.closed(B, SILENT_MS);
-        assert_eq!(sockets.state(SILENT_MS), DOWN);
-    }
-
-    #[test]
-    fn a_socket_let_go_on_purpose_is_not_down_for_good() {
-        let mut sockets = two_heard();
-        sockets.closed(B, 1_000);
-        sockets.received(A, 1_000 + LET_GO_MS - 1);
-        assert_eq!(sockets.state(1_000 + LET_GO_MS - 1), DOWN);
-        assert_eq!(sockets.state(1_000 + LET_GO_MS), UP);
+    fn a_silent_socket_is_told_once_and_only_itself() {
+        let mut sockets = PriceSockets::default();
+        for socket in [A, B] {
+            sockets.connecting(socket, 0);
+            sockets.received(socket, 0);
+        }
+        for beat in 1..10 {
+            let now = beat * 31_000;
+            assert!(sockets.gone_silent(now).is_empty(), "a beat every 31 s");
+            sockets.received(A, now);
+            sockets.received(B, now);
+        }
+        let last = 9 * 31_000;
+        sockets.received(A, last + SILENT_MS);
+        assert!(sockets.gone_silent(last + SILENT_MS - 1).is_empty());
+        assert_eq!(sockets.gone_silent(last + SILENT_MS), [B]);
+        assert!(sockets.gone_silent(last + SILENT_MS + 1).is_empty(), "once");
+        assert_eq!(sockets.state(), Up, "the others' prices stand");
+        sockets.received(B, last + 2 * SILENT_MS);
+        sockets.received(A, last + 3 * SILENT_MS);
+        assert_eq!(sockets.gone_silent(last + 3 * SILENT_MS), [B], "again");
     }
 }

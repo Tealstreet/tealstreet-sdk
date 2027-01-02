@@ -66,9 +66,9 @@ pub struct TwapInstance {
     pub state: TwapState,
     tracked_chaser_ids: Vec<String>,
     slice_due_at: Option<f64>,
-    /// Since when a due slice waits for live updates, and whether the trader was told.
+    /// Since when a due slice waits for live updates, and how the trader who was told hears its end.
     #[cfg(not(target_arch = "wasm32"))]
-    waits_for_updates: Option<(f64, bool)>,
+    waits_for_updates: Option<(f64, Option<&'static str>)>,
     chaser_watch_at: Option<f64>,
     slice_timeouts: Vec<SliceTimeout>,
     pending: Vec<PendingSlice>,
@@ -639,6 +639,12 @@ impl TwapInstance {
             self.state.started_at = Some(now);
             self.state_changed = true;
         }
+        // The first part too, which no timer wakes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.waits_for_updates(now, view, effects) {
+            self.slice_due_at = Some(now + UPDATES_POLL_MS);
+            return;
+        }
         // Read before the slice leaves the schedule: until then it is plainly unsent, for a
         // pause, a stop or a restore alike.
         #[cfg(feature = "ticker-interest")]
@@ -1202,21 +1208,31 @@ impl TwapInstance {
     ) -> bool {
         let (symbol, side) = (self.options.symbol(), self.options.side);
         let quotes = self.options.use_limit_orders || self.options.use_chaser_orders;
-        let missing = view.opens_without_updates(symbol, side)
-            || quotes && view.opens_on_old_price(symbol, side);
+        let account = view.opens_without_updates(symbol, side);
+        let missing = account || quotes && view.opens_on_old_price(symbol, side);
         if self.options.reduce_only || !missing {
-            if let Some((_, true)) = self.waits_for_updates.take() {
+            if let Some((_, Some(back))) = self.waits_for_updates.take() {
                 effects.push(TwapEffect::Warn {
-                    message: format!("TWAP on {symbol} goes on: live updates are back."),
+                    message: format!("TWAP on {symbol} goes on: {back}."),
                 });
             }
             return false;
         }
-        let (since, told) = self.waits_for_updates.get_or_insert((now, false));
-        if now - *since >= UPDATES_MISSING_MS && !std::mem::replace(told, true) {
+        let (since, told) = self.waits_for_updates.get_or_insert((now, None));
+        if now - *since >= UPDATES_MISSING_MS && told.is_none() {
+            let (lacks, once, back) = if account {
+                ("no live updates", "they are back", "live updates are back")
+            } else {
+                (
+                    "no current price",
+                    "there is one",
+                    "its price is current again",
+                )
+            };
+            *told = Some(back);
             effects.push(TwapEffect::Warn {
                 message: format!(
-                    "TWAP on {symbol} is paused: no live updates from the exchange for {} seconds. It goes on by itself once they are back.",
+                    "TWAP on {symbol} is paused: {lacks} from the exchange for {} seconds. It goes on by itself once {once}.",
                     UPDATES_MISSING_MS / 1000.0
                 ),
             });

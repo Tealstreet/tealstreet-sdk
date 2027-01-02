@@ -3,6 +3,11 @@
 //! on each test), through the server's algo host, asserting no refusal and the
 //! reply and event shapes the web's handlers read. The live e2e cannot exercise
 //! algos on a real account, so these are the gate.
+/// The algos' schedules on tokio's clock, paused or not.
+#[allow(dead_code)]
+#[path = "../../../algos/twap/tests/support/mod.rs"]
+mod clock;
+
 use safe_cex_engine::book::Book;
 use safe_cex_engine::model::{InstrumentClassification, Limits, Market, MinMax, Precision, Ticker};
 use safe_cex_engine::{Command, Cx, HttpRequest, Response, SocketId, TimerId, Venue};
@@ -28,6 +33,7 @@ impl Transport for Quiet {
         events: Events,
     ) -> mpsc::UnboundedSender<String> {
         let _ = events.send(HostEvent::WsOpened(socket));
+        let _ = events.send(HostEvent::WsMessage(socket, "price".into()));
         mpsc::unbounded_channel().0
     }
     fn request(&self, _: HttpRequest, _: Events) {
@@ -2253,9 +2259,10 @@ async fn router_fence_parks_a_pending_slice_and_chase_without_any_cancel_or_repl
 }
 
 /// TEAL-1577: the account's own updates are current and only the connection that brings prices is
-/// gone. An opening chase and limit TWAP wait for it; a reduce-only chase closes anyway.
-#[tokio::test]
+/// gone. An opening chase and limit TWAP wait for it, however long; a reduce-only chase closes.
+#[tokio::test(start_paused = true)]
 async fn openings_wait_while_only_the_price_connection_is_down() {
+    let _clock = clock::ClockGuard::new();
     let limit_twap = || {
         let mut twap = web_twap();
         twap["useLimitOrders"] = true.into();
@@ -2268,36 +2275,38 @@ async fn openings_wait_while_only_the_price_connection_is_down() {
         let owner = Arc::new(safe_cex_exchange_server::twap_owner::Binding::new("u"));
         let algos = Algos::on(link.clone(), false, owner).await;
         link.event(HostEvent::WsOpened);
-        link.hears("pong");
-        // Older than any price an order may be sent on.
-        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        link.hears("price");
+        tokio::time::sleep(Duration::from_millis(100)).await;
         link.event(|socket| HostEvent::WsClosed(socket, 1006));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let placed = || {
             let commands = algos.commands.lock().unwrap();
-            commands
-                .iter()
-                .filter(|command| command.starts_with("PlaceOrders"))
-                .count()
+            let placed = commands.iter().filter(|c| c.starts_with("PlaceOrders"));
+            placed.cloned().collect::<Vec<_>>()
         };
+        // The closing one is followed only as long as its first order is the newest.
+        let wait = Duration::from_secs(if waits { 40 } else { 1 });
         algos.op(op, data);
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(placed() == 0, waits, "{op}");
+        tokio::time::sleep(wait).await;
+        assert_eq!(placed().is_empty(), waits, "{op}");
         link.event(HostEvent::WsOpened);
         link.hears("pong");
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        assert_eq!(placed() == 0, waits, "{op}: connected, with no price yet");
+        tokio::time::sleep(wait).await;
+        assert_eq!(placed().is_empty(), waits, "{op}: no price yet");
         link.hears("price");
+        // A waiting TWAP looks once a second.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(placed(), 1, "{op} goes on by itself, once");
+        let placed = placed();
+        assert_eq!(placed.len(), 1, "{op} goes on by itself, once: {placed:?}");
+        for sent in ["price: Some(60000.", "amount: 0.01"] {
+            assert!(placed[0].contains(sent), "{op}: {placed:?}");
+        }
     };
     LocalSet::new()
         .run_until(async {
-            tokio::join!(
-                run("chaser:start", web_chase(None), true),
-                run("twap:start", limit_twap(), true),
-                run("chaser:start", closing, false),
-            );
+            run("chaser:start", web_chase(None), true).await;
+            run("twap:start", limit_twap(), true).await;
+            run("chaser:start", closing, false).await;
         })
         .await;
 }

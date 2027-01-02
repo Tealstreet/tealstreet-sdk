@@ -156,9 +156,9 @@ impl AlgoStore {
         !(sells && self.markets.get(symbol).is_some_and(spot))
     }
 
-    /// `symbol` has no current price (TEAL-1577): it never had one, its price is from before the
-    /// connections now up, or one of them is down and the price was not reported lately. While
-    /// they stay up a price that stands still is a quiet market, not an old price.
+    /// `symbol` has no current price (TEAL-1577): it never had one, the connection that brought it
+    /// ended, or one of them is silent and the price was not reported lately. While its connection
+    /// is up, a price that stands still is a quiet market, not an old price.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn price_is_old(&self, symbol: &str) -> bool {
         let Some(state) = &self.price_link.0 else {

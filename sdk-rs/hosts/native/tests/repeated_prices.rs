@@ -1,12 +1,14 @@
-//! TEAL-1578: on every exchange, a price message that repeats the price dates it anew in the
-//! engine and tells the page nothing. Each exchange's own recorded public session is played to
-//! its engine, and its last price message is then sent again.
+//! TEAL-1578: on every exchange, a new connection that repeats a price unchanged brings it: the
+//! engine dates it once, and the page is told nothing. Each exchange's own recorded public session
+//! is played to its engine, its connections end, and once it has reconnected its last price
+//! message is sent again.
 #![cfg(not(target_arch = "wasm32"))]
 #[path = "support/prepared.rs"]
 mod prepared;
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use safe_cex_engine::wire::{section, sections};
-use safe_cex_engine::{HttpRequest, SocketId};
+use safe_cex_engine::{HttpRequest, SocketChannel, SocketContext, SocketId};
 use safe_cex_native::{
     BoundHttp, Events, HostEvent, HttpPrepareFuture, Outgoing, ServerConfig, Transport,
     spawn_venue_account,
@@ -18,20 +20,59 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Every recorded exchange but second recordings of one engine (`okx-inverse`, `okxeu-xperp`).
+/// Every recorded exchange a server runs (`hosted_exchanges_are_all_here`).
 const VENUES: &[&str] = &[
-    "apexomni", "asterdex", "backpack", "binance", "binanceinverse", "binancespot", "bingx",
-    "bingxspot", "bitget", "bitgetusdc", "bitrue", "bitunix", "blofin", "bybit", "bybitdemo",
-    "bybitinverse", "bybitspot", "coinbase", "cryptocom", "derive", "grvt", "hyperliquid",
-    "hyperliquidspot", "hyrotrader", "kraken", "krakenspot", "kucoin", "kucoinspot", "lighter",
-    "lighter-robinhood", "mexc", "okx", "okxeu", "orderly", "paradex", "phemex", "polymarket",
-    "txflow", "weex", "woo",
+    "apexomni",
+    "asterdex",
+    "backpack",
+    "binance",
+    "binanceinverse",
+    "binancespot",
+    "bingx",
+    "bitget",
+    "bitgetusdc",
+    "bitrue",
+    "bitunix",
+    "blofin",
+    "bybit",
+    "bybitdemo",
+    "bybitinverse",
+    "bybitspot",
+    "cryptocom",
+    "derive",
+    "grvt",
+    "hyperliquid",
+    "hyperliquidspot",
+    "hyrotrader",
+    "kraken",
+    "krakenspot",
+    "kucoin",
+    "kucoinspot",
+    "lighter",
+    "lighter-robinhood",
+    "mexc",
+    "okx",
+    "okxeu",
+    "paradex",
+    "phemex",
+    "woo",
 ];
+/// Its recording holds order books and no price message, so there is none to repeat.
+const NO_PRICES_RECORDED: &[&str] = &["coinbase"];
 /// How much of a long recording is played: its start, and its end.
 const FIRST: usize = 300;
 const LAST: usize = 1_500;
 /// How many messages, from the last one back, may be tried for a price.
-const TRIED: usize = 600;
+const TRIED: usize = 300;
+
+/// What an exchange says before its prices on a new connection: a greeting and its answers to the
+/// subscriptions. Some adapters take nothing before it.
+const HANDSHAKE: &[&str] = &[
+    r#""type":"welcome""#,
+    r#""type":"ack""#,
+    r#""type":"connected""#,
+    r#""event":"subscribe""#,
+];
 
 struct Reply {
     url: String,
@@ -40,16 +81,24 @@ struct Reply {
     body: Vec<u8>,
 }
 
+#[derive(Clone, Debug)]
+enum Said {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
 #[derive(Default)]
 struct Session {
     options: Value,
     replies: Vec<Reply>,
     /// The socket's address and the message.
-    messages: Vec<(String, String)>,
+    messages: Vec<(String, Said)>,
 }
 
-fn bare(url: &str) -> &str {
-    url.split('?').next().unwrap()
+/// The host and path: an engine may leave out the port its recording names.
+fn bare(url: &str) -> String {
+    let url = url.split('?').next().unwrap();
+    url.replace(":8443", "")
 }
 
 fn session(venue: &str) -> Session {
@@ -78,14 +127,24 @@ fn session(venue: &str) -> Session {
                 body: text_of(&row, "body").into_bytes(),
             }),
             Some("ws") => {
-                let message = (bare(&text_of(&row, "url")).to_owned(), text_of(&row, "text"));
-                session.messages.push(message);
+                let said = match row["binary"].as_str() {
+                    Some(packed) => Said::Binary(BASE64_STANDARD.decode(packed).unwrap()),
+                    None => Said::Text(text_of(&row, "text")),
+                };
+                session.messages.push((bare(&text_of(&row, "url")), said));
             }
             _ => {}
         }
     }
     session.options["publicDataOnly"] = true.into();
     session
+}
+
+fn heard(socket: SocketId, said: &Said) -> HostEvent {
+    match said {
+        Said::Text(text) => HostEvent::WsMessage(socket, text.clone()),
+        Said::Binary(bytes) => HostEvent::WsBinary(socket, bytes.clone()),
+    }
 }
 
 /// Answers from the recording and keeps each socket the engine opens.
@@ -115,12 +174,34 @@ impl Recorded {
         Some(&self.replies[*reply])
     }
 
+    fn connected(&self) -> bool {
+        !self.sockets.lock().unwrap().is_empty()
+    }
+
+    async fn connects(&self) -> Result<(), String> {
+        for _ in 0..800 {
+            if self.connected() {
+                // Its other sockets, and what it subscribes, follow at once.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Err("opened no socket in 20 s".into())
+    }
+
+    fn lose_connections(&self) {
+        for (_, socket, events) in self.sockets.lock().unwrap().drain(..) {
+            let _ = events.send(HostEvent::WsClosed(socket, 1006));
+        }
+    }
+
     /// Sends `message` on the socket it was recorded on.
-    fn send(&self, (url, text): &(String, String)) {
+    fn send(&self, (url, said): &(String, Said)) {
         let sockets = self.sockets.lock().unwrap();
-        let same = sockets.iter().rev().find(|(open, ..)| bare(open) == url);
+        let same = sockets.iter().rev().find(|(open, ..)| bare(open) == *url);
         if let Some((_, socket, events)) = same.or(sockets.last()) {
-            let _ = events.send(HostEvent::WsMessage(*socket, text.clone()));
+            let _ = events.send(heard(*socket, said));
         }
     }
 }
@@ -132,8 +213,7 @@ impl Transport for Recorded {
     ) -> HttpPrepareFuture {
         let (recorded, boundary) = (self.clone(), prepared::Boundary::new(&request));
         Box::pin(async move {
-            Ok(boundary?
-                .bind_with(move |packet| Ok(Box::new(RecordedBound { recorded, packet }))))
+            Ok(boundary?.bind_with(move |packet| Ok(Box::new(RecordedBound { recorded, packet }))))
         })
     }
     fn connect(
@@ -148,6 +228,18 @@ impl Transport for Recorded {
         let (outgoing, mut sent) = mpsc::unbounded_channel();
         tokio::spawn(async move { while sent.recv().await.is_some() {} });
         outgoing
+    }
+    fn connect_encoding(
+        &self,
+        _: bool,
+        socket: SocketId,
+        url: String,
+        _: Vec<(&'static str, String)>,
+        _: Option<SocketChannel>,
+        _: Option<SocketContext>,
+        events: Events,
+    ) -> mpsc::UnboundedSender<String> {
+        self.connect(socket, url, events)
     }
     fn request(&self, request: HttpRequest, events: Events) {
         let id = request.id;
@@ -232,15 +324,7 @@ async fn check(venue: &str) -> Result<(), String> {
     let (handle, _task) = spawn_venue_account(venue, &options, recorded.clone(), None, config)
         .map_err(|error| format!("not built: {error}"))?;
     let mut page = handle.join_with_capacity(1, false, 100_000).await?;
-    for _ in 0..200 {
-        if !recorded.sockets.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    if recorded.sockets.lock().unwrap().is_empty() {
-        return Err("opened no socket".into());
-    }
+    recorded.connects().await?;
     let skipped = FIRST..messages.len().saturating_sub(LAST).max(FIRST);
     for (i, message) in messages.iter().enumerate() {
         if !skipped.contains(&i) {
@@ -248,31 +332,47 @@ async fn check(venue: &str) -> Result<(), String> {
         }
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
+    let ended = recorded.sockets.lock().unwrap().clone();
+    recorded.lose_connections();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before = quotes(&handle).await;
+    for (url, said) in messages.iter().rev().take(20) {
+        let same = ended.iter().rev().find(|(open, ..)| bare(open) == *url);
+        if let Some((_, socket, events)) = same {
+            let _ = events.send(heard(*socket, said));
+        }
+    }
+    let late = quotes(&handle).await;
+    if let Some(symbol) = repeated(&before, &late) {
+        return Err(format!("{symbol} was heard from a connection that ended"));
+    }
+    recorded.connects().await?;
+    for message in &messages {
+        let greets = |text: &String| HANDSHAKE.iter().any(|mark| text.contains(mark));
+        if matches!(&message.1, Said::Text(text) if greets(text)) {
+            recorded.send(message);
+        }
+    }
     for message in messages.iter().rev().take(TRIED) {
-        let before = quotes(&handle).await;
-        recorded.send(message);
-        if repeated(&before, &quotes(&handle).await).is_none() {
-            continue;
-        }
-        // Again on its own: what the earlier tries changed has reached the page by now.
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let before = quotes(&handle).await;
+        tokio::time::sleep(Duration::from_millis(12)).await;
         while page.outgoing.try_recv().is_ok() {}
+        let before = quotes(&handle).await;
         recorded.send(message);
-        let after = quotes(&handle).await;
-        if repeated(&before, &after).is_none() {
-            return Err(format!("a second repeat does not count: {}", message.1));
-        }
+        let heard = quotes(&handle).await;
+        let Some(symbol) = repeated(&before, &heard) else {
+            continue;
+        };
         tokio::time::sleep(Duration::from_millis(50)).await;
-        while let Ok(sent) = page.outgoing.try_recv() {
-            let Outgoing::Frame(frame) = sent else {
-                continue;
-            };
-            let told = sections(&frame)
-                .any(|(kind, _)| matches!(kind, section::TICKERS | section::TICKER_DELTAS));
-            if told {
-                return Err("the page was told of an unchanged price".into());
-            }
+        let others = heard
+            .iter()
+            .any(|(symbol, (prices, _))| before.get(symbol).is_none_or(|(held, _)| held != prices));
+        if !others && told_of_prices(&mut page) {
+            return Err(format!("the page was told of {symbol}'s unchanged price"));
+        }
+        recorded.send(message);
+        let again = quotes(&handle).await;
+        if again[&symbol] != heard[&symbol] {
+            return Err(format!("{symbol}'s price counted twice: {:?}", message.1));
         }
         handle.dispose();
         return Ok(());
@@ -281,8 +381,42 @@ async fn check(venue: &str) -> Result<(), String> {
     Err(format!("no repeated price counted; {quoted} tickers"))
 }
 
+/// A recording added for an exchange servers run belongs in `VENUES`.
 #[test]
-fn a_repeated_price_counts_on_every_exchange_and_is_not_told_to_the_page() {
+fn hosted_exchanges_are_all_here() {
+    let fixtures = format!("{}/../../harness/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let missing: Vec<String> = std::fs::read_dir(fixtures)
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter_map(|name| Some(name.strip_suffix("-public.jsonl.gz")?.to_owned()))
+        // Second recordings are named after their engine and what they add, which is no venue.
+        .filter(|venue| {
+            safe_cex_venues::ConstructionContext::Hosted
+                .validate_venue(venue)
+                .is_ok()
+        })
+        .filter(|venue| {
+            ![VENUES, NO_PRICES_RECORDED]
+                .concat()
+                .contains(&venue.as_str())
+        })
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+fn told_of_prices(page: &mut safe_cex_native::ClientLink) -> bool {
+    let mut told = false;
+    while let Ok(sent) = page.outgoing.try_recv() {
+        if let Outgoing::Frame(frame) = sent {
+            told |= sections(&frame)
+                .any(|(kind, _)| matches!(kind, section::TICKERS | section::TICKER_DELTAS));
+        }
+    }
+    told
+}
+
+#[test]
+fn an_unchanged_price_counts_on_every_exchange_after_a_reconnect() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
