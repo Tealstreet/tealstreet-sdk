@@ -133,6 +133,8 @@ struct Identity<'a> {
 
 /// Each call's own bound; the streamed Plan has no whole-job deadline.
 pub(crate) const CALL_MS: u32 = 20_000;
+/// An edit waits for this read.
+const LEGS_READ_MS: u32 = 2_000;
 
 pub struct Request {
     pub command: u32,
@@ -207,11 +209,30 @@ enum Call {
     Mode {
         hedged: bool,
     },
+    /// The entry's own row, before a change that depends on legs not known yet (TEAL-1559).
+    ReadLegs {
+        entry: String,
+        symbol: String,
+        hints: crate::account::LegHints,
+        /// When it goes out, and when the command stops waiting for a trustworthy answer.
+        asked: f64,
+        until: f64,
+        change: Change,
+    },
     /// A read for a filled part's separate stop (TEAL-1292).
     Keep {
         symbol: String,
         read: cover::KeepRead,
     },
+}
+#[derive(Clone)]
+enum Change {
+    Amend {
+        id: String,
+        price: Option<f64>,
+        amount: Option<f64>,
+    },
+    Cancel(Vec<String>),
 }
 struct Step {
     protection: Option<Box<PositionProtection>>,
@@ -227,11 +248,15 @@ impl Step {
             Call::ReconcileReplacement { .. }
                 | Call::ReconcilePositionProtection { .. }
                 | Call::ConfirmProtectionCancel { .. }
+                | Call::ReadLegs { .. }
                 | Call::Keep { .. }
         )
     }
-    /// What the trader is told when the read of a cancelled entry fails.
-    fn unread_replacement(&self) -> Option<VenueError> {
+    /// What the trader is told when the read of a cancelled entry, or of its legs, fails.
+    fn unread(&self) -> Option<VenueError> {
+        if matches!(self.call, Call::ReadLegs { .. }) {
+            return Some(legs_unread());
+        }
         let Call::ReconcileReplacement { payload, amend, .. } = &self.call else {
             return None;
         };
@@ -490,6 +515,16 @@ struct AmendAck<'a> {
     order_id: Str<'a>,
 }
 
+/// The leg prices in an edit's own body.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SentLegs<'a> {
+    #[serde(borrow)]
+    tp_price: Option<&'a str>,
+    #[serde(borrow)]
+    sl_price: Option<&'a str>,
+}
+
 fn stop(t: Option<StopTriggerType>) -> &'static str {
     if t == Some(StopTriggerType::MarkPrice) {
         "MARK_PRICE"
@@ -733,7 +768,7 @@ impl BitunixFutures {
                 return self.start_place(cx, command, orders, false);
             }
             Command::CoverFilledPart { command, id } => return self.start_keep(cx, command, &id),
-            Command::CancelOrders { ids, .. } => self.plan_cancel(cx, &ids),
+            Command::CancelOrders { ids, .. } => self.plan_change(cx, &Change::Cancel(ids), None),
             Command::CancelSymbolOrders { symbol, .. } => {
                 let ids: Vec<_> = cx
                     .store
@@ -763,7 +798,7 @@ impl BitunixFutures {
             }
             Command::AmendOrder {
                 id, price, amount, ..
-            } => self.plan_amend(cx, &id, price, amount),
+            } => self.plan_change(cx, &Change::Amend { id, price, amount }, None),
             Command::SetLeverage {
                 symbol, leverage, ..
             } => (|| {
@@ -1098,6 +1133,21 @@ impl BitunixFutures {
             })
             .collect()
     }
+    /// The private channel leaves out a new order's stop loss price: its own message finds it here.
+    fn remember_legs(&mut self, p: &Payload) {
+        let Some(id) = &p.client_id else {
+            return;
+        };
+        let price = |text: &Option<String>| text.as_deref().map(num::parse);
+        let stop = |text: Option<&str>| text.map(crate::account::trigger);
+        let legs = crate::account::PlacedLegs {
+            tp: price(&p.tp_price),
+            sl: price(&p.sl_price),
+            tp_stop: stop(p.tp_stop_type),
+            sl_stop: stop(p.sl_stop_type),
+        };
+        self.account.legs.insert(id.clone(), legs);
+    }
     fn place_prepared(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1179,6 +1229,7 @@ impl BitunixFutures {
                     let clients: Vec<_> =
                         chunk.iter().filter_map(|p| p.client_id.clone()).collect();
                     for p in chunk {
+                        self.remember_legs(p);
                         if let Some(id) = &p.client_id {
                             self.account
                                 .tifs
@@ -1263,6 +1314,136 @@ impl BitunixFutures {
                 self.advance(cx, command);
             }
             Err(e) => self.refuse(cx, command, e),
+        }
+    }
+    /// The change itself, or first the read of an entry whose legs it would otherwise lose.
+    /// `again`: a first read came too early, and the command waits no longer than that.
+    fn plan_change(
+        &self,
+        cx: &Cx<'_, Pending>,
+        change: &Change,
+        again: Option<f64>,
+    ) -> Result<Job, String> {
+        let native = |id: &String| self.account.native.get(id);
+        let unread = match change {
+            Change::Amend { id, .. } => native(id).filter(|n| n.legs_unread.is_some()),
+            // A cancel of the entry itself takes its legs along.
+            Change::Cancel(ids) => (ids.iter().filter_map(native))
+                .find(|n| n.attached && n.legs_unread.is_some() && !ids.contains(&n.raw_id)),
+        };
+        let Some((n, hints)) = unread.and_then(|n| Some((n, n.legs_unread?))) else {
+            return match change {
+                Change::Amend { id, price, amount } => self.plan_amend(cx, id, *price, *amount),
+                Change::Cancel(ids) => self.plan_cancel(cx, ids),
+            };
+        };
+        let entry = (cx.store.order(&n.raw_id)).ok_or("Bitunix entry is not listed")?;
+        // Only a command under way can wait, so the first read goes out at once.
+        let changed = self.account.legs_changed.get(&n.raw_id);
+        let delay = (again.and(changed)).map_or(0.0, |at| {
+            (at + crate::account::LEGS_SETTLE_MS - cx.now).max(0.0)
+        });
+        Ok(Job {
+            steps: VecDeque::from([Step {
+                protection: None,
+                path: crate::account::ORDERS,
+                body: String::new(),
+                call: Call::ReadLegs {
+                    entry: n.raw_id.clone(),
+                    symbol: entry.symbol.clone(),
+                    hints,
+                    asked: cx.now + delay,
+                    until: again.unwrap_or(cx.now + f64::from(LEGS_READ_MS)),
+                    change: change.clone(),
+                },
+                delay,
+            }]),
+            ..Job::default()
+        })
+    }
+    fn legs_answer(&mut self, cx: &mut Cx<'_, Pending>, request: Request, response: Response<'_>) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Listed<'a> {
+            #[serde(borrow)]
+            order_list: Vec<crate::wire::OrderRow<'a>>,
+        }
+        let command = request.command;
+        let Call::ReadLegs {
+            entry,
+            hints,
+            asked,
+            until,
+            change,
+            ..
+        } = request.step.call
+        else {
+            return;
+        };
+        let Some(live) = self.trading.live.get_mut(&command) else {
+            return;
+        };
+        live.current = Some((request.slot, request.context));
+        // Changed since, or just before: the answer may still show the old legs.
+        if !self.account.legs_settled(&entry, asked) {
+            let at = self.account.legs_changed[&entry] + crate::account::LEGS_SETTLE_MS;
+            return if at < until {
+                self.go_on_with_change(cx, command, &change, Some(until))
+            } else {
+                self.end(cx, command, legs_unread())
+            };
+        }
+        let listed = error::response_data(&response, false)
+            .ok()
+            .and_then(|data| serde_json::from_str::<Listed<'_>>(data).ok());
+        let row = (listed.iter().flat_map(|listed| &listed.order_list)).find(|row| {
+            row.order_id == entry.as_str()
+                && (!hints.tp || row.tp_price.is_some())
+                && (!hints.sl || row.sl_price.is_some())
+                && (!hints.either || row.tp_price.is_some() || row.sl_price.is_some())
+        });
+        let Some(row) = row else {
+            return self.end(cx, command, legs_unread());
+        };
+        let (rows, native) = self.map_orders(cx, row, false, false);
+        self.account.legs.remove(row.client_id.as_ref());
+        for row in rows.into_iter().filter(|row| row.id != entry) {
+            if !cx
+                .store
+                .update_order(&row.id, |known| known.price = row.price)
+            {
+                cx.store.upsert_order(row);
+            }
+        }
+        // A leg the answer does not have is gone.
+        let gone: Vec<_> = (self.account.native.iter())
+            .filter(|(id, n)| n.raw_id == entry && !native.iter().any(|(listed, _)| listed == *id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.account.native.remove(id);
+        }
+        cx.store
+            .remove_orders(&gone.iter().map(String::as_str).collect::<Vec<_>>());
+        self.account.native.extend(native);
+        self.go_on_with_change(cx, command, &change, Some(until));
+    }
+    fn go_on_with_change(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: u32,
+        change: &Change,
+        again: Option<f64>,
+    ) {
+        match self.plan_change(cx, change, again) {
+            Ok(job) => {
+                self.trading.live.get_mut(&command).expect("live job").job = job;
+                self.advance(cx, command);
+            }
+            Err(error) => {
+                let error = error::not_sent(error, ErrorKind::InvalidInput);
+                self.end(cx, command, error);
+            }
         }
     }
     fn plan_cancel(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
@@ -1970,6 +2151,14 @@ impl BitunixFutures {
             Call::ReconcileReplacement { parent, .. } => {
                 (Method::Get, Params::default().str("orderId", parent), None)
             }
+            // The order detail answers without the legs, even for an order that has them.
+            Call::ReadLegs { entry, symbol, .. } => (
+                Method::Get,
+                Params::default()
+                    .str("orderId", entry)
+                    .str("symbol", symbol),
+                None,
+            ),
             // Both the history and the pending list are read by symbol.
             Call::ConfirmProtectionCancel { symbol, .. } | Call::Keep { symbol, .. } => (
                 Method::Get,
@@ -2392,7 +2581,7 @@ impl BitunixFutures {
         if let Some(plan) = self.trading.plan(request.command).cloned() {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         }
-        if let Some(error) = request.step.unread_replacement() {
+        if let Some(error) = request.step.unread() {
             unplaced_cause(cx, message);
             return self.end(cx, request.command, error);
         }
@@ -2418,7 +2607,7 @@ impl BitunixFutures {
         }
         // An unreleased call the engine already stopped leaves it the terminal. The read of a
         // cancelled entry wrote nothing to stop: its own words end the job below.
-        if request.step.unread_replacement().is_none()
+        if request.step.unread().is_none()
             && let Some(plan) = self.trading.plan(request.command).cloned()
             && cx
                 .finish_plan_failed_call(&plan, &request.slot, &request.context)
@@ -2429,7 +2618,7 @@ impl BitunixFutures {
             }
             return self.debounce(cx, Axis::Orders);
         }
-        if let Some(unplaced) = request.step.unread_replacement() {
+        if let Some(unplaced) = request.step.unread() {
             unplaced_cause(cx, &error.message);
             error = unplaced;
         }
@@ -2456,6 +2645,9 @@ impl BitunixFutures {
         }
         if matches!(request.step.call, Call::Keep { .. }) {
             return self.keep_answer(cx, request, response);
+        }
+        if matches!(request.step.call, Call::ReadLegs { .. }) {
+            return self.legs_answer(cx, request, response);
         }
         if request.step.read() {
             return self.replacement_answer(cx, request, response);
@@ -2621,6 +2813,7 @@ impl BitunixFutures {
             Call::ReconcileReplacement { .. }
             | Call::ReconcilePositionProtection { .. }
             | Call::ConfirmProtectionCancel { .. }
+            | Call::ReadLegs { .. }
             | Call::Keep { .. } => unreachable!("a Read call"),
         };
         // Settings writes record their acceptance here; order writes did above.
@@ -3012,10 +3205,11 @@ impl BitunixFutures {
             && let Some(symbol) = (self.trading.live.get_mut(&request.command))
                 .and_then(|live| live.job.unstopped.take())
         {
-            cx.notice(
+            cx.event(
                 safe_cex_engine::log::Level::Warn,
-                safe_cex_engine::log::code::SETTING_CAUTION,
+                safe_cex_engine::log::code::ORDER_WITHOUT_STOP,
                 format!("Your {symbol} order was placed again without a stop loss."),
+                vec![("symbol", symbol.into())],
             );
         }
         result
@@ -3878,7 +4072,34 @@ impl BitunixFutures {
         if let (Ok(id), Some(live)) = (&accepted, self.trading.live.get_mut(&request.command)) {
             live.job.ids.push(id.clone());
         }
+        // A replacement is a new order; it remembers its own legs.
+        if accepted.is_ok() && request.step.path != PLACE {
+            self.hold_sent_legs(cx, parent, &request.step.body);
+        }
         Self::record(cx, request, accepted.map(|id| vec![id]))
+    }
+    /// Bitunix holds the legs an accepted edit carried: the next edit sends these, not the earlier ones.
+    fn hold_sent_legs(&mut self, cx: &mut Cx<'_, Pending>, parent: &str, body: &str) {
+        let Ok(sent) = serde_json::from_str::<SentLegs<'_>>(body) else {
+            return;
+        };
+        let price = |text: Option<&str>| text.map(num::parse).filter(|price| *price > 0.0);
+        let (tp, sl) = (price(sent.tp_price), price(sent.sl_price));
+        if tp.is_some() || sl.is_some() {
+            self.account.note_legs_changed(parent, cx.now);
+        }
+        for (id, n) in &mut self.account.native {
+            if n.raw_id != parent {
+                continue;
+            }
+            n.tp = tp.or(n.tp);
+            n.sl = sl.or(n.sl);
+            cx.store.update_order(id, |row| match row.kind {
+                OrderType::TakeProfit => row.price = tp.unwrap_or(row.price),
+                OrderType::StopLoss => row.price = sl.unwrap_or(row.price),
+                _ => {}
+            });
+        }
     }
     fn reconcile_position_protection(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
         let command = request.command;
@@ -4038,6 +4259,10 @@ impl BitunixFutures {
                 // Stale snapshots cannot undo the just-proven baseline before the next edit.
                 self.account.generations[Axis::Tpsl.index()] += 1;
                 cx.store.invalidate_order_snapshots();
+                row.side = Str::Borrowed(match target.side {
+                    OrderSide::Buy => "BUY",
+                    OrderSide::Sell => "SELL",
+                });
                 let (rows, native) = self.map_orders(cx, &row, true, false);
                 let stale: Vec<_> = self
                     .account
@@ -4210,6 +4435,7 @@ impl BitunixFutures {
                 if let Some(step) = replacement {
                     live.replacing = payload.symbol.clone();
                     live.job.steps.push_front(step);
+                    self.remember_legs(payload);
                 }
                 self.advance(cx, command);
             }
@@ -4419,6 +4645,8 @@ fn serial(step: &Step) -> SerialCall {
                 | Call::Keep { .. }
         ) {
             5_000
+        } else if let Call::ReadLegs { asked, until, .. } = &step.call {
+            (until - asked).max(1.0) as u32
         } else {
             CALL_MS
         },
@@ -4629,6 +4857,12 @@ impl Unplaced {
     }
 }
 /// Diagnostics only: the cause can be parser text.
+fn legs_unread() -> VenueError {
+    error::not_sent(
+        "Bitunix hasn’t confirmed this order’s stop loss and take profit yet, so it wasn’t changed. Try again in a moment.",
+        ErrorKind::Network,
+    )
+}
 fn unplaced_cause(cx: &mut Cx<'_, Pending>, cause: &str) {
     cx.notice(
         safe_cex_engine::log::Level::Debug,

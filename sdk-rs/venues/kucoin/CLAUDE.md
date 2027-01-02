@@ -10,6 +10,10 @@ no reason; so do a reduce-only limit and a crossing post-only order. An order's 
 decides it, matched by client order ID (TEAL-1092, TEAL-1184). See the README's "Orders KuCoin
 cancels instead of refusing".
 
+A fired stop larger than what is left of the position is cancelled too, and the position stays open (TEAL-1543). A
+stop for the whole position therefore goes out as `closeOrder` without a size (`mark_whole`, shared rule in
+`engine/src/whole_stop.rs`). See the README's "Stops and take profits for the whole position".
+
 Futures 24h volume comes only from the snapshot channel: `volume` in coins, `turnover` in USDT (TEAL-1397, live
 2026-12-30). `allTickers` has none, and its `size` is one trade, so both start at 0. Never seed them from
 `contracts/active`: its `volumeOf24h` and `turnoverOf24h` are twice what the stream and the candles show.

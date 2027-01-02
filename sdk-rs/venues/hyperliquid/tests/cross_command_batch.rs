@@ -512,6 +512,35 @@ fn waiting_stops_of_one_coin_share_an_action() {
     assert_eq!(sent, 50);
 }
 
+/// The expiry is per action, so the stops beside a grid's would expire with it. It goes alone, and
+/// the others still share, also past it. Nor does it take any along when it is the first to go.
+#[test]
+fn a_stop_that_expires_goes_alone_and_the_others_still_share() {
+    use safe_cex_engine::client_order_id::{grid_id, set_expiry};
+    let trace = |at: usize| {
+        let id = grid_id(7, 1_000 + at as u32);
+        set_expiry(&id, 12_000);
+        let mut expiring = stop("ETH-PERP", 9);
+        expiring[0].client_order_id = Some(id.clone());
+        let mut commands = stops(5);
+        commands.insert(at, expiring);
+        let trace = burst(commands, rest_all);
+        for (_, action) in &trace.writes {
+            let rows = action["orders"].as_array().unwrap();
+            let own = rows.iter().any(|row| row["c"] == id.as_str());
+            assert!(!own || rows.len() == 1, "{action}");
+        }
+        for command in FIRST..FIRST + 6 {
+            assert_eq!(trace.done(command).len(), 1, "every stop rests");
+        }
+        trace.sizes()
+    };
+    let mut behind = trace(2);
+    behind.sort_unstable();
+    assert_eq!(behind, [1, 1, 4]);
+    assert_eq!(trace(0), [1, 5]);
+}
+
 #[test]
 fn one_refused_stop_fails_only_its_own_command() {
     let trace = burst(stops(4), |index, action| {
