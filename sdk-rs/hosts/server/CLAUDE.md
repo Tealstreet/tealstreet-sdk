@@ -902,9 +902,9 @@ from the native host's `own_placements` ledger, so the gateway can withhold a
 fill another user's resident placed on a shared venue account; the box never
 withholds, AGT-196, and `fillTokens`, hashes of the user, the init's exchange and account names and each framed fill the
 push covers, so the phone can pair it with its own fill toast, TEAL-160), `order.rejected` (chase/TWAP placements only, through
-`RejectTap`) and `algo.stopped`; it holds the signer weakly, so it never extends
-the key owner's life. The gateway only logs the drain's `serverRestart`
-shutdown, so a box stop (drain, SIGTERM, forced user drain) marks its
+`RejectTap`), `stop.refused` (TEAL-1318, `Tap::hear`) and `algo.stopped`; it holds the signer weakly, so it never extends
+the key owner's life. The gateway tells an absent owner of the drain's `serverRestart`
+shutdown itself and names no algo there (TEAL-1368), so a box stop (drain, SIGTERM, forced user drain) marks its
 `AlgoInput::Dispose` with `server_stopped`, and the host sends one
 `algo.stopped`/`serverRestart` per chase and TWAP it cuts short (AGT-119); the
 drain waits for those before its bounded flush. Never re-promote the

@@ -100,12 +100,12 @@ ${TEALSTREET_HOST_NOTIFY_URL}`) is no longer used. `src/host_notify.rs` holds
 the account scope, ids and drafts; `event_link::Outbox` queues them. The link
 rides on the same startup environment:
 
-| Variable | Meaning |
-|---|---|
-| `TEALSTREET_HOST_NOTIFY_URL` | Names the gateway host the link dials (`wss://<host>/internal/events`). Unset: no link, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
-| `TEALSTREET_HOST_NOTIFY_TOKEN` | Bearer secret, required when the URL is set. Never logged; the header is marked sensitive. |
-| `TEALSTREET_BOX` | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set. |
-| `TEALSTREET_EVENT_LINK_URL` | Optional override of the link URL on the same host, or `off`, which turns transitions off too. |
+| Variable                       | Meaning                                                                                                                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TEALSTREET_HOST_NOTIFY_URL`   | Names the gateway host the link dials (`wss://<host>/internal/events`). Unset: no link, nothing is queued and no warning timer is armed. `https` only; `http` only for loopback. |
+| `TEALSTREET_HOST_NOTIFY_TOKEN` | Bearer secret, required when the URL is set. Never logged; the header is marked sensitive.                                                                                       |
+| `TEALSTREET_BOX`               | Sent as `X-Tealstreet-Box`; `TEALSTREET_ROUTER_BOX_ID` is the fallback. One of them is required when the URL is set.                                                             |
+| `TEALSTREET_EVENT_LINK_URL`    | Optional override of the link URL on the same host, or `off`, which turns transitions off too.                                                                                   |
 
 The outbox is in memory and bounded: 1000 transitions, at most 200 per user.
 At either cap a user's oldest live-only event goes first, then fill, then other
@@ -213,6 +213,18 @@ never from a snapshot or a rejoin replay:
   per algo, symbol and side per 60 seconds, so a retrying chase pages once.
   A chase placement on a market whose live chases are all TWAP slices reports
   `algo: "twap"`.
+- `stop.refused` (TEAL-1318): the venue accepted a stop or take profit and refused it as it
+  triggered (`Cx::trigger_refused`, [`sdk-rs/README.md`](../../README.md)). Only that mark raises it, never an order
+  that disappeared. It waits 3 s, and is silent only if a current, complete position list shows the position
+  closed: what the box cannot prove it tells. Auto SL's own stop waits 10 s and is silent if a current
+  order list shows another of Auto SL's; otherwise it goes out with `autoStop: true`. Once per order.
+  `clientPresent` is as it was at the refusal, not when the wait ends: a client that connects in between
+  never got the live warning, and the gateway skips what a client saw.
+  The event holds our closed reason; the venue's own words are in the box's log beside it, scrubbed
+  ("stop refused as it triggered"). **Roll a gateway that knows the kind first, and its `stop: pair`**: an older one refuses it
+  and nobody is told. The host takes the refusal from
+  `AccountHandle::take_refused_triggers`, never from the encoded notice: that one has long ids blanked, which hides
+  Auto SL's tag and makes two orders look like one. A refusal while the box restarts is lost.
 - `algo.stopped`: a chase end whose recorded reason is not an explicit client
   stop (`User cancelled`, kept order, `chaser:terminateAll`, nuke), or a TWAP
   leaving the state map without a client `twap:stop`/`twap:cleanup` or nuke.

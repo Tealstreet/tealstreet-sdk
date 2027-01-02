@@ -2333,6 +2333,16 @@ fn refused_before_dispatch(notice: &Value) -> Option<VenueError> {
     .then(|| VenueError::new(message).outcome(Outcome::NotSent))
 }
 
+/// The stops the venue refused as they triggered. Each has a notice in the feed, which brings this
+/// here; a rejoin loses the notice and not the stop.
+fn hear_refused(handle: &AccountHandle, tap: &Option<Rc<crate::algo_notify::Tap>>) {
+    if let Some(tap) = tap {
+        for refused in handle.take_refused_triggers() {
+            tap.hear(&refused);
+        }
+    }
+}
+
 /// A rejoin batch starts from a snapshot: its fills are not reported as new.
 fn live_fills(tap: &Option<Rc<crate::algo_notify::Tap>>, batch: &Batch) -> Option<Vec<Fill>> {
     (tap.is_some() && !batch.rejoined && !batch.fills.is_empty()).then(|| batch.fills.clone())
@@ -2823,14 +2833,14 @@ pub(crate) async fn run_with_identity(
         let (tap, port) = (tap.clone(), port.clone());
         cx.spawn(async move {
             loop {
-                match tap.next_fill_due() {
+                match tap.next_due() {
                     Some(due) => tokio::select! {
                         () = tokio::time::sleep_until(due) => {}
                         () = tap.wake.notified() => {}
                     },
                     None => tap.wake.notified().await,
                 }
-                tap.flush_fills(&port.store(), false);
+                tap.flush(&port.store(), false);
             }
         });
     }
@@ -3075,6 +3085,7 @@ pub(crate) async fn run_with_identity(
                 for notice in &batch.notices {
                     port.settle(notice);
                 }
+                hear_refused(&handle, &tap);
                 if batch.rejoined {
                     crate::state::Log::warn(&format!("{name}: algo feed was dropped; rejoined with a fresh snapshot"));
                     port.client.set(feed.client());
@@ -3124,7 +3135,7 @@ pub(crate) async fn run_with_identity(
                     let running_grids = crate::algo_notify::grid_jobs(&grids.factory.jobs());
                     let had_grids = !running_grids.is_empty();
                     listed.extend(running_grids);
-                    if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
+                    if let Some(tap) = &tap { tap.end(); tap.flush(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
                     running.algo_snapshots.lock().unwrap().invalidate();
                     // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
@@ -3689,6 +3700,7 @@ pub(crate) async fn run_with_identity(
                     for notice in &batch.notices {
                         port.settle(notice);
                     }
+                    hear_refused(&handle, &tap);
                     if batch.rejoined {
                         port.client.set(feed.client());
                         port.interrupt_pending();
@@ -3715,7 +3727,7 @@ pub(crate) async fn run_with_identity(
     // The debounce task dies with the scope: send what it was holding now,
     // then the epoch's end, which follows its last transitions.
     if let Some(tap) = &tap {
-        tap.flush_fills(&port.store(), true);
+        tap.flush(&port.store(), true);
         if disposing {
             let (end, jobs) = epoch_end;
             tap.epoch_end(end, jobs);

@@ -8,7 +8,7 @@ use safe_cex_engine::command::HostInput;
 use safe_cex_engine::model::Interval;
 use safe_cex_engine::{Command, Event, Level, Notice, SubscriptionTopic, Value, Venue, VenueError};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -450,10 +450,17 @@ pub struct AccountHandle {
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
+    refused_triggers: RefusedTriggers,
 }
 
 /// Orders this account's algos watch themselves, written by the algo host before it sends.
 type ManagedOrders = Arc<std::sync::Mutex<safe_cex_engine::exchange_cancel::ManagedOrders>>;
+
+/// Notices of stops the venue refused as they triggered (TEAL-1318), until the server takes them.
+/// As the engine raised them: an encoded notice has every id of 32 characters or more blanked.
+type RefusedTriggers = Arc<std::sync::Mutex<VecDeque<safe_cex_engine::LogEvent>>>;
+/// An account nobody takes them from keeps the newest.
+const MAX_REFUSED_TRIGGERS: usize = 256;
 
 /// The first disposal request or unrequested actor termination owns this cause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,6 +524,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
     let store_inputs = actor.store_inputs.clone();
     let placements = actor.placements.clone();
     let managed_orders = actor.managed_orders.clone();
+    let refused_triggers = actor.refused_triggers.clone();
     let task = tokio::task::spawn_local(async move {
         #[cfg(not(feature = "address-nonce"))]
         {
@@ -541,6 +549,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         store_inputs,
         placements,
         managed_orders,
+        refused_triggers,
     };
     Ok((handle, task))
 }
@@ -636,6 +645,16 @@ impl AccountHandle {
     /// The order identities this account's own clients placed (AGT-196).
     pub fn placements(&self) -> crate::own_placements::Placements {
         self.placements.clone()
+    }
+
+    /// The stops refused as they triggered since the last call, for an in-process host. Each is
+    /// there before its notice reaches any client.
+    pub fn take_refused_triggers(&self) -> Vec<safe_cex_engine::LogEvent> {
+        let mut refused = self
+            .refused_triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        refused.drain(..).collect()
     }
 
     /// `command`, about to be sent as `client`, places or amends orders its algo watches itself:
@@ -1188,6 +1207,7 @@ struct Account<V: Venue, T: Transport> {
     quote_news: u64,
     placements: crate::own_placements::Placements,
     managed_orders: ManagedOrders,
+    refused_triggers: RefusedTriggers,
     /// The store's order revision `observe_legs` last looked at.
     legs_revision: Option<u64>,
 }
@@ -1220,6 +1240,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             quote_news: 0,
             placements: Arc::default(),
             managed_orders: Arc::default(),
+            refused_triggers: Arc::default(),
         }
     }
 
@@ -1477,6 +1498,20 @@ impl<V: Venue, T: Transport> Account<V, T> {
         {
             self.heard.insert(order.to_owned());
         }
+    }
+
+    fn note_refused(&self, event: &safe_cex_engine::LogEvent) {
+        if safe_cex_engine::refused_trigger::RefusedTrigger::read(event).is_none() {
+            return;
+        }
+        let mut refused = self
+            .refused_triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if refused.len() == MAX_REFUSED_TRIGGERS {
+            refused.pop_front();
+        }
+        refused.push_back(event.clone());
     }
 
     fn execute(&mut self) {
@@ -1779,6 +1814,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                     };
                     managed(&self.managed_orders).quiet(&mut event);
                     self.note_told(&event);
+                    self.note_refused(&event);
                     let level = event.level.as_str();
                     self.route_log(
                         owner,
@@ -5453,6 +5489,79 @@ mod tests {
         fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
             Box::new(std::iter::empty())
         }
+    }
+
+    const LONG_CLIENT_ID: &str = "0x74736173aaaaaaaaaaaaaaaaaaaaaaaa";
+    const LONG_ORDER_ID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    /// As it starts: a stop refused as it triggered, an entry refused so, and an ordinary cancel.
+    struct RefusesStops;
+    impl Venue for RefusesStops {
+        type Pending = ();
+        fn start(&mut self, cx: &mut Cx<'_, ()>) {
+            use safe_cex_engine::refused_trigger::TriggerRefusal;
+            let stop = safe_cex_engine::model::CancelOrderRef {
+                id: LONG_ORDER_ID.into(),
+                symbol: "BTCUSDT".into(),
+            };
+            let mut stop = stop.limit_stand_in();
+            stop.client_order_id = Some(LONG_CLIENT_ID.into());
+            let error = VenueError::new("refused");
+            let why = TriggerRefusal::InsufficientMargin;
+            cx.trigger_refused(std::slice::from_ref(&stop), None, true, why, &error);
+            cx.trigger_refused(std::slice::from_ref(&stop), None, true, why, &error);
+            stop.id = "entry".into();
+            cx.trigger_refused(std::slice::from_ref(&stop), None, false, why, &error);
+            stop.id = "cancelled".into();
+            cx.exchange_cancelled_row(Some(&stop), &error);
+        }
+        fn on_open(&mut self, _: &mut Cx<'_, ()>, _: SocketId) {}
+        fn on_message(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: &str) {}
+        fn on_close(&mut self, _: &mut Cx<'_, ()>, _: SocketId, _: u16) {}
+        fn on_response(&mut self, _: &mut Cx<'_, ()>, _: (), _: Response<'_>) {}
+        fn on_request_failed(&mut self, _: &mut Cx<'_, ()>, _: (), _: &str) {}
+        fn on_timer(&mut self, _: &mut Cx<'_, ()>, _: TimerId) {}
+        fn on_command(&mut self, _: &mut Cx<'_, ()>, _: Command) {}
+        fn book(&self, _: &str) -> Option<&Book> {
+            None
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    /// TEAL-1318: an encoded notice blanks long ids, so the server takes the refusal as it was raised.
+    #[tokio::test]
+    async fn a_refused_stop_is_handed_over_once_with_its_ids_whole() {
+        use safe_cex_engine::refused_trigger::RefusedTrigger;
+        let mut actor = Account::new(
+            Host::new(
+                safe_cex_engine::test_support::seeded_engine(RefusesStops),
+                NoTransport,
+            ),
+            ServerConfig::default(),
+        );
+        let (outgoing, mut messages) = mpsc::channel(16);
+        actor
+            .join(1, outgoing, watch::channel(false).0, false)
+            .unwrap();
+        let now = (actor.host.clock)();
+        actor.host.engine.start(now);
+        actor.execute();
+
+        let encoded: Vec<String> = std::iter::from_fn(|| messages.try_recv().ok())
+            .filter_map(|message| match message {
+                Outgoing::Text(text) if text.contains("order.rejected") => Some(text.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(encoded.len(), 3, "every client still hears all of them");
+        assert!(!encoded[0].contains(LONG_CLIENT_ID) && !encoded[0].contains(LONG_ORDER_ID));
+        let refused = actor.refused_triggers.lock().unwrap();
+        assert_eq!(refused.len(), 1);
+        let refused = RefusedTrigger::read(&refused[0]).unwrap();
+        assert_eq!(refused.order_id, LONG_ORDER_ID);
+        assert_eq!(refused.client_order_id.as_deref(), Some(LONG_CLIENT_ID));
     }
 
     /// Tells one resting stop too small as it starts.
