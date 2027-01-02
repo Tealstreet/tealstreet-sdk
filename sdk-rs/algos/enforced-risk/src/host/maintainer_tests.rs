@@ -4982,6 +4982,41 @@ fn blofin_names_a_stop_left_on_a_flat_side_while_it_does_not_answer() {
     assert_eq!(cancelled, ["7__stop_loss", "9"]);
 }
 
+// TS: "a stop still there after the close (kucoin)"
+#[test]
+fn kucoin_cancels_its_own_stop_still_there_after_a_close_once_the_side_is_flat() {
+    let closed = |flat: bool| {
+        // known by our tag alone; the other is the trader's
+        let own = stop("102", 58_000.0);
+        let mut world = world_on("kucoin", 0.0, vec![own, slot_stop("100", 56_000.0)]);
+        world.positions = Vec::new();
+        world.venue = Box::new(move |action, orders| match action {
+            Action::ReadPosition { .. } if !flat => fail(""),
+            _ => ok_venue(action, orders),
+        });
+        world.pass();
+        assert!(world.sent.is_empty(), "{:?}", world.sent);
+        world
+    };
+    let mut world = closed(true);
+    settle(&mut world);
+    assert_eq!(position_reads(&world), 1);
+    assert_eq!(world.cancelled(), ["102"]);
+
+    let mut world = closed(false);
+    settle(&mut world);
+    world.advance(60_000.0);
+    world.pass();
+    assert!(position_reads(&world) > 1);
+    assert!(world.cancelled().is_empty());
+
+    // KuCoin took it off itself
+    let mut world = closed(true);
+    world.set_orders(Vec::new());
+    settle(&mut world);
+    assert!(world.sent.is_empty(), "{:?}", world.sent);
+}
+
 // TS: "moves one that is farther away than the max loss allows once the side opens again"
 #[test]
 fn blofin_moves_a_left_stop_that_is_too_far_once_the_side_opens_again() {

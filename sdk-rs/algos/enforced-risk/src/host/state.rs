@@ -466,10 +466,11 @@ pub fn pairs_share_one_size(exchange_name: &str) -> bool {
 }
 
 /// TS: mayLeaveStopsAfterClose. Where nothing proves that the exchange removes our stops with the position
-/// in every mode: BloFin does in hedge mode, and one-way mode is not tried (TEAL-1571). Bitget removes them
-/// on a close and a flip (tried 2027-01-01).
+/// in every mode: BloFin does in hedge mode, and one-way mode is not tried (TEAL-1571). KuCoin took them off
+/// within half a second when tried, and nothing says it always does (TEAL-1537). Bitget removes them on a
+/// close and a flip (tried 2027-01-01).
 pub fn may_leave_stops_after_close(exchange_name: &str) -> bool {
-    exchange_name == "blofin"
+    matches!(exchange_name, "blofin" | "kucoin")
 }
 
 /// TS: sharesSizeWithTarget. Whether `stop` and a take profit that still rests are one order
