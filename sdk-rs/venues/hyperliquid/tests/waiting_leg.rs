@@ -2,6 +2,7 @@
 //! stays tied to its entry (live 2027-01-02, TEAL-1600).
 mod support;
 use safe_cex_engine::engine::{Action, Command, Notice};
+use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::{Engine, Event, HttpRequest, Outcome, VenueError};
 use safe_cex_venue_hyperliquid::Hyperliquid;
 use serde_json::{Value, json};
@@ -482,6 +483,76 @@ fn a_waiting_stop_is_read_with_its_list_in_any_order_and_after_a_busy_answer() {
             assert_eq!(
                 asked[wanted], times,
                 "{what}: {wanted} is asked no more than needed"
+            );
+        }
+    }
+}
+
+/// Without both reads nothing is sent: the move ends within its time limit, says why, and the stop stays.
+#[test]
+fn a_move_without_one_of_its_reads_is_not_sent_and_the_stop_stays() {
+    answer_listing_by_hand();
+    let (entry, leg) = (entry("B", "1"), leg("A", "Stop Market", "80"));
+    let mut parent = entry.clone();
+    parent["children"] = json!([leg]);
+    let list = json!([parent, leg]).to_string();
+    let status = json!({"status":"order","order":{"order":leg,"status":"open"}}).to_string();
+    let (own, all) = ("orderStatus", "frontendOpenOrders");
+    for lost in [own, all] {
+        // Refused, unreadable, busy for good, and never answered.
+        for answer in [Some((500, "")), Some((200, "{")), Some((429, "")), None] {
+            let what = format!("{lost}: {answer:?}");
+            let (mut e, _) = waiting(&entry, &leg);
+            let mut actions = amend(&mut e, 75., None);
+            let start = safe_cex_engine::test_support::dispatch_now(&e);
+            let mut timers = Vec::new();
+            let error = loop {
+                assert!(write(&actions).is_none(), "{what}");
+                if let Some(error) = failure(&actions) {
+                    break error;
+                }
+                for action in &actions {
+                    match action {
+                        Action::SetTimer { timer, at_ms } => timers.push((*timer, *at_ms)),
+                        Action::ClearTimer { timer } => timers.retain(|(t, _)| t != timer),
+                        _ => {}
+                    }
+                }
+                let mut answered = false;
+                for wanted in [own, all] {
+                    let Some(request) = read(&actions, wanted) else {
+                        continue;
+                    };
+                    let good = if wanted == own { &status } else { &list };
+                    let Some((code, body)) = (match wanted == lost {
+                        true => answer,
+                        false => Some((200, good.as_str())),
+                    }) else {
+                        continue;
+                    };
+                    reply(&mut e, &request, code, body);
+                    answered = true;
+                }
+                if !answered {
+                    timers.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let (timer, at) = timers.pop().expect("the move's own limit");
+                    let now = safe_cex_engine::test_support::dispatch_now(&e).max(at);
+                    assert!(now <= start + 5_000., "{what}: still waiting at {now}");
+                    e.handle(now, Event::TimerFired { timer });
+                }
+                actions = prepared_now(&mut e);
+            };
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{what}: {error:?}");
+            assert!(
+                error.message.contains("not sent: "),
+                "{what}: {}",
+                error.message
+            );
+            let stop = e.store().order("10").expect("the stop stays");
+            assert_eq!(
+                (stop.price, stop.status),
+                (80., OrderStatus::Open),
+                "{what}"
             );
         }
     }
