@@ -20,6 +20,7 @@ fn stop(id: &str, price: &str, size: &str) -> Value {
 
 struct Run {
     e: TestEngine,
+    socket: safe_cex_engine::SocketId,
     command: u32,
     now: f64,
     actions: Vec<Action>,
@@ -28,9 +29,10 @@ struct Run {
 }
 impl Run {
     fn new() -> Self {
-        let (e, _) = startup();
+        let (e, socket) = startup();
         Self {
             e,
+            socket,
             command: 0,
             now: 100.,
             actions: Vec::new(),
@@ -364,4 +366,27 @@ fn the_lists_are_asked_for_whole() {
     let mut run = Run::new();
     run.keep("1", &[entry("1")], &[]);
     assert_eq!(run.limits, ["limit=100", "limit=100"]);
+}
+
+/// Bitunix's message about a fill doesn't say at what price the entry's stop is (TEAL-1559). The stop of the
+/// filled part doesn't wait for that; after a message about anything else it does.
+#[test]
+fn a_fill_just_told_of_gets_its_stop_at_once() {
+    for (filled, places) in [("2", true), ("1", false)] {
+        let mut run = Run::new();
+        let message = json!({"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one",
+            "side":"Sell","type":"Limit","qty":"3","price":"100","orderStatus":"PART_FILLED","dealAmount":filled,
+            "averagePrice":"100","clientId":"web","tpStopType":"Last","tpOrderType":"Market","slStopType":"Mark"}});
+        let event = Event::WsMessage {
+            socket: run.socket,
+            text: &message.to_string(),
+        };
+        run.e.handle(run.now, event);
+        run.settle();
+        run.keep(filled, &[entry(filled)], &[]);
+        assert_eq!(run.writes() == 1, places, "{filled}: {:?}", run.asked());
+        if places {
+            assert_eq!(run.body(PLACE)["slPrice"], "110");
+        }
+    }
 }
