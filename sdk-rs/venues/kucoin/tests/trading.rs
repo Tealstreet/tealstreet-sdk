@@ -231,7 +231,13 @@ impl Harness {
             })
             .unwrap_or_else(|| panic!("no result for {command}: {:?}", self.actions))
     }
+    /// KuCoin gives a limit order a `stopPriceType` only when it carries a stop or take profit.
     fn set_order(&mut self, id: &str, kind: OrderType, remaining_native: f64) {
+        if let Some((parent, _)) = id.split_once("__") {
+            self.engine.store_mut().update_order(parent, |order| {
+                order.trigger_type = Some(StopTriggerType::MarkPrice)
+            });
+        }
         self.engine.store_mut().upsert_order(Order {
             id: id.into(),
             parent_id: None,
@@ -248,7 +254,7 @@ impl Harness {
             client_order_id: Some("original-caller".into()),
             time_in_force: Some(TimeInForce::GoodTillCancel),
             last_update: self.now,
-            trigger_type: Some(StopTriggerType::MarkPrice),
+            trigger_type: (kind != OrderType::Limit).then_some(StopTriggerType::MarkPrice),
             take_profit: None,
             stop_loss: None,
             extra: Some(OrderExtra {
