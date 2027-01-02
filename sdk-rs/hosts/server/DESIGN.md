@@ -2258,7 +2258,8 @@ reserved on a fresh ledger, less the filled lots `LandedFills` proves the positi
     positions asked for as late. A list that is out of date, partial or has an unreadable row proves nothing. The
     resident asks for the symbol's orders with a token where the engine proves such a read, else for a list the
     venue dates (`Store::set_account_orders_listed_at`: KuCoin, Weex, Bitunix, HyroTrader), every 2 s and after
-    30 s ever less often, down to once a minute. `risk.autoStop.failed` goes out once as soon as the rows show none.
+    30 s ever less often, down to once a minute. `risk.autoStop.failed` goes out once: as soon as the rows show
+    none, or 15 s after the move while no list is up to date.
     No lookup by our own id: a new stop that rests is on the list. One that turns up later is a second stop, which
     the surplus clean-up takes away. The page reads the orders again after such a move and needs none of this. **No placement while a stop may settle
     (TEAL-898 2):** no stop is placed while the orders read is not authoritative, or while a
