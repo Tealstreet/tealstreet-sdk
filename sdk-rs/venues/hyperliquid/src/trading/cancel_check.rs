@@ -4,8 +4,8 @@
 //! order again (TEAL-1262).
 //!
 //! An edit ends the order under its ID as "canceled" and rests it under a new one. A cancel by
-//! client ID follows it; one by order ID reads the open orders before it says "cancelled"
-//! (TEAL-1596).
+//! client ID follows it, unless the edit left the client ID out. So a cancel that found nothing
+//! reads the open orders before it says "cancelled" (TEAL-1596).
 use super::*;
 use crate::wire::{OrderRow, OrderUpdate};
 use safe_cex_engine::error::{already_filled, closed_unconfirmed};
@@ -14,7 +14,7 @@ use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
 
 const RETRY_MS: f64 = 200.;
 /// The longest a cancel waits for the open orders.
-const LIST_MS: f64 = 2_000.;
+pub(super) const LIST_MS: f64 = 2_000.;
 
 pub(crate) struct GoneCheck {
     check: AmendRead,
@@ -114,7 +114,7 @@ pub(super) fn maybe_open(symbol: &str, edited: bool) -> VenueError {
         )
     } else {
         format!(
-            "Your {symbol} order may still be open: Hyperliquid did not confirm the cancel. Check Open Orders."
+            "Your {symbol} order may still be open: Hyperliquid did not confirm the cancel. Check Open Orders and your fills."
         )
     };
     let mut error = unproven(text);
@@ -234,7 +234,7 @@ impl Hyperliquid {
             _ => Ended::Unread,
         };
         row.ended = Some(ended);
-        if let (Ended::Cancelled, false, Ok(read)) = (ended, gone.by_cloid, read) {
+        if let (Ended::Cancelled, Ok(read)) = (ended, read) {
             row.trace = Some(Trace {
                 dex: cx
                     .store
@@ -375,11 +375,14 @@ impl Hyperliquid {
         };
         cx.clear_timer(gone.timer);
         let mut errors = Vec::new();
+        let by_cloid = gone.by_cloid;
         for row in &gone.rows {
             let error = match row.ended {
                 Some(Ended::Filled(amount)) => already_filled(&row.order.symbol, amount),
                 Some(Ended::Edited) => maybe_open(&row.order.symbol, true),
                 Some(Ended::Unlisted) => maybe_open(&row.order.symbol, false),
+                // Nothing says even that its ID has ended for good.
+                Some(Ended::Unread) | None if !by_cloid => maybe_open(&row.order.symbol, false),
                 Some(Ended::Triggered) => closed_unconfirmed(&row.order.symbol, SAID, true),
                 Some(Ended::Unread) | None => closed_unconfirmed(&row.order.symbol, SAID, false),
                 Some(Ended::Cancelled) => {

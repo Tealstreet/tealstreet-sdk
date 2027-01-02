@@ -1308,7 +1308,10 @@ fn resting_core_ack_can_be_canceled_before_websocket_update() {
     let actions = fire_timers(&mut e);
     let cancel = action_write(&actions);
     assert_eq!(body(cancel)["action"]["type"], "cancelByCloid");
-    assert_eq!(body(cancel)["action"]["cancels"][0]["asset"], 0);
+    assert_eq!(
+        body(cancel)["action"]["cancels"],
+        serde_json::json!([{"asset":0,"cloid":cloid}])
+    );
 }
 
 #[test]

@@ -210,14 +210,10 @@ fn an_unread_final_status_is_unknown_and_says_to_check_fills() {
     let actions = support::advance_packet_timers(&mut e, actions, until);
     let error = outcome(&actions, 7).unwrap().unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.message.contains("your fills"), "{}", error.message);
+    // An edit may have given it another order ID, so nothing reads it as ended (TEAL-1596).
     assert!(
-        error.message.contains("Check your fills"),
-        "{}",
-        error.message
-    );
-    // HL's own words stay in it, so readers matching them still see the order ended.
-    assert!(
-        error.message.contains("already canceled"),
+        error.message.contains("may still be open") && !error.message.contains("already"),
         "{}",
         error.message
     );

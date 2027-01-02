@@ -1918,8 +1918,14 @@ impl Hyperliquid {
                 let asset = |order: &Order| {
                     (self.assets.get(&order.symbol).copied()).ok_or("Unknown cancel market")
                 };
-                let cloids: Option<Vec<_>> =
-                    orders.iter().map(|order| cancel_cloid(cx, order)).collect();
+                // A filled part is protected for the order that was read, so an edit of it since
+                // must not go with this cancel.
+                let as_read = (self.trading.active.as_ref())
+                    .and_then(|job| job.cover.as_ref())
+                    .is_some_and(|cover| cover.cancels_as_read(&orders));
+                let cloids: Option<Vec<_>> = (orders.iter())
+                    .map(|order| cancel_cloid(cx, order).filter(|_| !as_read))
+                    .collect();
                 let cloids = cloids.filter(|cloids| !cloids.is_empty());
                 let action = match cloids {
                     Some(cloids) => Action::CancelByCloid {
@@ -3337,6 +3343,16 @@ fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
 }
 /// Only listed rows were marked Canceling. A kept Creating/Updating copy is not
 /// terminal evidence; restoring it through Store::update_order would discard it.
+fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_some() {
+        cx.store.update_order(&order.id, |live| {
+            if live.status == OrderStatus::Canceling {
+                live.status = order.status;
+            }
+        });
+    }
+}
+
 /// The client ID that names this order alone. With two open orders of one client ID Hyperliquid
 /// ends the newer, so those go by order ID.
 fn cancel_cloid(cx: &Cx<'_, Pending>, order: &Order) -> Option<String> {
@@ -3347,17 +3363,8 @@ fn cancel_cloid(cx: &Cx<'_, Pending>, order: &Order) -> Option<String> {
     let cloid = (order.client_order_id.as_deref()).filter(|id| valid_cloid(id))?;
     let other =
         |open: &Order| open.id != order.id && open.client_order_id.as_deref() == Some(cloid);
-    (!cx.store.orders().iter().any(other)).then(|| cloid.to_owned())
-}
-
-fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
-    if cx.store.order(&order.id).is_some() {
-        cx.store.update_order(&order.id, |live| {
-            if live.status == OrderStatus::Canceling {
-                live.status = order.status;
-            }
-        });
-    }
+    let mut known = cx.store.orders().iter().chain(cx.store.lost_orders());
+    (!known.any(other)).then(|| cloid.to_owned())
 }
 
 /// Why a cancel of `id` with no row or kept copy is refused unsent.

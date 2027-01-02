@@ -161,6 +161,27 @@ fn an_order_without_a_client_id_is_looked_for_among_the_open_orders() {
     }
 }
 
+/// An edit that leaves the client ID out drops it (live 2027-01-02), so a cancel by it finds nothing.
+#[test]
+fn an_edit_without_the_client_id_is_not_called_cancelled() {
+    for listed in [true, false] {
+        let mut e = resting(&[row(9, Some(CLOID))]);
+        let sent = cancel(&mut e, &["9"]);
+        reply_at(&mut e, &sent, 2001., GONE);
+        let read = status_read(&fire_timers(&mut e)).expect("its final status is read");
+        let status = serde_json::json!({"status":"order","order":{
+            "order":row(9, Some(CLOID)),"status":"canceled","statusTimestamp":1_500.0}});
+        reply_at(&mut e, &read, 2002., &status.to_string());
+        let actions = fire_timers(&mut e);
+        let mut new = row(12, None);
+        new["timestamp"] = 1_500.0.into();
+        let open = if listed { vec![new] } else { vec![] };
+        let actions = support::answer_open_orders(&mut e, &actions, &open);
+        let ended = outcome(&actions, 7).expect("the cancel ends");
+        assert_eq!(ended.is_err(), listed, "{ended:?}");
+    }
+}
+
 /// Live, the stream often tells of the edit before the cancel is answered.
 #[test]
 fn an_edit_the_stream_told_first_is_not_called_cancelled() {
