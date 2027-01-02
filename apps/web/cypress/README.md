@@ -390,12 +390,12 @@ ensureTableBodyLength('[data-testid=open-positions-table]', 0, positionWaitTimeo
 
 ### Clearing leftover dust (`allow_foreign_flatten`)
 
-`assertNoForeignPositions()` refuses to run when an account holds a position
-outside its configured test symbol, because `closeAllPositionsViaController()`
-is symbol-agnostic and would trade real size. To clear leftover dust
-deliberately, dispatch the workflow with the **`allow_foreign_flatten`** input
-checked — the guard then logs each foreign position and lets the flatten
-proceed:
+By default, `cleanupSnapshot()` stops cleanup before any cancellation or close
+if the test account has a position outside its configured symbol. To clear
+leftover dust, first confirm that every position on this dedicated account
+can be closed. Even a load test can trade real funds. The manual
+**`allow_foreign_flatten`** input permits closing other symbols' positions
+on that account. Open orders on other symbols still block cleanup.
 
 ```bash
 gh workflow run e2e.yml -R Tealstreet/tealstreet-sdk \

@@ -7,8 +7,9 @@ End-to-end tests for the Tealstreet trading platform — exercises real exchange
 - **Exchange credentials**: `cypress.env.json` and `cypress/config/exchanges.js` (local-only, never committed)
 - **`apps/web/.gitignore` ignores `cypress.env.json*`, not just the exact name.** A `cypress.env.json.bak` was committed on 2026-08-09 and untracked later; history was deliberately not rewritten, so it remains in old commits. Keep backups and variants of the credentials file out of git — the widened pattern exists for that.
 - **What `all` means**: `config/exchangeLists.js` derives `VALID_EXCHANGES` from every non-`_` key of `exchanges.js`, and `all` is exactly that configured list. It is the **single definition of the `all` matrix**, consumed by `run-e2e.js`, `run-e2e-parallel.js`, and — via `scripts/list-exchanges.js` — by `the e2e workflow (mirrors/tealstreet-sdk/.github/workflows/e2e.yml)`'s setup job. CI used to hardcode its own copy of the list and drifted; don't reintroduce a second allowlist anywhere. The `workflow_dispatch` `exchanges` input is deliberately a string (`all`, one exchange, or comma-separated exchanges), not a choice list, so GitHub UI options cannot drift from the config.
-- **`allow_foreign_flatten` is a deliberate maintenance lever, not a CI setting.** `assertNoForeignPositions()` normally refuses to run when an account holds a position outside its configured test symbol — it was added after the suite silently liquidated an unrelated +$18 position. The `allow_foreign_flatten` **workflow_dispatch** input flips it to "log loudly and close anyway", which is how leftover dust gets cleared through the real app rather than hand-rolled REST (that bypasses the proxy/tunnel routing IP-whitelisted keys require and returns `50110 invalid IP`). The `schedule` trigger renders `inputs.*` as `''`, so the nightly always keeps the hard guard — and the spec compares `String(Cypress.env('allowForeignFlatten')) === 'true'` because Actions renders an unset or false boolean as `''`/`'false'`, **both truthy as JS strings**. Never set it for a routine run.
-- **Adding an exchange config makes it part of `all` and is destructive.** `cleanup()` → `flattenPositions()` is symbol-agnostic: it closes every position on every registered account before each test. Confirm an account is dedicated to testing first — the well-funded keys on the sheet are well-funded because someone is using them.
+- **Cleanup safety.** Every cancellation and close, including retries, validates the current snapshot with `cleanupSnapshot`. It requires exactly the configured test account, order and position arrays, and no open orders or live positions outside the test symbol. Use controller stores directly because the diagnostic snapshot defaults missing lists to empty. Require loaded orders, complete positions, no stale flags and no transitional orders. Recheck after asynchronous slippage setup. Use raw `store.positions` for exposure and native sizing. Display rows decode separately. Zero contracts with unresolved exposure block cleanup. Queue closes serially and stop on any safety refusal.
+- **Adding an exchange to the config immediately includes it in `all`.** Even a load test can cancel orders and close positions on that account. Confirm the account is dedicated to testing before adding it. A funded key may already be in use.
+- **Manual maintenance.** Only the literal `true` for `allow_foreign_flatten` permits closing other symbols on that test account. It never permits unrelated open orders or other accounts. Never enable it for routine tests.
 - **`skipTests` is not a place to park failures.** Every entry was cleared in favour of real data, because the accumulated list was masking genuine defects rather than recording venue limitations (bybit's two skips hid a stale `fetchPositionMode`; blofin's hid a 400 from `set-position-mode`). Before adding one back, prove the test _cannot_ pass — a venue capability that's checkable in `exchangeMetadata` (e.g. `positionModes: [OneWay]`) belongs as a metadata-driven gate in the spec, not a per-exchange skip list. Record the evidence in the comment.
 - **Run**: `yarn test:e2e` (serial), `yarn test:e2e:parallel`, `yarn test:e2e:list`
 - **First run in a fresh checkout/worktree needs `yarn test:e2e:vendor`.** `spec.cy.ts` imports `../support/vendor`, a generated esbuild bundle of the workspace packages (gitignored) that lets Cypress run without the whole monorepo built. Without it the run dies in webpack with `Can't resolve '../support/vendor'` before a single test — which reads as a broken spec rather than a missing build step. CI runs the equivalent as its own step; the yarn script exists so local runs don't have to invoke the file by hand. Re-run it when `@tealstreet/math`, `safe-cex` or `proxy-ips-lists` change.
@@ -157,26 +158,26 @@ is still covered by the limit-order test, but WOO reduce-only orders can vanish
 between readback and amend when the underlying short-lived test position has
 already flattened.
 
-## Cleanup is destructive — the suite flattens EVERY position on the account
+## Cleanup is destructive — use a dedicated test account
 
 Controller close orders use the exact finite, positive `extra.contractsNative`
 value without deriving or rounding it. If unavailable, cleanup logs the reason
 and skips that close; the Paradex market-close step fails its precondition.
 Neither path falls back to base size or notional (mirrors NX #9405).
 
-`flattenPositions` → `closeAllPositionsViaController()` is **symbol-agnostic**: it
-closes every position on every registered account and asserts zero remain. It runs
-in `cleanup()` before each test, so **adding an exchange to the matrix is a
-destructive act on whatever that account happens to hold.**
+Before a cancellation or close, `cleanupSnapshot()` checks that the controller has
+one exchange with the configured account's store, that the data is fresh and that
+open orders and positions are in scope. Retries and final assertions recheck this.
+Manual maintenance can expand the position scope. Before a close attempt the
+`[flatten:foreign]` task records the account and symbol locally. Public CI with
+output filtering enabled shows only a fixed maintenance notice.
 
 This is not hypothetical. Wiring up Kraken and running a single `load-balance`
 test closed two unrelated positions eleven seconds apart — `PF_HYPEUSD` sitting on
 **+$18** and `PF_XBTUSD` on +$2.61. They happened to close at a profit; nothing
 about the design guaranteed that.
 
-`assertNoForeignPositions()` now runs first and **throws** if any open position is
-in a symbol other than the configured `symbol`, naming each one. A dirty account
-fails the run loudly instead of getting liquidated quietly. Clear such positions
+If cleanup refuses an account, clear unrelated orders and positions
 deliberately — through a legitimate runtime (safe-cex / the CLI / the web app), never
 hand-rolled REST, which bypasses the proxy/tunnel routing that IP-whitelisted keys
 depend on.

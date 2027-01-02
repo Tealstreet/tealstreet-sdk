@@ -43,7 +43,7 @@ on:
         required: false
         type: string
       allow_foreign_flatten:
-        description: 'DESTRUCTIVE one-off maintenance: let the suite close positions outside the test symbol. Never enable for a routine run.'
+        description: 'DESTRUCTIVE one-off maintenance: allow other symbols’ positions on the test account. Open orders on other symbols still block cleanup.'
         required: false
         default: false
         type: boolean
