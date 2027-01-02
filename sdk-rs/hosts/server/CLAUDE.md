@@ -753,6 +753,14 @@ in tealstreet-next, sections 8 to 10). What is easy to break:
   resumes and restores. It does not change the flag. It is off unless it is `1`, until traders
   can start grids; then the default goes back to on. Tests set `Running::grid_starts` instead. Off, a grid that ran before a restart can't come back to put
   a stop on its part fills, so do not turn it off while traders have grids.
+- **The router remembers which grids ended** (`ended_grids.rs`; the strategy's half is
+  `algos/grid/src/factory/ended.rs`). Off until `TEALSTREET_ENDED_GRIDS_URL` and
+  `TEALSTREET_ENDED_GRIDS_TOKEN` are set; set them before `TEALSTREET_GRID_STARTS`. An account reads
+  the list before it takes up a saved copy, starts or resumes a grid, and again under a new owner epoch
+  (`Keeper::check`, which must stay the last thing before an op). No answer never counts as "none
+  ended". Only the word `superseded` stops a report from being repeated; an object on older code
+  answers 409 without it. An unreported end is no running job and delays no shutdown: the device still
+  has the copy and says so to the next server. Log no row: it has the trader's prices.
 - **An op that waited through a change of signer is refused** and the trader is asked to send it
   again (`Running::outlived`, by `Account::signing_generation`).
 

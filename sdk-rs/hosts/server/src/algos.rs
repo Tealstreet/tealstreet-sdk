@@ -204,6 +204,8 @@ pub struct Running {
     /// Server-run orders, edits and cancels handed off and not yet answered (`OrderSent`).
     orders_sent: AtomicUsize,
     lease: OnceLock<crate::router_lease::Permit>,
+    /// The router's list of ended grids, if this box is set up for it.
+    ended_grids: OnceLock<Arc<crate::ended_grids::Link>>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
@@ -255,6 +257,7 @@ impl Running {
             work: Mutex::default(),
             orders_sent: AtomicUsize::new(0),
             lease: OnceLock::new(),
+            ended_grids: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
             released: OnceLock::new(),
@@ -408,6 +411,9 @@ impl Running {
             },
             |guard| guard.epoch(lease),
         )
+    }
+    pub(crate) fn attach_ended_grids(&self, link: crate::ended_grids::Link) {
+        let _ = self.ended_grids.set(Arc::new(link));
     }
     pub(crate) fn attach_lease(&self, permit: crate::router_lease::Permit) {
         let _ = self.lease.set(permit);
@@ -2859,6 +2865,7 @@ pub(crate) async fn run_with_identity(
         tapped(tealstreet_events::v1::AlgoType::Grid),
         book.clone(),
         twap.clone(),
+        running.ended_grids.get().cloned(),
     );
     let (sweep_handle, nuked_grids) = (handle.clone(), grids.clone());
     let exec = Rc::new(

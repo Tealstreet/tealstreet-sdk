@@ -15,6 +15,7 @@ pub mod delegated;
 #[cfg(test)]
 mod delegated_e2e_io;
 pub mod delegated_memory;
+pub mod ended_grids;
 pub mod envelope;
 pub mod event_link;
 pub mod farthest_brackets;

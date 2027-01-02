@@ -126,6 +126,8 @@ pub struct Sim {
     pub unfound_from: Cell<Option<u64>>,
     /// The one order that no list of the open orders has.
     pub hidden: Cell<Option<u64>>,
+    /// One more that neither a list nor a look-up has.
+    pub hidden_too: Cell<Option<u64>>,
     /// The lists of the open orders lag: they don't have a stop from this ID on.
     pub unlisted_from: Cell<Option<u64>>,
     /// When each list was asked for that `lists_fail` kept back.
@@ -518,7 +520,9 @@ impl Sim {
                 .filter(|(_, row)| row.parent.is_none() || !self.unlisted())
                 .filter(|(id, row)| {
                     let from = self.unlisted_from.get().unwrap_or(u64::MAX);
-                    (row.kind != Kind::Stop || **id < from) && self.hidden.get() != Some(**id)
+                    (row.kind != Kind::Stop || **id < from)
+                        && self.hidden.get() != Some(**id)
+                        && self.hidden_too.get() != Some(**id)
                 })
                 .map(|(id, row)| order(*id, row))
                 .collect();
@@ -664,6 +668,12 @@ impl Sim {
             .orders_stale = stale;
     }
 
+    /// The stream had a gap, and the positions were not listed again yet.
+    pub fn positions_stale(&self, stale: bool) {
+        let mut store = self.store.borrow_mut();
+        store.loaded.as_mut().unwrap().positions_stale = stale;
+    }
+
     pub fn reconnect(&self) {
         self.silent.set(false);
         self.publish(Change {
@@ -690,6 +700,7 @@ impl Sim {
         let Some((id, row)) = found.filter(|(id, row)| {
             !self.lookups_fail.get()
                 && self.unfound.get() != Some(**id)
+                && self.hidden_too.get() != Some(**id)
                 && !(row.whole && self.whole_stops_hidden.get())
                 && !(row.parent.is_some() && self.own_stops_hidden.get())
                 && !row.refused
@@ -1139,6 +1150,7 @@ impl Grid {
             store.markets = HashMap::from([(SYMBOL.to_owned(), market())]);
             store.loaded = Some(Loaded {
                 positions: true,
+                positions_complete: true,
                 orders: true,
                 ..Loaded::default()
             });

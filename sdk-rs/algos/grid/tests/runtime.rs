@@ -4,10 +4,11 @@
 
 mod support;
 
+use safe_cex_algo_grid::factory::ended::{EndedGrid, EndedStop};
 use safe_cex_algo_grid::{
     GridParams, GridSide, ORDERS_PER_LEVEL, SHARED_STOPS, StopReason, UNPACKED_MAX, pack, unpack,
 };
-use safe_cex_algos::Change;
+use safe_cex_algos::{AlgoFactory, Change};
 use safe_cex_engine::engine::Fill;
 use safe_cex_engine::error::{ErrorCause, ErrorKind, Outcome};
 use safe_cex_engine::model::{OrderSide, OrderType, TimeInForce};
@@ -5163,6 +5164,233 @@ async fn an_ended_grids_missing_stop_is_still_cancelled_while_the_account_is_let
     .await;
 }
 
+/// The grid has ended and kept the position. Its first stop is there, but nothing shows it, and the
+/// trader took away the one that the grid sent in its place. Returns the first.
+async fn ended_with_only_a_missing_stop() -> (Grid, u64) {
+    let (grid, first) = with_a_nameless_stop().await;
+    grid.op("grid:stop", json!({"id": "g", "close": false}))
+        .unwrap();
+    wait(20_000).await;
+    assert_eq!(grid.status().0, "stopped");
+    for (id, _) in grid.sim.open(Kind::Stop) {
+        if id != first && !grid.sim.rows.borrow()[&id].waiting {
+            grid.sim.remove(id);
+        }
+    }
+    grid.sim.trader_adds(0.0);
+    (grid, first)
+}
+
+fn orders_change(grid: &Grid) {
+    grid.sim.publish(Change {
+        orders: true,
+        ..Change::default()
+    });
+}
+
+/// An ended grid places nothing any more, so a stop that may be all there is stays. Nothing is asked
+/// while nothing changes, and once it is shown it is the trader's (contract, section 9).
+#[tokio::test(start_paused = true)]
+async fn an_ended_grid_leaves_the_only_stop_of_a_position() {
+    run(async {
+        let (grid, first) = ended_with_only_a_missing_stop().await;
+        let writes = grid.sim.writes.borrow().len();
+        wait(20_000).await;
+        assert!(grid.sim.told("can’t confirm whether its stop (sell 0.4 on"));
+        let (said, asked) = (warnings(&grid), grid.sim.lists.get());
+        for _ in 0..20 {
+            wait(10_000).await;
+            // Something else on the account changes.
+            orders_change(&grid);
+        }
+        assert_eq!((warnings(&grid), grid.sim.lists.get()), (said, asked));
+        // The position changes, so it is looked for again, but not told again.
+        grid.sim.trader_adds(0.1);
+        wait(20_000).await;
+        assert!(grid.sim.lists.get() > asked);
+        assert_eq!(warnings(&grid), said);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(20_000).await;
+        assert!(grid.sim.told("It is yours now"));
+        assert_eq!(warnings(&grid), said + 1);
+        // From then on it is left alone, also without a position.
+        grid.sim.trader_adds(-0.5);
+        wait(60_000).await;
+        assert!(grid.sim.rows.borrow()[&first].open);
+        assert_eq!(grid.sim.writes.borrow().len(), writes, "nothing was sent");
+    })
+    .await;
+}
+
+/// It goes once the position is closed, or once other stops cover all of it at least as tightly.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grids_missing_stop_goes_once_nothing_needs_it() {
+    let trigger = |grid: &Grid, first: u64| grid.sim.rows.borrow()[&first].price;
+    // The price of the trader's own stops against the grid's, their sizes, and whether it goes.
+    for (apart, sizes, goes) in [
+        (0.0, vec![0.4], true),
+        (5.0, vec![0.4], true),
+        (5.0, vec![0.2, 0.2], true),
+        (5.0, vec![0.3], false),
+        (-5.0, vec![0.4], false),
+        // The position is closed instead.
+        (0.0, vec![], true),
+    ] {
+        run(async {
+            let (grid, first) = ended_with_only_a_missing_stop().await;
+            wait(20_000).await;
+            let price = trigger(&grid, first) + apart;
+            for size in &sizes {
+                grid.sim.others_stop("0xtrader", price, *size);
+            }
+            if sizes.is_empty() {
+                grid.sim.trader_adds(-0.4);
+            }
+            wait(10_000).await;
+            show_stops(&grid);
+            orders_change(&grid);
+            wait(20_000).await;
+            let row = grid.sim.rows.borrow()[&first].clone();
+            assert_eq!(row.open, !goes, "{apart} {sizes:?}");
+            assert_eq!(grid.sim.told("It is yours now"), !goes, "{apart} {sizes:?}");
+            assert_eq!(cancels(&grid), usize::from(goes), "only its own");
+        })
+        .await;
+    }
+}
+
+/// As long as the position isn't known, nothing is cancelled: it could be open.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grids_stop_stays_while_the_position_is_not_known() {
+    run(async {
+        let (grid, first) = ended_with_only_a_missing_stop().await;
+        grid.sim.positions_stale(true);
+        grid.sim.trader_adds(-0.4);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(60_000).await;
+        assert!(grid.sim.rows.borrow()[&first].open);
+        assert!(!grid.sim.told("It is yours now"));
+        grid.sim.positions_stale(false);
+        orders_change(&grid);
+        wait(20_000).await;
+        assert!(!grid.sim.rows.borrow()[&first].open);
+    })
+    .await;
+}
+
+/// Only a list of just now shows that another stop covers the position: the one in an older list may
+/// be gone.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grids_stop_waits_for_a_fresh_list() {
+    run(async {
+        let (grid, first) = ended_with_only_a_missing_stop().await;
+        wait(20_000).await;
+        grid.sim.lists_fail.set(true);
+        let price = grid.sim.rows.borrow()[&first].price;
+        grid.sim.others_stop("0xtrader", price, 0.4);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(60_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 2);
+        assert!(!grid.sim.told("It is yours now"));
+        grid.sim.lists_fail.set(false);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        assert!(!grid.sim.rows.borrow()[&first].open);
+    })
+    .await;
+}
+
+/// Two of them turn up at once, each as large as the position. Only one may go because of the other.
+#[tokio::test(start_paused = true)]
+async fn two_missing_stops_do_not_go_because_of_each_other() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![Fault::Hang, Fault::Hang]).await;
+        let first = 1 + newest(&grid);
+        grid.sim.stops_stay.set(true);
+        grid.sim.hidden.set(Some(first));
+        grid.sim.unfound.set(Some(first));
+        grid.sim.hidden_too.set(Some(first + 2));
+        wait(200_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 3);
+        grid.op("grid:stop", json!({"id": "g", "close": false}))
+            .unwrap();
+        wait(60_000).await;
+        assert_eq!(grid.status().0, "stopped");
+        grid.sim.remove(newest(&grid));
+        // Both are found before the position is known, so both are decided in one step.
+        grid.sim.positions_stale(true);
+        grid.sim.hidden_too.set(None);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(20_000).await;
+        assert_eq!(grid.sim.live_stops().len(), 2);
+        grid.sim.positions_stale(false);
+        orders_change(&grid);
+        wait(60_000).await;
+        assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
+        assert!(grid.sim.told("It is yours now"));
+    })
+    .await;
+}
+
+/// A stop that is left because it is needed never holds up a server that restarts.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_an_ended_grid_leaves_does_not_hold_up_a_shutdown() {
+    for shown in [false, true] {
+        run(async {
+            let (grid, _) = ended_with_only_a_missing_stop().await;
+            if shown {
+                show_stops(&grid);
+                orders_change(&grid);
+            }
+            wait(20_000).await;
+            assert_eq!(grid.sim.told("It is yours now"), shown);
+            let from = now_ms();
+            assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+            assert!(now_ms() - from < 1_000.0);
+            assert_eq!(cancels(&grid), 0);
+        })
+        .await;
+    }
+}
+
+/// Nor does one whose ID is known, though its cancel would be worth waiting for if it were due.
+#[tokio::test(start_paused = true)]
+async fn a_needed_stop_with_an_id_does_not_hold_up_a_shutdown() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![]).await;
+        wait(3_000).await;
+        let first = shared_stop(&grid);
+        grid.sim.stops_stay.set(true);
+        grid.sim.hidden_too.set(Some(first));
+        // It is still missing when the grid ends, as its cancel never leaves.
+        grid.sim
+            .fail_cancel(Kind::Stop, vec![CancelFault::Refuse; 50]);
+        grid.sim.reconnect();
+        wait(30_000).await;
+        assert_eq!(stop_state(&grid, 0), "Missing");
+        grid.op("grid:stop", json!({"id": "g", "close": false}))
+            .unwrap();
+        wait(20_000).await;
+        assert_eq!(grid.status().0, "stopped");
+        for (id, row) in grid.sim.open(Kind::Stop) {
+            if id != first && !row.waiting {
+                grid.sim.remove(id);
+            }
+        }
+        grid.sim.trader_adds(0.0);
+        wait(20_000).await;
+        assert!(grid.sim.told("can’t confirm whether its stop"));
+        let from = now_ms();
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert!(now_ms() - from < 1_000.0);
+    })
+    .await;
+}
+
 /// The trader changed the stop, which made it another order with the same client ID. It is theirs:
 /// it is neither counted nor cancelled, and the grid says so (lead, 2026-12-31).
 #[tokio::test(start_paused = true)]
@@ -6303,4 +6531,292 @@ async fn no_cancel_by_client_id_while_the_stop_could_still_arrive() {
         assert_eq!(grid.sim.live_stops(), [(0.4, false)]);
     })
     .await;
+}
+
+// ---- the router's list of ended grids (contract, section 9; lead, 2027-01-01) ----
+
+/// The same account on another server, which has to ask the router for the list first.
+fn moved_with_list(grid: Grid) -> Grid {
+    let grid = grid.moved();
+    grid.factory.use_ended_list();
+    grid
+}
+
+/// The router stores what it is sent. Returns that.
+fn store_reports(grid: &Grid) -> Vec<EndedGrid> {
+    let reports = grid.factory.ended_reports();
+    grid.factory.ended_stored(&reports);
+    reports
+}
+
+fn completed(grid: &Grid) -> usize {
+    let emits = grid.sim.emits.borrow();
+    emits.iter().filter(|(op, _)| op == "grid:complete").count()
+}
+
+fn frames(grid: &Grid) -> Vec<(String, String)> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+    let rows = grid.factory.active_grids();
+    rows.iter()
+        .map(|row| (text(&row["id"]), text(&row["status"])))
+        .collect()
+}
+
+/// Until the router has answered, a copy could be of a grid that ended. So it waits, and no grid starts.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_taken_up_before_the_list_is_here() {
+    run(async {
+        let grid = with_a_part_fill(false, vec![]).await;
+        wait(3_000).await;
+        let kept = saved(&grid);
+        let grid = moved_with_list(grid);
+        let writes = grid.sim.writes.borrow().len();
+        grid.op("grid:state", kept).unwrap();
+        wait(30_000).await;
+        assert!(grid.factory.jobs().is_empty());
+        let mut start = grid.start_json(params());
+        start["id"] = json!("next");
+        let refused = grid.op("grid:start", start).unwrap_err();
+        assert!(refused.contains("still checking which"), "{refused}");
+        for _ in 0..2 {
+            grid.factory.ended_list_late();
+        }
+        let said = |text: &str| {
+            let emits = grid.sim.emits.borrow();
+            emits
+                .iter()
+                .filter(|(_, data)| data.to_string().contains(text))
+                .count()
+        };
+        assert_eq!(said("so your grids stay paused"), 1);
+        assert_eq!(grid.sim.writes.borrow().len(), writes);
+        grid.factory.ended_list(vec![], 0.0);
+        wait(5_000).await;
+        status(&grid, "paused", "serverRestart");
+    })
+    .await;
+}
+
+/// Its end counts only once the router has it: until then the grid is listed as stopped, and no
+/// device forgets its copy. That holds up neither a new grid nor a server that restarts.
+#[tokio::test(start_paused = true)]
+async fn an_ended_grid_is_listed_until_the_router_has_it() {
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.factory.use_ended_list();
+        grid.factory.ended_list(vec![], 0.0);
+        grid.start();
+        wait(1_000).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        let stopped = ("g".to_owned(), "stopped".to_owned());
+        assert_eq!(frames(&grid), std::slice::from_ref(&stopped));
+        assert_eq!(completed(&grid), 0);
+        assert!(grid.factory.jobs().is_empty());
+        let mut next = grid.start_json(params());
+        next["id"] = json!("next");
+        grid.op("grid:start", next).unwrap();
+        wait(1_000).await;
+        assert_eq!(frames(&grid), [("next".into(), "running".into()), stopped]);
+        let reports = store_reports(&grid);
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].id.as_str(), reports[0].stops.len()), ("g", 0));
+        assert!(reports[0].ended_at as f64 <= now_ms());
+        assert_eq!(completed(&grid), 1);
+        assert_eq!(frames(&grid), [("next".into(), "running".into())]);
+        assert!(grid.factory.ended_reports().is_empty());
+        let mut again = grid.start_json(params());
+        again["id"] = json!("not valid");
+        assert!(grid.op("grid:start", again).unwrap_err().contains("ID"));
+    })
+    .await;
+    run(async {
+        let grid = Grid::at(1_010.0);
+        grid.factory.use_ended_list();
+        grid.factory.ended_list(vec![], 0.0);
+        grid.start();
+        wait(1_000).await;
+        grid.op("grid:stop", json!({"id": "g"})).unwrap();
+        wait(10_000).await;
+        let from = now_ms();
+        assert!(grid.factory.shutdown(StopReason::ServerRestart).await);
+        assert!(now_ms() - from < 1_000.0);
+    })
+    .await;
+}
+
+/// An ended grid's missing stop outlives the server. The next one cancels it if nothing needs it and
+/// leaves it otherwise, and tells the router which.
+#[tokio::test(start_paused = true)]
+async fn another_server_looks_after_an_ended_grids_missing_stop() {
+    for (flat, whole) in [(true, false), (false, false), (true, true), (false, true)] {
+        run(async {
+            let (grid, first) = with_a_nameless_stop().await;
+            grid.factory.use_ended_list();
+            grid.op("grid:stop", json!({"id": "g", "close": false}))
+                .unwrap();
+            wait(20_000).await;
+            for (id, row) in grid.sim.open(Kind::Stop) {
+                if id != first && !row.waiting {
+                    grid.sim.remove(id);
+                }
+            }
+            let mut ended = store_reports(&grid);
+            assert_eq!(ended[0].stops.len(), 1);
+            if whole {
+                let mut rows = grid.sim.rows.borrow_mut();
+                let row = rows.get_mut(&first).unwrap();
+                (row.whole, row.amount) = (true, 0.0);
+                let EndedStop::Open { size, .. } = &mut ended[0].stops[0] else {
+                    panic!("it is open");
+                };
+                *size = None;
+            }
+            if flat {
+                grid.sim.trader_adds(-0.4);
+            }
+            // As the router gives it back.
+            let text = serde_json::to_string(&ended).unwrap();
+            let grid = moved_with_list(grid);
+            grid.factory
+                .ended_list(serde_json::from_str(&text).unwrap(), 0.0);
+            wait(20_000).await;
+            assert!(grid.sim.rows.borrow()[&first].open);
+            assert!(grid.factory.jobs().is_empty());
+            let places =
+                [Kind::Level, Kind::Close, Kind::Stop, Kind::Market].map(|of| grid.sim.sent(of));
+            show_stops(&grid);
+            orders_change(&grid);
+            wait(20_000).await;
+            assert_eq!(grid.sim.rows.borrow()[&first].open, !flat, "{flat} {whole}");
+            assert_eq!(grid.sim.told("It is yours now"), !flat);
+            let reports = store_reports(&grid);
+            let done = if flat { "gone" } else { "left" };
+            assert_eq!(json!(reports)[0]["stops"][0]["done"], done);
+            let after =
+                [Kind::Level, Kind::Close, Kind::Stop, Kind::Market].map(|of| grid.sim.sent(of));
+            assert_eq!(after, places, "it never places anything");
+        })
+        .await;
+    }
+}
+
+/// A copy of a grid that ended is refused, and so is one from before the router began to forget.
+#[tokio::test(start_paused = true)]
+async fn a_copy_of_an_ended_or_forgotten_grid_is_refused() {
+    let list = |id: &str| EndedGrid {
+        id: id.into(),
+        ended_at: 1,
+        stops: vec![],
+    };
+    for (ended, after, taken) in [
+        (vec![], 0.0, true),
+        (vec![list("other")], -1.0, true),
+        (vec![list("g")], 0.0, false),
+        (vec![], 1_000_000.0, false),
+    ] {
+        run(async {
+            let grid = resting().await;
+            let kept = saved(&grid);
+            let at = kept[0]["saved"]["savedAt"].as_f64().unwrap();
+            assert!(at > 0.0 && at <= now_ms());
+            let until = if after == 0.0 { 0.0 } else { at + after };
+            let grid = moved_with_list(grid);
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(ended, until);
+            wait(5_000).await;
+            assert_eq!(grid.factory.jobs().len(), usize::from(taken), "{after}");
+        })
+        .await;
+    }
+}
+
+/// The trader stopped the grid, but the server went before the router knew. The device says so.
+#[tokio::test(start_paused = true)]
+async fn a_grid_that_a_device_says_was_stopped_is_reported() {
+    run(async {
+        let (grid, first) = with_a_nameless_stop().await;
+        grid.factory.use_ended_list();
+        grid.op("grid:stop", json!({"id": "g", "close": true}))
+            .unwrap();
+        wait(20_000).await;
+        let kept = json!(grid.factory.active_grids());
+        assert_eq!(kept[0]["status"], "stopped");
+        let grid = moved_with_list(grid);
+        grid.factory
+            .handle("grid:state", &kept.to_string(), &grid.cx)
+            .unwrap();
+        grid.factory.ended_list(vec![], 0.0);
+        let before = completed(&grid);
+        let reports = grid.factory.ended_reports();
+        assert_eq!((reports.len(), reports[0].stops.len()), (1, 1));
+        grid.factory.ended_stored(&reports);
+        assert_eq!(completed(&grid), before + 1);
+        show_stops(&grid);
+        orders_change(&grid);
+        wait(20_000).await;
+        assert!(!grid.sim.rows.borrow()[&first].open);
+        assert_eq!(json!(store_reports(&grid))[0]["stops"][0]["done"], "gone");
+        // The router has it by now, so the device may forget it at once.
+        grid.factory
+            .handle("grid:state", &kept.to_string(), &grid.cx)
+            .unwrap();
+        assert_eq!(completed(&grid), before + 2);
+        assert!(grid.factory.ended_reports().is_empty());
+    })
+    .await;
+}
+
+/// The end is never earlier than a copy that was seen, whichever server's clock that has. A time that
+/// no server's clock could have is not believed.
+#[tokio::test(start_paused = true)]
+async fn a_grids_end_is_not_earlier_than_its_copies() {
+    for (ahead, recorded) in [(60_000.0, 60_000.0), (1e12, 240_000.0)] {
+        run(async {
+            let grid = resting().await;
+            let mut kept = saved(&grid);
+            let at = now_ms() + ahead;
+            kept[0]["saved"]["savedAt"] = json!(at);
+            let grid = moved_with_list(grid);
+            let from = now_ms();
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(vec![], 0.0);
+            grid.op("grid:stop", json!({"id": "g"})).unwrap();
+            wait(20_000).await;
+            let ended_at = grid.factory.ended_reports()[0].ended_at as f64;
+            assert!(
+                (ended_at - from - recorded).abs() < 2_000.0,
+                "{}",
+                ended_at - from
+            );
+        })
+        .await;
+    }
+}
+
+/// The user may have had another server in between, which could have ended a grid. A paused grid waits
+/// for the new list, and one that is in it never runs again.
+#[tokio::test(start_paused = true)]
+async fn a_paused_grid_waits_for_a_list_that_has_to_be_read_again() {
+    for ended_elsewhere in [false, true] {
+        run(async {
+            let grid = resting().await;
+            let kept = saved(&grid);
+            let grid = moved_with_list(grid);
+            grid.op("grid:state", kept).unwrap();
+            grid.factory.ended_list(vec![], 0.0);
+            wait(10_000).await;
+            grid.factory.forget_ended_list();
+            let resume = || grid.op("grid:resume", json!({"id": "g"}));
+            assert!(resume().unwrap_err().contains("still checking which"));
+            let list = ended_elsewhere.then(|| EndedGrid {
+                id: "g".into(),
+                ended_at: 1,
+                stops: vec![],
+            });
+            grid.factory.ended_list(list.into_iter().collect(), 0.0);
+            assert_eq!(resume().is_err(), ended_elsewhere);
+        })
+        .await;
+    }
 }

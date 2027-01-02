@@ -143,13 +143,21 @@ What the code settles where the contract leaves room:
   - **A grid stop that the trader edited belongs to the trader from then on.** So before the grid takes
     an order ID over it compares side, size and trigger price with what it sent (`whose`), the price
     to within half a tick, as the exchange may round it. If they differ it neither counts nor cancels that order, says so and stays paused.
-  - *After the grid has ended* it is remembered (`leaving` in `factory.rs`) and treated the same. That
-    doesn't hold up a new grid on the market. It goes on while the account is let go, and a shutdown
-    waits up to 8 s for a cancel, but not for a stop without an ID. After a freeze nothing is sent, as
-    another server may trade already.
-  - **Before grids are switched on** (`TEALSTREET_GRID_STARTS`) an ended grid's missing stop has to
-    survive a restart of the server. Today a restart forgets it, as clients keep no copy of a grid
-    that ended; the user was told when it ended.
+  - *After the grid has ended* it is remembered (`leaving` in `factory.rs`). An ended grid only ever
+    cancels (`settle_over`; lead, 2027-01-01). It cancels such a stop only if nothing needs it
+    (`unneeded`): there is no position it could close and no level that could still open one, or a
+    list from the last 8 s shows that other stops cover the whole position at least as tightly.
+    - *Other stops* are the ones on that market that can fire, whoever sent them. One that any grid
+      here is cancelling doesn't count, so two never go because of each other.
+    - *A needed one that rests* is the trader's from then on (`theirs`), and they are told once.
+    - *A needed one that nothing shows* is kept, and the trader is told once. Nothing is asked until
+      the position or the stops on that market change (`quiet`).
+    - *Not known* (the position or the open orders are old) means that nothing is decided yet.
+    - It doesn't hold up a new grid on the market. It goes on while the account is let go, and a
+      shutdown waits up to 8 s for a cancel, but not for a stop without an ID or one that is needed.
+      After a freeze nothing is sent, as another server may trade already.
+  - *A restart doesn't lose it*: the router keeps it with the list of ended grids (below), and the
+    next server takes it up from there (`GridBook::leftover`).
 - **A shared stop expires** (`expiresAfter`; lead, 2026-12-31), so a command that is lost on its way
   doesn't leave the grid in doubt for good: 10 s after it was sent (`STOP_LIFE_MS`) Hyperliquid must
   refuse it. No other order has an expiry.
@@ -354,6 +362,20 @@ them, or if the grid ends first, the trader is told.
 **A device keeps the copy with the higher `saved.revision` of each grid ID, and never lets a frame
 with a lower one overwrite it.** While an older copy waits or is refused, its frames go to every
 device, the one with the newer copy too. No client saves copies yet; the one that will must do this.
+
+**The router keeps the list of ended grids** (`factory/ended.rs`; contract, section 9; lead,
+2027-01-01), if the host calls `use_ended_list`. Without that everything here ends with the server.
+
+- *Reported*: each ended grid with the stops that were missing, and again when one of those is over
+  (`gone`) or the trader's (`left`). Until the first report is stored the grid is listed as
+  `stopped` and has no `grid:complete`, so no device forgets its copy. It holds up nothing meanwhile:
+  it is no job, a new grid can start there, and a shutdown doesn't wait.
+- *Asked for first*: before the list is here, copies wait (`held`) and no grid starts. If it takes
+  long the trader is told once. No answer never counts as "not ended".
+- *Refused*: a copy of a grid in the list, and every copy saved at or before `refuse_until`, as the
+  router has forgotten grids that ended before then. `saved_at` is the server's time, never the
+  device's, and a grid's end is never recorded as earlier than a copy that was seen.
+- *A device that says a grid was stopped* is believed, and that is reported too.
 
 **An ended grid does not come back** (`Inner::ended`). The factory remembers the last 1,000 grids
 that ended here or that a device says were stopped, and refuses a copy or a start with that ID. A
