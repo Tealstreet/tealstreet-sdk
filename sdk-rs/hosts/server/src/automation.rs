@@ -1664,8 +1664,11 @@ async fn positions_read(account: &crate::accounts::Account) -> Result<(), String
 async fn price_read(account: &crate::accounts::Account, symbol: &str) -> Result<(), Reason> {
     let (reply, answer) = tokio::sync::oneshot::channel();
     let symbol = symbol.to_owned();
-    let asked = (account.algos.as_ref())
-        .is_some_and(|algos| algos.send(crate::algos::AlgoInput::ReadPrice { symbol, reply }).is_ok());
+    let asked = (account.algos.as_ref()).is_some_and(|algos| {
+        algos
+            .send(crate::algos::AlgoInput::ReadPrice { symbol, reply })
+            .is_ok()
+    });
     if asked {
         let _ = tokio::time::timeout(PRICE_READ, answer).await;
     }

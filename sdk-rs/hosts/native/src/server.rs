@@ -5516,7 +5516,8 @@ mod tests {
     impl Venue for StreamsPrices {
         type Pending = ();
         fn start(&mut self, cx: &mut Cx<'_, ()>) {
-            cx.store.set_markets(vec![safe_cex_engine::test_support::market("BTCUSDT")]);
+            cx.store
+                .set_markets(vec![safe_cex_engine::test_support::market("BTCUSDT")]);
             cx.store.set_balance(Default::default());
             cx.store.set_orders(Vec::new());
             cx.store.set_positions(Vec::new());
@@ -5566,7 +5567,10 @@ mod tests {
             actor.follow_listeners();
         };
         wait(&mut actor, 600).await;
-        assert!(told.borrow().is_empty(), "the account's lists are not in yet");
+        assert!(
+            told.borrow().is_empty(),
+            "the account's lists are not in yet"
+        );
 
         let now = (actor.host.clock)();
         actor.host.engine.start(now);
@@ -5578,7 +5582,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "id": symbol, "symbol": symbol, "side": "buy", "size": 1.0, "attempts": 0,
                 "maxAttempts": 10, "reduceOnly": false, "isStopped": stopped,
-                "currentOrderIds": [], "remainingSize": 1.0,
+                "stopReason": "", "currentOrderIds": [], "remainingSize": 1.0,
             }))
             .unwrap()
         };
@@ -5589,12 +5593,19 @@ mod tests {
         assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
 
         let _page = join(&mut actor, 2, Hearing::WhenProved);
-        assert_eq!(told.take(), [TickerInterest::default()], "before its snapshot");
+        assert_eq!(
+            told.take(),
+            [TickerInterest::default()],
+            "before its snapshot"
+        );
         wait(&mut actor, 600).await;
         assert!(told.borrow().is_empty());
         actor.leave(2);
         wait(&mut actor, 119).await;
-        assert!(told.borrow().is_empty(), "a page that reloads costs nothing");
+        assert!(
+            told.borrow().is_empty(),
+            "a page that reloads costs nothing"
+        );
         wait(&mut actor, 1).await;
         assert_eq!(told.take(), [named(&["BTCUSDT", "ETHUSDT"])]);
     }

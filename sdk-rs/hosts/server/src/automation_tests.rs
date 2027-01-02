@@ -1587,7 +1587,13 @@ async fn an_out_of_date_list_is_read_again_once_before_the_close_is_refused() {
             Err(balances()),
         ),
         (Err(unpriced()), Ok(closed()), price, Ok(()), Ok(closed())),
-        (Err(unpriced()), Err(unpriced()), price, Ok(()), Err(unpriced())),
+        (
+            Err(unpriced()),
+            Err(unpriced()),
+            price,
+            Ok(()),
+            Err(unpriced()),
+        ),
         // The fence is the reason, not the list it kept from being read.
         (
             Err(stale()),
